@@ -1,0 +1,234 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { checkSurviveSupport, JobManager, resolveControlEndpoint, type ExitReceipt, type HandoffReceipt } from "../src/jobs/index.ts";
+import { encodeJsonLine, readJsonLines, writeReceipt, type SupervisorInit, type SupervisorMessage } from "../src/jobs/protocol.ts";
+
+let runDir: string;
+let jobs: JobManager;
+
+beforeEach(() => {
+  runDir = mkdtempSync("/tmp/pcm-");
+  jobs = new JobManager({ runDir });
+});
+
+afterEach(async () => {
+  await jobs.disposeAllAttached();
+  rmSync(runDir, { recursive: true });
+});
+
+function receiptPath(jobId: string, file: string) {
+  return join(jobs.receiptDir, jobId, file);
+}
+
+async function until<T>(read: () => T | undefined | Promise<T | undefined>): Promise<T> {
+  for (let i = 0; i < 150; i++) {
+    const value = await read();
+    if (value !== undefined) return value;
+    await delay(20);
+  }
+  throw new Error("Timed out waiting for test state");
+}
+
+function readReceipt<T>(path: string): T | undefined {
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+}
+
+const posix = test.skipIf(process.platform === "win32");
+
+posix("attached parent EOF kills the shell's entire process group and writes a private exit receipt", async () => {
+  const job = await jobs.launch({
+    command: `trap 'wait "$kid"; exit 143' TERM; sleep 30 & kid=$!; echo "$kid"; wait`,
+    cwd: runDir, branchId: "A", waitForMs: 0,
+  });
+  expect(job.detached).toBe(false);
+  const pid = await until(() => job.tail().then(tail => tail.trim() || undefined));
+  await jobs.disposeAllAttached();
+  const path = receiptPath(job.jobId, "exit.json");
+  expect(readReceipt<ExitReceipt>(path)).toMatchObject({ jobId: job.jobId, killedBy: "host_exit" });
+  expect(statSync(path).mode & 0o777).toBe(0o600);
+  expect(existsSync(resolveControlEndpoint(runDir, job.jobId))).toBe(false);
+  expect(() => process.kill(Number(pid), 0)).toThrow();
+});
+
+posix("raw supervisor handoff receipt is already visible when ACK arrives; EOF leaves job alive", async () => {
+  const jobId = "abc12345";
+  const init: SupervisorInit = {
+    jobId, command: "while [ ! -f done ]; do sleep 0.05; done; exit 7", cwd: runDir, env: { PATH: process.env.PATH! },
+    token: "test-token", runDir, receiptDir: runDir, outputLogPath: join(runDir, "direct.log"), requestSurvive: true,
+    killAfterMs: 2500, allowUnsafeLinuxSurvive: true,
+  };
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../src/jobs/supervisor.ts", import.meta.url))], {
+    detached: true, env: { BUN_BE_BUN: "1" }, stdio: "pipe",
+  });
+  const closed = new Promise(resolve => child.once("close", resolve));
+  const messages: SupervisorMessage[] = [];
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  child.stdin.on("error", () => {});
+  readJsonLines(child.stdout, value => messages.push(value as SupervisorMessage), error => { stderr += error.message; });
+  const path = join(runDir, "handoff.json");
+  try {
+    child.stdin.write(encodeJsonLine(init));
+    const ready = await until(() => messages.find(message => message.type === "ready"));
+    expect(existsSync(path)).toBe(false);
+    expect(statSync(ready.socketPath).mode & 0o777).toBe(0o700);
+    const unauthenticated = await new Promise<unknown>((resolve, reject) => {
+      const socket = createConnection(ready.socketPath);
+      socket.once("error", reject);
+      socket.once("connect", () => socket.write(encodeJsonLine({ type: "status", token: "wrong-token" })));
+      readJsonLines(socket, resolve, reject);
+    });
+    expect(unauthenticated).toEqual({ ok: false, error: "Unauthorized" });
+    child.stdin.write(encodeJsonLine({ type: "commit_survive" }));
+    expect(await until(() => messages.find(message => message.type === "committed"))).toEqual({ type: "committed", handoffPath: path });
+    expect(readReceipt<HandoffReceipt>(path)).toMatchObject({ jobId, policy: "survive", pid: ready.pid });
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    child.stdin.end();
+    await delay(100);
+    expect(existsSync(join(runDir, "exit.json"))).toBe(false);
+    expect(() => process.kill(ready.pid, 0)).not.toThrow();
+    await Bun.write(join(runDir, "done"), "");
+    await closed;
+    expect(readReceipt<ExitReceipt>(join(runDir, "exit.json"))).toMatchObject({ exitCode: 7, killedBy: null });
+    expect(stderr).toBe("");
+  } finally {
+    child.stdin.end();
+    await Bun.write(join(runDir, "done"), "");
+    await closed;
+  }
+});
+
+posix("cancelling launch before ready reaps the supervisor; cancelling observation leaves jobs alone", async () => {
+  const controller = new AbortController();
+  const launched = jobs.launch({ command: "sleep 30", cwd: runDir, branchId: "A", waitForMs: 0, signal: controller.signal });
+  controller.abort();
+  expect((await launched).initial.receipt?.killedBy).toBe("host_exit");
+  const job = await jobs.launch({ command: "sleep 30", cwd: runDir, branchId: "A", waitForMs: 0 });
+  const observer = new AbortController();
+  const waiting = job.waitFor(5000, observer.signal);
+  await delay(50);
+  observer.abort();
+  expect((await waiting).outcome).toBe("cancelled");
+  expect(await jobs.status(job.jobId)).toMatchObject({ status: "running", reachable: true });
+});
+
+posix("aborting after writing commit_survive and before reading ACK explicitly kills the job", async () => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const addEventListener = signal.addEventListener.bind(signal);
+  let abortListeners = 0;
+  signal.addEventListener = (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+    addEventListener(type, listener, options);
+    // Launch subscribes first for ready, then for ACK immediately after writing commit_survive.
+    if (type === "abort" && ++abortListeners === 2) controller.abort();
+  };
+  try {
+    const job = await jobs.launch({
+      command: "sleep 30", cwd: runDir, branchId: "A", waitForMs: 0, signal: controller.signal,
+      survive: true, allowUnsafeLinuxSurvive: true, killAfterMs: 2000,
+    });
+    expect(abortListeners).toBe(2);
+    expect(job.status).toBe("killed");
+    expect(readReceipt<ExitReceipt>(receiptPath(job.jobId, "exit.json"))).toMatchObject({ killedBy: "abort" });
+    expect(existsSync(resolveControlEndpoint(runDir, job.jobId))).toBe(false);
+  } finally {
+    signal.addEventListener = addEventListener;
+  }
+});
+
+posix("an unreachable stale socket is unknown until an atomic exit receipt exists", async () => {
+  const jobId = "stale123";
+  const socketPath = resolveControlEndpoint(runDir, jobId);
+  const listener = spawn(process.execPath, ["-e", "require('node:net').createServer().listen(process.argv[1], () => console.log('ready'))", socketPath], {
+    env: { BUN_BE_BUN: "1" }, stdio: "pipe",
+  });
+  const closed = new Promise(resolve => listener.once("close", resolve));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      listener.stdout.once("data", () => resolve());
+      listener.once("error", reject);
+      listener.once("close", () => reject(new Error("Socket listener exited")));
+    });
+  } finally {
+    listener.kill("SIGKILL");
+    await closed;
+  }
+  expect(await new Promise(resolve => createConnection(socketPath).once("error", (e: NodeJS.ErrnoException) => resolve(e.code)))).toBe("ECONNREFUSED");
+  const dir = join(jobs.receiptDir, jobId);
+  mkdirSync(dir);
+  const metadata = { jobId, commandSummary: "Shell command", ownerBranchId: "A", startedAt: Date.now(), adoptions: [] };
+  writeReceipt(receiptPath(jobId, "handoff.json"), {
+    ...metadata, policy: "survive", socketPath, token: "test", committedAt: Date.now(), pid: listener.pid!, pgid: listener.pid!,
+  });
+  expect(jobs.scanReceipts()).toContain(jobId);
+  expect(await jobs.status(jobId)).toMatchObject({ status: "unknown", reachable: false });
+  await Bun.write(receiptPath(jobId, "exit.json"), JSON.stringify({ ...metadata, exitCode: 17 }));
+  expect(await jobs.status(jobId)).toMatchObject({ status: "unknown", reachable: false });
+  writeReceipt(receiptPath(jobId, "exit.json"), {
+    ...metadata, exitCode: 17, signal: null, killedBy: null, elapsedMs: 42, finishedAt: Date.now(),
+  });
+  expect(await jobs.status(jobId, "A")).toMatchObject({ status: "exited", elapsedMs: 42, receipt: { exitCode: 17 } });
+});
+
+posix("cross-branch callers get safe metadata and need an audited adoption for control", async () => {
+  const job = await jobs.launch({
+    command: "echo private-output; sleep 30", cwd: runDir, branchId: "A", waitForMs: 0, survive: true,
+    allowUnsafeLinuxSurvive: true, killAfterMs: 3000,
+  });
+  const recovered = new JobManager({ runDir });
+  const path = receiptPath(job.jobId, "handoff.json");
+  let owner = "A";
+  try {
+    expect(recovered.scanReceipts()).toContain(job.jobId);
+    const snapshot = await recovered.status(job.jobId);
+    expect(Object.keys(snapshot).sort()).toEqual(["commandSummary", "elapsedMs", "jobId", "reachable", "status"]);
+    expect(snapshot).toMatchObject({ commandSummary: "Shell command", status: "running" });
+    await expect(recovered.kill(job.jobId, "B")).rejects.toThrow("another branch");
+    await expect(recovered.tail(job.jobId, { branchId: "B" })).rejects.toThrow("another branch");
+    const adoption = await recovered.adopt(job.jobId, "B", "resumed from tree");
+    owner = "B";
+    expect(adoption).toMatchObject({ fromBranchId: "A", toBranchId: "B", note: "resumed from tree" });
+    expect(readReceipt<HandoffReceipt>(path)).toMatchObject({ ownerBranchId: "B", adoptions: [adoption] });
+    await expect(job.kill()).rejects.toThrow("another branch");
+    expect(await recovered.tail(job.jobId, { branchId: "B" })).toBe("private-output\n");
+    expect(await recovered.kill(job.jobId, "B")).toMatchObject({ killedBy: "requested", ownerBranchId: "B", adoptions: [adoption] });
+  } finally {
+    if (!existsSync(receiptPath(job.jobId, "exit.json"))) await recovered.kill(job.jobId, owner);
+    await until(() => existsSync(resolveControlEndpoint(runDir, job.jobId)) ? undefined : true);
+  }
+});
+
+posix("hard timeout kills descendants ignoring TERM and preserves the output and receipt", async () => {
+  const job = await jobs.launch({
+    command: "printf 'first\\nlast\\n'; (trap '' TERM; exec sleep 30) & wait", cwd: runDir, branchId: "A",
+    killAfterMs: 100, waitForMs: 2000,
+  });
+  expect(job.initial).toMatchObject({ outcome: "finished", status: "killed", receipt: { killedBy: "timeout" }, tail: "first\nlast\n" });
+  expect(await job.tail({ lines: 1, bytes: 5 })).toBe("last\n");
+});
+
+posix("large output keeps a bounded log and returns the true exit code and newest bytes", async () => {
+  const job = await jobs.launch({
+    command: "head -c 1200000 /dev/zero; printf 'end\\n'; exit 3", cwd: runDir, branchId: "A", waitForMs: 2000,
+  });
+  expect(job.initial).toMatchObject({ outcome: "finished", status: "exited", receipt: { exitCode: 3 } });
+  expect(await job.tail({ bytes: 4 })).toBe("end\n");
+  expect(statSync(receiptPath(job.jobId, "output.log")).size).toBeLessThanOrEqual(1024 * 1024);
+});
+
+test("survive preflight fails closed on Windows and systemd or unreadable Linux", () => {
+  expect(checkSurviveSupport({ platform: "darwin" })).toEqual({ supported: true });
+  expect(checkSurviveSupport({ platform: "win32", allowUnsafeLinuxSurvive: true })).toEqual({
+    supported: false, reason: "Windows does not support survive: true; use attached mode",
+  });
+  for (const cgroupContent of [null, "", "unrecognized", "0::/user.slice/user-1.slice/session.scope", "1:name=systemd:/"]) {
+    expect(checkSurviveSupport({ platform: "linux", cgroupContent })).toMatchObject({ supported: false });
+    expect(checkSurviveSupport({ platform: "linux", cgroupContent, allowUnsafeLinuxSurvive: true })).toEqual({ supported: true });
+  }
+  expect(checkSurviveSupport({ platform: "linux", cgroupContent: "0::/docker/example" })).toEqual({ supported: true });
+});

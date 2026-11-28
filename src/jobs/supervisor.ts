@@ -1,0 +1,260 @@
+import { execFile, spawn } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
+import { appendFileSync, chmodSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  checkSurviveSupport, encodeJsonLine, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail,
+  validateKillAfterMs, writeReceipt,
+  type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
+  type JobMetadata, type KillReason, type ParentMessage, type Policy, type SupervisorInit, type SupervisorMessage,
+} from "./protocol.ts";
+
+function supervise(init: SupervisorInit): { commit: () => void; disconnect: () => void; fail: () => void } {
+  const {
+    jobId, command, cwd, token, runDir, receiptDir, outputLogPath,
+    commandSummary = "Shell command", ownerBranchId = "", startedAt = Date.now(),
+  } = init;
+  const killAfterMs = validateKillAfterMs(init.killAfterMs);
+  const windows = process.platform === "win32";
+  if (init.requestSurvive) {
+    const support = checkSurviveSupport({ platform: process.platform, allowUnsafeLinuxSurvive: init.allowUnsafeLinuxSurvive });
+    if (!support.supported) throw new Error(support.reason);
+  }
+  const socketPath = resolveControlEndpoint(runDir, jobId);
+  const handoffPath = join(receiptDir, "handoff.json");
+  const metadata: JobMetadata = { jobId, commandSummary, ownerBranchId, startedAt };
+  const adoptions: Adoption[] = [];
+  const expectedToken = Buffer.from(token);
+  const clients = new Set<Socket>();
+  const elapsed = () => Math.max(0, Date.now() - startedAt);
+  const emit = (msg: SupervisorMessage) => process.stdout.write(encodeJsonLine(msg));
+  let policy: Policy = "attached";
+  let handoff: HandoffReceipt | undefined;
+  let output = Buffer.alloc(0);
+  let logBytes = 0;
+  let parentClosed = false;
+  let shutdown: Promise<ExitReceipt> | undefined;
+  let stopping: KillReason | null = null;
+  let child: ReturnType<typeof spawn> | undefined;
+  let result: Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>;
+  let drained: Promise<void> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  writeFileSync(outputLogPath, "", { flag: "wx", mode: 0o600 });
+  process.umask(0o077);
+  const server = createServer(socket => {
+    clients.add(socket);
+    socket.once("close", () => clients.delete(socket));
+    socket.on("error", () => socket.destroy());
+    socket.setTimeout(5000, () => socket.destroy());
+    let received = false;
+    const reply = (response: ControlResponse) => socket.end(encodeJsonLine(response));
+    readJsonLines(socket, value => {
+      if (received) return;
+      received = true;
+      void control(value as ControlRequest).then(reply, error => reply({ ok: false, error: String(error) }));
+    }, () => {
+      if (!received) reply({ ok: false, error: "Invalid request" });
+      received = true;
+    });
+  });
+
+  function closeServer() {
+    if (server.listening) server.close();
+    for (const socket of clients) socket.end();
+  }
+
+  function signalGroup(signal: 0 | "SIGTERM" | "SIGKILL"): boolean {
+    if (!child?.pid) return false;
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      throw error;
+    }
+  }
+
+  async function stopGroup() {
+    if (!child?.pid) return;
+    if (windows) {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const pid = child.pid;
+      const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+      await new Promise<void>((resolve, reject) => execFile(taskkill, ["/T", "/F", "/PID", String(pid)], error => {
+        if (error && child?.exitCode === null && child.signalCode === null) reject(error);
+        else resolve();
+      }));
+      return;
+    }
+    if (!signalGroup("SIGTERM")) return;
+    // Wait for the group, not just the shell: a descendant can ignore TERM.
+    const deadline = performance.now() + 500;
+    while (signalGroup(0) && performance.now() < deadline) await delay(20);
+    signalGroup("SIGKILL");
+  }
+
+  function finish(reason: KillReason | null): Promise<ExitReceipt> {
+    if (shutdown) return shutdown;
+    stopping = reason;
+    clearTimeout(timer);
+    shutdown = (async () => {
+      await stopGroup();
+      const terminal = await result;
+      if (drained) {
+        // A descriptor inherited by a process outside the group must not hold the supervisor open.
+        const drainTimer = setTimeout(() => {
+          child?.stdout?.destroy();
+          child?.stderr?.destroy();
+        }, 500);
+        await drained;
+        clearTimeout(drainTimer);
+      }
+      const receipt: ExitReceipt = {
+        ...metadata, ...terminal, killedBy: stopping, elapsedMs: elapsed(), finishedAt: Date.now(), adoptions,
+      };
+      writeReceipt(join(receiptDir, "exit.json"), receipt);
+      return receipt;
+    })();
+    void shutdown.catch(error => {
+      process.stderr.write(`${error}\n`);
+      process.exitCode = 1;
+    }).finally(() => {
+      process.stdin.destroy();
+      setImmediate(closeServer);
+    });
+    return shutdown;
+  }
+
+  async function control(request: ControlRequest): Promise<ControlResponse> {
+    const supplied = Buffer.from(typeof request?.token === "string" ? request.token : "");
+    if (supplied.length !== expectedToken.length || !timingSafeEqual(supplied, expectedToken)) {
+      return { ok: false, error: "Unauthorized" };
+    }
+    switch (request.type) {
+      case "status":
+        return { ok: true, type: "status", status: "running", elapsedMs: elapsed(), ownerBranchId: metadata.ownerBranchId, policy };
+      case "tail":
+        if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
+        return { ok: true, type: "tail", tail: sliceTail(output, request) };
+      case "kill":
+        if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
+        return { ok: true, type: "kill", receipt: await finish(request.reason === "abort" ? "abort" : "requested") };
+      case "adopt": {
+        if (shutdown) return { ok: false, error: "Job is finishing" };
+        if (typeof request.newBranchId !== "string" || !request.newBranchId) return { ok: false, error: "New branch ID required" };
+        const adoption: Adoption = {
+          fromBranchId: metadata.ownerBranchId, toBranchId: request.newBranchId, at: Date.now(),
+          ...(request.auditNote === undefined ? {} : { note: request.auditNote }),
+        };
+        if (handoff) {
+          const updated = { ...handoff, ownerBranchId: request.newBranchId, adoptions: [...adoptions, adoption] };
+          writeReceipt(handoffPath, updated);
+          handoff = updated;
+        }
+        metadata.ownerBranchId = request.newBranchId;
+        adoptions.push(adoption);
+        return { ok: true, type: "adopt", adoption };
+      }
+      default:
+        return { ok: false, error: "Unknown control request" };
+    }
+  }
+
+  function capture(chunk: Buffer) {
+    const suffix = chunk.subarray(Math.max(0, chunk.length - MAX_TAIL_BYTES));
+    output = Buffer.concat([output.subarray(Math.max(0, output.length + suffix.length - MAX_TAIL_BYTES)), suffix]);
+    try {
+      if (logBytes + chunk.length > 16 * MAX_TAIL_BYTES) {
+        writeFileSync(outputLogPath, output);
+        logBytes = output.length;
+      } else {
+        appendFileSync(outputLogPath, chunk);
+        logBytes += chunk.length;
+      }
+    } catch {
+      void finish("supervisor_error");
+    }
+  }
+
+  server.on("error", error => {
+    process.stderr.write(`${error}\n`);
+    process.exitCode = 1;
+    if (child) void finish("supervisor_error");
+    else process.stdin.destroy();
+  });
+  server.listen(socketPath, () => {
+    if (!windows) chmodSync(socketPath, 0o700);
+    if (parentClosed) {
+      // The parent disappeared before any target was spawned.
+      result = Promise.resolve({ exitCode: null, signal: null });
+      void finish("host_exit");
+      return;
+    }
+    child = spawn(command, { cwd, env: init.env ?? {}, detached: !windows, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+    drained = new Promise(resolve => child!.once("close", () => resolve()));
+    result = new Promise(resolve => {
+      child!.once("error", () => {
+        resolve({ exitCode: null, signal: null });
+        void finish("supervisor_error");
+      });
+      child!.once("exit", (exitCode, signal) => {
+        resolve({ exitCode, signal });
+        void finish(null);
+      });
+    });
+    child.stdout?.on("data", capture);
+    child.stderr?.on("data", capture);
+    timer = setTimeout(() => void finish("timeout"), killAfterMs);
+    if (child.pid !== undefined) {
+      emit({ type: "ready", jobId, pid: child.pid, pgid: windows ? null : child.pid, socketPath });
+    }
+  });
+  server.once("close", () => {
+    if (!windows) {
+      try { unlinkSync(socketPath); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  });
+
+  return {
+    commit() {
+      if (!init.requestSurvive || policy !== "attached" || shutdown || !child?.pid) return;
+      handoff = {
+        ...metadata, policy: "survive", token, socketPath, pid: child.pid, pgid: windows ? null : child.pid,
+        committedAt: Date.now(), adoptions: [...adoptions],
+      };
+      writeReceipt(handoffPath, handoff);
+      policy = "survive";
+      emit({ type: "committed", handoffPath });
+    },
+    disconnect() {
+      parentClosed = true;
+      if (child && policy === "attached") void finish("host_exit");
+    },
+    fail() {
+      process.exitCode = 1;
+      parentClosed = true;
+      if (child) void finish("supervisor_error");
+    },
+  };
+}
+
+let job: ReturnType<typeof supervise> | undefined;
+const disconnect = () => job?.disconnect();
+process.stdout.on("error", () => {});
+process.stdin.on("end", disconnect);
+process.stdin.on("close", disconnect);
+process.stdin.on("error", disconnect);
+readJsonLines(process.stdin, value => {
+  if (!job) job = supervise(value as SupervisorInit);
+  else if ((value as ParentMessage).type === "commit_survive") job.commit();
+}, error => {
+  process.stderr.write(`${error}\n`);
+  process.exitCode = 1;
+  job?.fail();
+  process.stdin.destroy();
+});

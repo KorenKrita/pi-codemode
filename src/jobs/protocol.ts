@@ -1,0 +1,187 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Readable } from "node:stream";
+
+export type JobStatus = "starting" | "running" | "exited" | "killed" | "unknown";
+export type Policy = "attached" | "survive";
+export type KillReason = "host_exit" | "timeout" | "requested" | "abort" | "supervisor_error";
+
+export const DEFAULT_KILL_AFTER_MS = 3600_000;
+export const MAX_KILL_AFTER_MS = 14_400_000;
+export const DEFAULT_WAIT_FOR_MS = 45_000;
+export const MAX_TAIL_BYTES = 64 * 1024;
+
+export interface JobMetadata {
+  jobId: string;
+  commandSummary: string;
+  ownerBranchId: string;
+  startedAt: number;
+}
+
+export interface Adoption {
+  fromBranchId: string;
+  toBranchId: string;
+  at: number;
+  note?: string;
+}
+
+export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {
+  jobId: string;
+  command: string;
+  cwd: string;
+  env?: Record<string, string>;
+  token: string;
+  killAfterMs?: number;
+  runDir: string;
+  receiptDir: string;
+  outputLogPath: string;
+  requestSurvive: boolean;
+  allowUnsafeLinuxSurvive?: boolean;
+}
+
+export interface ReadyMessage {
+  type: "ready";
+  jobId: string;
+  pid: number;
+  pgid: number | null;
+  socketPath: string;
+}
+export type ParentMessage = { type: "commit_survive" };
+export type SupervisorMessage = ReadyMessage | { type: "committed"; handoffPath: string };
+
+export interface TailOptions {
+  lines?: number;
+  bytes?: number;
+}
+
+export type ControlRequest = { token: string } & (
+  | { type: "status" }
+  | ({ type: "tail"; branchId: string } & TailOptions)
+  | { type: "kill"; branchId: string; reason?: "abort" }
+  | { type: "adopt"; newBranchId: string; auditNote?: string }
+);
+
+export type ControlResponse = { ok: false; error: string } | { ok: true } & (
+  | { type: "status"; status: "running"; elapsedMs: number; ownerBranchId: string; policy: Policy }
+  | { type: "tail"; tail: string }
+  | { type: "kill"; receipt: ExitReceipt }
+  | { type: "adopt"; adoption: Adoption }
+);
+
+export interface HandoffReceipt extends JobMetadata {
+  policy: "survive";
+  token: string;
+  socketPath: string;
+  pid: number;
+  pgid: number | null;
+  committedAt: number;
+  adoptions: Adoption[];
+}
+
+export interface ExitReceipt extends JobMetadata {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  killedBy: KillReason | null;
+  elapsedMs: number;
+  finishedAt: number;
+  adoptions: Adoption[];
+}
+
+export function resolveControlEndpoint(runDir: string, jobId: string): string {
+  if (process.platform === "win32") return `\\\\.\\pipe\\pi-cm-${jobId}`;
+  const socketPath = join(runDir, `${jobId.slice(0, 8)}.sock`);
+  if (Buffer.byteLength(socketPath) >= 100) throw new Error("Job socket path must be shorter than 100 bytes");
+  return socketPath;
+}
+
+export function checkSurviveSupport({ platform, cgroupContent, allowUnsafeLinuxSurvive }: {
+  platform: NodeJS.Platform;
+  cgroupContent?: string | null;
+  allowUnsafeLinuxSurvive?: boolean;
+}): { supported: true } | { supported: false; reason: string } {
+  if (platform === "darwin") return { supported: true };
+  if (platform === "win32") return { supported: false, reason: "Windows does not support survive: true; use attached mode" };
+  if (platform === "linux") {
+    if (allowUnsafeLinuxSurvive === true) return { supported: true };
+    try {
+      const lines = (cgroupContent === undefined ? readFileSync("/proc/self/cgroup", "utf8") : cgroupContent ?? "")
+        .trim().split("\n");
+      if (lines.every(line => /^\d+:[\w,=-]*:\/[^\r\n]*$/.test(line)) &&
+        !lines.some(line => /(?:\.scope|\.service|\.slice)(?:\/|$)/.test(line) || /^\d+:name=systemd:/.test(line))) {
+        return { supported: true };
+      }
+    } catch {
+      // An unreadable hierarchy is not evidence of a safe host.
+    }
+    return { supported: false, reason: "Linux survive: true refused: systemd-managed or unrecognized cgroup; use attached mode or explicitly opt in with allowUnsafeLinuxSurvive" };
+  }
+  return { supported: false, reason: `${platform} does not support survive: true; use attached mode` };
+}
+
+export function validateKillAfterMs(ms = DEFAULT_KILL_AFTER_MS): number {
+  if (!Number.isInteger(ms) || ms < 1 || ms > MAX_KILL_AFTER_MS) {
+    throw new RangeError(`killAfterMs must be an integer from 1 to ${MAX_KILL_AFTER_MS}`);
+  }
+  return ms;
+}
+
+export function encodeJsonLine(value: unknown): string {
+  return JSON.stringify(value) + "\n";
+}
+
+export function readJsonLines(stream: Readable, onMessage: (value: unknown) => void, onError: (error: Error) => void): void {
+  const maxBytes = 1024 * 1024;
+  let parts: Buffer[] = [];
+  let length = 0;
+  let failed = false;
+  stream.on("data", (chunk: Buffer) => {
+    if (failed) return;
+    try {
+      for (let offset = 0; offset < chunk.length;) {
+        const end = chunk.indexOf(10, offset);
+        const part = chunk.subarray(offset, end === -1 ? undefined : end);
+        length += part.length;
+        if (length > maxBytes) throw new Error("JSONL frame exceeds 1 MiB");
+        parts.push(part);
+        if (end === -1) break;
+        const line = Buffer.concat(parts, length).toString("utf8");
+        parts = [];
+        length = 0;
+        offset = end + 1;
+        onMessage(JSON.parse(line));
+      }
+    } catch (error) {
+      failed = true;
+      parts = [];
+      onError(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
+export function writeReceipt(path: string, receipt: HandoffReceipt | ExitReceipt): void {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temp, encodeJsonLine(receipt), { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(temp, path);
+  } catch (error) {
+    unlinkSync(temp);
+    throw error;
+  }
+}
+
+export function sliceTail(buffer: Buffer, { lines, bytes = MAX_TAIL_BYTES }: TailOptions = {}): string {
+  const limit = Number.isFinite(bytes) ? Math.max(0, Math.min(MAX_TAIL_BYTES, Math.trunc(bytes))) : MAX_TAIL_BYTES;
+  let start = Math.max(0, buffer.length - limit);
+  if (lines !== undefined && Number.isFinite(lines)) {
+    let remaining = Math.trunc(lines);
+    if (remaining <= 0) return "";
+    for (let i = buffer.length - (buffer.at(-1) === 10 ? 2 : 1); i >= start; i--) {
+      if (buffer[i] === 10 && --remaining === 0) {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  return buffer.subarray(start).toString("utf8");
+}
