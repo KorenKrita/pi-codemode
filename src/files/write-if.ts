@@ -148,7 +148,14 @@ export function applyEdits(original: string, edits: Array<[string, string]>): st
     const [oldStr, replacement] = tuple;
     if (oldStr === "") throw new Error(`Edit ${i + 1}: empty match is not allowed`);
     const start = original.indexOf(oldStr);
-    if (start === -1) throw new Error(`Edit ${i + 1}: no match in original text`);
+    if (start === -1) {
+      const hasCrlf = original.includes("\r\n");
+      const lfHint =
+        hasCrlf && !oldStr.includes("\r\n") && original.replace(/\r\n/g, "\n").includes(oldStr)
+          ? " (hint: file contains CRLF \\r\\n line endings; match using \\r\\n or use modify() for LF-normalized editing)"
+          : "";
+      throw new Error(`Edit ${i + 1}: no match in original text${lfHint}`);
+    }
     if (original.indexOf(oldStr, start + 1) !== -1) throw new Error(`Edit ${i + 1}: match is not unique`);
     return { start, end: start + oldStr.length, replacement };
   }).sort((a, b) => a.start - b.start);
@@ -160,4 +167,31 @@ export function applyEdits(original: string, edits: Array<[string, string]>): st
     cursor = end;
   }
   return chunks.join("") + original.slice(cursor);
+}
+
+export function inspectTextFormat(bytes: Buffer): {
+  hasBom: boolean;
+  lineEndings: "lf" | "crlf" | "cr" | "mixed" | "none";
+} {
+  const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  const text = bytes.toString("utf8", hasBom ? 3 : 0);
+  let hasCrlf = false;
+  let hasLf = false;
+  let hasCr = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (text.charCodeAt(i + 1) === 10) {
+        hasCrlf = true;
+        i++;
+      } else {
+        hasCr = true;
+      }
+    } else if (ch === 10) {
+      hasLf = true;
+    }
+  }
+  const kinds = Number(hasCrlf) + Number(hasLf) + Number(hasCr);
+  const lineEndings = kinds === 0 ? "none" : kinds > 1 ? "mixed" : hasCrlf ? "crlf" : hasLf ? "lf" : "cr";
+  return { hasBom, lineEndings };
 }

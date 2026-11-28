@@ -64,12 +64,13 @@ export interface CodemodeLoadout {
 
 export const CORE_CODEMODE_DESCRIPTION = [
   "Run JavaScript with tools/mcp and $; read, edit, write, modify, grep, find; preview, vars, ask, keep.",
-  "Quick signatures:",
-  "- Files: read(path, { offset?, limit?, lineNumbers? }) -> string (1-based offset, raw text unless lineNumbers: true); read.json / read.lines / read.hex; write(path, content) (auto-creates parent dirs) / write.json; edit(path, old, new | [[old,new]...]); modify(path, lfText => nextLf).",
-  "- Search: grep(pattern, pathOrOpts?) -> string; find(pattern, pathOrOpts?) -> string; find.paths(...) -> string[].",
-  "- Shell: $(cmd).text() | .lines() | .json() | .nothrow() | .waitFor(ms) (single command shorthand: `return await $(\"...\").text()`; stderr is merged into output); jobs() / job(id).",
-  "- MCP & tools: mcp(ns).method(args) and tools.<name>(args) return unwrapped objects/strings directly (no .structuredContent or .content[0].text wrapper). Use describeNamespace(ns), describeTool(name, { signatureOnly? }), searchTools(q).",
-  "Use edit for exact, unique replacements and modify for computed changes. For backslashes or backticks use a postlude raw block (a literal mechanism, not a third editor).",
+  "Quick signatures (all I/O & search helpers are async — use await):",
+  "- Files: await read(path, { offset?, limit?, lineNumbers? }): Promise<string> (1-based offset, raw text unless lineNumbers: true); read.json / read.lines / read.hex; await write(path, content) (auto-creates parent dirs) / write.json; await edit(path, old, new | [[old,new]...]); await modify(path, lfText => nextLf); delete via await $(\"trash <path>\").",
+  "- Search: await grep(pattern, pathOrOpts?): Promise<string>; await find(pattern, pathOrOpts?): Promise<string>; await find.paths(pattern, pathOrOpts?): Promise<string[]>.",
+  "- Shell: await $(cmd).text() | .lines() | .json() | .nothrow() | .waitFor(ms) (single command shorthand: `return await $(\"...\").text()`; stderr is merged into output); await jobs() / job(id).",
+  "- State: vars() (sync), forget(name) / forget.all() (sync), await keep(name, fn), await store(k, v) / await load(k).",
+  "- MCP & tools: await mcp(ns).method(args) and tools.<name>(args) return unwrapped objects/strings directly (no .structuredContent or .content[0].text wrapper). Use await describeNamespace(ns), await describeTool(name, { signatureOnly?, argsOnly? }), await searchTools(q, { nameOnly? }).",
+  'Use edit for exact, unique replacements and modify for computed changes. For backslashes or backticks use raw("NAME") with a postlude raw block (a literal mechanism, not a third editor).',
   'help() lists all helpers; use help("files" | "jobs" | "state" | "mcp") for details.',
 ].join("\n");
 

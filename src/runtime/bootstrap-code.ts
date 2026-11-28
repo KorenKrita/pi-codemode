@@ -525,84 +525,132 @@ export const PRELUDE_SOURCE = `
           : first;
       return callHost("grep", [normalized]);
     },
-    find: Object.assign(
-      (first, second) => {
-        const normalized =
+    find: (() => {
+      const normalizeFindArgs = (first, second) => {
+        let obj =
           typeof first === "string"
             ? typeof second === "string"
               ? { pattern: first, path: second }
               : second && typeof second === "object"
                 ? { ...second, pattern: first }
                 : { pattern: first }
-            : first;
-        return callHost("find", [normalized]);
-      },
-      {
-        paths: async (first, second) => {
-          const normalized =
-            typeof first === "string"
-              ? typeof second === "string"
-                ? { pattern: first, path: second }
-                : second && typeof second === "object"
-                  ? { ...second, pattern: first }
-                  : { pattern: first }
-              : first;
-          const rawOut = String(await callHost("find", [normalized]));
-          return rawOut
-            .split(/\\r?\\n/)
-            .map((line) => line.trim())
-            .filter(Boolean);
-        },
-      },
-    ),
-    ffind: Object.assign(
-      (first, second) => {
-        const normalized =
+            : first && typeof first === "object"
+              ? { ...first }
+              : { pattern: "" };
+        // Support { glob: "*.ts" } smoothly by folding into path.
+        if (typeof obj.glob === "string" && obj.glob.trim()) {
+          const g = obj.glob.trim();
+          const base = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim().replace(/\\/+$/, "").replace(/\\/\\*\\*$/, "") : "";
+          obj.path = base ? base + "/**/" + g : "**/" + g;
+          delete obj.glob;
+          if (obj.pattern === undefined) obj.pattern = "";
+        }
+        // Rewrite pure glob patterns like "*" or "*.ts" paired with a directory path into exact path globs so fff never falls back to weak fuzzy matching.
+        const pat = typeof obj.pattern === "string" ? obj.pattern.trim() : "";
+        if ((pat === "*" || /^\\*\\.[A-Za-z0-9._-]+$/.test(pat)) && typeof obj.path === "string" && obj.path.trim()) {
+          const p = obj.path.trim().replace(/\\/+$/, "");
+          const base = p.endsWith("/**") ? p.slice(0, -3) : p;
+          if (!base.includes("*")) {
+            obj.path = pat === "*" ? base + "/**" : base + "/**/" + pat;
+            obj.pattern = "";
+          }
+        }
+        return obj;
+      };
+      const parsePaths = (rawOut) =>
+        String(rawOut)
+          .split(/\\r?\\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\b|^Truncated\\b/i.test(line));
+      return Object.assign(
+        (first, second) => callHost("find", [normalizeFindArgs(first, second)]),
+        { paths: async (first, second) => parsePaths(await callHost("find", [normalizeFindArgs(first, second)])) },
+      );
+    })(),
+    ffind: (() => {
+      const normalizeFindArgs = (first, second) => {
+        let obj =
           typeof first === "string"
             ? typeof second === "string"
               ? { pattern: first, path: second }
               : second && typeof second === "object"
                 ? { ...second, pattern: first }
                 : { pattern: first }
-            : first;
-        return callHost("ffind", [normalized]);
-      },
-      {
-        paths: async (first, second) => {
-          const normalized =
-            typeof first === "string"
-              ? typeof second === "string"
-                ? { pattern: first, path: second }
-                : second && typeof second === "object"
-                  ? { ...second, pattern: first }
-                  : { pattern: first }
-              : first;
-          const rawOut = String(await callHost("ffind", [normalized]));
-          return rawOut
-            .split(/\\r?\\n/)
-            .map((line) => line.trim())
-            .filter(Boolean);
-        },
-      },
-    ),
+            : first && typeof first === "object"
+              ? { ...first }
+              : { pattern: "" };
+        if (typeof obj.glob === "string" && obj.glob.trim()) {
+          const g = obj.glob.trim();
+          const base = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim().replace(/\\/+$/, "").replace(/\\/\\*\\*$/, "") : "";
+          obj.path = base ? base + "/**/" + g : "**/" + g;
+          delete obj.glob;
+          if (obj.pattern === undefined) obj.pattern = "";
+        }
+        const pat = typeof obj.pattern === "string" ? obj.pattern.trim() : "";
+        if ((pat === "*" || /^\\*\\.[A-Za-z0-9._-]+$/.test(pat)) && typeof obj.path === "string" && obj.path.trim()) {
+          const p = obj.path.trim().replace(/\\/+$/, "");
+          const base = p.endsWith("/**") ? p.slice(0, -3) : p;
+          if (!base.includes("*")) {
+            obj.path = pat === "*" ? base + "/**" : base + "/**/" + pat;
+            obj.pattern = "";
+          }
+        }
+        return obj;
+      };
+      const parsePaths = (rawOut) =>
+        String(rawOut)
+          .split(/\\r?\\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\b|^Truncated\\b/i.test(line));
+      return Object.assign(
+        (first, second) => callHost("ffind", [normalizeFindArgs(first, second)]),
+        { paths: async (first, second) => parsePaths(await callHost("ffind", [normalizeFindArgs(first, second)])) },
+      );
+    })(),
     preview: (val, opts) => callHost("preview", [val, opts]),
     table: (rows, opts) => callHost("table", [rows, opts]),
     diff: (a, b, opts) => callHost("diff", [a, b, opts]),
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
-    forget: (name) => {
-      const key = String(name ?? "");
-      const existed = globalThis.__cm_delete(key);
-      if (key) {
-        emitSync("forget", { name: key });
-      }
-      return existed;
-    },
+    forget: Object.assign(
+      (name) => {
+        const key = String(name ?? "");
+        const existed = globalThis.__cm_delete(key);
+        if (key) {
+          emitSync("forget", { name: key });
+        }
+        return existed;
+      },
+      {
+        all: () => {
+          const names = nativeObjectKeys(meta).sort();
+          for (const key of names) {
+            globalThis.__cm_delete(key);
+            emitSync("forget", { name: key });
+          }
+          return names;
+        },
+      },
+    ),
     recycle: () => callHost("recycle", []),
     ask: (questions) => callHost("ask", [questions]),
     advisor: () => callHost("advisor", []),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
-    jobs: () => callHost("jobs", []),
+    jobs: () =>
+      callHost("jobs", []).then((list) =>
+        Array.isArray(list)
+          ? list.map((item) => {
+              if (!item || typeof item !== "object") return item;
+              const st = typeof item.state === "string" ? item.state : typeof item.status === "string" ? item.status : undefined;
+              delete item.status;
+              if (st !== undefined) {
+                item.state = st;
+                nativeDefProp(item, "status", { get: () => item.state, enumerable: false, configurable: true });
+              }
+              return item;
+            })
+          : list,
+      ),
     job: (id) => {
       const jid = typeof id === "string" ? id.trim() : "";
       if (!jid) {

@@ -28,28 +28,51 @@ function union(types: string[]): string {
   return [...new Set(types.filter((type) => type !== "never"))].join(" | ") || "never";
 }
 
-function renderObject(schema: Record<string, unknown>, depth: number, includeComments: boolean): string {
+function isOpaqueField(schema: unknown): boolean {
+  const rec = record(schema);
+  if (!rec) return true;
+  if (rec.type === "object" && (!rec.properties || Object.keys(record(rec.properties) ?? {}).length === 0)) return true;
+  if (!rec.type && !rec.properties && !rec.enum && !rec.const && !rec.anyOf && !rec.oneOf && !rec.allOf && !rec.items) return true;
+  return false;
+}
+
+function compactComment(value: string, maxLen = 100): string {
+  const c = comment(value);
+  return c.length > maxLen ? `${c.slice(0, maxLen - 1).trimEnd()}…` : c;
+}
+
+function renderObject(
+  schema: Record<string, unknown>,
+  depth: number,
+  commentMode: "all" | "opaque" | "none",
+): string {
   const properties = record(schema.properties) ?? {};
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   const keys = [...new Set([...Object.keys(properties), ...[...required].filter((key): key is string => typeof key === "string")])].sort();
   const extra = schema.additionalProperties;
   if (!keys.length) {
-    return `Record<string, ${extra === false ? "never" : render(extra, depth, includeComments)}>`;
+    return `Record<string, ${extra === false ? "never" : render(extra, depth, commentMode)}>`;
   }
   const indent = "  ".repeat(depth + 1);
   const lines = keys.flatMap((key) => {
     const field = properties[key];
     const description = record(field)?.description;
+    const showComment =
+      typeof description === "string" &&
+      comment(description) &&
+      (commentMode === "all" || (commentMode === "opaque" && isOpaqueField(field)));
     return [
-      ...(includeComments && typeof description === "string" && comment(description) ? [`${indent}/** ${comment(description)} */`] : []),
-      `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, includeComments)};`,
+      ...(showComment
+        ? [`${indent}/** ${commentMode === "opaque" ? compactComment(description, 110) : comment(description)} */`]
+        : []),
+      `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];
   });
   if (extra === true) {
     lines.push(`${indent}[key: string]: unknown;`);
   } else if (record(extra)) {
     // An index signature would also constrain the named properties in TypeScript.
-    lines.push(`${indent}/** Additional properties: ${comment(render(extra, depth + 1, includeComments))} */`);
+    lines.push(`${indent}/** Additional properties: ${comment(render(extra, depth + 1, commentMode))} */`);
   }
   return `{\n${lines.join("\n")}\n${"  ".repeat(depth)}}`;
 }
@@ -63,24 +86,36 @@ function renderEnum(values: unknown[]): string {
   return `${head} | string /* +${unique.length - 8} more enum values */`;
 }
 
-function render(value: unknown, depth: number, includeComments = true): string {
+function summarizeLargeReturnObject(schema: unknown): string | null {
+  const rec = record(schema);
+  if (!rec) return null;
+  const props = record(rec.properties);
+  if (!props) return null;
+  const keys = Object.keys(props).sort();
+  if (keys.length === 0) return null;
+  const preview = keys.slice(0, 6).join(", ");
+  const more = keys.length > 6 ? `, ... /* +${keys.length - 6} fields; call describeTool(name) for full return type */` : "";
+  return `{ ${preview}${more} }`;
+}
+
+function render(value: unknown, depth: number, commentMode: "all" | "opaque" | "none" = "all"): string {
   if (value === false) return "never";
   const schema = record(value);
   if (!schema) return "unknown";
   if (Object.hasOwn(schema, "const")) return literal(schema.const);
   if (Array.isArray(schema.enum)) return renderEnum(schema.enum);
   const alternatives = schema.anyOf ?? schema.oneOf;
-  if (Array.isArray(alternatives)) return union(alternatives.map((option) => render(option, depth, includeComments)));
+  if (Array.isArray(alternatives)) return union(alternatives.map((option) => render(option, depth, commentMode)));
   if (Array.isArray(schema.allOf)) {
-    const types = schema.allOf.map((part) => render(part, depth, includeComments));
+    const types = schema.allOf.map((part) => render(part, depth, commentMode));
     if (types.includes("never")) return "never";
     return types.filter((type) => type !== "unknown").map((type) => `(${type})`).join(" & ") || "unknown";
   }
-  if (Array.isArray(schema.type)) return union(schema.type.map((type) => render({ ...schema, type }, depth, includeComments)));
+  if (Array.isArray(schema.type)) return union(schema.type.map((type) => render({ ...schema, type }, depth, commentMode)));
   const type = schema.type ?? (schema.properties || schema.additionalProperties !== undefined
     ? "object" : schema.items || schema.prefixItems ? "array" : undefined);
   switch (type) {
-    case "object": return renderObject(schema, depth, includeComments);
+    case "object": return renderObject(schema, depth, commentMode);
     case "array": {
       const tuple = Array.isArray(schema.prefixItems) ? schema.prefixItems : Array.isArray(schema.items) ? schema.items : undefined;
       if (tuple) {
@@ -88,13 +123,13 @@ function render(value: unknown, depth: number, includeComments = true): string {
         const max = typeof schema.maxItems === "number" ? schema.maxItems : Infinity;
         const tail = Array.isArray(schema.items) ? schema.additionalItems : schema.items;
         const items = tuple.slice(0, max).map((item, i) => {
-          const t = render(item, depth, includeComments);
+          const t = render(item, depth, commentMode);
           return i < min ? t : `(${t})?`;
         });
-        if (tail !== false && max > tuple.length) items.push(`...Array<${render(tail, depth, includeComments)}>`);
+        if (tail !== false && max > tuple.length) items.push(`...Array<${render(tail, depth, commentMode)}>`);
         return `[${items.join(", ")}]`;
       }
-      return `Array<${render(schema.items, depth, includeComments)}>`;
+      return `Array<${render(schema.items, depth, commentMode)}>`;
     }
     case "integer": return "number";
     case "string":
@@ -116,6 +151,7 @@ function unwrapMcpOutputSchema(schema: unknown): unknown {
 
 export interface FormatSchemaTsOptions {
   signatureOnly?: boolean;
+  argsOnly?: boolean;
 }
 
 export function formatJsonSchemaAsTs(
@@ -125,8 +161,23 @@ export function formatJsonSchemaAsTs(
   outputSchema?: unknown,
   opts?: FormatSchemaTsOptions,
 ): string {
-  const signatureOnly = Boolean(opts?.signatureOnly);
+  const argsOnly = Boolean(opts?.argsOnly);
+  const signatureOnly = Boolean(opts?.signatureOnly) || argsOnly;
   const doc = signatureOnly ? "" : comment(description);
-  const ret = outputSchema === undefined ? "unknown" : render(unwrapMcpOutputSchema(outputSchema), 1, !signatureOnly);
-  return `${doc ? `/** ${doc} */\n` : ""}declare const tools: {\n  ${propertyName(toolName)}(args: ${render(parametersSchema, 1, !signatureOnly)}): Promise<${ret}>;\n};`;
+  const argCommentMode = signatureOnly ? "opaque" : "all";
+  let ret: string;
+  if (argsOnly) {
+    ret = "unknown /* omitted; argsOnly */";
+  } else if (outputSchema === undefined) {
+    ret = "unknown";
+  } else {
+    const unwrapped = unwrapMcpOutputSchema(outputSchema);
+    const fullRet = render(unwrapped, 1, signatureOnly ? "none" : "all");
+    if (signatureOnly && fullRet.split("\n").length > 12) {
+      ret = summarizeLargeReturnObject(unwrapped) ?? fullRet;
+    } else {
+      ret = fullRet;
+    }
+  }
+  return `${doc ? `/** ${doc} */\n` : ""}declare const tools: {\n  ${propertyName(toolName)}(args: ${render(parametersSchema, 1, argCommentMode)}): Promise<${ret}>;\n};`;
 }

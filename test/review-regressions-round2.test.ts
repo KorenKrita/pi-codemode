@@ -750,8 +750,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(seenCalls.slice(0, 4)).toEqual([
         { name: "grep", args: { pattern: "needle", path: "src" } },
         { name: "grep", args: { pattern: "needle2", path: "test", limit: 5 } },
-        { name: "find", args: { pattern: "*.ts", path: "src" } },
-        { name: "find", args: { pattern: "*.md", path: "docs" } },
+        { name: "find", args: { pattern: "", path: "src/**/*.ts" } },
+        { name: "find", args: { pattern: "", path: "docs/**/*.md" } },
       ]);
     } finally {
       await vm.dispose();
@@ -1209,6 +1209,182 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         "keep_set:myHelper:1",
         "keep_delete:myHelper:2",
       ]);
+    } finally {
+      await vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Round 2 panel polish (V4): kill().killed, jobs() non-enum status, find.paths glob/footer strip, edit CRLF hint & format metadata, signatureOnly/argsOnly, help/searchTools cleanup, forget.all", async () => {
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-v4-"));
+    try {
+      const jm = new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") });
+      const activeKeep = new Map<string, { name: string; source: string; sha256: string; revision: number }>();
+      const seenFindArgs: unknown[] = [];
+      const hugeReturnSchema = {
+        type: "object",
+        properties: Object.fromEntries(
+          Array.from({ length: 14 }, (_, i) => [`field_${String(i).padStart(2, "0")}`, { type: "string" }]),
+        ),
+      };
+      const notesLikeSchema = {
+        type: "object",
+        properties: {
+          sections: {
+            type: "object",
+            description: "Section map (Task, State, Decisions, Next, Refs). Empty string deletes.",
+          },
+          reviewed: { type: "boolean", description: "Regular typed boolean description." },
+        },
+      };
+      const runner = new CellRunner({
+        sessionId: "s-v4",
+        branchId: "b-v4",
+        cwd: tmpDir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: jm,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "read", description: "Wrapped built-in read." },
+            { name: "bash", description: "Wrapped built-in bash." },
+            { name: "codemode", description: "Self tool." },
+            { name: "session_search", description: "Search past sessions." },
+            { name: "notes", description: "Session notes.", parameters: notesLikeSchema },
+            { name: "mcp__t3_code__t3_project_read", description: "Read project.", parameters: { type: "object", required: ["projectId"], properties: { projectId: { type: "string" } } }, outputSchema: hugeReturnSchema },
+            { name: "mcp__t3_code__t3_thread_interrupt", description: "Interrupt a thread after you read its state." },
+          ],
+          getExposure: () => "deferred",
+        }),
+        getActiveKeepHelpers: () => activeKeep,
+        appendKeepEntry: (entry) => {
+          if (entry.type === "keep_set" && entry.source && entry.sha256) {
+            activeKeep.set(entry.name, { name: entry.name, source: entry.source, sha256: entry.sha256, revision: entry.revision });
+          } else if (entry.type === "keep_delete") {
+            activeKeep.delete(entry.name);
+          }
+        },
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, rawArgs) => {
+            const a = (rawArgs ?? {}) as Record<string, unknown>;
+            if (name === "write" || name === "edit") {
+              writeFileSync(join(tmpDir, String(a.path)), String(a.content), "utf8");
+              return { isError: false, text: "ok", structuredContent: { path: a.path, bytes: Buffer.byteLength(String(a.content)) } };
+            }
+            if (name === "find") {
+              seenFindArgs.push(a);
+              return {
+                isError: false,
+                text: "src/a.ts\nsrc/b.ts\n[Query \"*.ts\" produced only weak scattered fuzzy matches. Output capped at 5/5.]\n",
+              };
+            }
+            if (name === "bash") {
+              const h = await jm.launch({ command: String(a.command), cwd: tmpDir, branchId: "b-v4", waitForMs: (a.waitForMs as number | undefined) ?? 2000 });
+              const exitCode = h.initial.receipt?.exitCode ?? null;
+              return {
+                isError: false,
+                text: h.initial.tail ?? "",
+                structuredContent: { jobId: h.jobId, status: h.initial.status, exitCode, exit_code: exitCode, output: h.initial.tail ?? "" },
+              };
+            }
+            return { isError: false, text: "ok" };
+          },
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const res1 = await runner.run({
+        toolCallId: "tc-v4-1",
+        assistantEntryId: "a-v4-1",
+        source: [
+          "const tmpA = 1;",
+          "await keep('tmpFn', (x) => x + 1);",
+          // 1. find.paths glob rewrite & footer strip
+          "const p1 = await find.paths('*.ts', 'src');",
+          "const p2 = await find.paths({ path: 'src', glob: '*.ts' });",
+          // 2. edit CRLF hint & edit/modify metadata
+          "await write('mix.txt', '\\uFEFFline1\\r\\nline2\\n');",
+          "let crlfErr = '';",
+          "try { await edit('mix.txt', 'line1\\nline2', 'x'); } catch (e) { crlfErr = String(e); }",
+          "const editMeta = await edit('mix.txt', 'line1\\r\\nline2', 'LINE1\\r\\nline2');",
+          "const modMeta = await modify('mix.txt', (t) => t.replace('line2', 'LINE2'));",
+          // 3. kill().killed & jobs() non-enum status
+          "const sleeper = await $('sleep 10').waitFor(0);",
+          "const killRes = await sleeper.kill();",
+          "const jobList = await jobs();",
+          "const jobKeys = Object.keys(JSON.parse(JSON.stringify(jobList[0])));",
+          // 4. signatureOnly collapses huge return + keeps opaque field comment; argsOnly omits return
+          "const sigHuge = await describeTool('mcp__t3_code__t3_project_read', { signatureOnly: true });",
+          "const argsOnly = await describeTool('mcp__t3_code__t3_project_read', { argsOnly: true });",
+          "const sigNotes = await describeTool('notes', { signatureOnly: true });",
+          // 5. help() filters shadowed built-ins; searchTools nameOnly
+          "const bareHelp = await help();",
+          "const nameOnlyHits = await searchTools('read', { nameOnly: true });",
+          "return {",
+          "  p1,",
+          "  p2,",
+          "  crlfErrHasHint: crlfErr.includes('CRLF'),",
+          "  editMeta: { replacedCount: editMeta.replacedCount, hasBom: editMeta.hasBom, lineEndings: editMeta.lineEndings },",
+          "  modMeta: { hasBom: modMeta.hasBom, lineEndings: modMeta.lineEndings },",
+          "  killFlag: killRes.killed,",
+          "  jobState: jobList[0].state,",
+          "  jobStatusGetter: jobList[0].status,",
+          "  jobNoDupStatus: jobKeys.includes('state') && !jobKeys.includes('status'),",
+          "  sigHugeCollapsed: sigHuge.includes('+8 fields') && sigHuge.split('\\n').length < 10,",
+          "  argsOnlyClean: argsOnly.includes('omitted; argsOnly'),",
+          "  sigNotesKeepsSectionsDoc: sigNotes.includes('Task, State, Decisions') && !sigNotes.includes('Regular typed boolean'),",
+          "  helpCleanExternal: bareHelp.includes('External tools: notes, session_search') && !bareHelp.includes('External tools: bash'),",
+          "  nameOnlyExcludesInterrupt: nameOnlyHits.every((h) => !h.scriptName.includes('interrupt')),",
+          "};",
+        ].join("\n"),
+      });
+      expect(res1.cellExec?.error).toBeUndefined();
+      expect(res1.ok).toBe(true);
+      expect(res1.cellExec?.value).toEqual({
+        p1: ["src/a.ts", "src/b.ts"],
+        p2: ["src/a.ts", "src/b.ts"],
+        crlfErrHasHint: true,
+        editMeta: { replacedCount: 1, hasBom: true, lineEndings: "mixed" },
+        modMeta: { hasBom: true, lineEndings: "mixed" },
+        killFlag: true,
+        jobState: "killed",
+        jobStatusGetter: "killed",
+        jobNoDupStatus: true,
+        sigHugeCollapsed: true,
+        argsOnlyClean: true,
+        sigNotesKeepsSectionsDoc: true,
+        helpCleanExternal: true,
+        nameOnlyExcludesInterrupt: true,
+      });
+      expect(seenFindArgs).toEqual([
+        { path: "src/**/*.ts", pattern: "" },
+        { path: "src/**/*.ts", pattern: "" },
+      ]);
+
+      // 6. forget.all() clears all VM bindings + kept helpers without creating new bindings
+      const res2 = await runner.run({
+        toolCallId: "tc-v4-2",
+        assistantEntryId: "a-v4-2",
+        source: "return forget.all();",
+      });
+      expect(res2.ok).toBe(true);
+      expect(Array.isArray(res2.cellExec?.value)).toBe(true);
+      expect((res2.cellExec?.value as string[]).includes("tmpFn")).toBe(true);
+
+      const res3 = await runner.run({
+        toolCallId: "tc-v4-3",
+        assistantEntryId: "a-v4-3",
+        source: "return { vars: vars(), helpLine: (await help()).split('\\n').find((l) => l.startsWith('Kept helpers:')) };",
+      });
+      expect(res3.ok).toBe(true);
+      expect(res3.cellExec?.value).toEqual({ vars: [], helpLine: "Kept helpers: none" });
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

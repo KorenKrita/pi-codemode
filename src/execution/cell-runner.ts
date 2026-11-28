@@ -24,6 +24,7 @@ import {
   UndoStore,
   applyEdits,
   computeContentHash,
+  inspectTextFormat,
   modify,
   readLocalFileWithHash,
   resolvePathSymlinkSafe,
@@ -529,7 +530,10 @@ export class CellRunner {
             content: nextContent,
             expectedHash: pre.hash,
           });
-          return outcome.structuredContent ?? outcome.text;
+          const fmt = inspectTextFormat(Buffer.from(nextContent, "utf8"));
+          return outcome.structuredContent && typeof outcome.structuredContent === "object"
+            ? { ...outcome.structuredContent, replacedCount: edits.length, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
+            : outcome.text;
         }
 
         case "modify_prepare": {
@@ -572,7 +576,10 @@ export class CellRunner {
             content: nextText,
             expectedHash: prep.preHash,
           });
-          return outcome.structuredContent ?? outcome.text;
+          const fmt = inspectTextFormat(nextBytes);
+          return outcome.structuredContent && typeof outcome.structuredContent === "object"
+            ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
+            : outcome.text;
         }
 
         // ---- Privacy-Aligned Multi-Step Undo (undoToken zero-leak) ----
@@ -720,7 +727,7 @@ export class CellRunner {
           try {
             const res = await this.deps.jobManager.kill(jobId, this.deps.branchId, this.deps.branchAncestorIds);
             ledger.finish(eff, { status: "killed", jobId, detail: `killed job ${jobId}` });
-            return res;
+            return { killed: true, ...res };
           } catch (err) {
             ledger.finish(eff, {
               status: "failed",
@@ -846,14 +853,14 @@ export class CellRunner {
             String(args[0] ?? ""),
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
-              ? (args[1] as { namespace?: string; limit?: number; full?: boolean })
+              ? (args[1] as { namespace?: string; limit?: number; full?: boolean; nameOnly?: boolean })
               : undefined,
           );
         case "describeTool":
           return describeTool(
             String(args[0] ?? ""),
             liveCatalog(),
-            args[1] != null && typeof args[1] === "object" ? (args[1] as { signatureOnly?: boolean }) : undefined,
+            args[1] != null && typeof args[1] === "object" ? (args[1] as { signatureOnly?: boolean; argsOnly?: boolean }) : undefined,
           );
         case "describeToolSchema":
           return describeToolSchema(String(args[0] ?? ""), liveCatalog());

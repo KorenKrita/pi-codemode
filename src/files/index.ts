@@ -1,4 +1,4 @@
 export { FileMutationQueue, resolveCanonicalQueueKey, resolvePathSymlinkSafe } from "./queue.ts";
-export { ABSENT_PREIMAGE, WriteIfError, applyEdits, computeContentHash, readLocalFileWithHash, writeIfLocal } from "./write-if.ts";
+export { ABSENT_PREIMAGE, WriteIfError, applyEdits, computeContentHash, inspectTextFormat, readLocalFileWithHash, writeIfLocal } from "./write-if.ts";
 export { modify } from "./modify.ts";
 export { UndoStore, UndoTokenVault, type UndoEntry, type UndoMutation, type UndoStoreOptions, type UndoTarget } from "./undo.ts";
