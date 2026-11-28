@@ -1,0 +1,399 @@
+import { createHash } from "node:crypto";
+import { HOST_GLOBAL_NAMES } from "../source/reserved.ts";
+
+/**
+ * Guest bootstrap script executed ONCE on every fresh QuickJS-WASI VM before
+ * the first user cell runs. Restored snapshots already contain these bindings
+ * and only rebind host callbacks via `vm.registerHostCallback()`.
+ *
+ * Guarantees:
+ * 1. Immutable `Math.random` backed by `crypto.getRandomValues` (no snapshot PRNG replay).
+ * 2. Bidirectional `URL#searchParams` WeakMap+Proxy shim on top of `url.so`.
+ * 3. Non-writable, non-configurable private cell namespace & host globals.
+ * 4. Getter-safe `vars()` summary (never invokes guest getters).
+ */
+export const PRELUDE_SOURCE = `
+(() => {
+  "use strict";
+
+  const defineLocked = (target, key, value, enumerable = true) => {
+    Object.defineProperty(target, key, {
+      value,
+      writable: false,
+      configurable: false,
+      enumerable,
+    });
+  };
+
+  // 1. Immutable Math.random backed by live WASI crypto.getRandomValues
+  const freshRandom = () => {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return arr[0] / 4294967296;
+  };
+  Object.defineProperty(Math, "random", {
+    value: freshRandom,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+
+  // 2. Bidirectional URL#searchParams shim (url.so omits URL.prototype.searchParams)
+  if (typeof URL === "function" && typeof URLSearchParams === "function") {
+    const existingDesc = Object.getOwnPropertyDescriptor(URL.prototype, "searchParams");
+    if (!existingDesc) {
+      const spMap = new WeakMap();
+      const MUTATING_METHODS = new Set(["append", "delete", "set", "sort"]);
+
+      const getSyncedParams = (urlObj) => {
+        let entry = spMap.get(urlObj);
+        const curSearch = urlObj.search || "";
+        const normalized = curSearch.startsWith("?") ? curSearch.slice(1) : curSearch;
+        if (!entry) {
+          const sp = new URLSearchParams(normalized);
+          entry = { sp, lastSearch: normalized, proxy: null };
+          const proxy = new Proxy(sp, {
+            get(target, prop) {
+              // Refresh from urlObj.search if URL was mutated externally (u.search / u.href)
+              const live = (urlObj.search || "").replace(/^\\?/, "");
+              if (live !== entry.lastSearch) {
+                const fresh = new URLSearchParams(live);
+                for (const k of Array.from(target.keys())) target.delete(k);
+                for (const [k, v] of fresh.entries()) target.append(k, v);
+                entry.lastSearch = live;
+              }
+              const val = target[prop];
+              if (typeof val !== "function") return val;
+              return (...args) => {
+                const ret = val.apply(target, args);
+                if (MUTATING_METHODS.has(String(prop))) {
+                  const nextStr = target.toString();
+                  entry.lastSearch = nextStr;
+                  urlObj.search = nextStr ? "?" + nextStr : "";
+                }
+                return ret;
+              };
+            },
+          });
+          entry.proxy = proxy;
+          spMap.set(urlObj, entry);
+        } else if (normalized !== entry.lastSearch) {
+          const fresh = new URLSearchParams(normalized);
+          for (const k of Array.from(entry.sp.keys())) entry.sp.delete(k);
+          for (const [k, v] of fresh.entries()) entry.sp.append(k, v);
+          entry.lastSearch = normalized;
+        }
+        return entry.proxy;
+      };
+
+      Object.defineProperty(URL.prototype, "searchParams", {
+        get() {
+          return getSyncedParams(this);
+        },
+        enumerable: true,
+        configurable: false,
+      });
+    }
+  }
+
+  // 3. Private per-session cell namespace + metadata + raw blocks + last result
+  const ns = Object.create(null);
+  const meta = Object.create(null);
+  const personalLib = Object.create(null);
+  let currentRaw = Object.freeze(Object.create(null));
+  let lastResult = undefined;
+
+  const describeSafe = (val) => {
+    if (val === null) return { typeSummary: "null", sizeSummary: "-" };
+    const t = typeof val;
+    if (t === "string") return { typeSummary: "string", sizeSummary: val.length + " chars" };
+    if (t === "number" || t === "boolean" || t === "bigint" || t === "symbol" || t === "undefined") {
+      return { typeSummary: t, sizeSummary: "-" };
+    }
+    if (t === "function") return { typeSummary: "function", sizeSummary: "-" };
+    if (Array.isArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
+    if (ArrayBuffer.isView(val)) return { typeSummary: val.constructor?.name || "TypedArray", sizeSummary: val.byteLength + " B" };
+    if (val instanceof ArrayBuffer) return { typeSummary: "ArrayBuffer", sizeSummary: val.byteLength + " B" };
+    if (val instanceof Map) return { typeSummary: "Map", sizeSummary: val.size + " entries" };
+    if (val instanceof Set) return { typeSummary: "Set", sizeSummary: val.size + " items" };
+    if (val instanceof RegExp) return { typeSummary: "RegExp", sizeSummary: "-" };
+    if (val instanceof Date) return { typeSummary: "Date", sizeSummary: "-" };
+    // Never invoke getters: inspect own keys only.
+    const keys = Object.keys(val);
+    const ctorName = Object.getPrototypeOf(val)?.constructor?.name || "Object";
+    return { typeSummary: ctorName, sizeSummary: keys.length + " keys" };
+  };
+
+  defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
+  defineLocked(globalThis, "__cm_set", (k, v, kind) => { ns[k] = v; meta[k] = kind; }, false);
+  defineLocked(globalThis, "__cm_delete", (k) => {
+    const existed = Object.prototype.hasOwnProperty.call(meta, k);
+    delete ns[k];
+    delete meta[k];
+    return existed;
+  }, false);
+  defineLocked(globalThis, "__cm_meta_json", () => JSON.stringify(meta), false);
+  defineLocked(globalThis, "__cm_vars_json", () => {
+    const list = Object.keys(meta).sort().map((name) => {
+      const info = describeSafe(ns[name]);
+      return { name, kind: meta[name], ...info };
+    });
+    return JSON.stringify(list);
+  }, false);
+  defineLocked(globalThis, "__cm_set_raw", (blocksJson) => {
+    const obj = Object.create(null);
+    const parsed = JSON.parse(blocksJson);
+    for (const k of Object.keys(parsed)) obj[k] = parsed[k];
+    currentRaw = Object.freeze(obj);
+  }, false);
+  defineLocked(globalThis, "__cm_set_last_result", (v) => { lastResult = v; }, false);
+  defineLocked(globalThis, "__cm_get_last_result", () => lastResult, false);
+  defineLocked(globalThis, "__cm_set_personal", (name, fn) => { personalLib[name] = fn; }, false);
+  defineLocked(globalThis, "__cm_delete_personal", (name) => { delete personalLib[name]; }, false);
+
+  const callHost = (op, args) => {
+    return globalThis.__cm_host_call(op, JSON.stringify(args ?? []));
+  };
+
+  const emitSync = (kind, payload) => {
+    globalThis.__cm_host_sync(kind, JSON.stringify(payload));
+  };
+
+  // Exit sentinel
+  const EXIT_SENTINEL = Object.freeze({ __cm_exit_sentinel: true });
+  defineLocked(globalThis, "__cm_is_exit_sentinel", (e) => e === EXIT_SENTINEL, false);
+
+  // 4. Core immutable sandbox globals
+  const rawFn = (name) => currentRaw[name];
+  const rawProxy = new Proxy(rawFn, {
+    get(_t, prop) {
+      if (typeof prop === "string") return currentRaw[prop];
+      return undefined;
+    },
+    ownKeys() {
+      return Object.keys(currentRaw);
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+      if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(currentRaw, prop)) {
+        return { configurable: true, enumerable: true, writable: false, value: currentRaw[prop] };
+      }
+      return undefined;
+    },
+  });
+
+  const toolsProxy = new Proxy(Object.create(null), {
+    get(_t, prop) {
+      if (typeof prop !== "string" || prop === "then" || prop === "toJSON" || prop === "constructor") {
+        return undefined;
+      }
+      return (args) => callHost("tool", [prop, args ?? {}]);
+    },
+  });
+
+  const MCP_RESERVED = new Set(["then", "toJSON", "constructor", "valueOf", "toString", "inspect"]);
+  const mcpFn = (serverName) => {
+    if (typeof serverName !== "string" || !serverName.trim()) {
+      throw new TypeError("mcp(name) requires a non-empty server name string");
+    }
+    return new Proxy(Object.create(null), {
+      get(_t, prop) {
+        if (typeof prop !== "string") return undefined;
+        if (MCP_RESERVED.has(prop)) return undefined;
+        if (prop === "$tools") return () => callHost("mcp_tools", [serverName]);
+        if (prop === "$help") return (toolName) => callHost("help", [toolName ? serverName + "." + toolName : serverName]);
+        if (prop === "$call") return (exactName, args) => callHost("mcp_call", [serverName, exactName, args ?? {}]);
+        return (args) => callHost("mcp_call", [serverName, prop, args ?? {}]);
+      },
+    });
+  };
+
+  // Chainable shell builder ($)
+  const shellEscapeArg = (v) => {
+    const s = String(v);
+    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+    return "'" + s.replace(/'/g, "'\\\\''") + "'";
+  };
+
+  const makeShellBuilder = (command, opts = {}) => {
+    const cfg = {
+      command,
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs,
+      waitForMs: opts.waitForMs,
+      nothrow: Boolean(opts.nothrow),
+      quiet: Boolean(opts.quiet),
+      survive: Boolean(opts.survive),
+      mode: opts.mode || "full",
+    };
+    const run = () => callHost("shell", [cfg]);
+    const builder = {
+      cwd(dir) { return makeShellBuilder(command, { ...cfg, cwd: dir }); },
+      timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }); },
+      waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }); },
+      nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }); },
+      quiet() { return makeShellBuilder(command, { ...cfg, quiet: true }); },
+      survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }); },
+      text() { return makeShellBuilder(command, { ...cfg, mode: "text" }); },
+      json() { return makeShellBuilder(command, { ...cfg, mode: "json" }); },
+      lines() { return makeShellBuilder(command, { ...cfg, mode: "lines" }); },
+      then(onFulfilled, onRejected) {
+        return run().then(onFulfilled, onRejected);
+      },
+      catch(onRejected) {
+        return run().catch(onRejected);
+      },
+      finally(onFinally) {
+        return run().finally(onFinally);
+      },
+    };
+    return builder;
+  };
+
+  const dollarFn = (first, ...rest) => {
+    if (Array.isArray(first) && Object.prototype.hasOwnProperty.call(first, "raw")) {
+      let cmd = first[0] ?? "";
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        const rendered = arg && arg.__cm_raw_shell ? arg.value : shellEscapeArg(arg);
+        cmd += rendered + (first[i + 1] ?? "");
+      }
+      return makeShellBuilder(cmd);
+    }
+    return makeShellBuilder(String(first), rest[0] || {});
+  };
+  dollarFn.raw = (val) => Object.freeze({ __cm_raw_shell: true, value: String(val) });
+
+  const readFn = (path, opts) => callHost("read", [path, opts]);
+  readFn.json = async (path) => JSON.parse(await callHost("read", [path]));
+  readFn.lines = async (path, opts) => {
+    const content = await callHost("read", [path, opts]);
+    return String(content).split(/\\r?\\n/);
+  };
+
+  const writeFn = (path, content, opts) => callHost("write", [path, content, opts]);
+  writeFn.json = (path, val, opts) => {
+    const indent = opts?.indent ?? 2;
+    return callHost("write", [path, JSON.stringify(val, null, indent) + "\\n", opts]);
+  };
+
+  const editFn = (path, oldOrBatch, newStr) => {
+    if (Array.isArray(oldOrBatch)) {
+      return callHost("edit_batch", [path, oldOrBatch]);
+    }
+    return callHost("edit", [path, oldOrBatch, newStr]);
+  };
+
+  const modifyFn = async (path, fn) => {
+    if (typeof fn !== "function") {
+      throw new TypeError("modify(path, fn) requires a transform function");
+    }
+    const prep = await callHost("modify_prepare", [path]);
+    const nextLf = await fn(prep.lfText);
+    if (typeof nextLf !== "string") {
+      throw new TypeError("modify(path, fn) transform function must return a string");
+    }
+    return callHost("modify_commit", [path, prep.prepareId, nextLf]);
+  };
+
+  const undoFn = (path, steps = 1) => callHost("undo", [path, steps]);
+  undoFn.list = (path) => callHost("undo_list", [path]);
+
+  const keepFn = (name, fn) => {
+    if (typeof fn !== "function") {
+      throw new TypeError("keep(name, fn) requires a pure function, arrow function, or async function");
+    }
+    const fnSource = Function.prototype.toString.call(fn);
+    return callHost("keep", [name, fnSource]).then((res) => {
+      ns[name] = fn;
+      meta[name] = "const";
+      return res;
+    });
+  };
+  keepFn.save = (name) => callHost("keep_save", [name]);
+
+  const formatConsoleArgs = (args) =>
+    args.map((a) => (typeof a === "string" ? a : (() => { try { return JSON.stringify(a); } catch { return String(a); } })())).join(" ");
+
+  const consoleObj = Object.freeze({
+    log: (...args) => emitSync("console", { level: "log", text: formatConsoleArgs(args) }),
+    info: (...args) => emitSync("console", { level: "info", text: formatConsoleArgs(args) }),
+    warn: (...args) => emitSync("console", { level: "warn", text: formatConsoleArgs(args) }),
+    error: (...args) => emitSync("console", { level: "error", text: formatConsoleArgs(args) }),
+  });
+
+  const personalProxy = new Proxy(personalLib, {
+    get(target, prop) { return target[prop]; },
+    set() { throw new TypeError("personal library namespace is read-only"); },
+    deleteProperty() { throw new TypeError("personal library namespace is read-only"); },
+  });
+
+  const globalsMap = {
+    text: (val) => emitSync("text", { text: typeof val === "string" ? val : JSON.stringify(val, null, 2) }),
+    image: (val) => callHost("image", [val]),
+    tools: toolsProxy,
+    mcp: mcpFn,
+    $: dollarFn,
+    read: readFn,
+    edit: editFn,
+    write: writeFn,
+    modify: modifyFn,
+    grep: (args) => callHost("grep", [args]),
+    find: (args) => callHost("find", [args]),
+    ffind: (args) => callHost("ffind", [args]),
+    preview: (val, opts) => callHost("preview", [val, opts]),
+    table: (rows, opts) => callHost("table", [rows, opts]),
+    diff: (a, b, opts) => callHost("diff", [a, b, opts]),
+    vars: () => JSON.parse(globalThis.__cm_vars_json()),
+    forget: (name) => globalThis.__cm_delete(name),
+    recycle: () => callHost("recycle", []),
+    ask: (questions) => callHost("ask", [questions]),
+    advisor: () => callHost("advisor", []),
+    new_context: (opts) => callHost("new_context", [opts]),
+    keep: keepFn,
+    jobs: () => callHost("jobs", []),
+    job: (id) => callHost("job", [id]),
+    undo: undoFn,
+    store: (k, v) => callHost("store", [k, v]),
+    load: (k) => callHost("load", [k]),
+    models: Object.freeze({
+      classify: (args) => callHost("models_classify", [args]),
+      generateImages: (args) => callHost("models_generate_images", [args]),
+    }),
+    help: (topic) => callHost("help", [topic]),
+    raw: rawProxy,
+    console: consoleObj,
+    sleep: (ms) => callHost("sleep", [ms]),
+    exit: () => { throw EXIT_SENTINEL; },
+    searchTools: (query, opts) => callHost("searchTools", [query, opts]),
+    describeTool: (name) => callHost("describeTool", [name]),
+    describeNamespace: (name) => callHost("describeNamespace", [name]),
+    personal: personalProxy,
+    notes: (args) => callHost("notes", [args]),
+    history: (args) => callHost("history", [args]),
+  };
+
+  for (const [k, v] of Object.entries(globalsMap)) {
+    defineLocked(globalThis, k, v, true);
+  }
+
+  Object.defineProperty(globalThis, "_", {
+    get() { return lastResult; },
+    enumerable: true,
+    configurable: false,
+  });
+
+  Object.defineProperty(globalThis, "ALL_TOOLS", {
+    get() {
+      const rawJson = globalThis.__cm_host_sync("all_tools", "[]");
+      return JSON.parse(rawJson || "[]");
+    },
+    enumerable: true,
+    configurable: false,
+  });
+})();
+`;
+
+export const PRELUDE_HASH = createHash("sha256")
+  .update(PRELUDE_SOURCE)
+  .update(HOST_GLOBAL_NAMES.join(","))
+  .digest("hex");

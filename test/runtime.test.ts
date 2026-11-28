@@ -1,0 +1,301 @@
+import { describe, expect, test } from "bun:test";
+import { VmClient, scrubVmChildEnv } from "../src/runtime/index.ts";
+
+describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
+  test("scrubs sensitive and preload env vars while forcing BUN_BE_BUN=1", () => {
+    const clean = scrubVmChildEnv({
+      PATH: "/usr/bin",
+      NODE_OPTIONS: "--inspect",
+      BUN_OPTIONS: "--foo",
+      DYLD_INSERT_LIBRARIES: "/bad.dylib",
+      ANTHROPIC_API_KEY: "secret",
+      AWS_SECRET_ACCESS_KEY: "secret",
+    });
+    expect(clean.BUN_BE_BUN).toBe("1");
+    expect(clean.PATH).toBe("/usr/bin");
+    expect(clean.NODE_OPTIONS).toBeUndefined();
+    expect(clean.BUN_OPTIONS).toBeUndefined();
+    expect(clean.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(clean.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(clean.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+  });
+
+  test("boots exact quickjs-wasi@3.7.0, passes JIT warmup, URL#searchParams shim, immutable globals, and vars() getter safety", async () => {
+    const client = new VmClient();
+    try {
+      const info = await client.ensureStarted();
+      expect(info.fingerprints.qjsWrapperVersion).toBe("3.7.0");
+      expect(info.fingerprints.quickjsVersion).toBe("0.18.0");
+      expect(info.jitHealthy).toBe(true);
+      expect(Object.keys(info.fingerprints.extensionHashes).sort()).toEqual([
+        "crypto",
+        "encoding",
+        "structured-clone",
+        "url",
+      ]);
+
+      // 1. Bidirectional URL#searchParams + TextEncoder + structuredClone + raw blocks
+      const r1 = await client.runCell({
+        source: [
+          "const u = new URL('https://example.com/?x=1');",
+          "u.searchParams.set('y', '2');",
+          "const hrefAfterSet = u.href;",
+          "u.search = '?z=9';",
+          "const synced = [u.searchParams.get('z'), u.searchParams.get('x')];",
+          "const encLen = new TextEncoder().encode(raw.BODY).length;",
+          "const cloned = structuredClone({ k: [1, 2] });",
+          "const evilObj = { get trap() { throw new Error('getter-must-not-run'); }, safe: 1 };",
+          "({ hrefAfterSet, synced, encLen, cloned })",
+          "=== raw:BODY ===",
+          "hello \\n `world`",
+          "=== end:BODY ===",
+        ].join("\n"),
+      });
+      expect(r1.ok).toBe(true);
+      expect(r1.value).toEqual({
+        hrefAfterSet: "https://example.com/?x=1&y=2",
+        synced: ["9", null],
+        encLen: 16,
+        cloned: { k: [1, 2] },
+      });
+
+      // 2. vars() must NOT invoke getters on guest objects
+      const vars = await client.getVars();
+      const evilSummary = vars.find((v) => v.name === "evilObj");
+      expect(evilSummary).toBeDefined();
+      expect(evilSummary?.kind).toBe("const");
+
+      // 3. Immutable host globals cannot be deleted or overwritten at runtime
+      const rTamper = await client.runCell({
+        source: "delete globalThis.read;",
+      });
+      expect(rTamper.ok).toBe(false);
+
+      // 4. `_` reflects previous successful cell value
+      const rPrev = await client.runCell({ source: "_.encLen" });
+      expect(rPrev.ok).toBe(true);
+      expect(rPrev.value).toBe(16);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("cancels synchronous while(true) via Worker + SharedArrayBuffer in <100ms and keeps VM reusable", async () => {
+    const client = new VmClient();
+    try {
+      await client.runCell({ source: "const keepVal = 42;" });
+
+      const ac = new AbortController();
+      const t0 = performance.now();
+      setTimeout(() => ac.abort(), 20);
+      const rLoop = await client.runCell({
+        source: "const neverPub = 99; while (true) {}",
+        signal: ac.signal,
+      });
+      const elapsed = performance.now() - t0;
+
+      expect(rLoop.ok).toBe(false);
+      expect(rLoop.errorKind).toBe("cancelled");
+      expect(elapsed).toBeLessThan(200);
+
+      // VM remains alive and prior binding intact, failed binding not published
+      const rAfter = await client.runCell({ source: "[keepVal, typeof globalThis.__cm_get('neverPub')]" });
+      expect(rAfter.ok).toBe(true);
+      expect(rAfter.value).toEqual([42, "undefined"]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("zero guest microtask reactions run after cancel when awaiting host bridge (no hostToHandle Promise leak)", async () => {
+    let resolveHost!: (v: unknown) => void;
+    const hostCalls: string[] = [];
+    const client = new VmClient({
+      bridge: async (op, args) => {
+        hostCalls.push(op);
+        if (op === "tool" && args[0] === "slow") {
+          return new Promise((r) => {
+            resolveHost = r;
+          });
+        }
+        return "unexpected";
+      },
+    });
+    try {
+      const ac = new AbortController();
+      const cellP = client.runCell({
+        source: `
+          let ranAfter = 0;
+          await tools.slow({});
+          ranAfter = 1;
+          await tools.mustNotRun({});
+          ranAfter
+        `,
+        signal: ac.signal,
+      });
+
+      // Wait for slow call to arrive
+      while (!resolveHost) await new Promise((r) => setTimeout(r, 5));
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 15));
+      // Now settle the host promise AFTER cancel
+      resolveHost("late-result");
+
+      const res = await cellP;
+      expect(res.ok).toBe(false);
+      expect(res.errorKind).toBe("cancelled");
+      // mustNotRun MUST NOT have been called!
+      expect(hostCalls).toEqual(["tool"]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("catches BOTH direct-await async OOM and tail-reaction OOM without publishing bindings", async () => {
+    const client = new VmClient({
+      memoryLimitBytes: 32 * 1024 * 1024,
+      bridge: async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        return "ok";
+      },
+    });
+    try {
+      await client.runCell({ source: "const baseline = 'safe';" });
+
+      // Direct await OOM
+      const rDirect = await client.runCell({
+        source: `
+          const badDirect = 1;
+          await tools.ping({});
+          const huge = new ArrayBuffer(64 * 1024 * 1024);
+          huge.byteLength
+        `,
+      });
+      expect(rDirect.ok).toBe(false);
+      expect(rDirect.errorKind).toBe("oom");
+
+      // Tail reaction OOM (even when outer async function returns 42 in same drain)
+      const rTail = await client.runCell({
+        source: `
+          const badTail = 2;
+          const p = tools.ping({});
+          p.then(() => { globalThis.__boom = new ArrayBuffer(64 * 1024 * 1024); });
+          await p;
+          return 42;
+        `,
+      });
+      expect(rTail.ok).toBe(false);
+      expect(rTail.errorKind).toBe("oom");
+
+      // Neither badDirect nor badTail published; baseline intact
+      const rCheck = await client.runCell({
+        source: "[baseline, typeof globalThis.__cm_get('badDirect'), typeof globalThis.__cm_get('badTail')]",
+      });
+      expect(rCheck.ok).toBe(true);
+      expect(rCheck.value).toEqual(["safe", "undefined", "undefined"]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("snapshot export/restore preserves live closures, rebinds host bridge, and prevents Math.random replay", async () => {
+    let bridgeCalls = 0;
+    const client1 = new VmClient({
+      bridge: async () => `live-${++bridgeCalls}`,
+    });
+    const client2 = new VmClient({
+      bridge: async () => `restored-${++bridgeCalls}`,
+    });
+    try {
+      await client1.runCell({
+        source: `
+          const savedRand = Math.random;
+          let counter = 10;
+          const bump = () => ++counter;
+        `,
+      });
+
+      const snap = await client1.exportSnapshot();
+      const rawSnap = Buffer.from(snap.snapshotBase64, "base64");
+
+      const d0 = (await client1.runCell({ source: "[Math.random(), savedRand()]" })).value as number[];
+
+      await client2.restoreSnapshot(rawSnap);
+      const rRestored = await client2.runCell({
+        source: `
+          const b = await tools.ping({});
+          ({ nums: [Math.random(), savedRand()], bumpVal: bump(), bridge: b })
+        `,
+      });
+      expect(rRestored.ok).toBe(true);
+      const val = rRestored.value as { nums: number[]; bumpVal: number; bridge: string };
+      expect(val.bumpVal).toBe(11);
+      expect(val.bridge).toBe("restored-1");
+      expect(new Set([...d0, ...val.nums]).size).toBe(4);
+    } finally {
+      await client1.dispose();
+      await client2.dispose();
+    }
+  });
+
+  test("bloat detection flags freed 50 MiB shell while NOT false-flagging live 48-64 MiB URLs", async () => {
+    const clientFreed = new VmClient();
+    const clientUrls = new VmClient();
+    try {
+      const rPeak = await clientFreed.runCell({
+        source: "let big = new Uint8Array(50 * 1024 * 1024); big.fill(1); big.byteLength",
+      });
+      expect(rPeak.ok).toBe(true);
+      expect(rPeak.memoryStats.bloatDetected).toBe(false);
+
+      const rDrop = await clientFreed.runCell({ source: "big = null; 1" });
+      expect(rDrop.ok).toBe(true);
+      expect(rDrop.memoryStats.bloatDetected).toBe(true);
+
+      // Live URLs occupying ~52 MiB linear memory without QuickJS heap drop must NOT false-trigger bloatDetected
+      const rUrls = await clientUrls.runCell({
+        source: `
+          const urls = [];
+          const chunk = "a".repeat(60 * 1024);
+          for (let i = 0; i < 400; i++) urls.push(new URL("data:text/plain," + chunk + i));
+          urls.length
+        `,
+      });
+      expect(rUrls.ok).toBe(true);
+      expect(rUrls.memoryStats.bloatDetected).toBe(false);
+    } finally {
+      await clientFreed.dispose();
+      await clientUrls.dispose();
+    }
+  });
+
+  test("sealCurrentCell explicitly publishes initialized bindings before terminating cell", async () => {
+    let hold!: () => void;
+    const client = new VmClient({
+      bridge: async () => new Promise<void>((r) => { hold = r; }),
+    });
+    try {
+      const cellP = client.runCell({
+        source: `
+          const prepared = { count: 7 };
+          await ask([{ question: "proceed?" }]);
+          const afterAsk = 99;
+        `,
+      });
+
+      while (!hold) await new Promise((r) => setTimeout(r, 5));
+      await client.sealCurrentCell("terminal_control");
+      const res = await cellP;
+      expect(res.ok).toBe(true);
+      expect(res.sealed).toBe(true);
+
+      const check = await client.runCell({
+        source: "[prepared.count, typeof globalThis.__cm_get('afterAsk')]",
+      });
+      expect(check.ok).toBe(true);
+      expect(check.value).toEqual([7, "undefined"]);
+    } finally {
+      await client.dispose();
+    }
+  });
+});

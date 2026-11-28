@@ -1,0 +1,127 @@
+import type { BindingKind, EscapeLintWarning } from "../source/index.ts";
+
+/**
+ * SharedArrayBuffer Int32 slot indices shared between `vm-host.ts` (IPC receiver)
+ * and `vm-worker.ts` (QuickJS-WASI execution thread).
+ */
+export const CTRL_CANCEL_SLOT = 0;
+export const CTRL_SEAL_SLOT = 1;
+export const CTRL_INTERRUPT_REASON_SLOT = 2;
+export const CTRL_BUFFER_INTS = 4;
+
+export const INTERRUPT_NONE = 0;
+export const INTERRUPT_CANCELLED = 1;
+export const INTERRUPT_CPU_BUDGET = 2;
+
+export interface VmArtifactFingerprints {
+  qjsWrapperVersion: string;
+  quickjsVersion: string;
+  wasmHash: string;
+  extensionHashes: Record<string, string>;
+  preludeHash: string;
+}
+
+export interface VmMemoryStats {
+  allocatedBytes: number;
+  linearMemoryBytes: number;
+  peakAllocatedBytes: number;
+  postGcAllocatedBytes: number;
+  bloatDetected: boolean;
+  exceedsHardCap: boolean;
+}
+
+export interface VarSummary {
+  name: string;
+  kind: BindingKind;
+  typeSummary: string;
+  sizeSummary: string;
+}
+
+export interface CellOutputEvent {
+  kind: "text" | "console";
+  level?: "log" | "warn" | "error" | "info";
+  text: string;
+}
+
+export interface HostBridgeCall {
+  callId: string;
+  op: string;
+  args: unknown[];
+}
+
+export type HostBridgeHandler = (
+  op: string,
+  args: unknown[],
+) => Promise<unknown> | unknown;
+
+export interface RunCellOptions {
+  source: string;
+  rawBlocks?: Record<string, string>;
+  cpuBudgetMs?: number;
+  wallTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface CellExecResult {
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+  errorKind?: "syntax" | "runtime" | "oom" | "cancelled" | "cpu_budget" | "sealed" | "host_error";
+  publishedBindings: string[];
+  discardedBindings: string[];
+  outputs: CellOutputEvent[];
+  lintWarnings: EscapeLintWarning[];
+  memoryStats: VmMemoryStats;
+  vmDisposed: boolean;
+  exitedEarly: boolean;
+  sealed: boolean;
+}
+
+export interface SnapshotExportResult {
+  snapshotBase64: string;
+  memoryStats: VmMemoryStats;
+  fingerprints: VmArtifactFingerprints;
+  vars: VarSummary[];
+}
+
+export interface VmInitInfo {
+  jitWarmupMs: number;
+  jitHealthy: boolean;
+  fingerprints: VmArtifactFingerprints;
+  memoryStats: VmMemoryStats;
+}
+
+// ---- Messages: Host -> Worker ----
+export type WorkerCommand =
+  | { type: "init"; reqId: string; memoryLimitBytes?: number }
+  | {
+      type: "run_cell";
+      reqId: string;
+      wrappedSource: string;
+      declaredNames: string[];
+      rawBlocks: Record<string, string>;
+      cpuBudgetMs: number;
+    }
+  | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string }
+  | { type: "seal_cell"; reqId: string; reason: string }
+  | { type: "eval_internal"; reqId: string; code: string }
+  | { type: "get_meta"; reqId: string }
+  | { type: "get_vars"; reqId: string }
+  | { type: "forget_var"; reqId: string; name: string }
+  | { type: "export_snapshot"; reqId: string }
+  | { type: "restore_snapshot"; reqId: string; snapshotBase64: string; memoryLimitBytes?: number }
+  | { type: "cancel_wakeup" }
+  | { type: "dispose"; reqId: string };
+
+// ---- Messages: Worker -> Host ----
+export type WorkerEvent =
+  | { type: "response"; reqId: string; ok: boolean; payload?: unknown; error?: string }
+  | { type: "host_call"; callId: string; op: string; argsJson: string }
+  | { type: "output"; event: CellOutputEvent };
+
+// ---- Messages: Parent (VmClient) <-> Child (vm-host.ts) ----
+export type ParentToHostMessage =
+  | WorkerCommand
+  | { type: "cancel_cell" };
+
+export type HostToParentMessage = WorkerEvent;

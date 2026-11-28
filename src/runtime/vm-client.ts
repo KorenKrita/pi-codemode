@@ -1,0 +1,363 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { openSync, closeSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  parseCellOptions,
+  stripPostludeRawBlocks,
+  wrapCellSource,
+  type BindingKind,
+} from "../source/index.ts";
+import type {
+  CellExecResult,
+  CellOutputEvent,
+  HostBridgeHandler,
+  HostToParentMessage,
+  ParentToHostMessage,
+  RunCellOptions,
+  SnapshotExportResult,
+  VarSummary,
+  VmArtifactFingerprints,
+  VmInitInfo,
+  VmMemoryStats,
+} from "./protocol.ts";
+
+const SCRUBBED_ENV_EXACT = new Set([
+  "NODE_OPTIONS",
+  "BUN_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+]);
+
+const SCRUBBED_ENV_PREFIXES = ["DYLD_", "AWS_", "PI_SECRET_", "T3_SECRET_"];
+
+export function scrubVmChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (SCRUBBED_ENV_EXACT.has(key)) continue;
+    if (SCRUBBED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+    clean[key] = value;
+  }
+  clean.BUN_BE_BUN = "1";
+  return clean;
+}
+
+export interface VmClientOptions {
+  execPath?: string;
+  memoryLimitBytes?: number;
+  defaultCpuBudgetMs?: number;
+  defaultWallTimeoutMs?: number;
+  stderrLogPath?: string;
+  bridge?: HostBridgeHandler;
+  onOutput?: (event: CellOutputEvent) => void;
+}
+
+interface PendingReq {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+export class VmClient {
+  private readonly execPath: string;
+  private readonly memoryLimitBytes?: number;
+  private readonly defaultCpuBudgetMs: number;
+  private readonly defaultWallTimeoutMs: number;
+  private readonly stderrLogPath?: string;
+  private bridge: HostBridgeHandler;
+  private onOutput?: (event: CellOutputEvent) => void;
+
+  private child: ChildProcess | null = null;
+  private initInfo: VmInitInfo | null = null;
+  private pendingReqs = new Map<string, PendingReq>();
+  private reqSeq = 1;
+  private disposed = false;
+
+  constructor(options: VmClientOptions = {}) {
+    this.execPath = options.execPath ?? process.execPath;
+    this.memoryLimitBytes = options.memoryLimitBytes;
+    this.defaultCpuBudgetMs = options.defaultCpuBudgetMs ?? 30_000;
+    this.defaultWallTimeoutMs = options.defaultWallTimeoutMs ?? 120_000;
+    this.stderrLogPath = options.stderrLogPath;
+    this.bridge =
+      options.bridge ??
+      (async (op: string) => {
+        throw new Error(`No host bridge configured for operation "${op}"`);
+      });
+    this.onOutput = options.onOutput;
+  }
+
+  setBridge(bridge: HostBridgeHandler): void {
+    this.bridge = bridge;
+  }
+
+  setOutputListener(listener: ((event: CellOutputEvent) => void) | undefined): void {
+    this.onOutput = listener;
+  }
+
+  get isRunning(): boolean {
+    return this.child !== null && !this.disposed;
+  }
+
+  get info(): VmInitInfo | null {
+    return this.initInfo;
+  }
+
+  async ensureStarted(): Promise<VmInitInfo> {
+    if (this.disposed) {
+      throw new Error("VmClient has been disposed");
+    }
+    if (this.child && this.initInfo) {
+      return this.initInfo;
+    }
+
+    const hostPath = fileURLToPath(new URL("./vm-host.ts", import.meta.url));
+    let logFd: number | null = null;
+    try {
+      const stderrTarget: "ignore" | number = this.stderrLogPath
+        ? (logFd = openSync(this.stderrLogPath, "a", 0o600))
+        : "ignore";
+
+      const child = spawn(this.execPath, [hostPath], {
+        env: scrubVmChildEnv(process.env),
+        stdio: ["ignore", "ignore", stderrTarget, "ipc"],
+        windowsHide: true,
+      });
+
+      this.child = child;
+
+      child.on("message", (msg: HostToParentMessage) => {
+        this.handleChildMessage(msg);
+      });
+
+      child.on("exit", (code, signal) => {
+        const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+        this.child = null;
+        this.initInfo = null;
+        for (const req of this.pendingReqs.values()) {
+          req.reject(new Error(reason));
+        }
+        this.pendingReqs.clear();
+      });
+
+      const info = (await this.sendRequest({
+        type: "init",
+        memoryLimitBytes: this.memoryLimitBytes,
+      })) as VmInitInfo;
+      this.initInfo = info;
+      return info;
+    } finally {
+      if (logFd !== null) {
+        closeSync(logFd);
+      }
+    }
+  }
+
+  async runCell(options: RunCellOptions): Promise<CellExecResult> {
+    await this.ensureStarted();
+
+    // 1. Strip postlude raw blocks FIRST (SPEC §5.3)
+    const stripped = stripPostludeRawBlocks(options.source);
+    const parsedOpts = parseCellOptions(stripped.jsSource);
+    const rawBlocks: Record<string, string> = {
+      ...stripped.rawBlocks,
+      ...(options.rawBlocks ?? {}),
+    };
+
+    // 2. Fetch existing bindings meta & wrap cell
+    const meta = (await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>;
+    const wrapped = wrapCellSource(stripped.jsSource, meta);
+
+    const cpuBudgetMs = options.cpuBudgetMs ?? this.defaultCpuBudgetMs;
+    const wallTimeoutMs = options.wallTimeoutMs ?? parsedOpts.options.timeout_ms ?? this.defaultWallTimeoutMs;
+
+    const onAbort = (): void => {
+      this.cancelCurrentCell();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        this.cancelCurrentCell();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    let wallTimer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const execPromise = this.sendRequest({
+        type: "run_cell",
+        wrappedSource: wrapped.wrappedSource,
+        declaredNames: wrapped.declaredBindings.map((b) => b.name),
+        rawBlocks,
+        cpuBudgetMs,
+      }) as Promise<CellExecResult>;
+
+      if (wallTimeoutMs > 0) {
+        wallTimer = setTimeout(() => {
+          this.cancelCurrentCell();
+          // Hard SIGKILL fallback if worker refuses to exit within 2s after cancel.
+          killTimer = setTimeout(() => {
+            this.killChildNow();
+          }, 2_000);
+        }, wallTimeoutMs);
+      }
+
+      const result = await execPromise;
+      return {
+        ...result,
+        lintWarnings: wrapped.lintWarnings,
+      };
+    } finally {
+      if (wallTimer) clearTimeout(wallTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (options.signal) options.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  cancelCurrentCell(): void {
+    if (this.child && this.child.connected) {
+      this.child.send({ type: "cancel_cell" } satisfies ParentToHostMessage);
+    }
+  }
+
+  async sealCurrentCell(reason: string): Promise<{ sealed: boolean }> {
+    if (!this.child) return { sealed: false };
+    return (await this.sendRequest({ type: "seal_cell", reason })) as { sealed: boolean };
+  }
+
+  async evalInternal<T = unknown>(code: string): Promise<T> {
+    await this.ensureStarted();
+    return (await this.sendRequest({ type: "eval_internal", code })) as T;
+  }
+
+  async getVars(): Promise<VarSummary[]> {
+    await this.ensureStarted();
+    return (await this.sendRequest({ type: "get_vars" })) as VarSummary[];
+  }
+
+  async forgetVar(name: string): Promise<boolean> {
+    await this.ensureStarted();
+    const res = (await this.sendRequest({ type: "forget_var", name })) as { deleted: boolean };
+    return res.deleted;
+  }
+
+  async exportSnapshot(): Promise<SnapshotExportResult> {
+    await this.ensureStarted();
+    return (await this.sendRequest({ type: "export_snapshot" })) as SnapshotExportResult;
+  }
+
+  async restoreSnapshot(
+    snapshotBytes: Uint8Array,
+    memoryLimitBytes?: number,
+  ): Promise<{ fingerprints: VmArtifactFingerprints; memoryStats: VmMemoryStats; vars: VarSummary[] }> {
+    await this.ensureStarted();
+    return (await this.sendRequest({
+      type: "restore_snapshot",
+      snapshotBase64: Buffer.from(snapshotBytes).toString("base64"),
+      memoryLimitBytes: memoryLimitBytes ?? this.memoryLimitBytes,
+    })) as { fingerprints: VmArtifactFingerprints; memoryStats: VmMemoryStats; vars: VarSummary[] };
+  }
+
+  killChildNow(): void {
+    if (this.child) {
+      try {
+        this.child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      this.child = null;
+      this.initInfo = null;
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.child) {
+      const child = this.child;
+      try {
+        if (child.connected) {
+          await Promise.race([
+            this.sendRequest({ type: "dispose" }).catch(() => {}),
+            new Promise((r) => setTimeout(r, 300)),
+          ]);
+        }
+      } finally {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        this.child = null;
+        this.initInfo = null;
+      }
+    }
+  }
+
+  private sendRequest(msgWithoutReqId: Record<string, unknown>): Promise<unknown> {
+    if (!this.child || !this.child.connected) {
+      return Promise.reject(new Error("vm-host IPC channel is not connected"));
+    }
+    const reqId = `r${this.reqSeq++}`;
+    return new Promise((resolve, reject) => {
+      this.pendingReqs.set(reqId, { resolve, reject });
+      this.child!.send({ ...msgWithoutReqId, reqId });
+    });
+  }
+
+  private handleChildMessage(msg: HostToParentMessage): void {
+    if (msg.type === "response") {
+      const pending = this.pendingReqs.get(msg.reqId);
+      if (!pending) return;
+      this.pendingReqs.delete(msg.reqId);
+      if (msg.ok) {
+        pending.resolve(msg.payload);
+      } else {
+        pending.reject(new Error(msg.error ?? "vm-host request failed"));
+      }
+      return;
+    }
+
+    if (msg.type === "output") {
+      this.onOutput?.(msg.event);
+      return;
+    }
+
+    if (msg.type === "host_call") {
+      const { callId, op, argsJson } = msg;
+      void (async () => {
+        try {
+          const args = JSON.parse(argsJson) as unknown[];
+          const result = await this.bridge(op, args);
+          if (this.child && this.child.connected) {
+            this.child.send({
+              type: "host_result",
+              callId,
+              ok: true,
+              valueJson: result === undefined ? undefined : JSON.stringify(result),
+            } satisfies ParentToHostMessage);
+          }
+        } catch (err) {
+          if (this.child && this.child.connected) {
+            this.child.send({
+              type: "host_result",
+              callId,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies ParentToHostMessage);
+          }
+        }
+      })();
+    }
+  }
+}
