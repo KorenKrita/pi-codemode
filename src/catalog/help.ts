@@ -78,8 +78,8 @@ const GLOBALS = {
   advisor: ["advisor()", "Consult the advisor and end this cell."],
   ask: ["ask(questions: AskQuestion[])", "Ask the user and end this cell; inspect the structured outcome."],
   console: ["console.log(...args: unknown[])", "Emit a console message; also supports info, warn, and error."],
-  describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean; structured?: boolean })", "List live MCP namespaces or inspect one namespace's tools (supports filter/prefix/namesOnly/limit/full/structured)."],
-  describeTool: ["describeTool(name: string, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines. signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
+  describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean; structured?: boolean })", "Without a namespace, lists all live MCP namespaces (`structured` controls output shape). With a namespace, inspects its tools (`filter`, `prefix`, `namesOnly`, `limit`, `full`, `structured`)."],
+  describeTool: ["describeTool(nameOrHit: string | { call: string }, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines (for built-in globals like read.hex use help('<global>')). signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
   diff: ["diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applyable patches — labels cannot contain NUL/CR/LF/tab, patch mode enforces min context 1, default maxLines 400 [hard cap 4000], and throws DIFF_TOO_LARGE instead of truncating)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value)."],
@@ -111,19 +111,19 @@ const GLOBALS = {
   text: ["text(val: unknown)", "Emit text or a JSON representation of the value."],
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
   trash: ["trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent unless { ignoreMissing: true }."],
-  undo: ["undo(path: string, n?: number)", "Undo tracked edits, refusing to overwrite a mismatched file. See also undo.list(path?)."],
+  undo: ["undo(path: string, steps?: number)", "Undo tracked edits (default steps=1), refusing to overwrite a mismatched file. See also undo.list(path?)."],
   vars: ["vars()", "List live variable names, kinds, and type/size summaries without invoking getters."],
   write: ["write(path: string, content: string, opts?: WriteOptions)", "Write whole-file UTF-8 content. See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
 } satisfies Record<(typeof HOST_GLOBAL_NAMES)[number], GlobalDoc>;
 
 const SUBHELPERS = {
   "$.raw": ["$.raw(val: unknown)", "Interpolate intentional raw shell text instead of shell-quoting it."],
-  "describeTool.schema": ["describeTool.schema(name: string): Promise<ToolSchemaInfo | null>", "Return a tool descriptor (name, scriptName, description, parameters JSON Schema, outputSchema, namespace) or null if not found; read .parameters for the input JSON Schema."],
+  "describeTool.schema": ["describeTool.schema(nameOrHit: string | { call: string }): Promise<ToolSchemaInfo | null>", "Return a tool descriptor (name, scriptName, description, parameters JSON Schema, outputSchema, namespace) or null if not found; read .parameters for the input JSON Schema."],
   "keep.save": ["keep.save(name: string)", "Terminal control: seals the current cell and asks for approval to save a branch helper in personal.<name>."],
   "models.classify": ["models.classify(args: ClassifyArgs)", "Classify an input."],
   "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
-  "read.lines": ["read.lines(path: string, startLine?: number, endLine?: number) | read.lines(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean })", "Read text and split it into lines (1-based inclusive)."],
+  "read.lines": ["read.lines(path: string, startLine?: number, endLine?: number) | read.lines(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean })", "Read text and split it into lines (1-based inclusive range for startLine/endLine, or 1-based offset + count for { offset, limit }; lineNumbers: true formats \"N: …\" and strips leading UTF-8 BOM on line 1)."],
 
   "read.hex": ["read.hex(path: string, opts?: { offsetBytes?: number; maxBytes?: number })", "Read raw bytes as lowercase hex."],
   "find.paths": ["find.paths(pattern: string | FindArgs, pathOrOpts?)", "Return a single-page path array; external FFF paths are absolute. No matches returns []. For cursor pagination, use find({ ..., structured: true })."],
@@ -131,9 +131,9 @@ const SUBHELPERS = {
   "store.delete": ["store.delete(key: string): Promise<boolean>", "Delete a key from session storage."],
   "store.keys": ["store.keys(): Promise<string[]>", "List all keys in session storage."],
   "store.clear": ["store.clear(): Promise<number>", "Clear all keys from session storage and return how many were removed."],
-  "undo.list": ["undo.list(path?: string)", "List tracked edits, optionally for a single path."],
+  "undo.list": ["undo.list(path?: string)", "List tracked edits ({ id, filePath, op, createdAt, preHash, postHash, byteLength } — byteLength is pre-image size, 0 for create)."],
   "write.json": ["write.json(path: string, val: unknown, opts?: WriteOptions)", "Serialize and write JSON."],
-  "write.bytes": ["write.bytes(path: string, data: Uint8Array | ArrayBuffer | number[], opts?: WriteOptions)", "Write raw binary bytes through conditional write queue and undo history."],
+  "write.bytes": ["write.bytes(path: string, data: ArrayBufferView | ArrayBuffer | number[], opts?: WriteOptions)", "Write raw binary bytes through conditional write queue and undo history."],
   "write.base64": ["write.base64(path: string, base64: string, opts?: WriteOptions)", "Decode and write base64 binary data through conditional write queue and undo history."],
 } satisfies Record<string, GlobalDoc>;
 
@@ -192,14 +192,14 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
     `Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. ${searchLead}`,
     "Signatures:",
     "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF; offset/limit slices, lineNumbers: true, and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
-    "- read.json(path): Promise<any>; read.lines(path, startLine?, endLine?) | read.lines(path, { offset?, limit?, lineNumbers? }): Promise<string[]> (1-based inclusive; splits LF/CRLF [not bare \\r]; strips trailing newline)",
+    "- read.json(path): Promise<any>; read.lines(path, startLine?, endLine?) | read.lines(path, { offset?, limit?, lineNumbers? }): Promise<string[]> (1-based inclusive range for startLine/endLine, or 1-based offset + count for { offset, limit }; splits LF/CRLF [not bare \\r]; strips trailing newline; lineNumbers: true formats \"N: …\" and strips leading UTF-8 BOM on line 1)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, integer opts, default max 65536)",
-    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?: { expectedHash?: string; indent?: number }) (default indent 2, trailing \\n); write.bytes(path, ArrayBufferView | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
+    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex; lineEndings: 'lf' | 'crlf' | 'cr' | 'mixed' | 'none'); write.json(path, val, opts?: { expectedHash?: string; indent?: number }) (default indent 2, trailing \\n); write.bytes(path, ArrayBufferView | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
     "- edit(path, oldStr, newStr) | edit(path, [[oldStr, newStr], ...]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM, per-line EOL & trailing-newline style even on mixed CRLF/LF files; rejects invalid UTF-8 with INVALID_ENCODING without writing)",
     ...(hasGrep ? [FILES_GREP_LINE] : []),
     ...(findParts.length > 0 ? [`- ${findParts.join("; ")}`] : []),
-    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (history is keyed by supplied path and refuses retargeted symlinks with SYMLINK_RETARGETED; restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
+    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (history is keyed by supplied path and refuses retargeted symlinks with SYMLINK_RETARGETED; restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<Array<{ id, filePath, op, createdAt, preHash, postHash, byteLength }>> (byteLength is pre-image size, 0 for create)",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
     "- trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing unless { ignoreMissing: true })",
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
@@ -928,6 +928,9 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   }
   if (topic === "state") {
     return buildStateTopic(snapshot);
+  }
+  if (topic === "shell") {
+    return TOPICS.jobs;
   }
   if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
   if (topic === "grep" && !liveNames.has("grep")) {

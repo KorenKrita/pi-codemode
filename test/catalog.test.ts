@@ -318,6 +318,7 @@ declare const tools: {
     expect(help("files", { ...snapshot, callable: [...snapshot.callable, { name: "grep" }, { name: "find" }] })).toContain("exclude?");
     expect(help("files", snapshot)).toContain("offset/limit slices");
     expect(help("jobs", snapshot)).toContain("$.raw(val)");
+    expect(help("shell", snapshot)).toBe(help("jobs", snapshot));
     expect(help("jobs", snapshot)).toContain(".quiet()");
     expect(help("state", snapshot)).toContain("exit(value?)");
     expect(help("state", snapshot)).toContain("sleep(ms)");

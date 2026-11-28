@@ -355,7 +355,11 @@ function clearPendingCellHandles(cell: ActiveCell): void {
 function extractCellLocation(stackText: string | undefined, wrappedSource: string): string | null {
   if (!stackText) return null;
   const m = /\bcell\.js:(\d+)(?::(\d+))?/.exec(stackText);
-  if (!m) return null;
+  if (!m) {
+    const kept = /\bkept:([^:\n)]+)\.js:(\d+)(?::(\d+))?/.exec(stackText);
+    if (kept) return `kept helper ${kept[1]} line ${kept[2]}${kept[3] ? `:${kept[3]}` : ""}`;
+    return null;
+  }
   // cell-wrapper prepends a 1-line async IIFE header before user line 1.
   const stackLine = Number(m[1]);
   const location = `cell line ${Math.max(1, stackLine - 1)}`;
@@ -383,7 +387,7 @@ function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle,
       )
       .consume((h) => h.toString());
     const loc = extractCellLocation(stack, wrappedSource);
-    if (loc && !base.includes("cell line ")) {
+    if (loc && !base.includes("cell line ") && !base.includes("kept helper ")) {
       return `${base} (${loc})`;
     }
   } catch {

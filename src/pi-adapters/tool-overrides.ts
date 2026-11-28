@@ -150,7 +150,18 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw makeCodedError(`Cannot read "${params.path}": path is a directory (${listHint})`, { code: "EISDIR", toolName: "read" });
       }
 
-      const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
+      let imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
+      if (!imageMime && st && st.size >= 8 && st.size < 33) {
+        const headBytes = await readFile(absPath).catch(() => null);
+        if (
+          headBytes &&
+          headBytes.length >= 8 &&
+          headBytes[0] === 0x89 && headBytes[1] === 0x50 && headBytes[2] === 0x4e && headBytes[3] === 0x47 &&
+          headBytes[4] === 0x0d && headBytes[5] === 0x0a && headBytes[6] === 0x1a && headBytes[7] === 0x0a
+        ) {
+          imageMime = "image/png";
+        }
+      }
       if (imageMime) {
         if (refs.config.images?.blockImages) {
           throw makeCodedError(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`, { code: "IMAGE_BLOCKED", toolName: "read" });
@@ -256,7 +267,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
   const writeDef = {
     name: "write",
     label: "Write",
-    description: "Write a file conditionally with expectedHash or consume a host-only undoToken.",
+    description: "Write a UTF-8 file atomically (supports optional expectedHash preimage guard).",
     parameters: writeParams,
     async execute(
       _toolCallId: string,

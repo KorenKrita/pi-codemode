@@ -272,7 +272,7 @@ export class CellRunner {
         else if (/^Working directory not found:|^File not found:/.test(txt)) props.code = "ENOENT";
         else if (/^Working directory is not a directory:/.test(txt)) props.code = "ENOTDIR";
         else if (/^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
-        else if (/^File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
+        else if (/^(?:File already exists:|Cannot write through dangling symlink)/.test(txt)) props.code = "ALREADY_EXISTS";
         else if (/^Cannot read ".*": path is a directory/.test(txt)) props.code = "EISDIR";
         else if (/^Cannot read image ".*": file has .* corrupt or truncated/.test(txt)) props.code = "INVALID_IMAGE";
         else if (/^Cannot read ".*" as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";

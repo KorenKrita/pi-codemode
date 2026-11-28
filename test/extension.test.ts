@@ -2028,6 +2028,132 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       );
       expect(rR9Boom.ok).toBe(false);
       expect(rR9Boom.text).toContain("(cell line 3:");
+
+      // 14. Round-10 regressions: emitSync toJSON immunity, own-property-only options, async rejection parity,
+      //     diff/table strict option validation, store Map/Set UNSERIALIZABLE, edit(path, []) INVALID_OPTION,
+      //     read.lines('\n') -> [''], 8-byte PNG INVALID_IMAGE, dangling symlink message, async kept helper location,
+      //     and write discovery description hides undoToken
+      const rR10 = await controller.executeCodemodeCall(
+        "df10-all",
+        `
+          const res = {};
+          const capAsync = async (k, makePromise) => {
+            try {
+              const p = makePromise();
+              if (!p || typeof p.then !== "function") {
+                res[k] = { notPromise: true };
+                return;
+              }
+              await p;
+              res[k] = { ok: true };
+            } catch (e) {
+              res[k] = { code: e.code || null, toolName: e.toolName || null, msg: String(e.message || "") };
+            }
+          };
+
+          // emitSync immune to Object.prototype.toJSON (both empty and throwing)
+          Object.prototype.toJSON = () => { throw new Error("TOJSON_POISON"); };
+          try {
+            text("EMIT_TEXT_OK");
+            console.log("EMIT_LOG_OK");
+          } finally {
+            delete Object.prototype.toJSON;
+          }
+
+          // Inherited Object.prototype options must not hijack read/write
+          await write("r10-own.txt", "alpha\\nbeta\\n");
+          Object.prototype.offset = 2;
+          Object.prototype.expectedHash = "absent";
+          let ownRead, ownWriteOk = false;
+          try {
+            ownRead = await read("r10-own.txt", { limit: 1 });
+            await write("r10-own.txt", "alpha\\nbeta\\n", {});
+            ownWriteOk = true;
+          } finally {
+            delete Object.prototype.offset;
+            delete Object.prototype.expectedHash;
+          }
+
+          // Async rejection parity + strict option validation
+          await capAsync("readBad", () => read("r10-own.txt", "badOpts"));
+          await capAsync("writeBogus", () => write("r10-own.txt", "x", { bogus: 1 }));
+          await capAsync("editEmpty", () => edit("r10-own.txt", []));
+          await capAsync("trashBogus", () => trash("r10-own.txt", { bogus: 1 }));
+          await capAsync("undoEmpty", () => undo("", 1));
+          await capAsync("diffLabelNum", () => diff("a", "b", { patch: true, labelA: 42 }));
+          await capAsync("diffBogus", () => diff("a", "b", { bogus: 1 }));
+          await capAsync("tableBogus", () => table([{ a: 1 }], { bogus: 1 }));
+          await capAsync("storeMap", () => store("m", new Map([[1, 2]])));
+          await capAsync("storeSetNested", () => store("s", { items: new Set([1]) }));
+
+          // Single newline read.lines -> [""], empty -> []
+          await write("r10-nl.txt", "\\n");
+          await write("r10-empty.txt", "");
+          const nlLines = await read.lines("r10-nl.txt");
+          const emptyLines = await read.lines("r10-empty.txt");
+
+          // 8-byte PNG header -> INVALID_IMAGE
+          await write.bytes("r10-8b.png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+          await capAsync("png8", () => read("r10-8b.png"));
+
+          // Dangling symlink write mentions dangling symlink while keeping ALREADY_EXISTS
+          await $("ln -sfn nonexistent-r10-target r10-dangling.txt");
+          await capAsync("danglingWrite", () => write("r10-dangling.txt", "x", { expectedHash: "absent" }));
+
+          // write row in ALL_TOOLS does not mention undoToken
+          const writeRow = ALL_TOOLS.find((t) => t.call === "write");
+
+          // Async kept helper for next cell
+          await keep("r10AsyncBoom", async () => {
+            await Promise.resolve();
+            throw new Error("after await boom");
+          });
+
+          return {
+            res,
+            ownRead,
+            ownWriteOk,
+            nlLines,
+            emptyLines,
+            writeDescHasUndoToken: String(writeRow?.description || "").includes("undoToken"),
+          };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR10.ok, rR10.text).toBe(true);
+      expect(rR10.text).toContain("EMIT_TEXT_OK");
+      expect(rR10.text).toContain("EMIT_LOG_OK");
+      const jsonTail10 = rR10.text.slice(rR10.text.indexOf("{"));
+      const parsedR10 = JSON.parse(jsonTail10);
+      expect(parsedR10.ownRead).toBe("alpha");
+      expect(parsedR10.ownWriteOk).toBe(true);
+      expect(parsedR10.nlLines).toEqual([""]);
+      expect(parsedR10.emptyLines).toEqual([]);
+      expect(parsedR10.writeDescHasUndoToken).toBe(false);
+      expect(parsedR10.res.readBad).toMatchObject({ code: "INVALID_OPTION", toolName: "read" });
+      expect(parsedR10.res.writeBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "write" });
+      expect(parsedR10.res.editEmpty).toMatchObject({ code: "INVALID_OPTION", toolName: "edit" });
+      expect(parsedR10.res.trashBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "trash" });
+      expect(parsedR10.res.undoEmpty).toMatchObject({ code: "INVALID_OPTION", toolName: "undo" });
+      expect(parsedR10.res.diffLabelNum).toMatchObject({ code: "INVALID_OPTION", toolName: "diff" });
+      expect(parsedR10.res.diffBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "diff" });
+      expect(parsedR10.res.tableBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "table" });
+      expect(parsedR10.res.storeMap).toMatchObject({ code: "UNSERIALIZABLE", toolName: "store" });
+      expect(parsedR10.res.storeSetNested).toMatchObject({ code: "UNSERIALIZABLE", toolName: "store" });
+      expect(parsedR10.res.png8).toMatchObject({ code: "INVALID_IMAGE", toolName: "read" });
+      expect(parsedR10.res.danglingWrite).toMatchObject({ code: "ALREADY_EXISTS", toolName: "write" });
+      expect(parsedR10.res.danglingWrite.msg).toContain("dangling symlink");
+
+      // Next cell: async kept helper throwing after await surfaces kept helper location
+      const rR10Async = await controller.executeCodemodeCall(
+        "df10-async-kept",
+        `await r10AsyncBoom();`,
+        undefined,
+        ctx,
+      );
+      expect(rR10Async.ok).toBe(false);
+      expect(rR10Async.text).toContain("kept helper r10AsyncBoom line");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

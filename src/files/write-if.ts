@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { FileMutationQueue, resolvePathSymlinkSafe } from "./queue.ts";
 
@@ -103,7 +103,13 @@ export async function writeIfLocal(opts: {
             // Publish complete contents without ever replacing another directory entry.
             await link(tmp!, target);
           } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EEXIST") throw alreadyExists();
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+              const lst = await lstat(target).catch(() => null);
+              if (lst?.isSymbolicLink()) {
+                throw new WriteIfError("ALREADY_EXISTS", `Cannot write through dangling symlink (entry already exists): ${filePath}`);
+              }
+              throw alreadyExists();
+            }
             throw err;
           }
         } else {
