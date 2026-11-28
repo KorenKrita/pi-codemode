@@ -1726,6 +1726,75 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         diffBadLabel: { code: "INVALID_OPTION", toolName: "diff" },
         tableBadCols: { code: "INVALID_OPTION", toolName: "table" },
       });
+
+      // 11. Round-7 regressions: write.json string indent rejected, .quiet() does not leak into Effect ledger,
+      //     .nothrow() nonzero exit shown in ledger, batch edit Array.prototype.toJSON immunity,
+      //     preview maxTotalChars surrogate safety, read/read.lines float rejection, raw(null) INVALID_OPTION,
+      //     table bare \r/\0 sanitization, codemode excluded from catalog
+      const rR7 = await controller.executeCodemodeCall(
+        "df7-all",
+        `
+          const res = {};
+          const cap = async (k, fn) => {
+            try { await fn(); res[k] = { ok: true }; }
+            catch (e) { res[k] = { code: e.code || null, toolName: e.toolName || null }; }
+          };
+          await cap("writeJsonStrIndent", () => write.json("bad-indent.json", { a: 1 }, { indent: "0" }));
+          await cap("writeJsonNegIndent", () => write.json("bad-indent.json", { a: 1 }, { indent: -1 }));
+          await cap("readFloatOffset", () => read("mod-race.txt", { offset: 1.5 }));
+          await cap("readLinesFloat", () => read.lines("mod-race.txt", 1.5, 2));
+          await cap("rawNull", () => raw(null));
+          await write("batch-edit.txt", "left right");
+          Array.prototype.toJSON = function () { return this[0] === "left" ? ["right", "HIJACKED"] : this; };
+          try {
+            await edit("batch-edit.txt", [["left", "INTENDED"]]);
+          } finally {
+            delete Array.prototype.toJSON;
+          }
+          const afterBatch = await read("batch-edit.txt");
+          const prevTrunc = await preview({ a: "🔥".repeat(30), b: "🌊".repeat(30), c: "🎯".repeat(30) }, { maxTotalChars: 81 });
+          const tblCtrl = await table([{ a: "d\\re\\0f" }]);
+          const hasCodemode = ALL_TOOLS.some((t) => t.name === "codemode");
+          return {
+            res,
+            afterBatch,
+            prevTruncHasLone: /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/.test(prevTrunc),
+            tblCtrlHasRawCrOrNul: tblCtrl.includes("\\r") || tblCtrl.includes("\\0"),
+            hasCodemode,
+          };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR7.ok, rR7.text).toBe(true);
+      const parsedR7 = JSON.parse(rR7.text.split("\n\n")[0]!);
+      expect(parsedR7.afterBatch).toBe("INTENDED right");
+      expect(parsedR7.prevTruncHasLone).toBe(false);
+      expect(parsedR7.tblCtrlHasRawCrOrNul).toBe(false);
+      expect(parsedR7.hasCodemode).toBe(false);
+      expect(parsedR7.res).toEqual({
+        writeJsonStrIndent: { code: "INVALID_OPTION", toolName: "write.json" },
+        writeJsonNegIndent: { code: "INVALID_OPTION", toolName: "write.json" },
+        readFloatOffset: { code: "INVALID_OPTION", toolName: "read" },
+        readLinesFloat: { code: "INVALID_OPTION", toolName: "read.lines" },
+        rawNull: { code: "INVALID_OPTION", toolName: "raw" },
+      });
+
+      // Verify .quiet() does not leak stdout into Effect ledger on later cell error, and .nothrow() nonzero shows exit code
+      const rR7Ledger = await controller.executeCodemodeCall(
+        "df7-ledger",
+        `
+          await $("printf SECRET_QUIET_MARKER").quiet();
+          await $("printf some_err; exit 17").nothrow();
+          throw new Error("force-ledger");
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR7Ledger.ok).toBe(false);
+      expect(rR7Ledger.text).not.toContain("SECRET_QUIET_MARKER");
+      expect(rR7Ledger.text).toContain("(quiet)");
+      expect(rR7Ledger.text).toContain("exited 17");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

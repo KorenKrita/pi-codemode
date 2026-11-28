@@ -126,6 +126,12 @@ export const PRELUDE_SOURCE = `
   const nativeFnToString = Function.prototype.toString;
   const nativeRegExpTest = RegExp.prototype.test;
   const nativeStrReplace = String.prototype.replace;
+  const nativeStrTrim = String.prototype.trim;
+  const nativeSetHas = Set.prototype.has;
+  const nativeSetAdd = Set.prototype.add;
+  const nativeSetDelete = Set.prototype.delete;
+  const nativeNumberIsFinite = Number.isFinite;
+  const nativeNumberIsInteger = Number.isInteger;
   const nativeIsView = ArrayBuffer.isView;
   const nativeMapSize = nativeGetOwnPropDesc(Map.prototype, "size")?.get;
   const nativeSetSize = nativeGetOwnPropDesc(Set.prototype, "size")?.get;
@@ -448,7 +454,7 @@ export const PRELUDE_SOURCE = `
 
   // nativeStringify & nativeDefProp captured above before any user code runs
   const callHost = (op, args, explicitCallStack) => {
-    const safeArgs = Array.isArray(args) ? [...args] : [];
+    const safeArgs = nativeArrayIsArray(args) ? nativeArrayMap.call(args, (x) => x) : [];
     while (safeArgs.length > 0 && safeArgs[safeArgs.length - 1] === undefined) {
       safeArgs.pop();
     }
@@ -501,9 +507,14 @@ export const PRELUDE_SOURCE = `
     return err;
   };
   const rawFn = (name) => {
-    const key = String(name ?? "");
-    if (!nativeHasOwn(currentRaw, key)) throw missingRawBlockError(key);
-    return currentRaw[key];
+    if (typeof name !== "string" || !nativeStrTrim.call(name)) {
+      const e = new TypeError("raw(name) requires a non-empty block name string");
+      e.code = "INVALID_OPTION";
+      e.toolName = "raw";
+      throw e;
+    }
+    if (!nativeHasOwn(currentRaw, name)) throw missingRawBlockError(name);
+    return currentRaw[name];
   };
   const rawProxy = new Proxy(rawFn, {
     get(_t, prop) {
@@ -1194,7 +1205,7 @@ export const PRELUDE_SOURCE = `
     const out = render(value, 0);
     if (out.length <= maxTotal) return out;
     const omitted = out.length - maxTotal;
-    return out.slice(0, Math.max(0, maxTotal - 32)) + "… (" + omitted + " chars truncated)";
+    return safeCut(out, Math.max(0, maxTotal - 32)) + "… (" + omitted + " chars truncated)";
   };
 
   const READ_ALLOWED_KEYS = new Set(["offset", "limit", "lineNumbers", "attach", "includeData"]);
@@ -1208,14 +1219,14 @@ export const PRELUDE_SOURCE = `
         throw invalidOptionError("read", "read(path, opts?) options must be an object ({ offset?, limit?, lineNumbers?, attach?, includeData? })");
       }
       for (const k of nativeObjectKeys(opts)) {
-        if (!READ_ALLOWED_KEYS.has(k)) {
+        if (!nativeSetHas.call(READ_ALLOWED_KEYS, k)) {
           throw invalidOptionError("read", 'read(path, opts): unknown option "' + k + '" (allowed: offset, limit, lineNumbers, attach, includeData)');
         }
       }
-      if (opts.offset !== undefined && (typeof opts.offset !== "number" || !Number.isFinite(opts.offset))) {
+      if (opts.offset !== undefined && (typeof opts.offset !== "number" || !nativeNumberIsInteger(opts.offset))) {
         throw invalidOptionError("read", "read(path, opts): offset must be a finite integer >= 1");
       }
-      if (opts.limit !== undefined && (typeof opts.limit !== "number" || !Number.isFinite(opts.limit))) {
+      if (opts.limit !== undefined && (typeof opts.limit !== "number" || !nativeNumberIsInteger(opts.limit))) {
         throw invalidOptionError("read", "read(path, opts): limit must be a finite integer >= 1");
       }
       for (const bk of ["lineNumbers", "attach", "includeData"]) {
@@ -1267,15 +1278,15 @@ export const PRELUDE_SOURCE = `
     let emptyRange = false;
     if (optsOrStart !== undefined) {
       if (typeof optsOrStart === "number") {
-        if (!Number.isFinite(optsOrStart) || Math.trunc(optsOrStart) < 1) {
+        if (!nativeNumberIsInteger(optsOrStart) || optsOrStart < 1) {
           throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): startLine must be an integer >= 1");
         }
-        const offset = Math.trunc(optsOrStart);
+        const offset = optsOrStart;
         if (endLine !== undefined) {
-          if (typeof endLine !== "number" || !Number.isFinite(endLine)) {
-            throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): endLine must be a finite number");
+          if (typeof endLine !== "number" || !nativeNumberIsInteger(endLine)) {
+            throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): endLine must be a finite integer");
           }
-          const end = Math.trunc(endLine);
+          const end = endLine;
           if (end < offset) {
             emptyRange = true;
             readOpts = { offset, limit: 1, attach: false };
@@ -1285,22 +1296,22 @@ export const PRELUDE_SOURCE = `
         } else {
           readOpts = { offset, attach: false };
         }
-      } else if (optsOrStart && typeof optsOrStart === "object" && !Array.isArray(optsOrStart)) {
+      } else if (optsOrStart && typeof optsOrStart === "object" && !nativeArrayIsArray(optsOrStart)) {
         if (endLine !== undefined) {
           throw invalidOptionError("read.lines", "read.lines(path, { offset?, limit?, lineNumbers? }) takes only 2 arguments");
         }
         for (const k of nativeObjectKeys(optsOrStart)) {
-          if (!READ_LINES_ALLOWED_KEYS.has(k)) {
+          if (!nativeSetHas.call(READ_LINES_ALLOWED_KEYS, k)) {
             throw invalidOptionError(
               "read.lines",
               'read.lines(path, opts): unknown option "' + k + '" (use read.lines(path, startLine, endLine) or read.lines(path, { offset?, limit?, lineNumbers? }))',
             );
           }
         }
-        if (optsOrStart.offset !== undefined && (typeof optsOrStart.offset !== "number" || !Number.isFinite(optsOrStart.offset) || Math.trunc(optsOrStart.offset) < 1)) {
+        if (optsOrStart.offset !== undefined && (typeof optsOrStart.offset !== "number" || !nativeNumberIsInteger(optsOrStart.offset) || optsOrStart.offset < 1)) {
           throw invalidOptionError("read.lines", "read.lines(path, opts): offset must be a finite integer >= 1");
         }
-        if (optsOrStart.limit !== undefined && (typeof optsOrStart.limit !== "number" || !Number.isFinite(optsOrStart.limit) || Math.trunc(optsOrStart.limit) < 1)) {
+        if (optsOrStart.limit !== undefined && (typeof optsOrStart.limit !== "number" || !nativeNumberIsInteger(optsOrStart.limit) || optsOrStart.limit < 1)) {
           throw invalidOptionError("read.lines", "read.lines(path, opts): limit must be a finite integer >= 1");
         }
         readOpts = { ...optsOrStart, attach: false };
@@ -1409,8 +1420,13 @@ export const PRELUDE_SOURCE = `
         );
       }
     }
-    if (opts.expectedHash !== undefined && (typeof opts.expectedHash !== "string" || !opts.expectedHash.trim())) {
+    if (opts.expectedHash !== undefined && (typeof opts.expectedHash !== "string" || !nativeStrTrim.call(opts.expectedHash))) {
       throw invalidOptionError(toolName, toolName + ': expectedHash must be a non-empty SHA-256 hex string or "absent"');
+    }
+    if (allowIndent && opts.indent !== undefined) {
+      if (typeof opts.indent !== "number" || !nativeNumberIsInteger(opts.indent) || opts.indent < 0 || opts.indent > 10) {
+        throw invalidOptionError(toolName, toolName + ": indent must be an integer from 0 to 10");
+      }
     }
     return opts;
   };
@@ -1471,11 +1487,23 @@ export const PRELUDE_SOURCE = `
 
   const editFn = (path, oldOrBatch, newStr, ...extra) => {
     const p = requirePathArg("edit(path, oldStr, newStr)", path);
-    if (Array.isArray(oldOrBatch)) {
-      if (newStr !== undefined || (extra.length > 0 && extra.some((a) => a !== undefined))) {
+    if (nativeArrayIsArray(oldOrBatch)) {
+      if (newStr !== undefined || (extra.length > 0 && nativeArraySome.call(extra, (a) => a !== undefined))) {
         throw invalidOptionError("edit", "edit(path, [[old, new], ...]) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
       }
-      return callHost("edit_batch", [p, oldOrBatch]);
+      // Clone pairs and neutralize inherited Array.prototype.toJSON before crossing JSON bridge.
+      const cleanBatch = [];
+      nativeDefProp(cleanBatch, "toJSON", { value: undefined, enumerable: false, configurable: true });
+      for (let i = 0; i < oldOrBatch.length; i++) {
+        const pair = oldOrBatch[i];
+        if (!nativeArrayIsArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
+          throw invalidOptionError("edit", "Edit " + (i + 1) + ": expected a [string, string] tuple");
+        }
+        const cleanPair = [pair[0], pair[1]];
+        nativeDefProp(cleanPair, "toJSON", { value: undefined, enumerable: false, configurable: true });
+        nativeArrayPush.call(cleanBatch, cleanPair);
+      }
+      return callHost("edit_batch", [p, cleanBatch]);
     }
     if (extra.length > 0 && extra.some((a) => a !== undefined)) {
       throw invalidOptionError("edit", "edit(path, oldStr, newStr) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
@@ -1831,7 +1859,7 @@ export const PRELUDE_SOURCE = `
           throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
         }
         if (opts.status !== undefined) {
-          if (typeof opts.status !== "string" || !VALID_JOB_STATUSES.has(opts.status)) {
+          if (typeof opts.status !== "string" || !nativeSetHas.call(VALID_JOB_STATUSES, opts.status)) {
             throw invalidOptionError("jobs", 'jobs(opts): status must be one of "starting", "running", "exited", "killed", "unknown"');
           }
         }

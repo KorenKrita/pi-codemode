@@ -441,7 +441,7 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
         raw = String(v);
       }
     }
-    const single = raw.replace(/\r?\n/g, " ");
+    const single = raw.replace(/\r\n|\r|\n/g, " ").replace(/\0/g, "\\0");
     const clipped = single.length > maxCell ? `${safeSlice(single, maxCell - 1)}…` : single;
     return escapeTablePipes(clipped);
   };

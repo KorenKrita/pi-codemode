@@ -303,7 +303,7 @@ export class CellRunner {
       args: unknown,
       overrideSignal?: AbortSignal,
       extraOpts?: unknown,
-      runOpts?: { suppressImageAttach?: boolean; ledgerDetailOverride?: string },
+      runOpts?: { suppressImageAttach?: boolean; ledgerDetailOverride?: string; quiet?: boolean },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
       const effectId = ledger.start({ toolName, op });
@@ -342,9 +342,21 @@ export class CellRunner {
             okStatus = "detached";
           }
         }
+        const exitCode = typeof sc?.exitCode === "number" ? sc.exitCode : undefined;
+        let detail: string;
+        if (runOpts?.quiet) {
+          detail = exitCode !== undefined && exitCode !== 0 ? `(quiet, exited ${exitCode})` : "(quiet)";
+        } else {
+          const baseDetail = runOpts?.ledgerDetailOverride ?? redactLedgerDetail(outcome.text, 120);
+          if (toolName === "bash" && exitCode !== undefined && exitCode !== 0 && !baseDetail.includes(`exited ${exitCode}`)) {
+            detail = baseDetail ? `(exited ${exitCode}) ${baseDetail}` : `(exited ${exitCode})`;
+          } else {
+            detail = baseDetail;
+          }
+        }
         ledger.finish(effectId, {
           status: okStatus,
-          detail: runOpts?.ledgerDetailOverride ?? redactLedgerDetail(outcome.text, 120),
+          detail,
           jobId,
         });
         return outcome;
@@ -1300,15 +1312,22 @@ export class CellRunner {
           const cfg = (args[0] ?? {}) as ShellBuilderConfig;
           const explicitWaitFor = cfg.waitForMs !== undefined;
           const waitForMs = cfg.waitForMs ?? defaultWaitForMs;
-          const outcome = await runNestedTool("bash", "shell", {
-            command: cfg.command,
-            cwd: cfg.cwd ? resolvePath(cfg.cwd) : this.deps.cwd,
-            mode: "job",
-            timeoutMs: cfg.timeoutMs,
-            waitForMs,
-            survive: Boolean(cfg.survive),
-            nothrow: Boolean(cfg.nothrow),
-          });
+          const outcome = await runNestedTool(
+            "bash",
+            "shell",
+            {
+              command: cfg.command,
+              cwd: cfg.cwd ? resolvePath(cfg.cwd) : this.deps.cwd,
+              mode: "job",
+              timeoutMs: cfg.timeoutMs,
+              waitForMs,
+              survive: Boolean(cfg.survive),
+              nothrow: Boolean(cfg.nothrow),
+            },
+            undefined,
+            undefined,
+            cfg.quiet ? { quiet: true } : undefined,
+          );
           const sc = outcome.structuredContent ?? {};
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
           if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
@@ -1957,7 +1976,7 @@ export class CellRunner {
       if (!launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
     });
 
-    const initialAllTools = searchTools("", liveCatalog()).map((t) => ({
+    const initialAllTools = searchTools("", liveCatalog(), { limit: Number.MAX_SAFE_INTEGER }).map((t) => ({
       call: t.call,
       ...(t.backendCall ? { backendCall: t.backendCall } : {}),
       name: t.name ?? t.call,

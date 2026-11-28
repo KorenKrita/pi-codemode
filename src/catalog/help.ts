@@ -42,7 +42,7 @@ export interface ToolSearchResult {
 const TOPICS = {
   files: "",
   jobs: [
-    "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh; interpolated values in tagged templates are shell-quoted automatically — wrap intentional raw shell fragments in $.raw(val)). .timeout(ms) sets the kill deadline (1..14400000); .waitFor(ms) sets the observation budget (0..2147483647; positive .waitFor(ms) may schedule a completion wakeup if the job is still running — use .background({ wake: false }) + handle.waitFor(ms) for silent observation); .quiet() sets output to \"\" on the resolved job object (cannot be combined with .text()/.lines()/.json()). Captures up to the last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on the resolved job object when output exceeded 64 KiB; redirect large or binary output to a file for exact bytes). For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job, including after a pending handle wait or same-session tree navigation. If you directly observe that job finish (e.g. handle.status() or handle.waitFor(ms)) before delivery, its follow-up is cancelled; listing jobs() does not cancel it. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) can still schedule one (use .background({ wake: false }) when later waits must stay silent). Use jobs({ running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }) or job(id) to inspect jobs.",
+    "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh; interpolated strings/numbers in tagged templates are shell-quoted automatically — wrap intentional raw shell fragments in $.raw(val)). .timeout(ms) sets the kill deadline (1..14400000; cell wall-timeout does not kill running jobs); .waitFor(ms) sets the observation budget (0..2147483647; positive .waitFor(ms) schedules a completion wakeup if the job is still running at expiry — use .background({ wake: false }) + handle.waitFor(ms) for silent observation); .quiet() / .quiet(flag?) (default true) suppresses output on the resolved job object and Effect Ledger (quiet(true) cannot be combined with .text()/.lines()/.json()/.background(); quiet(false) is a no-op); .survive(flag?) keeps a job alive past host exit. Captures up to the last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on the resolved job object when output exceeded 64 KiB; redirect large or binary output to a file for exact bytes). For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job, including after a pending handle wait or same-session tree navigation. If you directly observe that job finish (e.g. handle.status() or handle.waitFor(ms)) before delivery, its follow-up is cancelled; listing jobs() does not cancel it. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) can still schedule one (use .background({ wake: false }) when later waits must stay silent). Note: rg/grep exit 1 on no match (chain .nothrow()). Use jobs({ running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }) or job(id) to inspect jobs.",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> Promise<{ jobId, state, exitCode?, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
     "- $(cmd).text(): Promise<string | JobHandle> (strips trailing newline; returns running JobHandle if .waitFor(ms) expires before exit); same JobHandle fallback for $(cmd).json() and $(cmd).lines() (.text()/.lines() do not signal 64 KiB truncation — check .truncated on plain await $()); $.raw(val) for unquoted fragments inside tagged $ templates",
@@ -56,7 +56,7 @@ const TOPICS = {
     "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }). Cell output order: text() blocks, then <console_output>, then return value.",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
     "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 100 for <=3 cols / 60 for >3 cols; e.g. `text(await table(rows))`)",
-    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; emits # format headers on BOM/EOL diff or always with showFormat: true; patch: true emits strict git-applicable unified diff)",
+    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1)",
     "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview; handles circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray; defaults: maxDepth 3, maxItems 20, maxStringChars 200 [depth-0 800], maxTotalChars 16000)",
   ].join("\n"),
   options: [
@@ -76,7 +76,7 @@ const GLOBALS = {
   console: ["console.log(...args: unknown[])", "Emit a console message; also supports info, warn, and error."],
   describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean; structured?: boolean })", "List live MCP namespaces or inspect one namespace's tools (supports filter/prefix/namesOnly/limit/full/structured)."],
   describeTool: ["describeTool(name: string, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines. signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
-  diff: ["diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applyable patches — labels cannot contain NUL/CR/LF/tab, patch mode enforces min context 1 and hard cap 4000 lines)."],
+  diff: ["diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applyable patches — labels cannot contain NUL/CR/LF/tab, patch mode enforces min context 1, default maxLines 400 [hard cap 4000], and throws DIFF_TOO_LARGE instead of truncating)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value)."],
   ffind: ["ffind(args: FfindArgs)", "Search paths by fuzzy frecency."],
@@ -136,7 +136,7 @@ const SUBHELPERS = {
 const globalDocs: ReadonlyMap<string, GlobalDoc> = new Map(Object.entries({ ...GLOBALS, ...SUBHELPERS }));
 
 function callable(snapshot: CatalogSnapshot): LoadoutToolInfo[] {
-  return snapshot.callable.filter(({ name }) => isDiscoverableExposure(snapshot.getExposure?.(name)));
+  return snapshot.callable.filter(({ name }) => name !== "codemode" && isDiscoverableExposure(snapshot.getExposure?.(name)));
 }
 
 function namespaceOf(name: string, snapshot: CatalogSnapshot): string | undefined {
@@ -665,7 +665,7 @@ function summarizeParamsInline(parameters: unknown): string {
 // compactFirstSentence is imported from ./loadout.ts so loadout & help stay in lockstep.
 
 function listLiveNamespacesData(snapshot: CatalogSnapshot): Array<{ namespace: string; shortName: string; count: number }> {
-  const tools = searchTools("", snapshot);
+  const tools = searchTools("", snapshot, { limit: Number.MAX_SAFE_INTEGER });
   const counts = new Map<string, number>();
   for (const t of tools) {
     if (!t.namespace) continue;
@@ -679,7 +679,7 @@ function listLiveNamespacesData(snapshot: CatalogSnapshot): Array<{ namespace: s
 }
 
 function listLiveNamespacesText(snapshot: CatalogSnapshot): string {
-  const tools = searchTools("", snapshot);
+  const tools = searchTools("", snapshot, { limit: Number.MAX_SAFE_INTEGER });
   const counts = new Map<string, number>();
   for (const t of tools) {
     if (!t.namespace) continue;
@@ -754,12 +754,19 @@ function namespaceDoc(
       omitted: omittedCount,
       tools: shownMethods.map((method) => {
         const tool = resolution.$call(method)!;
+        if (opts?.namesOnly) {
+          return {
+            name: method,
+            call: `mcp("${short}").${method}`,
+            description: "",
+          };
+        }
         const params = summarizeParamsInline(tool.parameters) || undefined;
         return {
           name: method,
           call: `mcp("${short}").${method}`,
           ...(params ? { params } : {}),
-          description: compactFirstSentence(tool.description, 120),
+          description: opts?.full ? (tool.description ?? "") : compactFirstSentence(tool.description, 120),
         };
       }),
     };
@@ -851,7 +858,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   const adapters = adaptersOf(snapshot);
   const liveNames = liveToolNameSet(snapshot);
   if (topic === undefined) {
-    const tools = searchTools("", snapshot);
+    const tools = searchTools("", snapshot, { limit: Number.MAX_SAFE_INTEGER });
     const namespaces = [...new Set(tools.flatMap(({ namespace }) => (namespace ? [namespace] : [])))].sort();
     const mcpTools = tools.filter(({ namespace }) => Boolean(namespace));
     const kept = [...new Set(snapshot.keptHelpers?.map(({ name }) => name))].sort();

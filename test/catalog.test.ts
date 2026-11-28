@@ -281,6 +281,19 @@ declare const tools: {
     expect(searchTools("", snapshot, { limit: 1 })).toHaveLength(1);
     expect(searchTools("", snapshot, { namespace: "missing" })).toEqual([]);
     expect(searchTools("", snapshot, { limit: 0 })).toEqual([]);
+    // Round-7 P0 regression: default limit 15 on searchTools("") must NOT truncate describeNamespace() or help()
+    const bigTools = [
+      ...Array.from({ length: 12 }, (_, i) => ({ name: `mcp__alpha__t${i}`, description: "Alpha tool" })),
+      ...Array.from({ length: 12 }, (_, i) => ({ name: `mcp__zeta__t${i}`, description: "Zeta tool" })),
+      { name: "codemode", description: "Self" },
+    ];
+    const bigSnap = { callable: bigTools };
+    expect(searchTools("", bigSnap)).toHaveLength(15);
+    expect(searchTools("", bigSnap, { full: true })).toHaveLength(24);
+    const nsList = describeNamespace(undefined, bigSnap);
+    expect(nsList).toContain("mcp__alpha (12 tools)");
+    expect(nsList).toContain("mcp__zeta (12 tools)");
+    expect(help(undefined, bigSnap)).toContain("24 across 2 namespaces");
     expect(searchTools("secret", snapshot)).toEqual([]);
     const next = { ...snapshot, callable: [{ name: "late-registration" }] };
     expect(searchTools("late_registration", next)).toHaveLength(1);
