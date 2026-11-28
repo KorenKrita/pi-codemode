@@ -121,6 +121,44 @@ function createMockPi(cwd: string, settings: Record<string, unknown> = {}) {
   };
 }
 
+describe("assistant batch latch lifecycle", () => {
+  test.each([
+    ["missing tool", undefined, undefined, false],
+    ["disabled tool", undefined, undefined, false],
+    ["blocked tool", undefined, undefined, false],
+    ["completed tool", 0, undefined, true],
+    ["nested tool", 0, "outer-call", false],
+  ] as const)("gates sibling cells only after execution: %s", async (scenario, durationMs, parentToolCallId, skipped) => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-batch-"));
+    const mock = createMockPi(dir);
+    const { controller } = createPiCodemodeExtension({ settings: {
+      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    } })(mock.pi);
+    try {
+      const assistant = { id: "assistant", message: { role: "assistant", content: [
+        { type: "toolCall", name: "advisor", id: "terminal" },
+        { type: "toolCall", name: "codemode", id: "sibling" },
+      ] } };
+      mock.setBranch([assistant]);
+      const event = { toolName: "advisor", toolCallId: "terminal", parentToolCallId };
+      await mock.emitEvent("tool_execution_start", event, mock.makeCtx());
+      if (scenario === "blocked tool" || durationMs !== undefined) {
+        await mock.emitEvent("tool_call", event, mock.makeCtx());
+      }
+      // Queued input cannot unlock the batch. Numeric duration (including 0) proves
+      // execute() ran, even if its result was an error.
+      mock.setBranch([assistant, { id: "queued", message: { role: "user" } }]);
+      await mock.emitEvent("tool_execution_end", { ...event, isError: true, durationMs }, mock.makeCtx());
+      const result = await controller.executeCodemodeCall("sibling", 'return "sibling ran"', undefined, mock.makeCtx() as any);
+      expect(result.ok, result.text).toBe(true);
+      expect(result.skippedByLatch ?? false).toBe(skipped);
+      expect(result.text).toBe(skipped ? "skipped: control request pending" : "sibling ran");
+    } finally {
+      await controller.shutdown();
+    }
+  });
+});
+
 describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRecorder verification", () => {
   test("A12/B11: real write override + undoToken leaks ZERO plaintext preimage on ok, blocked, and error branches", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-ext-"));

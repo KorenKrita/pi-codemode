@@ -108,8 +108,6 @@ export class SessionController {
     getLeafId?: () => string | null;
     getBranch?: () => RawBranchEntry[];
   } | null = null;
-  private hasSeenToolExecutionStart = false;
-  private startedNestedCallCounts = new Map<string, number>();
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
   private suppressedWakeupJobs = new Set<string>();
@@ -232,14 +230,6 @@ export class SessionController {
       }
       return ancestorIds.has(meta.branchId);
     };
-  }
-
-  markToolExecutionStarted(parentToolCallId: string | undefined, toolName: string): void {
-    this.hasSeenToolExecutionStart = true;
-    if (parentToolCallId) {
-      const key = `${parentToolCallId}:${toolName}`;
-      this.startedNestedCallCounts.set(key, (this.startedNestedCallCounts.get(key) ?? 0) + 1);
-    }
   }
 
   getBranchAncestorIds(): ReadonlySet<string> {
@@ -893,10 +883,16 @@ export class SessionController {
   }
 
   /**
-   * Latches the issuing assistant message when a top-level fallback terminal tool
-   * (`ask_user_question`, `advisor`, `new_context`) starts executing (SPEC §1.2.2).
+   * A batch containing codemode runs sequentially. Arm the fallback latch after
+   * Pi confirms execute() ran, before the next sibling runs (SPEC §1.2.2).
    */
-  handleTopLevelTerminalStart(toolName: string, toolCallId: string, ctx: ExtensionContext): void {
+  handleTopLevelTerminalEnd(
+    toolName: string,
+    toolCallId: string,
+    durationMs: number | undefined,
+    ctx: ExtensionContext,
+  ): void {
+    if (durationMs === undefined) return;
     const kind =
       toolName === "ask_user_question"
         ? "ask"
