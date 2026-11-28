@@ -69,20 +69,67 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
     if (typeof v === "number" || typeof v === "boolean" || typeof v === "symbol") {
       return consume(String(v));
     }
+    const safeThrown = (err: unknown): string => {
+      let detail = "";
+      try {
+        if (err && typeof err === "object") {
+          const msg = (err as { message?: unknown }).message;
+          if (typeof msg === "string" && msg) detail = msg;
+        }
+      } catch {}
+      if (!detail) {
+        try {
+          detail = String(err);
+        } catch {
+          detail = "unprintable error";
+        }
+      }
+      if (detail.length > 160) detail = `${detail.slice(0, 159)}…`;
+      return consume(`[Thrown: ${detail}]`);
+    };
     if (typeof v === "function") {
-      return consume(v.name ? `[Function: ${v.name}]` : "[Function (anonymous)]");
+      let fnName = "";
+      try { fnName = typeof v.name === "string" ? v.name : ""; } catch {}
+      return consume(fnName ? `[Function: ${fnName}]` : "[Function (anonymous)]");
     }
     if (typeof v === "object") {
-      if (v instanceof Date) {
-        return consume(Number.isNaN(v.getTime()) ? "Invalid Date" : `Date(${v.toISOString()})`);
-      }
-      if (v instanceof RegExp) return consume(String(v));
+      try {
+        const ts = Date.prototype.getTime.call(v);
+        return consume(Number.isNaN(ts) ? "Invalid Date" : `Date(${Date.prototype.toISOString.call(v)})`);
+      } catch {}
+      try {
+        const src = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get?.call(v);
+        const flg = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get?.call(v);
+        if (typeof src === "string" && typeof flg === "string") return consume(`/${src}/${flg}`);
+      } catch {}
       if (active.has(v)) return consume("[Circular]");
       active.add(v);
       try {
-        if (v instanceof Error) {
-          const header = `${v.name || "Error"}${v.message ? `: ${v.message}` : ""}`;
-          const extraKeys = Object.keys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
+        let isErr = false;
+        try { isErr = v instanceof Error; } catch {}
+        if (isErr) {
+          let eName = "Error";
+          let eMsg = "";
+          let msgErr: unknown = null;
+          try {
+            const rn = (v as Error).name;
+            if (typeof rn === "string" && rn) eName = rn;
+          } catch (err) {
+            msgErr = err;
+          }
+          try {
+            const rm = (v as Error).message;
+            if (typeof rm === "string") eMsg = rm;
+          } catch (err) {
+            msgErr = err;
+          }
+          const header = msgErr ? `${eName}: ${safeThrown(msgErr)}` : `${eName}${eMsg ? `: ${eMsg}` : ""}`;
+          let extraKeys: string[];
+          try {
+            extraKeys = Object.keys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
+          } catch (err) {
+            return `${consume(header)} ${safeThrown(err)}`;
+          }
           if (extraKeys.length === 0 || depth >= maxDepth) return consume(header);
           const shown: string[] = [];
           const limit = Math.min(extraKeys.length, maxItems);
@@ -92,7 +139,7 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
             try {
               propVal = (v as unknown as Record<string, unknown>)[k];
             } catch (err) {
-              shown.push(`${consume(renderKey(k))}: ${consume(`[Thrown: ${err instanceof Error ? err.message : String(err)}]`)}`);
+              shown.push(`${consume(renderKey(k))}: ${safeThrown(err)}`);
               continue;
             }
             shown.push(`${consume(renderKey(k))}: ${render(propVal, depth + 1)}`);
@@ -101,66 +148,111 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
           return `${consume(header)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
         }
         if (ArrayBuffer.isView(v)) {
-          const name = v.constructor?.name || "TypedArray";
-          if (v instanceof DataView) return consume(`DataView(${v.byteLength})`);
-          const ta = v as unknown as ArrayLike<number | bigint> & { length: number };
-          if (depth >= maxDepth) return consume(`${name}(${ta.length})`);
+          try {
+            const dvLen = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get?.call(v);
+            if (typeof dvLen === "number") return consume(`DataView(${dvLen})`);
+          } catch {}
+          let name = "TypedArray";
+          try { name = v.constructor?.name || "TypedArray"; } catch {}
+          const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+          const taLenGet = taProto ? Object.getOwnPropertyDescriptor(taProto, "length")?.get : undefined;
+          let len = 0;
+          try { len = taLenGet ? Number(taLenGet.call(v)) : (v as unknown as { length: number }).length; } catch {}
+          if (depth >= maxDepth) return consume(`${name}(${len})`);
           const shown: string[] = [];
-          const limit = Math.min(ta.length, maxItems);
+          const limit = Math.min(len, maxItems);
           for (let i = 0; i < limit; i++) {
             if (budgetRemaining <= 0) {
-              shown.push(`… +${ta.length - i} more`);
-              return `${consume(`${name}(${ta.length})`)} ${joinPreviewBlock("[", "]", shown, depth, false)}`;
+              shown.push(`… +${len - i} more`);
+              return `${consume(`${name}(${len})`)} ${joinPreviewBlock("[", "]", shown, depth, false)}`;
             }
-            const item = ta[i]!;
-            shown.push(consume(typeof item === "bigint" ? `${item}n` : String(item)));
+            try {
+              const item = (v as unknown as ArrayLike<number | bigint>)[i]!;
+              shown.push(consume(typeof item === "bigint" ? `${item}n` : String(item)));
+            } catch (err) {
+              shown.push(safeThrown(err));
+            }
           }
-          if (ta.length > maxItems) shown.push(`… +${ta.length - maxItems} more`);
-          return `${consume(`${name}(${ta.length})`)} ${joinPreviewBlock("[", "]", shown, depth, false)}`;
+          if (len > maxItems) shown.push(`… +${len - maxItems} more`);
+          return `${consume(`${name}(${len})`)} ${joinPreviewBlock("[", "]", shown, depth, false)}`;
         }
-        if (v instanceof Map) {
-          if (depth >= maxDepth) return consume(`Map(${v.size})`);
+        let mapSize = -1;
+        try {
+          const sz = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get?.call(v);
+          if (typeof sz === "number") mapSize = sz;
+        } catch {}
+        if (mapSize >= 0) {
+          if (depth >= maxDepth) return consume(`Map(${mapSize})`);
           const shown: string[] = [];
           let i = 0;
-          for (const [mk, mv] of v.entries()) {
-            if (i >= maxItems || budgetRemaining <= 0) {
-              shown.push(`… +${v.size - i} more`);
-              return `${consume(`Map(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+          try {
+            for (const [mk, mv] of Map.prototype.entries.call(v)) {
+              if (i >= maxItems || budgetRemaining <= 0) {
+                shown.push(`… +${mapSize - i} more`);
+                return `${consume(`Map(${mapSize})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+              }
+              shown.push(`${render(mk, depth + 1)} => ${render(mv, depth + 1)}`);
+              i++;
             }
-            shown.push(`${render(mk, depth + 1)} => ${render(mv, depth + 1)}`);
-            i++;
+          } catch (err) {
+            shown.push(safeThrown(err));
           }
-          return `${consume(`Map(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+          return `${consume(`Map(${mapSize})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
         }
-        if (v instanceof Set) {
-          if (depth >= maxDepth) return consume(`Set(${v.size})`);
+        let setSize = -1;
+        try {
+          const sz = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get?.call(v);
+          if (typeof sz === "number") setSize = sz;
+        } catch {}
+        if (setSize >= 0) {
+          if (depth >= maxDepth) return consume(`Set(${setSize})`);
           const shown: string[] = [];
           let i = 0;
-          for (const sv of v.values()) {
-            if (i >= maxItems || budgetRemaining <= 0) {
-              shown.push(`… +${v.size - i} more`);
-              return `${consume(`Set(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+          try {
+            for (const sv of Set.prototype.values.call(v)) {
+              if (i >= maxItems || budgetRemaining <= 0) {
+                shown.push(`… +${setSize - i} more`);
+                return `${consume(`Set(${setSize})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+              }
+              shown.push(render(sv, depth + 1));
+              i++;
             }
-            shown.push(render(sv, depth + 1));
-            i++;
+          } catch (err) {
+            shown.push(safeThrown(err));
           }
-          return `${consume(`Set(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+          return `${consume(`Set(${setSize})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
         }
-        if (Array.isArray(v)) {
-          if (depth >= maxDepth) return consume(`Array(${v.length})`);
+        let isArr = false;
+        try { isArr = Array.isArray(v); } catch {}
+        if (isArr) {
+          let arrLen = 0;
+          try { arrLen = (v as unknown[]).length; } catch (err) { return safeThrown(err); }
+          if (depth >= maxDepth) return consume(`Array(${arrLen})`);
           const shown: string[] = [];
-          const limit = Math.min(v.length, maxItems);
+          const limit = Math.min(arrLen, maxItems);
           for (let i = 0; i < limit; i++) {
             if (budgetRemaining <= 0) {
-              shown.push(`… +${v.length - i} more`);
+              shown.push(`… +${arrLen - i} more`);
               return joinPreviewBlock("[", "]", shown, depth, false);
             }
-            shown.push(render(v[i], depth + 1));
+            let elem: unknown;
+            try {
+              elem = (v as unknown[])[i];
+            } catch (err) {
+              shown.push(safeThrown(err));
+              continue;
+            }
+            shown.push(render(elem, depth + 1));
           }
-          if (v.length > maxItems) shown.push(`… +${v.length - maxItems} more`);
+          if (arrLen > maxItems) shown.push(`… +${arrLen - maxItems} more`);
           return joinPreviewBlock("[", "]", shown, depth, false);
         }
-        const keys = Object.keys(v);
+        let keys: string[];
+        try {
+          keys = Object.keys(v);
+        } catch (err) {
+          return safeThrown(err);
+        }
         if (depth >= maxDepth) return consume(`Object(${keys.length} keys)`);
         const shown: string[] = [];
         const limit = Math.min(keys.length, maxItems);
@@ -174,7 +266,7 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
           try {
             val = (v as Record<string, unknown>)[k];
           } catch (err) {
-            shown.push(`${consume(renderKey(k))}: ${consume(`[Thrown: ${err instanceof Error ? err.message : String(err)}]`)}`);
+            shown.push(`${consume(renderKey(k))}: ${safeThrown(err)}`);
             continue;
           }
           shown.push(`${consume(renderKey(k))}: ${render(val, depth + 1)}`);
@@ -243,18 +335,11 @@ function escapeTablePipes(text: string): string {
   return out + plain(text.slice(offset));
 }
 
-function isZeroWidthCodePoint(cp: number): boolean {
-  return (
-    (cp >= 0x0300 && cp <= 0x036f) ||
-    (cp >= 0x1ab0 && cp <= 0x1aff) ||
-    (cp >= 0x1dc0 && cp <= 0x1dff) ||
-    (cp >= 0x200b && cp <= 0x200f) ||
-    (cp >= 0x20d0 && cp <= 0x20ff) ||
-    (cp >= 0xfe00 && cp <= 0xfe0f) ||
-    (cp >= 0xfe20 && cp <= 0xfe2f) ||
-    cp === 0xfeff
-  );
-}
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const ZERO_WIDTH_CLUSTER_RE = /^[\p{Mark}\p{Format}\p{Control}\u200B-\u200F\uFEFF]+$/u;
+const ZERO_WIDTH_CHAR_RE = /^[\p{Mark}\p{Format}\p{Control}\u200B-\u200F\uFEFF]$/u;
+const WIDE_EMOJI_CLUSTER_RE = /\p{Emoji_Presentation}|\uFE0F|\u200D|\p{Regional_Indicator}{2}|\u20E3/u;
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 
 function isWideCodePoint(cp: number): boolean {
   return (
@@ -269,17 +354,25 @@ function isWideCodePoint(cp: number): boolean {
     (cp >= 0xfe30 && cp <= 0xfe6f) ||
     (cp >= 0xff00 && cp <= 0xff60) ||
     (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1faff) ||
     (cp >= 0x20000 && cp <= 0x3fffd)
   );
 }
 
 function displayWidth(text: string): number {
+  const bunWidth = (globalThis as { Bun?: { stringWidth?: (s: string) => number } }).Bun?.stringWidth;
+  if (typeof bunWidth === "function") return bunWidth(text);
   let width = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (isZeroWidthCodePoint(cp)) continue;
-    width += isWideCodePoint(cp) ? 2 : 1;
+  for (const { segment } of graphemeSegmenter.segment(text)) {
+    if (ZERO_WIDTH_CLUSTER_RE.test(segment)) continue;
+    if ((EXTENDED_PICTOGRAPHIC_RE.test(segment) || /[0-9#*]\uFE0F?\u20E3/.test(segment) || /\p{Regional_Indicator}{2}/u.test(segment)) && WIDE_EMOJI_CLUSTER_RE.test(segment)) {
+      width += 2;
+      continue;
+    }
+    for (const ch of segment) {
+      if (ZERO_WIDTH_CHAR_RE.test(ch)) continue;
+      width += isWideCodePoint(ch.codePointAt(0)!) ? 2 : 1;
+      break;
+    }
   }
   return width;
 }

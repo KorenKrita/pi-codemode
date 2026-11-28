@@ -544,6 +544,8 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       } finally {
         exitHandle.dispose();
       }
+    } else {
+      targetVm.evalCode("globalThis.__cm_set_last_result(undefined)").dispose();
     }
     respond(cell.reqId, true, {
       ok: true,

@@ -359,13 +359,63 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(rNext.ok).toBe(true);
       expect(rNext.value).toEqual({ kept: 10, prev: { status: "early", kept: 10 }, hasUnreachable: "undefined" });
 
-      // Bare exit() still yields undefined without leaking previous exit value
+      // Bare exit() yields undefined AND resets _ so prior exit value does not linger
+      const rPrior = await client.runCell({ source: 'exit("prior-exit");' });
+      expect(rPrior.value).toBe("prior-exit");
       const rBare = await client.runCell({
         source: "exit(); return 'never';",
       });
       expect(rBare.ok).toBe(true);
       expect(rBare.exitedEarly).toBe(true);
       expect(rBare.value).toBeUndefined();
+      const rAfterBare = await client.runCell({ source: "return { prev: _, isUndef: _ === undefined };" });
+      expect(rAfterBare.ok).toBe(true);
+      expect(rAfterBare.value).toEqual({ isUndef: true });
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("preview() degrades safely on hostile/forged prototypes, throwing Error/Array/Proxy getters, and tampered Map/Set", async () => {
+    const client = new VmClient();
+    try {
+      const res = await client.runCell({
+        source: `
+          const badErr = new Error();
+          Object.defineProperty(badErr, "message", { get() { throw new Error("msg-getter"); } });
+          const badArr = [];
+          Object.defineProperty(badArr, 0, { enumerable: true, get() { throw new Error("idx-getter"); } });
+          badArr.length = 1;
+          const badProxy = new Proxy({}, { ownKeys() { throw new Error("ownkeys-fail"); } });
+          const nullProtoTa = Object.setPrototypeOf(new Uint8Array([9, 8]), null);
+          const origEntries = Map.prototype.entries;
+          Map.prototype.entries = () => { throw new Error("tampered"); };
+          try {
+            return {
+              fakeDate: await preview(Object.create(Date.prototype)),
+              fakeMap: await preview(Object.create(Map.prototype)),
+              fakeSet: await preview(Object.create(Set.prototype)),
+              badErr: await preview(badErr),
+              badArr: await preview(badArr),
+              badProxy: await preview(badProxy),
+              nullProtoTa: await preview(nullProtoTa),
+              realMap: await preview(new Map([["k", 1]])),
+            };
+          } finally {
+            Map.prototype.entries = origEntries;
+          }
+        `,
+      });
+      expect(res.ok).toBe(true);
+      const val = res.value as Record<string, string>;
+      expect(val.fakeDate).toBe("{}");
+      expect(val.fakeMap).toBe("{}");
+      expect(val.fakeSet).toBe("{}");
+      expect(val.badErr).toContain("[Thrown: msg-getter]");
+      expect(val.badArr).toContain("[Thrown: idx-getter]");
+      expect(val.badProxy).toContain("[Thrown: ownkeys-fail]");
+      expect(val.nullProtoTa).toBe("TypedArray(2) [9, 8]");
+      expect(val.realMap).toBe('Map(1) { "k" => 1 }');
     } finally {
       await client.dispose();
     }

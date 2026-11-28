@@ -78,5 +78,17 @@ describe("Markdown table output", () => {
       "| 1   | 中文测试 | ok     |",
       "| 2   | English  | ok     |",
     ]);
+
+    // Emoji presentation (VS16), skin-tone, ZWJ, and non-Latin combining marks align cleanly
+    const emojiOut = formatTable([
+      { a: "abc", b: "ok" },
+      { a: "❤️", b: "ok" },
+      { a: "👍🏽", b: "ok" },
+      { a: "👩‍💻", b: "ok" },
+      { a: "א\u05B0", b: "ok" },
+    ]);
+    const lines = emojiOut.split("\n");
+    const colWidths = lines.map((line) => Bun.stringWidth(line.slice(0, line.indexOf("|", 1))));
+    expect(new Set(colWidths).size).toBe(1);
   });
 });

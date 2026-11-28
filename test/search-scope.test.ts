@@ -289,6 +289,14 @@ test("external FFF grep rebases both directory and glob hits, not cwd lookalikes
     }
     const exact = value(await f.cell(`await grep("needle", {path:${JSON.stringify(file)}, structured:true})`));
     expect(exact).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });
+
+    // Bracketed filenames like "[draft]" must be rebased as file headers, not skipped as FFF notices
+    const bracketFile = join(f.external, "[draft]");
+    await writeFile(bracketFile, "needle special\n");
+    f.reply = (name) => name === "grep" ? fff("[draft]\n 1: needle special") : undefined;
+    expect(value(await f.cell(`await grep("needle", ${JSON.stringify(f.external)})`))).toBe(`${bracketFile}\n 1: needle special`);
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:true})`)))
+      .toEqual({ matches: [{ file: bracketFile, line: 1, text: "needle special" }], truncated: false });
   });
 });
 

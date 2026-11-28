@@ -116,7 +116,14 @@ export const PRELUDE_SOURCE = `
   const nativeAbByteLength = nativeGetOwnPropDesc(ArrayBuffer.prototype, "byteLength")?.get;
   const nativeTaProto = nativeGetPrototypeOf(Uint8Array.prototype);
   const nativeTaByteLength = nativeTaProto ? nativeGetOwnPropDesc(nativeTaProto, "byteLength")?.get : undefined;
+  const nativeTaLength = nativeTaProto ? nativeGetOwnPropDesc(nativeTaProto, "length")?.get : undefined;
   const nativeDvByteLength = nativeGetOwnPropDesc(DataView.prototype, "byteLength")?.get;
+  const nativeDateGetTime = Date.prototype.getTime;
+  const nativeDateToISOString = Date.prototype.toISOString;
+  const nativeRegExpSource = nativeGetOwnPropDesc(RegExp.prototype, "source")?.get;
+  const nativeRegExpFlags = nativeGetOwnPropDesc(RegExp.prototype, "flags")?.get;
+  const nativeMapEntries = Map.prototype.entries;
+  const nativeSetValues = Set.prototype.values;
 
   // Cell-generation guard for Promise reactions so cancelled cells cannot mutate live state later.
   let activeCellGen = 0;
@@ -479,7 +486,7 @@ export const PRELUDE_SOURCE = `
   };
 
   // In-VM preview() formatter so circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray
-  // and throwing getters are inspected directly without crossing host JSON.stringify.
+  // and hostile/forged guest values degrade safely without crossing host JSON.stringify.
   const formatPreviewVm = (value, rawOpts) => {
     const opts = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
     const clampInt = (v, fb, min, max) =>
@@ -493,6 +500,24 @@ export const PRELUDE_SOURCE = `
     const consume = (chunk) => {
       budgetRemaining -= chunk.length;
       return chunk;
+    };
+    const safeThrown = (err) => {
+      let detail = "";
+      try {
+        if (err && typeof err === "object") {
+          const msg = err.message;
+          if (typeof msg === "string" && msg) detail = msg;
+        }
+      } catch {}
+      if (!detail) {
+        try {
+          detail = String(err);
+        } catch {
+          detail = "unprintable error";
+        }
+      }
+      if (detail.length > 160) detail = detail.slice(0, 159) + "…";
+      return consume("[Thrown: " + detail + "]");
     };
     const renderKey = (k) => (k.length <= 80 ? k : k.slice(0, 79) + "…");
     const joinBlock = (open, close, items, depth, spaceInside) => {
@@ -515,21 +540,57 @@ export const PRELUDE_SOURCE = `
       }
       if (t === "bigint") return consume(String(v) + "n");
       if (t === "number" || t === "boolean" || t === "symbol") return consume(String(v));
-      if (t === "function") return consume(v.name ? "[Function: " + v.name + "]" : "[Function (anonymous)]");
-      if (t === "object") {
-        if (v instanceof Date) {
-          const ts = Date.prototype.getTime.call(v);
-          return consume(Number.isNaN(ts) ? "Invalid Date" : "Date(" + Date.prototype.toISOString.call(v) + ")");
+      if (t === "function") {
+        let fnName = "";
+        try {
+          fnName = typeof v.name === "string" ? v.name : "";
+        } catch {
+          fnName = "";
         }
-        if (v instanceof RegExp) return consume(RegExp.prototype.toString.call(v));
+        return consume(fnName ? "[Function: " + fnName + "]" : "[Function (anonymous)]");
+      }
+      if (t === "object") {
+        // Brand-checked built-ins: forged prototypes (e.g. Object.create(Date.prototype)) fall through safely.
+        try {
+          const ts = nativeDateGetTime.call(v);
+          return consume(Number.isNaN(ts) ? "Invalid Date" : "Date(" + nativeDateToISOString.call(v) + ")");
+        } catch {}
+        if (nativeRegExpSource && nativeRegExpFlags) {
+          try {
+            const src = nativeRegExpSource.call(v);
+            const flg = nativeRegExpFlags.call(v);
+            return consume("/" + src + "/" + flg);
+          } catch {}
+        }
         if (active.has(v)) return consume("[Circular]");
         active.add(v);
         try {
-          if (v instanceof Error) {
-            const eName = typeof v.name === "string" && v.name ? v.name : "Error";
-            const eMsg = typeof v.message === "string" ? v.message : "";
-            const header = eName + (eMsg ? ": " + eMsg : "");
-            const extraKeys = nativeObjectKeys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
+          let isErr = false;
+          try { isErr = v instanceof Error; } catch {}
+          if (isErr) {
+            let eName = "Error";
+            let eMsg = "";
+            let msgErr = null;
+            try {
+              const rn = v.name;
+              if (typeof rn === "string" && rn) eName = rn;
+            } catch (err) {
+              eName = "Error";
+              msgErr = err;
+            }
+            try {
+              const rm = v.message;
+              if (typeof rm === "string") eMsg = rm;
+            } catch (err) {
+              msgErr = err;
+            }
+            const header = msgErr ? eName + ": " + safeThrown(msgErr) : eName + (eMsg ? ": " + eMsg : "");
+            let extraKeys;
+            try {
+              extraKeys = nativeObjectKeys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
+            } catch (err) {
+              return consume(header) + " " + safeThrown(err);
+            }
             if (extraKeys.length === 0 || depth >= maxDepth) return consume(header);
             const shown = [];
             const limit = Math.min(extraKeys.length, maxItems);
@@ -539,7 +600,7 @@ export const PRELUDE_SOURCE = `
               try {
                 propVal = v[k];
               } catch (err) {
-                shown.push(consume(renderKey(k)) + ": " + consume("[Thrown: " + (err && err.message ? err.message : String(err)) + "]"));
+                shown.push(consume(renderKey(k)) + ": " + safeThrown(err));
                 continue;
               }
               shown.push(consume(renderKey(k)) + ": " + render(propVal, depth + 1));
@@ -548,12 +609,19 @@ export const PRELUDE_SOURCE = `
             return consume(header) + " " + joinBlock("{", "}", shown, depth, true);
           }
           if (nativeIsView(v)) {
-            const name = safeCtorName(v, "TypedArray");
-            if (v instanceof DataView) {
-              const bl = nativeDvByteLength ? nativeDvByteLength.call(v) : v.byteLength;
-              return consume("DataView(" + bl + ")");
+            if (nativeDvByteLength) {
+              try {
+                const bl = nativeDvByteLength.call(v);
+                return consume("DataView(" + bl + ")");
+              } catch {}
             }
-            const len = v.length;
+            const name = safeCtorName(v, "TypedArray");
+            let len = 0;
+            try {
+              len = nativeTaLength ? nativeTaLength.call(v) : (typeof v.length === "number" ? v.length : 0);
+            } catch {
+              len = 0;
+            }
             if (depth >= maxDepth) return consume(name + "(" + len + ")");
             const shown = [];
             const limit = Math.min(len, maxItems);
@@ -562,57 +630,91 @@ export const PRELUDE_SOURCE = `
                 shown.push("… +" + (len - i) + " more");
                 return consume(name + "(" + len + ")") + " " + joinBlock("[", "]", shown, depth, false);
               }
-              const item = v[i];
-              shown.push(consume(typeof item === "bigint" ? String(item) + "n" : String(item)));
+              try {
+                const item = v[i];
+                shown.push(consume(typeof item === "bigint" ? String(item) + "n" : String(item)));
+              } catch (err) {
+                shown.push(safeThrown(err));
+              }
             }
             if (len > maxItems) shown.push("… +" + (len - maxItems) + " more");
             return consume(name + "(" + len + ")") + " " + joinBlock("[", "]", shown, depth, false);
           }
-          if (v instanceof Map) {
-            const sz = nativeMapSize ? nativeMapSize.call(v) : v.size;
-            if (depth >= maxDepth) return consume("Map(" + sz + ")");
-            const shown = [];
-            let i = 0;
-            for (const pair of Map.prototype.entries.call(v)) {
-              if (i >= maxItems || budgetRemaining <= 0) {
-                shown.push("… +" + (sz - i) + " more");
-                return consume("Map(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
+          if (nativeMapSize) {
+            let mapSize = -1;
+            try { mapSize = nativeMapSize.call(v); } catch {}
+            if (mapSize >= 0) {
+              if (depth >= maxDepth) return consume("Map(" + mapSize + ")");
+              const shown = [];
+              let i = 0;
+              try {
+                for (const pair of nativeMapEntries.call(v)) {
+                  if (i >= maxItems || budgetRemaining <= 0) {
+                    shown.push("… +" + (mapSize - i) + " more");
+                    return consume("Map(" + mapSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
+                  }
+                  shown.push(render(pair[0], depth + 1) + " => " + render(pair[1], depth + 1));
+                  i++;
+                }
+              } catch (err) {
+                shown.push(safeThrown(err));
               }
-              shown.push(render(pair[0], depth + 1) + " => " + render(pair[1], depth + 1));
-              i++;
+              return consume("Map(" + mapSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
             }
-            return consume("Map(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
           }
-          if (v instanceof Set) {
-            const sz = nativeSetSize ? nativeSetSize.call(v) : v.size;
-            if (depth >= maxDepth) return consume("Set(" + sz + ")");
-            const shown = [];
-            let i = 0;
-            for (const sv of Set.prototype.values.call(v)) {
-              if (i >= maxItems || budgetRemaining <= 0) {
-                shown.push("… +" + (sz - i) + " more");
-                return consume("Set(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
+          if (nativeSetSize) {
+            let setSize = -1;
+            try { setSize = nativeSetSize.call(v); } catch {}
+            if (setSize >= 0) {
+              if (depth >= maxDepth) return consume("Set(" + setSize + ")");
+              const shown = [];
+              let i = 0;
+              try {
+                for (const sv of nativeSetValues.call(v)) {
+                  if (i >= maxItems || budgetRemaining <= 0) {
+                    shown.push("… +" + (setSize - i) + " more");
+                    return consume("Set(" + setSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
+                  }
+                  shown.push(render(sv, depth + 1));
+                  i++;
+                }
+              } catch (err) {
+                shown.push(safeThrown(err));
               }
-              shown.push(render(sv, depth + 1));
-              i++;
+              return consume("Set(" + setSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
             }
-            return consume("Set(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
           }
-          if (nativeArrayIsArray(v)) {
-            if (depth >= maxDepth) return consume("Array(" + v.length + ")");
+          let isArr = false;
+          try { isArr = nativeArrayIsArray(v); } catch {}
+          if (isArr) {
+            let arrLen = 0;
+            try { arrLen = v.length; } catch (err) { return safeThrown(err); }
+            if (depth >= maxDepth) return consume("Array(" + arrLen + ")");
             const shown = [];
-            const limit = Math.min(v.length, maxItems);
+            const limit = Math.min(arrLen, maxItems);
             for (let i = 0; i < limit; i++) {
               if (budgetRemaining <= 0) {
-                shown.push("… +" + (v.length - i) + " more");
+                shown.push("… +" + (arrLen - i) + " more");
                 return joinBlock("[", "]", shown, depth, false);
               }
-              shown.push(render(v[i], depth + 1));
+              let elem;
+              try {
+                elem = v[i];
+              } catch (err) {
+                shown.push(safeThrown(err));
+                continue;
+              }
+              shown.push(render(elem, depth + 1));
             }
-            if (v.length > maxItems) shown.push("… +" + (v.length - maxItems) + " more");
+            if (arrLen > maxItems) shown.push("… +" + (arrLen - maxItems) + " more");
             return joinBlock("[", "]", shown, depth, false);
           }
-          const keys = nativeObjectKeys(v);
+          let keys;
+          try {
+            keys = nativeObjectKeys(v);
+          } catch (err) {
+            return safeThrown(err);
+          }
           if (depth >= maxDepth) return consume("Object(" + keys.length + " keys)");
           const shown = [];
           const limit = Math.min(keys.length, maxItems);
@@ -626,7 +728,7 @@ export const PRELUDE_SOURCE = `
             try {
               propVal = v[k];
             } catch (err) {
-              shown.push(consume(renderKey(k)) + ": " + consume("[Thrown: " + (err && err.message ? err.message : String(err)) + "]"));
+              shown.push(consume(renderKey(k)) + ": " + safeThrown(err));
               continue;
             }
             shown.push(consume(renderKey(k)) + ": " + render(propVal, depth + 1));

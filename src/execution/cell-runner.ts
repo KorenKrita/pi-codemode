@@ -1714,10 +1714,21 @@ function inspectTextFormatIfUtf8(bytes: Buffer): ReturnType<typeof inspectTextFo
   return inspectTextFormat(bytes);
 }
 
+function isFffBracketNotice(trimmed: string, nextLine?: string): boolean {
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return false;
+  // A real bracketed filename (e.g. "[draft]" or "[id].tsx") is followed by an FFF hit/context line.
+  if (nextLine !== undefined && (/^\s+\d+: ?/.test(nextLine) || /^\s+\d+- ?/.test(nextLine))) return false;
+  return (
+    /Continue with cursor="/i.test(trimmed) ||
+    /cursor="[^"]+"\s+to continue/i.test(trimmed) ||
+    /truncated|limit reached|more match(?:es)?|matches-per-file cap|no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)
+  );
+}
+
 function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => string): string {
   const lines = raw.split(/\r?\n/);
   let currentFile = "";
-  const out = lines.map((line) => {
+  const out = lines.map((line, idx) => {
     const trimmed = line.trim();
     if (!trimmed || trimmed === "No matches found") return line;
     if (/^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)) {
@@ -1725,7 +1736,7 @@ function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => 
       return line;
     }
     if (/^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.test(trimmed)) return line;
-    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    if (isFffBracketNotice(trimmed, lines[idx + 1])) {
       if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) currentFile = "";
       return line;
     }
@@ -1810,13 +1821,13 @@ function parseStructuredGrepOutput(
       truncated = true;
       continue;
     }
-    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    if (isFffBracketNotice(trimmed, lines[idx + 1])) {
       const embeddedCursor = /Continue with cursor="([^"]+)"/.exec(trimmed);
       if (embeddedCursor) {
         cursor = embeddedCursor[1];
         truncated = true;
       }
-      if (/truncated|limit reached|more matches|matches-per-file cap|Continue with cursor=/i.test(trimmed)) {
+      if (/truncated|limit reached|more match(?:es)?|matches-per-file cap|Continue with cursor=/i.test(trimmed)) {
         truncated = true;
       }
       if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) {
