@@ -804,6 +804,20 @@ export class CellRunner {
           const key = String(args[0] ?? "");
           return this.deps.sessionKvStore.get(key);
         }
+        case "store_delete": {
+          checkAdmission("store", "store_delete");
+          const key = String(args[0] ?? "");
+          return this.deps.sessionKvStore.delete(key);
+        }
+        case "store_keys": {
+          return [...this.deps.sessionKvStore.keys()].sort();
+        }
+        case "store_clear": {
+          checkAdmission("store", "store_clear");
+          const count = this.deps.sessionKvStore.size;
+          this.deps.sessionKvStore.clear();
+          return count;
+        }
 
         // ---- Track A Branch Keep ----
         case "keep": {
@@ -853,7 +867,7 @@ export class CellRunner {
             String(args[0] ?? ""),
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
-              ? (args[1] as { namespace?: string; limit?: number; full?: boolean; nameOnly?: boolean })
+              ? (args[1] as { namespace?: string; limit?: number; full?: boolean; nameOnly?: boolean; matchNameOnly?: boolean; namesOnly?: boolean })
               : undefined,
           );
         case "describeTool":

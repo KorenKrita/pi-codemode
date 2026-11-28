@@ -97,7 +97,7 @@ describe("buildCodemodeLoadout", () => {
     expect(covered.description).toStartWith(CORE_CODEMODE_DESCRIPTION);
     expect(CORE_CODEMODE_DESCRIPTION).toEndWith('help() lists all helpers; use help("files" | "jobs" | "state" | "mcp") for details.');
     expect(CORE_CODEMODE_DESCRIPTION).toContain("not a third editor");
-    expect(CORE_CODEMODE_DESCRIPTION).not.toMatch(/undo|ffind|recycle|models|table|diff/);
+    expect(CORE_CODEMODE_DESCRIPTION).not.toMatch(/ffind|recycle|models|table|diff/);
 
     const names = (t3IndexPrefixes?: string[]) => buildCodemodeLoadout(loadout, {
       hasMcpServersSection: false, t3IndexPrefixes,

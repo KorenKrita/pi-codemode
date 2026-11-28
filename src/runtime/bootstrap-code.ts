@@ -698,7 +698,11 @@ export const PRELUDE_SOURCE = `
       });
     },
     undo: undoFn,
-    store: (k, v) => callHost("store", [k, v]),
+    store: Object.assign((k, v) => callHost("store", [k, v]), {
+      delete: (k) => callHost("store_delete", [k]),
+      keys: () => callHost("store_keys", []),
+      clear: () => callHost("store_clear", []),
+    }),
     load: (k) => callHost("load", [k]),
     models: Object.freeze({
       classify: (args) => callHost("models_classify", [args]),

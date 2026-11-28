@@ -192,7 +192,7 @@ export function formatJsonSchemaAsTs(
   if (argsOnly) {
     ret = "unknown /* omitted; argsOnly */";
   } else if (outputSchema === undefined) {
-    ret = "unknown";
+    ret = toolName.startsWith("mcp__") ? "unknown /* unwrapped MCP object or string */" : "unknown";
   } else {
     const unwrapped = unwrapMcpOutputSchema(outputSchema);
     const fullRet = render(unwrapped, 1, signatureOnly ? "none" : "all");

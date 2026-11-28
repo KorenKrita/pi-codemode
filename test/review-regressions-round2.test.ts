@@ -1419,6 +1419,48 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         { signatureOnly: true },
       );
       expect(priorityDoc).toContain("{ id, title, workspaceRoot, archivedAt, autoPull, createdAt, ...");
+
+      // 8. Round 3 V5 polish: store.keys/delete/clear, searchTools call & namesOnly, methods-first describeNamespace, grouped help Globals, MCP unknown-return hint
+      const v5Res = await runner.run({
+        toolCallId: "tc-v5-1",
+        assistantEntryId: "a-v5-1",
+        source: [
+          "await store('k1', 1);",
+          "await store('k2', 2);",
+          "const keysBefore = await store.keys();",
+          "const del1 = await store.delete('k1');",
+          "const keysMid = await store.keys();",
+          "const cleared = await store.clear();",
+          "const keysAfter = await store.keys();",
+          "const hits = await searchTools('project_read', { matchNameOnly: true, namesOnly: true });",
+          "const helpIdx = await help();",
+          "const mcpNoSchema = await describeTool('mcp__t3_code__t3_thread_interrupt');",
+          "return {",
+          "  keysBefore,",
+          "  del1,",
+          "  keysMid,",
+          "  cleared,",
+          "  keysAfter,",
+          "  hitCall: hits[0]?.call,",
+          "  hitHasNoDesc: hits[0]?.description === undefined,",
+          "  helpGrouped: helpIdx.includes('Globals — files:') && helpIdx.includes('store.delete'),",
+          "  mcpHint: mcpNoSchema.includes('unwrapped MCP object or string'),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v5Res.cellExec?.error).toBeUndefined();
+      expect(v5Res.ok).toBe(true);
+      expect(v5Res.cellExec?.value).toEqual({
+        keysBefore: ["k1", "k2"],
+        del1: true,
+        keysMid: ["k2"],
+        cleared: 1,
+        keysAfter: [],
+        hitCall: 'mcp("t3_code").t3_project_read',
+        hitHasNoDesc: true,
+        helpGrouped: true,
+        mcpHint: true,
+      });
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });
