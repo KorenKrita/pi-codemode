@@ -116,6 +116,32 @@ export interface TableOptions {
   maxTotalChars?: number;
 }
 
+function escapeTablePipes(text: string): string {
+  if (!text.includes("|")) return text;
+  const plain = (s: string) => s.replace(/(\\*)\|/g, (_, slashes: string) => `${slashes}${slashes}\\|`);
+  if (!text.includes("`")) return plain(text);
+  const fences = [...text.matchAll(/`+/g)];
+  let out = "", offset = 0;
+  for (let i = 0; i < fences.length; i++) {
+    const open = fences[i]!, start = open.index!, fence = open[0];
+    if ((text.slice(offset, start).match(/\\+$/)?.[0].length ?? 0) % 2) continue;
+    const close = fences.findIndex((m, n) => n > i && m[0] === fence);
+    if (close === -1) continue;
+    const end = fences[close]!.index!;
+    let body = text.slice(start + fence.length, end);
+    // GFM consumes one backslash before a table pipe. Within code spans the
+    // remaining backslashes are literal, not Markdown escapes. Split the span
+    // for odd runs so both the table separator and the visible text survive.
+    if (/(?:^|[^\\])(?:\\\\)*\\\|/.test(body) && body.startsWith(" ") && body.endsWith(" ")) body = body.slice(1, -1);
+    body = body.replace(/(\\*)\|/g, (_, slashes: string) => slashes.length % 2
+      ? `${slashes}${fence}<!-- -->${fence}\\|` : `${slashes}\\|`);
+    out += plain(text.slice(offset, start)) + fence + body + fence;
+    offset = end + fence.length;
+    i = close;
+  }
+  return out + plain(text.slice(offset));
+}
+
 export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   if (!Array.isArray(rows) || rows.length === 0) {
     return "(empty table)";
@@ -153,7 +179,7 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
     }
     const single = raw.replace(/\r?\n/g, " ");
     const clipped = single.length > maxCell ? `${single.slice(0, maxCell - 1)}…` : single;
-    return clipped.replace(/(\\*)\|/g, (_, slashes: string) => `${slashes}${slashes}\\|`);
+    return escapeTablePipes(clipped);
   };
 
   const headers = cols.map((c) => cellText(c));

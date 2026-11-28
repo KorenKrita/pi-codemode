@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { marked } from "marked";
 import { formatTable } from "../src/execution/formatters.ts";
 
 describe("Markdown table output", () => {
@@ -18,6 +19,16 @@ describe("Markdown table output", () => {
     const lines = formatTable([{ [header]: cell }], { columns: [header] }).split("\n");
     expect(lines[0]).toBe("| a" + "\\".repeat(3) + "|b   |");
     expect(lines[2]).toBe("| c" + "\\".repeat(5) + "|d |");
+  });
+
+  test("preserves rendered inline code and its neighboring cell", () => {
+    for (const fence of ["`", "``"]) for (let count = 0; count < 5; count++) {
+      const literal = "a" + "\\".repeat(count) + "|b";
+      const source = fence + literal + fence;
+      const html = marked.parse(formatTable([{ first: source, second: "OK" }]), { async: false, gfm: true });
+      const cells = Array.from(html.matchAll(/<td>(.*?)<\/td>/g), ([, body]) => body!.replace(/<!--.*?-->|<\/?code>/g, ""));
+      expect(cells).toEqual([literal, "OK"]);
+    }
   });
 
   test("applies cell truncation before escaping and retains row and column limits", () => {
