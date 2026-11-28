@@ -536,7 +536,18 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           : "";
         const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : (!wasKilled ? ", exit_code=unknown" : "");
         const quiet = Boolean(params.quiet);
-        const safeOutput = !quiet && output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
+        let safeOutput = "";
+        if (!quiet && output) {
+          const redacted = redactLedgerDetail(output, Math.max(output.length + 64, 4096));
+          if (redacted.length > 8192) {
+            let tail = redacted.slice(-8192);
+            const nl = tail.indexOf("\n");
+            if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
+            safeOutput = `… (truncated)\n${tail}`;
+          } else {
+            safeOutput = redacted;
+          }
+        }
         throw makeCodedError(
           `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${quiet ? " (quiet)" : safeOutput ? `:\n${safeOutput}` : ""}`,
           {

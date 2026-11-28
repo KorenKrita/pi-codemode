@@ -2564,6 +2564,34 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rR15ErrCap.ok).toBe(false);
       expect(rR15ErrCap.text.length).toBeLessThan(900);
       expect(rR15ErrCap.text).toContain("output truncated to max_output_tokens=100");
+
+      // 21. Round-16 regressions: uncaught EXIT_NONZERO shows clean 8 KiB tail (not head!),
+      //     DIFF_TOO_LARGE at hard cap 4000 does not loop on maxLines, and truncated jobId uses single ellipsis
+      const rR16Uncaught = await controller.executeCodemodeCall(
+        "r16-uncaught-tail",
+        `await $("seq 1 20000; exit 3");`,
+        undefined,
+        ctx,
+      );
+      expect(rR16Uncaught.ok).toBe(false);
+      expect(rR16Uncaught.text).toContain("20000");
+      expect(rR16Uncaught.text).toContain("… (truncated)\n");
+      expect(rR16Uncaught.text.length).toBeLessThan(12000);
+
+      const rR16CapDiff = await controller.executeCodemodeCall(
+        "r16-cap-diff",
+        `
+          try { await diff("a\\n".repeat(4500), "b\\n".repeat(4500), { patch: true, maxLines: 4000 }); return { ok: true }; }
+          catch (e) { return { code: e.code, msg: String(e.message) }; }
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR16CapDiff.ok, rR16CapDiff.text).toBe(true);
+      const parsedCapDiff = JSON.parse(rR16CapDiff.text);
+      expect(parsedCapDiff.code).toBe("DIFF_TOO_LARGE");
+      expect(parsedCapDiff.msg).toContain("split the diff");
+      expect(parsedCapDiff.msg).not.toContain("increase { maxLines }");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

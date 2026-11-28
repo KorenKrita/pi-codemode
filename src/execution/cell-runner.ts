@@ -838,11 +838,13 @@ export class CellRunner {
             const meta = (outcome.details?.imageMeta ?? outcome.structuredContent?.imageMeta) as Record<string, unknown> | undefined;
             const mappedImages = outcome.images.map((img, i) => {
               const m = i === 0 ? meta : undefined;
-              const bytes = typeof m?.bytes === "number" ? m.bytes : Buffer.from(img.data, "base64").byteLength;
+              const actualBytes = Buffer.from(img.data, "base64").byteLength;
+              const rawOrigBytes = typeof m?.originalBytes === "number" ? m.originalBytes : (typeof m?.bytes === "number" ? m.bytes : undefined);
+              const originalBytes = rawOrigBytes !== undefined && rawOrigBytes !== actualBytes ? rawOrigBytes : undefined;
               return {
                 mimeType: img.mimeType,
-                bytes,
-                ...(typeof m?.originalBytes === "number" ? { originalBytes: m.originalBytes } : {}),
+                bytes: actualBytes,
+                ...(originalBytes !== undefined ? { originalBytes } : {}),
                 ...(typeof m?.width === "number" ? { width: m.width } : {}),
                 ...(typeof m?.height === "number" ? { height: m.height } : {}),
                 ...(typeof m?.originalWidth === "number" ? { originalWidth: m.originalWidth } : {}),

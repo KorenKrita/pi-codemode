@@ -588,23 +588,23 @@ export const PRELUDE_SOURCE = `
           if (!toolName) return callHost("help", [serverName]);
           if (opts === undefined) return callHost("help", [serverName + "." + toolName]);
           if (!opts || typeof opts !== "object" || nativeArrayIsArray(opts)) {
-            throw invalidOptionError("describeTool", "$help(toolName, opts?) options must be an object ({ signatureOnly?, argsOnly? })");
+            throw invalidOptionError("mcp", "$help(toolName, opts?) options must be an object ({ signatureOnly?, argsOnly? })");
           }
           const cleanOpts = Object.create(null);
           for (const k of nativeObjectKeys(opts)) {
             if (k !== "signatureOnly" && k !== "argsOnly") {
-              throw invalidOptionError("describeTool", '$help(toolName, opts): unknown option "' + k + '" (allowed: signatureOnly, argsOnly)');
+              throw invalidOptionError("mcp", '$help(toolName, opts): unknown option "' + k + '" (allowed: signatureOnly, argsOnly)');
             }
             const bv = ownOpt(opts, k);
             if (bv !== undefined) {
               if (typeof bv !== "boolean") {
-                throw invalidOptionError("describeTool", "$help(toolName, opts): " + k + " must be a boolean");
+                throw invalidOptionError("mcp", "$help(toolName, opts): " + k + " must be a boolean");
               }
               cleanOpts[k] = bv;
             }
           }
           if (cleanOpts.signatureOnly && cleanOpts.argsOnly) {
-            throw invalidOptionError("describeTool", "$help(toolName, opts): specify either signatureOnly or argsOnly, not both");
+            throw invalidOptionError("mcp", "$help(toolName, opts): specify either signatureOnly or argsOnly, not both");
           }
           return callHost("describeTool", [serverName + "." + toolName, cleanOpts]);
         };

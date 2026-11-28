@@ -453,7 +453,14 @@ export class VmClient {
                 if (rec[key] !== undefined) errorProps[key] = rec[key];
               }
               if (typeof rec.output === "string") {
-                errorProps.output = rec.output.length > 8192 ? `… (truncated)\n${rec.output.slice(-8192)}` : rec.output;
+                if (rec.output.length > 8192 && !rec.output.startsWith("… (truncated)\n")) {
+                  let tail = rec.output.slice(-8192);
+                  const nl = tail.indexOf("\n");
+                  if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
+                  errorProps.output = `… (truncated)\n${tail}`;
+                } else {
+                  errorProps.output = rec.output;
+                }
               }
             }
             const hasProps = Object.keys(errorProps).length > 0;
