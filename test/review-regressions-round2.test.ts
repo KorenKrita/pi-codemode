@@ -886,4 +886,164 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("V2.5 papercuts: cell line numbers, friendly missing-arg errors, $/job/read.lines symmetry, same-cell keep, mcp unwrap docs", async () => {
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-v25-"));
+    try {
+      const mcpOutSchema = {
+        type: "object",
+        properties: {
+          content: { type: "array", items: { type: "object" } },
+          structuredContent: {
+            type: "object",
+            required: ["items"],
+            properties: { items: { type: "array", items: { type: "string" } } },
+          },
+          isError: { type: "boolean" },
+        },
+      };
+      const jm = new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") });
+      const runner = new CellRunner({
+        sessionId: "s-v25",
+        branchId: "b-v25",
+        cwd: tmpDir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: jm,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [{ name: "mcp__demo__list", description: "List items.", parameters: { type: "object", properties: {} }, outputSchema: mcpOutSchema }],
+          getExposure: () => "deferred",
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: (name) =>
+            name === "mcp__demo__list" ? { description: "List items.", parameters: { type: "object", properties: {} }, outputSchema: mcpOutSchema } : undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, rawArgs) => {
+            const a = (rawArgs ?? {}) as Record<string, unknown>;
+            if (name === "write") {
+              writeFileSync(join(tmpDir, String(a.path)), String(a.content), "utf8");
+              return { isError: false, text: "written", structuredContent: { path: a.path, ok: true } };
+            }
+            if (name === "read") {
+              const full = readFileSync(join(tmpDir, String(a.path)), "utf8");
+              const offset = typeof a.offset === "number" ? a.offset : 1;
+              const limit = typeof a.limit === "number" ? a.limit : undefined;
+              const lines = full.replace(/\r?\n$/, "").split(/\r?\n/);
+              const slice = limit !== undefined ? lines.slice(offset - 1, offset - 1 + limit) : lines.slice(offset - 1);
+              return { isError: false, text: "read", structuredContent: { content: slice.join("\n") + "\n" } };
+            }
+            if (name === "bash") {
+              const h = await jm.launch({ command: String(a.command), cwd: tmpDir, branchId: "b-v25", waitForMs: (a.waitForMs as number | undefined) ?? 2000 });
+              const exitCode = h.initial.receipt?.exitCode ?? null;
+              return {
+                isError: false,
+                text: h.initial.tail ?? "",
+                structuredContent: {
+                  jobId: h.jobId,
+                  status: h.initial.status,
+                  exitCode,
+                  exit_code: exitCode,
+                  output: h.initial.tail ?? "",
+                },
+              };
+            }
+            return { isError: false, text: "ok", structuredContent: { items: ["a"] } };
+          },
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      // 1. Runtime error reports accurate user cell line number
+      const errRes = await runner.run({
+        toolCallId: "tc-v25-1",
+        assistantEntryId: "a-v25-1",
+        source: ["const x = 1;", "const y = undefined;", "return y.trim();"].join("\n"),
+      });
+      expect(errRes.ok).toBe(false);
+      expect(errRes.cellExec?.error).toContain("cell line 3");
+
+      // 2. Friendly missing-arg TypeError + read.lines trim & range + $/job symmetry + same-cell keep + mcp unwrap docs
+      const okRes = await runner.run({
+        toolCallId: "tc-v25-2",
+        assistantEntryId: "a-v25-2",
+        source: [
+          "let undoErr = '';",
+          "try { await undo(); } catch (e) { undoErr = String(e); }",
+          "let readErr = '';",
+          "try { await read(); } catch (e) { readErr = String(e); }",
+          "await write('demo.txt', 'L1\\nL2\\nL3\\n');",
+          "const allLines = await read.lines('demo.txt');",
+          "const slicedLines = await read.lines('demo.txt', 2, 3);",
+          "const fg = await $('echo hello-sym');",
+          "const bg = await $('echo bg-sym').waitFor(0);",
+          "const waited = await job(bg.jobId).waitFor(3000);",
+          "await keep('add2', (a, b) => a + b);",
+          "const sameCellSum = add2(19, 23);",
+          "const mcpHelp = await help('mcp');",
+          "const schema = await describeTool.schema('mcp__demo__list');",
+          "return {",
+          "  undoErr,",
+          "  readErr,",
+          "  allLines,",
+          "  slicedLines,",
+          "  fgStdout: fg.stdout.trim(),",
+          "  fgOutput: fg.output.trim(),",
+          "  waitedOut: waited.output.trim(),",
+          "  waitedStdout: waited.stdout.trim(),",
+          "  waitedExit: waited.exitCode,",
+          "  sameCellSum,",
+          "  mcpHelpMentionsUnwrapped: mcpHelp.includes('unwrapped structuredContent'),",
+          "  schemaOutProps: Object.keys(schema.outputSchema.properties ?? {}),",
+          "};",
+        ].join("\n"),
+      });
+      expect(okRes.cellExec?.error).toBeUndefined();
+      expect(okRes.ok).toBe(true);
+      expect(okRes.cellExec?.value).toEqual({
+        undoErr: "TypeError: undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.",
+        readErr: "TypeError: read(path, opts?) requires a non-empty file path string",
+        allLines: ["L1", "L2", "L3"],
+        slicedLines: ["L2", "L3"],
+        fgStdout: "hello-sym",
+        fgOutput: "hello-sym",
+        waitedOut: "bg-sym",
+        waitedStdout: "bg-sym",
+        waitedExit: 0,
+        sameCellSum: 42,
+        mcpHelpMentionsUnwrapped: true,
+        schemaOutProps: ["items"],
+      });
+
+      // 3. forget('add2') cleans up both ns AND globalThis getter
+      const forgetRes = await runner.run({
+        toolCallId: "tc-v25-3",
+        assistantEntryId: "a-v25-3",
+        source: [
+          "const before = add2(1, 2);",
+          "const removed = forget('add2');",
+          "return { before, removed };",
+        ].join("\n"),
+      });
+      expect(forgetRes.ok).toBe(true);
+      expect(forgetRes.cellExec?.value).toEqual({ before: 3, removed: true });
+
+      const afterForget = await runner.run({
+        toolCallId: "tc-v25-4",
+        assistantEntryId: "a-v25-4",
+        source: "return typeof add2;",
+      });
+      expect(afterForget.ok).toBe(true);
+      expect(afterForget.cellExec?.value).toBe("undefined");
+    } finally {
+      await vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

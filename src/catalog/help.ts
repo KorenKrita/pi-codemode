@@ -33,7 +33,7 @@ const TOPICS = {
     "Read with read(path), read.json(path), or read.lines(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content. Use a postlude raw block for literal text. Use grep or find to locate content, and undo or undo.list for tracked edits.",
     "Signatures:",
     "- read(path, opts?: { offset?: number; limit?: number }): Promise<string>",
-    "- read.json(path): Promise<any>; read.lines(path, opts?): Promise<string[]>",
+    "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes }>",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes }>",
@@ -44,7 +44,7 @@ const TOPICS = {
   jobs: [
     "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, exit_code, output, waitFor, tail, kill, status, adopt }>",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, exit_code, output, stdout, waitFor, tail, kill, status, adopt }>",
     "- $(cmd).text(): Promise<string>; $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
     "- jobs(): Promise<JobSnapshot[]>; job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
     "- handle.status(): Promise<{ jobId, commandSummary, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy } }>",
@@ -56,7 +56,7 @@ const TOPICS = {
     "- await advisor(): forwards cell outputs + effect ledger to advisor",
     "- await new_context(opts?): schedules context rollover and appends live vars when accepted",
   ].join("\n"),
-  mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
+  mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. MCP tools return unwrapped structuredContent directly (e.g. res.projects, not res.structuredContent.projects). Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
 } as const;
 
 type GlobalDoc = [signature: string, usage: string];
@@ -199,6 +199,15 @@ export function describeTool(name: string, snapshot: CatalogSnapshot): string {
   return tool ? toolDoc(tool, snapshot) : `No callable tool named ${JSON.stringify(name)}.`;
 }
 
+function unwrapMcpOutputSchemaForInfo(schema: unknown): unknown {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
+  const props = (schema as { properties?: Record<string, unknown> }).properties;
+  if (props && typeof props === "object" && "content" in props && "structuredContent" in props && props.structuredContent !== undefined) {
+    return props.structuredContent;
+  }
+  return schema;
+}
+
 export function describeToolSchema(name: string, snapshot: CatalogSnapshot): ToolSchemaInfo | null {
   const tool = toolByName(name, snapshot);
   if (!tool) return null;
@@ -210,7 +219,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
     description: tool.description ?? "",
     ...(ns ? { namespace: ns } : {}),
     ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
-    ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
+    ...(tool.outputSchema !== undefined ? { outputSchema: unwrapMcpOutputSchemaForInfo(tool.outputSchema) } : {}),
     ...(guidelines?.length ? { promptGuidelines: [...new Set(guidelines)] } : {}),
   };
 }

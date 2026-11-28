@@ -200,10 +200,15 @@ export const PRELUDE_SOURCE = `
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
   defineLocked(globalThis, "__cm_has", (k) => nativeHasOwn(meta, k), false);
   defineLocked(globalThis, "__cm_set", (k, v, kind) => { ns[k] = v; meta[k] = kind; }, false);
+  const keptGlobals = Object.create(null);
   defineLocked(globalThis, "__cm_delete", (k) => {
     const existed = nativeHasOwn(meta, k);
     delete ns[k];
     delete meta[k];
+    if (nativeHasOwn(keptGlobals, k)) {
+      try { delete globalThis[k]; } catch {}
+      delete keptGlobals[k];
+    }
     return existed;
   }, false);
   defineLocked(globalThis, "__cm_meta_json", () => nativeStringify(meta), false);
@@ -324,8 +329,19 @@ export const PRELUDE_SOURCE = `
       if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
       const id = val.jobId;
       const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
+      const output = typeof val.output === "string" ? val.output : (typeof val.tail === "string" ? val.tail : undefined);
+      const exitCode =
+        val.exitCode !== undefined
+          ? val.exitCode
+          : val.exit_code !== undefined
+            ? val.exit_code
+            : val.receipt && val.receipt.exitCode !== undefined
+              ? val.receipt.exitCode
+              : undefined;
       return Object.assign(val, {
         ...(state !== undefined ? { state } : {}),
+        ...(output !== undefined ? { output, stdout: output } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
         waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
         tail: (opts) => callHost("job_tail", [id, opts]),
         kill: () => callHost("job_kill", [id]),
@@ -371,42 +387,77 @@ export const PRELUDE_SOURCE = `
   };
   dollarFn.raw = (val) => Object.freeze({ __cm_raw_shell: true, value: String(val) });
 
-  const readFn = (path, opts) => callHost("read", [path, opts]);
-  readFn.json = async (path) => JSON.parse(await callHost("read", [path]));
-  readFn.lines = async (path, opts) => {
-    const content = await callHost("read", [path, opts]);
-    return String(content).split(/\\r?\\n/);
+  const requirePathArg = (fnName, path) => {
+    if (typeof path !== "string" || !path.trim()) {
+      throw new TypeError(fnName + " requires a non-empty file path string");
+    }
+    return path;
   };
 
-  const writeFn = (path, content, opts) => callHost("write", [path, content, opts]);
+  const readFn = (path, opts) => callHost("read", [requirePathArg("read(path, opts?)", path), opts]);
+  readFn.json = async (path) => JSON.parse(await callHost("read", [requirePathArg("read.json(path)", path)]));
+  readFn.lines = async (path, optsOrStart, endLine) => {
+    const p = requirePathArg("read.lines(path, opts?)", path);
+    let readOpts = optsOrStart;
+    if (typeof optsOrStart === "number") {
+      const offset = Math.max(1, Math.trunc(optsOrStart));
+      const limit = typeof endLine === "number" ? Math.max(1, Math.trunc(endLine) - offset + 1) : undefined;
+      readOpts = limit !== undefined ? { offset, limit } : { offset };
+    }
+    const content = String(await callHost("read", [p, readOpts]));
+    const trimmed = content.replace(/\\r?\\n$/, "");
+    return trimmed === "" ? [] : trimmed.split(/\\r?\\n/);
+  };
+
+  const writeFn = (path, content, opts) => {
+    const p = requirePathArg("write(path, content, opts?)", path);
+    if (typeof content !== "string") {
+      throw new TypeError("write(path, content, opts?) requires a string content argument");
+    }
+    return callHost("write", [p, content, opts]);
+  };
   writeFn.json = (path, val, opts) => {
+    const p = requirePathArg("write.json(path, val, opts?)", path);
     const indent = opts?.indent ?? 2;
-    return callHost("write", [path, JSON.stringify(val, null, indent) + "\\n", opts]);
+    return callHost("write", [p, JSON.stringify(val, null, indent) + "\\n", opts]);
   };
 
   const editFn = (path, oldOrBatch, newStr) => {
+    const p = requirePathArg("edit(path, oldStr, newStr)", path);
     if (Array.isArray(oldOrBatch)) {
-      return callHost("edit_batch", [path, oldOrBatch]);
+      return callHost("edit_batch", [p, oldOrBatch]);
     }
-    return callHost("edit", [path, oldOrBatch, newStr]);
+    if (typeof oldOrBatch !== "string" || typeof newStr !== "string") {
+      throw new TypeError("edit(path, oldStr, newStr) requires string oldStr & newStr, or an array of [oldStr, newStr] pairs");
+    }
+    return callHost("edit", [p, oldOrBatch, newStr]);
   };
 
   const modifyFn = async (path, fn) => {
+    const p = requirePathArg("modify(path, fn)", path);
     if (typeof fn !== "function") {
       throw new TypeError("modify(path, fn) requires a transform function");
     }
-    const prep = await callHost("modify_prepare", [path]);
+    const prep = await callHost("modify_prepare", [p]);
     const nextLf = await fn(prep.lfText);
     if (typeof nextLf !== "string") {
       throw new TypeError("modify(path, fn) transform function must return a string");
     }
-    return callHost("modify_commit", [path, prep.prepareId, nextLf]);
+    return callHost("modify_commit", [p, prep.prepareId, nextLf]);
   };
 
-  const undoFn = (path, steps = 1) => callHost("undo", [path, steps]);
+  const undoFn = (path, steps = 1) => {
+    if (typeof path !== "string" || !path.trim()) {
+      throw new TypeError("undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.");
+    }
+    return callHost("undo", [path, steps]);
+  };
   undoFn.list = (path) => callHost("undo_list", [path]);
 
   const keepFn = (name, fn) => {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new TypeError("keep(name, fn) requires a helper name string");
+    }
     if (typeof fn !== "function") {
       throw new TypeError("keep(name, fn) requires a pure function, arrow function, or async function");
     }
@@ -414,6 +465,14 @@ export const PRELUDE_SOURCE = `
     return callHost("keep", [name, fnSource]).then((res) => {
       ns[name] = fn;
       meta[name] = "const";
+      if (!nativeHasOwn(globalThis, name) || nativeHasOwn(keptGlobals, name)) {
+        keptGlobals[name] = true;
+        nativeDefProp(globalThis, name, {
+          get: () => ns[name],
+          enumerable: false,
+          configurable: true,
+        });
+      }
       return res;
     });
   };
@@ -490,12 +549,26 @@ export const PRELUDE_SOURCE = `
     keep: keepFn,
     jobs: () => callHost("jobs", []),
     job: (id) => {
-      const jid = String(id ?? "");
+      const jid = typeof id === "string" ? id.trim() : "";
+      if (!jid) {
+        throw new TypeError("job(id) requires a non-empty jobId string. Call jobs() to list jobs.");
+      }
       const attach = (val) => {
         if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
         const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
+        const output = typeof val.output === "string" ? val.output : (typeof val.tail === "string" ? val.tail : undefined);
+        const exitCode =
+          val.exitCode !== undefined
+            ? val.exitCode
+            : val.exit_code !== undefined
+              ? val.exit_code
+              : val.receipt && val.receipt.exitCode !== undefined
+                ? val.receipt.exitCode
+                : undefined;
         return Object.assign(val, {
           ...(state !== undefined ? { state } : {}),
+          ...(output !== undefined ? { output, stdout: output } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
           waitFor: (ms) => callHost("job_wait_for", [val.jobId, ms]).then(attach),
           tail: (opts) => callHost("job_tail", [val.jobId, opts]),
           kill: () => callHost("job_kill", [val.jobId]),

@@ -327,6 +327,38 @@ function clearPendingCellHandles(cell: ActiveCell): void {
   }
 }
 
+function extractCellLocation(stackText: string | undefined): string | null {
+  if (!stackText) return null;
+  const m = /\bcell\.js:(\d+)(?::(\d+))?/.exec(stackText);
+  if (!m) return null;
+  // cell-wrapper prepends a 1-line async IIFE header before user line 1.
+  const userLine = Math.max(1, Number(m[1]) - 1);
+  return m[2] ? `cell line ${userLine}:${m[2]}` : `cell line ${userLine}`;
+}
+
+function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle): string {
+  const base = errHandle.toString() || "Unknown guest error";
+  try {
+    targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
+    const stack = targetVm
+      .evalCode(
+        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return e && typeof e.stack === 'string' ? e.stack : ''; })()",
+      )
+      .consume((h) => h.toString());
+    const loc = extractCellLocation(stack);
+    if (loc && !base.includes("cell line ")) {
+      return `${base} (${loc})`;
+    }
+  } catch {
+    try {
+      targetVm.evalCode("delete globalThis.__cm_tmp_err;").dispose();
+    } catch {
+      // Ignore cleanup failure on OOM/disposed VM.
+    }
+  }
+  return base;
+}
+
 function safeDeletePublish(targetVm: QuickJSType): void {
   try {
     targetVm.evalCode("globalThis.__cm_end_cell(); delete globalThis.__cellPublish;").dispose();
@@ -441,7 +473,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     isExit = targetVm.evalCode("Boolean(globalThis.__cm_is_exit_sentinel(globalThis.__cm_tmp_err))").consume((h) => h.toBoolean());
     targetVm.evalCode("delete globalThis.__cm_tmp_err;").dispose();
     if (!isExit) {
-      errText = settled.error.toString();
+      errText = formatGuestErrorHandle(targetVm, settled.error);
     }
   } finally {
     settled.error.dispose();
@@ -562,7 +594,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           cell.settled = true;
           activeCell = null;
           safeDeletePublish(vm);
-          const msg = err instanceof Error ? err.message : String(err);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const syncLoc = err instanceof Error ? extractCellLocation(err.stack) : null;
+          const msg = syncLoc && !rawMsg.includes("cell line ") ? `${rawMsg} (${syncLoc})` : rawMsg;
           const reason = Atomics.load(ctrl, CTRL_INTERRUPT_REASON_SLOT);
           let errorKind: "oom" | "cancelled" | "cpu_budget" | "runtime" = "runtime";
           if (reason === INTERRUPT_CANCELLED || Atomics.load(ctrl, CTRL_CANCEL_SLOT) !== 0) {
