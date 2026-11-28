@@ -96,7 +96,22 @@ function render(value: unknown, depth: number): string {
   }
 }
 
-export function formatJsonSchemaAsTs(toolName: string, description: string, parametersSchema: unknown): string {
+function unwrapMcpOutputSchema(schema: unknown): unknown {
+  const rec = record(schema);
+  const props = rec ? record(rec.properties) : undefined;
+  if (props && "content" in props && "structuredContent" in props && props.structuredContent !== undefined) {
+    return props.structuredContent;
+  }
+  return schema;
+}
+
+export function formatJsonSchemaAsTs(
+  toolName: string,
+  description: string,
+  parametersSchema: unknown,
+  outputSchema?: unknown,
+): string {
   const doc = comment(description);
-  return `${doc ? `/** ${doc} */\n` : ""}declare const tools: {\n  ${propertyName(toolName)}(args: ${render(parametersSchema, 1)}): Promise<unknown>;\n};`;
+  const ret = outputSchema === undefined ? "unknown" : render(unwrapMcpOutputSchema(outputSchema), 1);
+  return `${doc ? `/** ${doc} */\n` : ""}declare const tools: {\n  ${propertyName(toolName)}(args: ${render(parametersSchema, 1)}): Promise<${ret}>;\n};`;
 }

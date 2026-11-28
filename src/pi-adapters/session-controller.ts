@@ -511,8 +511,16 @@ export class SessionController {
       isOwnFileOverrideActive: (name) =>
         checkOwnFileOverrideActive(this.pi, name, this.extensionPathHint, this.ownToolMarker),
       getToolSchema: (name) => {
-        const t = ctx.tools.find((tool) => tool.name === name);
-        return t ? { description: t.description ?? "", parameters: t.parameters } : undefined;
+        const t =
+          ctx.tools.find((tool) => tool.name === name) ??
+          this.lastLoadout?.callable.find((tool) => tool.name === name);
+        return t
+          ? {
+              description: t.description ?? "",
+              parameters: t.parameters,
+              outputSchema: (t as { outputSchema?: unknown }).outputSchema,
+            }
+          : undefined;
       },
       getValidationHooks: (name) => {
         const t = ctx.tools.find((tool) => tool.name === name);
@@ -568,10 +576,15 @@ export class SessionController {
 
     const getCatalogSnapshot = (): CatalogSnapshot => {
       if (this.lastLoadout) {
-        const merged = new Map<string, { name: string; description?: string; parameters?: unknown }>();
+        const merged = new Map<string, { name: string; description?: string; parameters?: unknown; outputSchema?: unknown }>();
         for (const t of this.lastLoadout.callable) merged.set(t.name, t);
         for (const t of ctx.tools) {
-          if (!merged.has(t.name)) merged.set(t.name, t);
+          const prev = merged.get(t.name);
+          if (!prev) {
+            merged.set(t.name, t);
+          } else if (prev.outputSchema === undefined && (t as { outputSchema?: unknown }).outputSchema !== undefined) {
+            merged.set(t.name, { ...prev, outputSchema: (t as { outputSchema?: unknown }).outputSchema });
+          }
         }
         return {
           callable: [...merged.values()],

@@ -19,6 +19,7 @@ export {
   type McpServerResolution,
 } from "./mcp-resolver.ts";
 export { formatJsonSchemaAsTs } from "./schema-ts.ts";
+export { normalizeArgsAgainstSchema } from "./schema-normalize.ts";
 export {
   describeNamespace,
   describeTool,

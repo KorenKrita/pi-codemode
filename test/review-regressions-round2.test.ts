@@ -7,6 +7,8 @@ import {
   describeNamespace,
   describeTool,
   help,
+  formatJsonSchemaAsTs,
+  normalizeArgsAgainstSchema,
   resolveMcpServerTools,
   searchTools,
 } from "../src/catalog/index.ts";
@@ -751,6 +753,134 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         { name: "find", args: { pattern: "*.ts", path: "src" } },
         { name: "find", args: { pattern: "*.md", path: "docs" } },
       ]);
+    } finally {
+      await vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Path 2: strict deterministic schema-guided argument normalization & unwrapped outputSchema rendering", async () => {
+    const searchSchema = {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string" },
+        numResults: { type: "integer" },
+        nestedConfig: {
+          type: "object",
+          properties: { startFromOrigin: { type: "boolean" } },
+        },
+      },
+    };
+
+    // Positional primitive + extra opts with snake_case & nested snake_case
+    expect(
+      normalizeArgsAgainstSchema("quickjs wasi", searchSchema, {
+        num_results: 5,
+        nested_config: { start_from_origin: true },
+      }),
+    ).toEqual({
+      query: "quickjs wasi",
+      numResults: 5,
+      nestedConfig: { startFromOrigin: true },
+    });
+
+    // Multi-required schema MUST NOT guess on bare primitive
+    const twoReq = {
+      type: "object",
+      required: ["path", "content"],
+      properties: { path: { type: "string" }, content: { type: "string" } },
+    };
+    expect(normalizeArgsAgainstSchema("foo.txt", twoReq)).toBe("foo.txt");
+
+    // Colliding unknown spellings for same target key MUST NOT silently overwrite
+    expect(normalizeArgsAgainstSchema({ query: "q", num_results: 5, "num-results": 10 }, searchSchema)).toEqual({
+      query: "q",
+      num_results: 5,
+      "num-results": 10,
+    });
+
+    // Exact key ALWAYS wins over variant spelling
+    expect(normalizeArgsAgainstSchema({ query: "q", numResults: 3, num_results: 9 }, searchSchema)).toEqual({
+      query: "q",
+      numResults: 3,
+      num_results: 9,
+    });
+
+    // formatJsonSchemaAsTs renders unwrapped MCP structuredContent return type
+    const mcpOutSchema = {
+      type: "object",
+      properties: {
+        content: { type: "array", items: { type: "object" } },
+        structuredContent: {
+          type: "object",
+          required: ["projects"],
+          properties: {
+            projects: { type: "array", items: { type: "string" } },
+          },
+        },
+        isError: { type: "boolean" },
+      },
+    };
+    const tsDecl = formatJsonSchemaAsTs("list_projects", "List projects.", { type: "object", properties: {} }, mcpOutSchema);
+    expect(tsDecl).toContain("projects: Array<string>;");
+    expect(tsDecl).not.toContain("Promise<unknown>");
+
+    // End-to-end CellRunner: mcp("demo").search("hello", { num_results: 3 }) normalizes cleanly
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-path2-"));
+    try {
+      const received: Array<{ name: string; args: unknown }> = [];
+      const runner = new CellRunner({
+        sessionId: "s-p2",
+        branchId: "b-p2",
+        cwd: tmpDir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") }),
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "mcp__demo__search", description: "Search docs.", parameters: searchSchema, outputSchema: mcpOutSchema },
+          ],
+          getExposure: () => "deferred",
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: (name) =>
+            name === "mcp__demo__search"
+              ? { description: "Search docs.", parameters: searchSchema, outputSchema: mcpOutSchema }
+              : undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, args) => {
+            received.push({ name, args });
+            return { isError: false, text: "ok", structuredContent: { received: args } };
+          },
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-p2",
+        assistantEntryId: "a-p2",
+        source: [
+          "const r1 = await mcp('demo').search('hello world', { num_results: 3 });",
+          "const r2 = await tools.mcp__demo__search({ query: 'hi', nested_config: { start_from_origin: true } });",
+          "const doc = await describeTool('mcp__demo__search');",
+          "return { r1, r2, docHasReturn: doc.includes('projects: Array<string>') };",
+        ].join("\n"),
+      });
+      expect(res.ok).toBe(true);
+      expect(res.cellExec?.value).toEqual({
+        r1: { received: { query: "hello world", numResults: 3 } },
+        r2: { received: { query: "hi", nestedConfig: { startFromOrigin: true } } },
+        docHasReturn: true,
+      });
+      expect(received).toHaveLength(2);
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

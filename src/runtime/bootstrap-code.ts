@@ -280,7 +280,7 @@ export const PRELUDE_SOURCE = `
       if (typeof prop !== "string" || prop === "then" || prop === "toJSON" || prop === "constructor") {
         return undefined;
       }
-      return (args) => callHost("tool", [prop, args ?? {}]);
+      return (args, extra) => callHost("tool", extra === undefined ? [prop, args ?? {}] : [prop, args, extra]);
     },
   });
 
@@ -296,8 +296,8 @@ export const PRELUDE_SOURCE = `
         if (prop === "$tools") return () => callHost("mcp_tools", [serverName]);
         if (prop === "$help") return (toolName) => callHost("help", [toolName ? serverName + "." + toolName : serverName]);
         if (prop === "$schema") return (toolName) => callHost("describeToolSchema", [serverName + "." + toolName]);
-        if (prop === "$call") return (exactName, args) => callHost("mcp_call", [serverName, exactName, args ?? {}, true]);
-        return (args) => callHost("mcp_call", [serverName, prop, args ?? {}]);
+        if (prop === "$call") return (exactName, args, extra) => callHost("mcp_call", extra === undefined ? [serverName, exactName, args ?? {}, true] : [serverName, exactName, args, true, extra]);
+        return (args, extra) => callHost("mcp_call", extra === undefined ? [serverName, prop, args ?? {}] : [serverName, prop, args, false, extra]);
       },
     });
   };

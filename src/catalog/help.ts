@@ -132,7 +132,7 @@ function resolveNamespace(name: string, snapshot: CatalogSnapshot, tools = calla
 
 function toolDoc(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string {
   return withGuidelines(
-    formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters),
+    formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema),
     snapshot.getPromptGuidelines?.(tool.name),
   );
 }
@@ -184,6 +184,7 @@ export interface ToolSchemaInfo {
   description: string;
   namespace?: string;
   parameters?: unknown;
+  outputSchema?: unknown;
   promptGuidelines?: string[];
 }
 
@@ -209,6 +210,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
     description: tool.description ?? "",
     ...(ns ? { namespace: ns } : {}),
     ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+    ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
     ...(guidelines?.length ? { promptGuidelines: [...new Set(guidelines)] } : {}),
   };
 }

@@ -2,6 +2,7 @@ export interface LoadoutToolInfo {
   name: string;
   description?: string;
   parameters?: unknown;
+  outputSchema?: unknown;
 }
 
 export interface LoadoutInput {

@@ -4,6 +4,7 @@ import {
   describeNamespace,
   describeTool,
   describeToolSchema,
+  normalizeArgsAgainstSchema,
   formatJsonSchemaAsTs,
   help,
   scriptToolName,
@@ -56,7 +57,7 @@ export interface NestedToolOutcome {
 export interface NestedToolExecutor {
   executeTool(name: string, args: unknown, signal?: AbortSignal): Promise<NestedToolOutcome>;
   getValidationHooks(name: string): ToolValidationHooks;
-  getToolSchema(name: string): { description: string; parameters?: unknown } | undefined;
+  getToolSchema(name: string): { description: string; parameters?: unknown; outputSchema?: unknown } | undefined;
   isOwnFileOverrideActive(toolName: "write" | "edit"): boolean;
 }
 
@@ -199,14 +200,19 @@ export class CellRunner {
       op: string,
       args: unknown,
       overrideSignal?: AbortSignal,
+      extraOpts?: unknown,
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
       const effectId = ledger.start({ toolName, op });
       const effectiveSignal = overrideSignal ?? signal;
-      const validationArgsSnapshot = cloneArgsForValidation(args);
+      const toolSchema = this.deps.nestedTools.getToolSchema(toolName);
+      const normalizedArgs = toolSchema?.parameters
+        ? normalizeArgsAgainstSchema(args, toolSchema.parameters, extraOpts)
+        : args;
+      const validationArgsSnapshot = cloneArgsForValidation(normalizedArgs);
       let outcome: NestedToolOutcome;
       try {
-        outcome = await this.deps.nestedTools.executeTool(toolName, args, effectiveSignal);
+        outcome = await this.deps.nestedTools.executeTool(toolName, normalizedArgs, effectiveSignal);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         ledger.finish(effectId, { status: effectiveSignal?.aborted ? "killed" : "failed", detail: msg });
@@ -248,7 +254,7 @@ export class CellRunner {
         if (cls.status === "failed") {
           const schema = this.deps.nestedTools.getToolSchema(toolName);
           if (schema) {
-            const decl = formatJsonSchemaAsTs(toolName, schema.description, schema.parameters);
+            const decl = formatJsonSchemaAsTs(toolName, schema.description, schema.parameters, schema.outputSchema);
             throw new Error(`${outcome.text}\n\nExpected signature:\n${decl}`);
           }
         }
@@ -356,6 +362,7 @@ export class CellRunner {
         case "tool": {
           const requestedName = String(args[0] ?? "");
           const toolArgs = args[1] ?? {};
+          const extraOpts = args[2];
           const snap = liveCatalog();
           let toolName = requestedName;
           if (!snap.callable.some((t) => t.name === requestedName)) {
@@ -392,7 +399,7 @@ export class CellRunner {
             }
             return triggerTerminalControl("new_context", [toolArgs]);
           }
-          const outcome = await runNestedTool(toolName, "tool", toolArgs);
+          const outcome = await runNestedTool(toolName, "tool", toolArgs, undefined, extraOpts);
           return unwrapToolOutcome(outcome);
         }
 
@@ -415,6 +422,7 @@ export class CellRunner {
           const methodName = String(args[1] ?? "");
           const toolArgs = args[2] ?? {};
           const exactOnly = Boolean(args[3]);
+          const extraOpts = args[4];
           const snap = liveCatalog();
           const resolved = resolveMcpServerTools(
             serverName,
@@ -434,7 +442,7 @@ export class CellRunner {
                 : "";
             throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${hint}`);
           }
-          const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs);
+          const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs, undefined, extraOpts);
           return unwrapToolOutcome(outcome);
         }
 
