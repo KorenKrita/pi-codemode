@@ -954,7 +954,8 @@ export class SessionController {
     this.pendingWakeups.length = 0;
     this.watchedWakeupJobs.clear();
     this.watchedWakeupAborts.clear();
-    this.suppressedWakeupJobs.clear();
+    // Silence and already-observed completion belong to the job, not the tree leaf.
+    // syncSessionMeta clears them when the session actually changes.
     this.sessionWakeupAbort.abort();
     this.sessionWakeupAbort = new AbortController();
     this.syncSessionMeta(ctx);

@@ -337,7 +337,7 @@
   - 在 `job.waitFor()` 观察期间按 Esc：仅取消当前观察等待，不杀已在后台运行的作业。
 - **跨 `/tree` 分支隔离**：其他分支只能以只读方式查看作业的安全元数据（ID、命令摘要、状态、耗时），不能直接操作；需经显式、带审计记录且原子的 **`job.adopt()`** 完成所有权转移后方可控制。
 - **通知与 T3 自动化静默保活（模型零感知原则）**：
-  - 后台作业完成时的通知按调用形态区分：显式等待完成的后台作业在空闲主会话上可唤醒下一轮继续处理，但须先检查 `pi-note-context` 暴露的整理忙态（`idleTidy.activeRequest !== null || inFlightRollover !== null || tidyContinuation !== null`）；若当前处于整理忙态则暂存通知，同时监听 `agent_settled` 与 `pi-note-context` 在三字段转闲时主动发射的 `pi-note-context:idle` 事件，待三者全部清空后再独立投递（消除扩展加载顺序竞争导致的通知永挂），绝不与 `TIDY_CONTINUE` 同批混入 `followUp` 队列；未要求唤醒的后台作业走轻量 `nextTurn` 通知。
+  - 后台作业完成时的通知按调用形态区分：显式等待完成的后台作业在空闲主会话上可唤醒下一轮继续处理，但须先检查 `pi-note-context` 暴露的整理忙态（`idleTidy.activeRequest !== null || inFlightRollover !== null || tidyContinuation !== null`）；若当前处于整理忙态则暂存通知，同时监听 `agent_settled` 与 `pi-note-context` 在三字段转闲时主动发射的 `pi-note-context:idle` 事件，待三者全部清空后再独立投递（消除扩展加载顺序竞争导致的通知永挂），绝不与 `TIDY_CONTINUE` 同批混入 `followUp` 队列；显式指定 `wake: false` 的作业不投递完成通知；同会话切换树节点不会取消静默策略。
   - **T3 30 分钟空闲回收的静默保活（绝不发让模型回复的保活消息）**：保活属于基础设施职责，模型不应感知也不应为此消耗额外对话轮次。在 §7.2.3 集成验证中实测 T3 `ProviderSessionManager.releaseIfStillIdle` 是否可通过无 UI 污染的 RPC 活跃事件或原生 `hasPendingBackgroundWork` 通道自动锁住活跃后台作业会话（顺带验证借用 `PI_SUBAGENT_ASYNC_JSON:` 是否会在 T3 界面产生异常子 agent 卡片；若有 UI 污染则不采用），同时始终保留 `supervisor.js` 的 `{ survive: true }` 作为进程级托底。
 
 ### 6.5 7 态副作用账本（7-Status Effect Ledger）

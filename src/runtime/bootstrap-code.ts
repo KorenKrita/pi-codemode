@@ -376,9 +376,10 @@ export const PRELUDE_SOURCE = `
       timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }); },
       waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }); },
       background(options) {
-        if (typeof options?.wake !== "boolean") throw new TypeError("background({wake}): wake must be a boolean");
+        const wake = options?.wake;
+        if (typeof wake !== "boolean") throw new TypeError("background({wake}): wake must be a boolean");
         if (cfg.waitForMs !== undefined || cfg.mode !== "full") throw new TypeError("background() returns a job handle; use it instead of waitFor(), text(), lines() or json()");
-        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: options.wake }]).then(attachJobMethods);
+        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }]).then(attachJobMethods);
       },
       nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }); },
       quiet() { return makeShellBuilder(command, { ...cfg, quiet: true }); },

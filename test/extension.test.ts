@@ -322,6 +322,51 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
+  for (const scenario of ["getter", "initial failure", "observed status", "tree navigation"]) {
+    test(`wake policy: ${scenario}`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "cm-wake-"));
+      const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+      const mock = createMockPi(dir, settings);
+      const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+      let seq = 0;
+      const run = async (code: string) => {
+        const result = await controller.executeCodemodeCall(`wake-${++seq}`, code, undefined, mock.makeCtx() as any);
+        expect(result.ok, result.text).toBe(true);
+        return result.cellExec!.value;
+      };
+      try {
+        mock.eventsBus.emit("pi-note-context:busy");
+        if (scenario === "getter") {
+          const reads = await run(`let count = 0; const jobHandle = await $('echo running').background({get wake(){count++; return count === 1 ? false : true}}); return count;`);
+          expect(reads).toBe(1);
+        } else if (scenario === "initial failure") {
+          const state = await run(`const broken = await $('echo unused').cwd('absent').nothrow().background({wake:true}); return broken.state;`);
+          expect(state).toBe("killed");
+        } else if (scenario === "observed status") {
+          const id = await run(`const doneJob = await $('sleep 0.12; echo done').background({wake:true}); return doneJob.jobId;`) as string;
+          await controller.getJobManager().waitFor(id, 3000, undefined, controller.getBranchId(), controller.getBranchAncestorIds());
+          expect(await run(`return (await doneJob.status()).state`)).toBe("exited");
+        } else {
+          const id = await run(`const silentJob = await $('while [ ! -f released ]; do sleep 0.02; done').background({wake:false}); return silentJob.jobId;`) as string;
+          await mock.emitEvent("session_tree", {}, mock.makeCtx());
+          expect(await run(`return (await job(${JSON.stringify(id)}).waitFor(2)).outcome`)).toBe("pending");
+          await writeFile(join(dir, "released"), "");
+          await controller.getJobManager().waitFor(id, 3000, undefined, controller.getBranchId(), controller.getBranchAncestorIds());
+        }
+        // A later, eligible completion is a control: the delivery queue must
+        // actually have drained before we assert that no other job woke Pi.
+        const control = await run(`return (await $('sleep 0.08; echo control').background({wake:true})).jobId`);
+        mock.eventsBus.emit("pi-note-context:idle");
+        const deadline = Date.now() + 3000;
+        while (!mock.sentMessages.some(({msg}) => msg.details.jobId === control) && Date.now() < deadline) await Bun.sleep(10);
+        expect(mock.sentMessages.map(({msg}) => msg.details.jobId)).toEqual([control]);
+      } finally {
+        await controller.shutdown();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("sole job-mode bash override emits 'launched <id>; exit unknown' with exit_code omitted, and pi-note-context:idle drains wakeups", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-bash-"));
     const mock = createMockPi(dir, {

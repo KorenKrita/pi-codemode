@@ -856,14 +856,15 @@ export class CellRunner {
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
           if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
 
+          const status = sc.status as string | undefined;
+          const pending = status === "running" || status === "detached";
           if (cfg.backgroundWake !== undefined) {
             if (!jobId) throw new Error("background() requires a job handle from the active bash tool");
-            if (cfg.backgroundWake) this.deps.onJobWatchForWakeup?.(jobId);
+            if (cfg.backgroundWake && pending) this.deps.onJobWatchForWakeup?.(jobId);
             else this.deps.onJobCancelWakeup?.(jobId);
             return sc;
           }
-          const status = sc.status as string | undefined;
-          if (status === "running" || status === "detached") {
+          if (pending) {
             if (explicitWaitFor && waitForMs === 0) {
               // Explicit .waitFor(0) returns job handle WITHOUT sealing the cell (SPEC §6.2.2)
               return sc;
@@ -911,6 +912,7 @@ export class CellRunner {
           return filtered.map((s) => compactJobSnapshot(s));
         }
 
+        case "job_status":
         case "job": {
           const jobId = String(args[0] ?? "");
           const snap = await this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds);
@@ -1000,13 +1002,6 @@ export class CellRunner {
             });
             throw err;
           }
-        }
-
-        case "job_status": {
-          const jobId = String(args[0] ?? "");
-          return compactJobSnapshot(
-            await this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds),
-          );
         }
 
         case "job_adopt": {
