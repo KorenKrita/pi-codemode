@@ -285,11 +285,15 @@ export class SessionController {
           if (combined.signal.aborted || this.disposed) return;
           if (res.outcome === "finished") {
             const exitCode = res.receipt?.exitCode;
+            const rawCmd = !opts?.quiet && typeof res.receipt?.commandSummary === "string"
+              ? res.receipt.commandSummary.replace(/\s+/g, " ").trim()
+              : "";
+            const cmdTag = rawCmd ? ` [${rawCmd.length > 48 ? `${rawCmd.slice(0, 47)}…` : rawCmd}]` : "";
             const rawSummary = opts?.quiet
               ? `Background job ${jobId} finished (status=${res.status}${
                   exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
                 }) (quiet).`
-              : `Background job ${jobId} finished (status=${res.status}${
+              : `Background job ${jobId}${cmdTag} finished (status=${res.status}${
                   exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
                 }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
             const summary = rawSummary.endsWith("\n") ? rawSummary : `${rawSummary}\n`;

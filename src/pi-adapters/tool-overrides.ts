@@ -18,6 +18,7 @@ import {
   readLocalFileWithHash,
   resolvePathSymlinkSafe,
   resolveUndoTargetPath,
+  validateImageDecodable,
   validateImageStructure,
   writeIfLocal,
 } from "../files/index.ts";
@@ -167,7 +168,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           throw makeCodedError(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`, { code: "IMAGE_BLOCKED", toolName: "read" });
         }
         const bytes = await readFile(absPath);
-        if (!validateImageStructure(imageMime, bytes)) {
+        const decoded = await validateImageDecodable(imageMime, bytes);
+        if (!decoded.valid) {
           throw makeCodedError(
             `Cannot read image "${params.path}": file has ${imageMime} header but decoded bytes are corrupt or truncated (refusing to attach invalid image data)`,
             { code: "INVALID_IMAGE", toolName: "read" },
@@ -178,7 +180,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         let dimNote: string | undefined;
         let resizedInfo: { originalWidth: number; originalHeight: number; width: number; height: number; wasResized: boolean } | null = null;
         if (refs.config.images?.autoResize !== false) {
-          const resized = await resizeImage(bytes, imageMime).catch(() => null);
+          const resized = decoded.resized ?? (await resizeImage(bytes, imageMime).catch(() => null));
           if (resized) {
             finalData = resized.data;
             finalMime = resized.mimeType;

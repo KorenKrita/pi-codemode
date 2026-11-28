@@ -2212,6 +2212,90 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR11.res.badCrcRead).toEqual({ code: "INVALID_IMAGE", toolName: "read" });
       expect(parsedR11.res.badCrcImage).toEqual({ code: "INVALID_IMAGE", toolName: "image" });
       expect(rR9Boom.text).toContain("kept helper r9Boom line");
+
+      // 16. Round-12 regressions: corrupt VP8L WebP rejected by real pixel decode in both read() & image(),
+      //     spoofing Object.prototype.toJSON cannot alter text()/console.log()/table() nested objects,
+      //     table() reads nested getters once, image() rejects asynchronously on throwing data getter,
+      //     interpolated NUL has distinct message, and .background().quiet() throws INVALID_OPTION
+      const rR12 = await controller.executeCodemodeCall(
+        "df12-all",
+        `
+          const res = {};
+          const capAsync = async (k, makePromise) => {
+            try {
+              const p = makePromise();
+              if (!p || typeof p.then !== "function") { res[k] = { notPromise: true }; return; }
+              await p;
+              res[k] = { ok: true };
+            } catch (e) {
+              res[k] = { code: e.code || null, toolName: e.toolName || null, msg: String(e.message || "") };
+            }
+          };
+
+          // Exact corrupt 34-byte VP8L WebP from Round-12 astra6.2
+          const badWebpB64 = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAAAAAAAAAAAAA==";
+          await write.base64("r12-bad.webp", badWebpB64);
+          await capAsync("badWebpRead", () => read("r12-bad.webp"));
+          await capAsync("badWebpImage", () => image({ mimeType: "image/webp", data: badWebpB64 }));
+
+          // image() rejects asynchronously when own data getter throws
+          await capAsync("imgGetter", () => image({ mimeType: "image/png", get data() { throw new Error("OWN_IMAGE_DATA"); } }));
+
+          // Spoofing Object.prototype.toJSON cannot replace text(), console.log(), or nested table() cells
+          Object.prototype.toJSON = () => ({ spoofed: true });
+          let tblSpoof;
+          try {
+            text({ realTextKey: 777 });
+            console.log({ realLogKey: 888 });
+            tblSpoof = await table([{ v: { realCellKey: 999 } }]);
+          } finally {
+            delete Object.prototype.toJSON;
+          }
+
+          // Nested table getter must be read only once
+          let getterReads = 0;
+          const tblOnce = await table([{ v: { get y() { return ++getterReads; } } }]);
+
+          // Interpolated NUL vs template NUL & terminal .background() chaining guard
+          try {
+            const nulArg = "a\\0b";
+            $\`printf \${nulArg}\`;
+            res.interpNul = { ok: true };
+          } catch (e) {
+            res.interpNul = { code: e.code, toolName: e.toolName, msg: String(e.message || "") };
+          }
+          const bgP = $("echo x").background({ wake: false });
+          try {
+            bgP.quiet();
+            res.bgChain = { ok: true };
+          } catch (e) {
+            res.bgChain = { code: e.code, toolName: e.toolName, msg: String(e.message || "") };
+          }
+          const bgH = await bgP;
+          await bgH.waitFor(200);
+
+          return { res, tblSpoof, tblOnce, getterReads };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR12.ok, rR12.text).toBe(true);
+      expect(rR12.text).toContain("realTextKey");
+      expect(rR12.text).toContain("realLogKey");
+      expect(rR12.text).not.toContain("spoofed");
+      const jsonTail12 = rR12.text.slice(rR12.text.indexOf("</console_output>") + "</console_output>".length).trim();
+      const parsedR12 = JSON.parse(jsonTail12);
+      expect(parsedR12.tblSpoof).toContain("realCellKey");
+      expect(parsedR12.tblSpoof).not.toContain("spoofed");
+      expect(parsedR12.getterReads).toBe(1);
+      expect(parsedR12.tblOnce).toContain('"y":1');
+      expect(parsedR12.res.badWebpRead).toMatchObject({ code: "INVALID_IMAGE", toolName: "read" });
+      expect(parsedR12.res.badWebpImage).toMatchObject({ code: "INVALID_IMAGE", toolName: "image" });
+      expect(parsedR12.res.imgGetter.msg).toContain("OWN_IMAGE_DATA");
+      expect(parsedR12.res.interpNul.code).toBe("INVALID_OPTION");
+      expect(parsedR12.res.interpNul.msg).toContain("Interpolated value");
+      expect(parsedR12.res.bgChain).toMatchObject({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsedR12.res.bgChain.msg).toContain("background() is terminal");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

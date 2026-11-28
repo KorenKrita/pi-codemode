@@ -1,4 +1,5 @@
 import { inflateSync } from "node:zlib";
+import { resizeImage } from "@earendil-works/pi-coding-agent";
 
 const CRC32_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -215,4 +216,44 @@ export function validateImageStructure(mime: string, data: Buffer): boolean {
     return false;
   }
   return false;
+}
+
+const PROBE_VALID_1X1_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+let pixelDecoderAvailablePromise: Promise<boolean> | null = null;
+
+function isPixelDecoderAvailable(): Promise<boolean> {
+  if (!pixelDecoderAvailablePromise) {
+    pixelDecoderAvailablePromise = resizeImage(PROBE_VALID_1X1_PNG, "image/png")
+      .then((res) => Boolean(res && res.originalWidth === 1 && res.originalHeight === 1))
+      .catch(() => false);
+  }
+  return pixelDecoderAvailablePromise;
+}
+
+export interface DecodableImageResult {
+  valid: boolean;
+  resized?: Awaited<ReturnType<typeof resizeImage>>;
+}
+
+/**
+ * Full decode verification for PNG, JPEG, GIF, and WebP buffers.
+ * Runs fast structural/CRC validation first, then verifies real pixel decoding via
+ * Pi's bundled Photon WASM decoder whenever available so malformed bitstreams (e.g.
+ * zeroed VP8L WebP or bad JPEG scans) are rejected locally before hitting model APIs.
+ */
+export async function validateImageDecodable(mime: string, data: Buffer): Promise<DecodableImageResult> {
+  if (!validateImageStructure(mime, data)) return { valid: false };
+  if (!(await isPixelDecoderAvailable())) return { valid: true };
+  try {
+    const resized = await resizeImage(data, mime);
+    if (!resized || resized.originalWidth <= 0 || resized.originalHeight <= 0) {
+      return { valid: false };
+    }
+    return { valid: true, resized };
+  } catch {
+    return { valid: false };
+  }
 }

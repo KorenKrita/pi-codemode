@@ -752,7 +752,20 @@ export const PRELUDE_SOURCE = `
           throw e;
         }
         const bgCfg = Object.assign(Object.create(null), cfg, { waitForMs: 0, backgroundWake: wake });
-        return callHost("shell", [bgCfg], activeStack()).then(attachJobMethods);
+        const p = callHost("shell", [bgCfg], activeStack()).then(attachJobMethods);
+        for (const m of ["cwd", "timeout", "waitFor", "nothrow", "quiet", "survive", "text", "lines", "json", "background"]) {
+          nativeDefProp(p, m, {
+            value: () => {
+              const e = new TypeError("background() is terminal; chain ." + m + "() before .background({ wake })");
+              e.code = "INVALID_OPTION";
+              e.toolName = "bash";
+              throw e;
+            },
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        return p;
       },
       nothrow(flag = true) {
         if (typeof flag !== "boolean") {
@@ -844,6 +857,11 @@ export const PRELUDE_SOURCE = `
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
         const rendered = arg && arg.__cm_raw_shell ? arg.value : shellEscapeArg(arg);
+        if (nativeStrIndexOf.call(rendered, "\\0") !== -1) {
+          const e = new TypeError("Interpolated value in tagged $ template contains a NUL (\\\\0) byte; pass binary data via files or base64");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
         cmd += rendered + (first[i + 1] ?? "");
       }
       return makeShellBuilder(validateShellCmd(cmd));
@@ -1697,16 +1715,16 @@ export const PRELUDE_SOURCE = `
   const safeFormatDiagValue = (val, pretty) => {
     if (typeof val === "string") return val;
     if (val === undefined) return "undefined";
+    if (val && typeof val === "object" && nativeHasOwn(Object.prototype, "toJSON")) {
+      try {
+        return formatPreviewVm(val, { maxDepth: 4, maxItems: 50, maxStringChars: 500 });
+      } catch {
+        return String(val);
+      }
+    }
     try {
       const s = pretty ? nativeStringify(val, null, 2) : nativeStringify(val);
-      if (typeof s === "string") {
-        // Detect inherited Object.prototype.toJSON collapsing a non-empty plain object to "{}"
-        if (s === "{}" && val && typeof val === "object" && !nativeArrayIsArray(val) && !nativeHasOwn(val, "toJSON")) {
-          const ownKeys = nativeObjectKeys(val);
-          if (ownKeys.length > 0) return formatPreviewVm(val, { maxDepth: 4, maxItems: 50, maxStringChars: 500 });
-        }
-        return s;
-      }
+      if (typeof s === "string") return s;
     } catch {}
     try {
       return formatPreviewVm(val, { maxDepth: 4, maxItems: 50, maxStringChars: 500 });
@@ -1742,7 +1760,16 @@ export const PRELUDE_SOURCE = `
 
   const globalsMap = {
     text: (val) => emitSync("text", { text: safeFormatDiagValue(val, true) }),
-    image: (val) => callHost("image", [val]),
+    image: async (val) => {
+      if (typeof val === "string") return callHost("image", [val]);
+      if (val && typeof val === "object" && !nativeArrayIsArray(val)) {
+        const clean = Object.create(null);
+        if (nativeHasOwn(val, "mimeType")) clean.mimeType = val.mimeType;
+        if (nativeHasOwn(val, "data")) clean.data = val.data;
+        return callHost("image", [clean]);
+      }
+      return callHost("image", [val]);
+    },
     tools: toolsProxy,
     mcp: mcpFn,
     $: dollarFn,
@@ -1845,9 +1872,11 @@ export const PRELUDE_SOURCE = `
         if (t === "bigint" || t === "symbol" || t === "function") {
           return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
         }
-        // Check special built-ins (Map/Set/Date/RegExp/Error/TypedArray) or non-JSON-safe objects (BigInt/circular)
+        // Check special built-ins (Map/Set/Date/RegExp/Error/TypedArray), tampered Object.prototype.toJSON, or non-JSON-safe objects;
+        // serialize once to a string so nested getters are read at most once and inherited toJSON cannot spoof cells.
         try {
           if (
+            nativeHasOwn(Object.prototype, "toJSON") ||
             v instanceof Map ||
             v instanceof Set ||
             v instanceof RegExp ||
@@ -1856,8 +1885,8 @@ export const PRELUDE_SOURCE = `
           ) {
             return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
           }
-          nativeStringify(v);
-          return v;
+          const json = nativeStringify(v);
+          return typeof json === "string" ? json : formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
         } catch {
           return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
         }

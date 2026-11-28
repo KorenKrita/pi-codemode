@@ -38,6 +38,7 @@ import {
   expandHomePath,
   resolvePathSymlinkSafe,
   resolveUndoTargetPath,
+  validateImageDecodable,
   validateImageStructure,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
@@ -1839,7 +1840,8 @@ export class CellRunner {
             failImage("invalid base64", "image() data is not valid base64");
           }
           const buf = Buffer.from(cleanB64, "base64");
-          if (!validateImageStructure(mimeType, buf)) {
+          const decoded = await validateImageDecodable(mimeType, buf);
+          if (!decoded.valid) {
             failImage(
               `invalid or truncated ${mimeType} payload`,
               `image() decoded bytes are not a valid complete ${mimeType} image (refusing to attach corrupt or truncated image data)`,
