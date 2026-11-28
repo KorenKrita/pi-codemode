@@ -247,15 +247,14 @@ export function modify(bytes: Buffer | Uint8Array, fn: (lfText: string) => strin
   for (let j = 0; j < result.length - 1; j++) {
     if (result[j]!.eol === "") result[j]!.eol = dominant;
   }
-  // Prevent an isolated CR followed by an empty LF line from coalescing into a single CRLF.
-  // Never mutate an untouched kept line's EOL when an adjacent newly inserted line caused the clash.
+  // A CR followed by an empty LF line would coalesce. Use CRLF on the edited side
+  // when possible: it neither starts with LF nor ends with CR, so it cannot create another clash.
   for (let j = 1; j < result.length; j++) {
-    if (result[j - 1]!.eol === "\r" && result[j]!.text === "" && result[j]!.eol === "\n") {
-      if (!result[j - 1]!.kept && result[j]!.kept) {
-        result[j - 1]!.eol = "\n";
-      } else {
-        result[j]!.eol = "\r";
-      }
+    const prev = result[j - 1]!;
+    const curr = result[j]!;
+    if (prev.eol === "\r" && curr.text === "" && curr.eol === "\n") {
+      if (!prev.kept && curr.kept) prev.eol = "\r\n";
+      else curr.eol = "\r\n";
     }
   }
   const body = Buffer.from(result.map(({ text, eol }) => text + eol).join(""), "utf8");

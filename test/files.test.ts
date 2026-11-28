@@ -191,6 +191,33 @@ describe("line-preserving modify", () => {
     expect(modify(b("\ufeffa\n"), () => "")).toEqual(b("\ufeff"));
   });
 
+  test("preserves the logical LF view when blanking a line between CR and a kept empty LF line", () => {
+    const input = b("\ufeffa\rb\n\nc\r\n");
+    const next = (s: string) => s.replace("b", "");
+    const output = modify(input, next);
+    expect(output.subarray(3).toString().replace(/\r\n|\r/g, "\n")).toBe("a\n\n\nc\n");
+    expect(output).toEqual(b("\ufeffa\r\r\n\nc\r\n"));
+    expect(modify(input, (s) => s)).toEqual(input);
+    expect(modify(output, (s) => s)).toEqual(output);
+  });
+
+  test("round-trips consecutive empty edits across generated mixed EOLs", () => {
+    const eols = ["\r", "\n", "\r\n"];
+    for (const a of eols) for (const x of eols) for (const y of eols) for (const z of eols) {
+      for (const tail of ["", ...eols]) {
+        const input = b(`a${a}x${x}y${y}z${z}\nw${tail}`);
+        expect(modify(input, (s) => s)).toEqual(input);
+        for (let mask = 1; mask < 8; mask++) {
+          const next = (s: string) => s.replace(/[xyz]/g, (line) =>
+            mask & (1 << "xyz".indexOf(line)) ? "" : line);
+          const view = input.toString().replace(/\r\n|\r/g, "\n");
+          const output = modify(input, next);
+          expect(output.toString().replace(/\r\n|\r/g, "\n")).toBe(next(view));
+        }
+      }
+    }
+  });
+
   test("uses deterministic Myers anchors around repetitions and distant hunks", () => {
     const input = b("A\r\ndup\rdup\nB\r\ndup\rC\r\n");
     const next = () => "A\ndup\nB\ndup\nnew\nC\n";
