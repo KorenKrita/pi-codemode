@@ -155,12 +155,15 @@ export const PRELUDE_SOURCE = `
     activeCellGen += 1;
     activeCellRunning = true;
     suppressPublishThisCell = false;
+    keptThisCell = Object.create(null);
     exitHasValue = false;
     exitValue = undefined;
     return activeCellGen;
   }, false);
+  let keptThisCell = Object.create(null);
   defineLocked(globalThis, "__cm_end_cell", () => {
     activeCellRunning = false;
+    keptThisCell = Object.create(null);
   }, false);
 
   const safeCtorName = (val, fallback) => {
@@ -220,7 +223,7 @@ export const PRELUDE_SOURCE = `
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
   defineLocked(globalThis, "__cm_has", (k) => nativeHasOwn(meta, k), false);
   defineLocked(globalThis, "__cm_set", (k, v, kind) => {
-    if (suppressPublishThisCell) return;
+    if (suppressPublishThisCell || nativeHasOwn(keptThisCell, k)) return;
     ns[k] = v;
     meta[k] = kind;
   }, false);
@@ -588,7 +591,14 @@ export const PRELUDE_SOURCE = `
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
       const methods = {
-        waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
+        waitFor: (ms) => {
+          if (ms !== undefined && (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 2147483647)) {
+            const e = new TypeError("handle.waitFor(ms?) requires a finite number from 0 to 2147483647");
+            e.code = "INVALID_OPTION"; e.toolName = "bash";
+            throw e;
+          }
+          return callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]).then(attachJobMethods);
+        },
         tail: (opts) => {
           if (opts !== undefined) {
             if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
@@ -663,16 +673,16 @@ export const PRELUDE_SOURCE = `
         return nextBuilder({ ...cfg, cwd: dir });
       },
       timeout(ms) {
-        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1) {
-          const e = new TypeError(".timeout(ms) requires a finite number >= 1");
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1 || ms > 14400000) {
+          const e = new TypeError(".timeout(ms) requires a finite number from 1 to 14400000");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
         return nextBuilder({ ...cfg, timeoutMs: Math.trunc(ms) });
       },
       waitFor(ms) {
-        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
-          const e = new TypeError(".waitFor(ms) requires a finite number >= 0");
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 2147483647) {
+          const e = new TypeError(".waitFor(ms) requires a finite number from 0 to 2147483647");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
@@ -692,7 +702,14 @@ export const PRELUDE_SOURCE = `
         }
         return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }], activeStack()).then(attachJobMethods);
       },
-      nothrow() { return nextBuilder({ ...cfg, nothrow: true }); },
+      nothrow(flag = true) {
+        if (typeof flag !== "boolean") {
+          const e = new TypeError(".nothrow(flag?) requires a boolean when provided");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        return nextBuilder({ ...cfg, nothrow: flag });
+      },
       quiet() {
         if (cfg.mode !== "full") {
           const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
@@ -701,7 +718,14 @@ export const PRELUDE_SOURCE = `
         }
         return nextBuilder({ ...cfg, quiet: true });
       },
-      survive(flag = true) { return nextBuilder({ ...cfg, survive: Boolean(flag) }); },
+      survive(flag = true) {
+        if (typeof flag !== "boolean") {
+          const e = new TypeError(".survive(flag?) requires a boolean when provided");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        return nextBuilder({ ...cfg, survive: flag });
+      },
       text() {
         if (cfg.quiet) {
           const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
@@ -772,9 +796,12 @@ export const PRELUDE_SOURCE = `
   dollarFn.raw = (val) => {
     const marker = { __cm_raw_shell: true, value: String(val) };
     const misuse = () => {
-      throw new TypeError(
+      const e = new TypeError(
         '$.raw(val) returns an interpolation token for tagged $ templates — pass it inside a tagged $ template or use $("...").text(), not $.raw("...").text()',
       );
+      e.code = "INVALID_OPERATION";
+      e.toolName = "bash";
+      throw e;
     };
     for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "background", "cwd", "survive", "then"]) {
       nativeDefProp(marker, m, { value: misuse, enumerable: false, configurable: false });
@@ -843,7 +870,13 @@ export const PRELUDE_SOURCE = `
       if (t === "string") {
         const strLimit = depth === 0 && opts.maxStringChars === undefined ? Math.max(maxStr, 800) : maxStr;
         if (v.length <= strLimit) return consume(nativeStringify(v));
-        return consume(nativeStringify(v.slice(0, strLimit)) + "… (" + v.length + " chars)");
+        let cut = strLimit;
+        if (cut > 0) {
+          const hi = v.charCodeAt(cut - 1);
+          const lo = v.charCodeAt(cut);
+          if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) cut--;
+        }
+        return consume(nativeStringify(v.slice(0, cut)) + "… (" + v.length + " chars)");
       }
       if (t === "bigint") return consume(String(v) + "n");
       if (t === "number" || t === "boolean" || t === "symbol") return consume(String(v));
@@ -1085,7 +1118,15 @@ export const PRELUDE_SOURCE = `
     if (extra.length > 0 && extra.some((a) => a !== undefined)) {
       throw invalidOptionError("read.json", "read.json(path) takes only a path argument (no options)");
     }
-    const rawText = await callHost("read", [p, { attach: false }]);
+    let rawText;
+    try {
+      rawText = await callHost("read", [p, { attach: false }]);
+    } catch (err) {
+      if (err && typeof err === "object" && err.toolName === "read") {
+        err.toolName = "read.json";
+      }
+      throw err;
+    }
     if (typeof rawText !== "string") {
       const e = new SyntaxError("Cannot parse non-text file as JSON: " + p);
       e.code = "INVALID_JSON";
@@ -1162,6 +1203,9 @@ export const PRELUDE_SOURCE = `
       // an empty reversed range asks for zero lines and should still succeed.
       if (emptyRange && err && typeof err === "object" && err.code === "EFBIG") {
         return [];
+      }
+      if (err && typeof err === "object" && err.toolName === "read") {
+        err.toolName = "read.lines";
       }
       throw err;
     }
@@ -1244,16 +1288,22 @@ export const PRELUDE_SOURCE = `
     }
     return opts;
   };
-  const writeFn = (path, content, opts) => {
+  const writeFn = (path, content, opts, ...extra) => {
     const p = requirePathArg("write(path, content, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("write", "write(path, content, opts?) takes at most 3 arguments");
+    }
     if (typeof content !== "string") {
       throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
     }
     validateWriteOpts("write", opts, false);
     return callHost("write", [p, content, opts]);
   };
-  writeFn.json = async (path, val, opts) => {
+  writeFn.json = async (path, val, opts, ...extra) => {
     const p = requirePathArg("write.json(path, val, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("write.json", "write.json(path, val, opts?) takes at most 3 arguments");
+    }
     validateWriteOpts("write.json", opts, true);
     const indent = opts?.indent ?? 2;
     let serialized;
@@ -1272,14 +1322,20 @@ export const PRELUDE_SOURCE = `
     const hostOpts = opts?.expectedHash !== undefined ? { expectedHash: opts.expectedHash } : undefined;
     return callHost("write", [p, serialized + "\\n", hostOpts]);
   };
-  writeFn.bytes = (path, data, opts) => {
+  writeFn.bytes = (path, data, opts, ...extra) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("write.bytes", "write.bytes(path, data, opts?) takes at most 3 arguments");
+    }
     validateWriteOpts("write.bytes", opts, false);
     const u8 = toUint8Array(data);
     return callHost("write_bytes", [p, encodeBytesToBase64(u8), opts]);
   };
-  writeFn.base64 = (path, b64, opts) => {
+  writeFn.base64 = (path, b64, opts, ...extra) => {
     const p = requirePathArg("write.base64(path, base64, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) takes at most 3 arguments");
+    }
     if (typeof b64 !== "string") {
       throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) requires a base64 string");
     }
@@ -1373,6 +1429,7 @@ export const PRELUDE_SOURCE = `
     }
     const fnSource = Function.prototype.toString.call(fn);
     return callHost("keep", [name, fnSource]).then((res) => {
+      keptThisCell[name] = true;
       ns[name] = fn;
       meta[name] = "const";
       if (!nativeHasOwn(globalThis, name) || nativeHasOwn(keptGlobals, name)) {
@@ -1511,14 +1568,43 @@ export const PRELUDE_SOURCE = `
       if (!nativeArrayIsArray(rows)) {
         throw invalidOptionError("table", "table(rows, opts?) requires an array of rows");
       }
+      const safeCellVal = (v) => {
+        if (v === undefined || v === null) return null;
+        const t = typeof v;
+        if (t === "string" || t === "number" || t === "boolean") return v;
+        if (t === "bigint" || t === "symbol" || t === "function") {
+          return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
+        }
+        // Check special built-ins (Map/Set/Date/RegExp/Error/TypedArray) or non-JSON-safe objects (BigInt/circular)
+        try {
+          if (
+            v instanceof Map ||
+            v instanceof Set ||
+            v instanceof RegExp ||
+            v instanceof Error ||
+            nativeIsView(v)
+          ) {
+            return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
+          }
+          nativeStringify(v);
+          return v;
+        } catch {
+          return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
+        }
+      };
       // Preserve own keys whose value is undefined across the JSON host bridge (JSON.stringify omits undefined values).
       const normalizedRows = rows.map((row) => {
-        if (!row || typeof row !== "object" || nativeArrayIsArray(row)) return row;
+        if (!row || typeof row !== "object" || nativeArrayIsArray(row)) return safeCellVal(row);
         const out = Object.create(null);
         for (const k of nativeObjectKeys(row)) {
-          const v = row[k];
+          let v;
+          try {
+            v = row[k];
+          } catch (e) {
+            v = "[Thrown: " + safeErrMsg(e) + "]";
+          }
           nativeDefProp(out, k, {
-            value: v === undefined ? null : v,
+            value: safeCellVal(v),
             enumerable: true,
             writable: true,
             configurable: true,
@@ -1532,11 +1618,11 @@ export const PRELUDE_SOURCE = `
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
     forget: Object.assign(
       (name) => {
-        const key = String(name ?? "");
-        const existed = globalThis.__cm_delete(key);
-        if (key) {
-          emitSync("forget", { name: key });
+        if (typeof name !== "string" || !name.trim()) {
+          throw invalidOptionError("forget", "forget(name) requires a non-empty variable or helper name string");
         }
+        const existed = globalThis.__cm_delete(name);
+        emitSync("forget", { name });
         return existed;
       },
       {
@@ -1560,6 +1646,7 @@ export const PRELUDE_SOURCE = `
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
     jobs: (opts) => {
+      const VALID_JOB_STATUSES = new Set(["starting", "running", "exited", "killed", "unknown"]);
       if (opts !== undefined) {
         if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
           throw invalidOptionError("jobs", "jobs(opts?) requires an object ({ running?, status? })");
@@ -1572,8 +1659,13 @@ export const PRELUDE_SOURCE = `
         if (opts.running !== undefined && typeof opts.running !== "boolean") {
           throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
         }
-        if (opts.status !== undefined && typeof opts.status !== "string") {
-          throw invalidOptionError("jobs", "jobs(opts): status must be a string");
+        if (opts.status !== undefined) {
+          if (typeof opts.status !== "string" || !VALID_JOB_STATUSES.has(opts.status)) {
+            throw invalidOptionError("jobs", 'jobs(opts): status must be one of "starting", "running", "exited", "killed", "unknown"');
+          }
+        }
+        if (opts.running !== undefined && opts.status !== undefined) {
+          throw invalidOptionError("jobs", "jobs(opts): specify either running or status, not both");
         }
       }
       return callHost("jobs", opts === undefined ? [] : [opts]).then((list) =>
@@ -1594,8 +1686,28 @@ export const PRELUDE_SOURCE = `
     job: (id) => {
       const jid = typeof id === "string" ? id.trim() : "";
       if (!jid) {
-        throw new TypeError("job(id) requires a non-empty jobId string. Call jobs() to list jobs.");
+        throw invalidOptionError("job", "job(id) requires a non-empty jobId string. Call jobs() to list jobs.");
       }
+      const validateJobWaitFor = (ms) => {
+        if (ms !== undefined && (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 2147483647)) {
+          throw invalidOptionError("bash", "handle.waitFor(ms?) requires a finite number from 0 to 2147483647");
+        }
+      };
+      const validateJobTail = (opts) => {
+        if (opts === undefined) return;
+        if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+          throw invalidOptionError("bash", "handle.tail(opts?) requires an object ({ bytes?, lines? })");
+        }
+        for (const k of nativeObjectKeys(opts)) {
+          if (k !== "bytes" && k !== "lines") {
+            throw invalidOptionError("bash", 'handle.tail(opts): unknown option "' + k + '" (allowed: bytes, lines)');
+          }
+          const v = opts[k];
+          if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) {
+            throw invalidOptionError("bash", "handle.tail(opts): " + k + " must be a non-negative finite number");
+          }
+        }
+      };
       const attach = (val) => {
         if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
         const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
@@ -1617,8 +1729,14 @@ export const PRELUDE_SOURCE = `
           ...(exitCode !== undefined ? { exitCode } : {}),
         });
         const methods = {
-          waitFor: (ms) => callHost("job_wait_for", [val.jobId, ms]).then(attach),
-          tail: (opts) => callHost("job_tail", [val.jobId, opts]),
+          waitFor: (ms) => {
+            validateJobWaitFor(ms);
+            return callHost("job_wait_for", ms === undefined ? [val.jobId] : [val.jobId, Math.trunc(ms)]).then(attach);
+          },
+          tail: (opts) => {
+            validateJobTail(opts);
+            return callHost("job_tail", [val.jobId, opts]);
+          },
           kill: () => callHost("job_kill", [val.jobId]),
           status: () => callHost("job_status", [val.jobId]).then(attach),
           adopt: (reason) => callHost("job_adopt", [val.jobId, reason]),
@@ -1651,8 +1769,14 @@ export const PRELUDE_SOURCE = `
       };
       const p = callHost("job", [jid]).then(attach);
       return Object.assign(p, {
-        waitFor: (ms) => callHost("job_wait_for", [jid, ms]).then(attach),
-        tail: (opts) => callHost("job_tail", [jid, opts]),
+        waitFor: (ms) => {
+          validateJobWaitFor(ms);
+          return callHost("job_wait_for", ms === undefined ? [jid] : [jid, Math.trunc(ms)]).then(attach);
+        },
+        tail: (opts) => {
+          validateJobTail(opts);
+          return callHost("job_tail", [jid, opts]);
+        },
         kill: () => callHost("job_kill", [jid]),
         status: () => callHost("job_status", [jid]).then(attach),
         adopt: (reason) => callHost("job_adopt", [jid, reason]),
@@ -1727,7 +1851,12 @@ export const PRELUDE_SOURCE = `
     },
     raw: rawProxy,
     console: consoleObj,
-    sleep: (ms) => callHost("sleep", [ms]),
+    sleep: (ms) => {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+        throw invalidOptionError("sleep", "sleep(ms) requires a finite non-negative number");
+      }
+      return callHost("sleep", [ms]);
+    },
     exit: (...args) => {
       exitHasValue = args.length > 0;
       exitValue = args.length > 0 ? args[0] : undefined;

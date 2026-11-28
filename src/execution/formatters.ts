@@ -63,7 +63,13 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
     if (typeof v === "string") {
       const strLimit = depth === 0 && opts.maxStringChars === undefined ? Math.max(maxStr, 800) : maxStr;
       if (v.length <= strLimit) return consume(JSON.stringify(v));
-      return consume(`${JSON.stringify(v.slice(0, strLimit))}… (${v.length} chars)`);
+      let cut = strLimit;
+      if (cut > 0) {
+        const hi = v.charCodeAt(cut - 1);
+        const lo = v.charCodeAt(cut);
+        if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) cut--;
+      }
+      return consume(`${JSON.stringify(v.slice(0, cut))}… (${v.length} chars)`);
     }
     if (typeof v === "bigint") return consume(`${v}n`);
     if (typeof v === "number" || typeof v === "boolean" || typeof v === "symbol") {

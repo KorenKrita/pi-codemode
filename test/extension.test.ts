@@ -1468,6 +1468,99 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         writeDir: "EISDIR",
         undoTrashed: "UNDO_TRASHED",
       });
+
+      // 8. Round-4 regressions: symlink retarget undo guard, keep() overriding persisted function,
+      //    handle.waitFor/timeout/nothrow/survive/job/jobs/$.raw/sleep/forget strict guards,
+      //    table() with BigInt/circular/Map/Set, preview() surrogate-pair safety, describeTool(call) round-trip
+      const rR4a = await controller.executeCodemodeCall(
+        "df4-fn",
+        `function shadowFn(x) { return x + 1; } return shadowFn(5);`,
+        undefined,
+        ctx,
+      );
+      expect(rR4a.ok, rR4a.text).toBe(true);
+      const rR4b = await controller.executeCodemodeCall(
+        "df4-keep",
+        `await keep("shadowFn", (x) => x + 100); return true;`,
+        undefined,
+        ctx,
+      );
+      expect(rR4b.ok, rR4b.text).toBe(true);
+      const rR4c = await controller.executeCodemodeCall(
+        "df4-check",
+        `
+          const codes = {};
+          const cap = async (k, fn) => { try { await fn(); codes[k] = "OK"; } catch (e) { codes[k] = e.code || e.name; } };
+          const keptResult = shadowFn(5);
+          await write("sym-a.txt", "before-a");
+          await write("sym-b.txt", "after");
+          await $("ln -s sym-a.txt sym-link.txt");
+          await write("sym-link.txt", "after");
+          await $("ln -sf sym-b.txt sym-link.txt");
+          await cap("symlinkUndo", () => undo("sym-link.txt"));
+          const bAfter = await read("sym-b.txt");
+          await write("nested/sub/new.txt", "nested-ok");
+          const nestedUndo = await undo("nested/sub/new.txt");
+          if (!nestedUndo.deleted) throw new Error("nested undo did not delete");
+          const bg = await $("sleep 0.05").background({ wake: false });
+          await cap("hwNaN", () => bg.waitFor(NaN));
+          await cap("hwNeg", () => bg.waitFor(-1));
+          await cap("hwStr", () => bg.waitFor("10"));
+          await bg.waitFor(150);
+          await cap("timeoutHigh", () => $("echo a").timeout(1e12));
+          await cap("nothrowStr", () => $("echo a").nothrow("x"));
+          await cap("surviveStr", () => $("echo a").survive("x"));
+          await cap("jobEmpty", () => job(""));
+          await cap("rawMisuse", () => $.raw("x").text());
+          await cap("jobsBadStatus", () => jobs({ status: "bogus" }));
+          await cap("jobsBoth", () => jobs({ running: true, status: "exited" }));
+          await cap("sleepNeg", () => sleep(-1));
+          await cap("forgetEmpty", () => forget(""));
+          await cap("writeExtra", () => write("sym-a.txt", "x", {}, 13));
+          await cap("readLinesEndZero", () => read.lines("sym-a.txt", 1, NaN));
+          await cap("editDir", () => edit(".", "a", "b"));
+          await cap("modifyDir", () => modify(".", (s) => s));
+          const circ = { a: 1 }; circ.self = circ;
+          const tbl = await table([{ n: 3n, c: circ, m: new Map([["k", 1]]), s: new Set([2]) }]);
+          const emojiPrev = await preview("😀".repeat(10), { maxStringChars: 3 });
+          const schemaHelp = await help(describeTool.schema);
+          const roundTrip = await describeTool("tools.read");
+          return { keptResult, bAfter, codes, tbl, emojiPrev, hasSchemaHelp: schemaHelp.includes("parameters"), hasRoundTrip: roundTrip.includes("read") };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR4c.ok, rR4c.text).toBe(true);
+      const parsedR4 = JSON.parse(rR4c.text.split("\n\n")[0]!);
+      expect(parsedR4.keptResult).toBe(105);
+      expect(parsedR4.bAfter).toBe("after");
+      expect(parsedR4.tbl).toContain("3n");
+      expect(parsedR4.tbl).toContain("[Circular]");
+      expect(parsedR4.tbl).toContain("Map(1)");
+      expect(parsedR4.tbl).toContain("Set(1)");
+      expect(parsedR4.emojiPrev).not.toContain("\\ud83d");
+      expect(parsedR4.emojiPrev).toBe("\"😀\"… (20 chars)");
+      expect(parsedR4.hasSchemaHelp).toBe(true);
+      expect(parsedR4.hasRoundTrip).toBe(true);
+      expect(parsedR4.codes).toEqual({
+        symlinkUndo: "SYMLINK_RETARGETED",
+        hwNaN: "INVALID_OPTION",
+        hwNeg: "INVALID_OPTION",
+        hwStr: "INVALID_OPTION",
+        timeoutHigh: "INVALID_OPTION",
+        nothrowStr: "INVALID_OPTION",
+        surviveStr: "INVALID_OPTION",
+        jobEmpty: "INVALID_OPTION",
+        rawMisuse: "INVALID_OPERATION",
+        jobsBadStatus: "INVALID_OPTION",
+        jobsBoth: "INVALID_OPTION",
+        sleepNeg: "INVALID_OPTION",
+        forgetEmpty: "INVALID_OPTION",
+        writeExtra: "INVALID_OPTION",
+        readLinesEndZero: "INVALID_OPTION",
+        editDir: "EISDIR",
+        modifyDir: "EISDIR",
+      });
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

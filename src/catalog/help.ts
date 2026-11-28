@@ -45,7 +45,7 @@ const TOPICS = {
     "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh; interpolated values in tagged templates are shell-quoted automatically — wrap intentional raw shell fragments in $.raw(val)). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget (positive .waitFor(ms) may schedule a completion wakeup if the job is still running — use .background({ wake: false }) + handle.waitFor(ms) for silent observation); .quiet() sets output to \"\" on the resolved job object (cannot be combined with .text()/.lines()/.json()). Captured output retains the last 64 KiB (`truncated: true` on the resolved job object when output exceeded 64 KiB; redirect large output to a file when complete output is required). For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job, including after a pending handle wait or same-session tree navigation. If you directly observe that job finish (e.g. handle.status() or handle.waitFor(ms)) before delivery, its follow-up is cancelled; listing jobs() does not cancel it. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup. stderr is merged into output. Use jobs({ running?: boolean }) or job(id) to inspect jobs.",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode?, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
-    "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline); $.raw(val) for unquoted fragments inside tagged $ templates",
+    "- $(cmd).text(): Promise<string | JobHandle> (strips trailing newline; returns running JobHandle if .waitFor(ms) expires before exit); same JobHandle fallback for $(cmd).json() and $(cmd).lines() (.text()/.lines() do not signal 64 KiB truncation — check .truncated on plain await $()); $.raw(val) for unquoted fragments inside tagged $ templates",
     "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
     "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (`outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
@@ -114,6 +114,7 @@ const GLOBALS = {
 
 const SUBHELPERS = {
   "$.raw": ["$.raw(val: unknown)", "Interpolate intentional raw shell text instead of shell-quoting it."],
+  "describeTool.schema": ["describeTool.schema(name: string): Promise<ToolSchemaInfo | null>", "Return a tool descriptor (name, scriptName, description, parameters JSON Schema, outputSchema, namespace) or null if not found; read .parameters for the input JSON Schema."],
   "keep.save": ["keep.save(name: string)", "Terminal control: seals the current cell and asks for approval to save a branch helper in personal.<name>."],
   "models.classify": ["models.classify(args: ClassifyArgs)", "Classify an input."],
   "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
@@ -190,11 +191,11 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
     "- read.json(path): Promise<any>; read.lines(path, startLine?, endLine?) | read.lines(path, { offset?, limit?, lineNumbers? }): Promise<string[]> (1-based inclusive; strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
     "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
-    "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
-    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
+    "- edit(path, oldStr, newStr) | edit(path, [[oldStr, newStr], ...]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
+    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM, per-line EOL & original trailing-newline state even on mixed CRLF/LF files)",
     ...(hasGrep ? [FILES_GREP_LINE] : []),
     ...(findParts.length > 0 ? [`- ${findParts.join("; ")}`] : []),
-    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
+    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (history is keyed by supplied path and refuses retargeted symlinks with SYMLINK_RETARGETED; restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
     "- trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing unless { ignoreMissing: true })",
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
@@ -222,7 +223,7 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
     "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while declarations inside `{ ... }` block scope do not), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell), _ (previous cell's return value), exit(value?) (exits the cell early, committing prior bindings and optionally returning value), personal.<name> (approved read-only personal helpers). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await sleep(ms), await recycle() (schedules VM reset after the current cell completes).",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
     ...terminalLines,
-    "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, or process.",
+    "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, process, or Intl.",
   ].join("\n");
 }
 
@@ -262,7 +263,21 @@ function withGuidelines(doc: string, guidelines?: readonly string[]): string {
   return guidelines?.length ? [doc, "", "Guidelines:", ...new Set(guidelines)].join("\n") : doc;
 }
 
-function toolByName(name: string, snapshot: CatalogSnapshot): LoadoutToolInfo | undefined {
+function normalizeToolLookupName(raw: string): string {
+  const trimmed = raw.trim();
+  const mcpCall = /^mcp\(\s*(['"])([^'"]+)\1\s*\)\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
+  if (mcpCall) {
+    return `${mcpCall[2]}.${mcpCall[3]}`;
+  }
+  const toolsCall = /^tools\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
+  if (toolsCall) {
+    return toolsCall[1]!;
+  }
+  return trimmed;
+}
+
+function toolByName(rawName: string, snapshot: CatalogSnapshot): LoadoutToolInfo | undefined {
+  const name = normalizeToolLookupName(rawName);
   const tools = callable(snapshot);
   const exact = tools.find((tool) => tool.name === name);
   if (exact) return exact;

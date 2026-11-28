@@ -17,6 +17,7 @@ import {
   expandHomePath,
   readLocalFileWithHash,
   resolvePathSymlinkSafe,
+  resolveUndoTargetPath,
   writeIfLocal,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
@@ -56,6 +57,7 @@ function makeCodedError(message: string, props: Record<string, unknown>): Error 
   Object.assign(err, props);
   return err;
 }
+
 
 function decodeStrictBase64(raw: string, path: string): Buffer {
   const cleaned = raw.replace(/[\r\n\t ]+/g, "");
@@ -332,15 +334,20 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        aroundCommit: (commitRes, commit) => commitRes.preHash === commitRes.postHash ? commit() : undoStore.recordMutationAround({
-          branchId,
-          toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
-          filePath: absPath,
-          preHash: commitRes.preHash,
-          postHash: commitRes.postHash,
-          preBytes: commitRes.preBytes,
-          op: hasBase64 ? "write_bytes" : (params.mutationOp === "modify" ? "modify" : "write"),
-        }, commit),
+        aroundCommit: async (commitRes, commit) => {
+          if (commitRes.preHash === commitRes.postHash) return commit();
+          const targetPath = await resolveUndoTargetPath(absPath);
+          return undoStore.recordMutationAround({
+            branchId,
+            toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
+            filePath: absPath,
+            targetPath,
+            preHash: commitRes.preHash,
+            postHash: commitRes.postHash,
+            preBytes: commitRes.preBytes,
+            op: hasBase64 ? "write_bytes" : (params.mutationOp === "modify" ? "modify" : "write"),
+          }, commit);
+        },
       });
 
       return {
@@ -414,15 +421,20 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        aroundCommit: (commitRes, commit) => commitRes.preHash === commitRes.postHash ? commit() : undoStore.recordMutationAround({
-          branchId,
-          toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
-          filePath: absPath,
-          preHash: commitRes.preHash,
-          postHash: commitRes.postHash,
-          preBytes: commitRes.preBytes,
-          op: "edit",
-        }, commit),
+        aroundCommit: async (commitRes, commit) => {
+          if (commitRes.preHash === commitRes.postHash) return commit();
+          const targetPath = await resolveUndoTargetPath(absPath);
+          return undoStore.recordMutationAround({
+            branchId,
+            toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
+            filePath: absPath,
+            targetPath,
+            preHash: commitRes.preHash,
+            postHash: commitRes.postHash,
+            preBytes: commitRes.preBytes,
+            op: "edit",
+          }, commit);
+        },
       });
 
       return {

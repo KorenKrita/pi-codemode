@@ -38,6 +38,7 @@ import {
   readLocalFileWithHash,
   expandHomePath,
   resolvePathSymlinkSafe,
+  resolveUndoTargetPath,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
@@ -912,12 +913,13 @@ export class CellRunner {
           try {
             pre = await readLocalFileWithHash(abs);
           } catch (err) {
+            const eff = ledger.start({ toolName: "write", op: "write" });
             if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-              throw Object.assign(new Error(`Cannot write "${filePath}": path is a directory`), {
-                code: "EISDIR",
-                toolName: "write",
-              });
+              const msg = `Cannot write "${filePath}": path is a directory`;
+              ledger.finish(eff, { status: "failed", detail: msg });
+              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "write" });
             }
+            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
             throw err;
           }
           const expectedHash = opts.expectedHash ?? pre.hash;
@@ -965,12 +967,13 @@ export class CellRunner {
           try {
             pre = await readLocalFileWithHash(abs);
           } catch (err) {
+            const eff = ledger.start({ toolName: "write", op: "write_bytes" });
             if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-              throw Object.assign(new Error(`Cannot write "${filePath}": path is a directory`), {
-                code: "EISDIR",
-                toolName: "write",
-              });
+              const msg = `Cannot write "${filePath}": path is a directory`;
+              ledger.finish(eff, { status: "failed", detail: msg });
+              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "write" });
             }
+            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
             throw err;
           }
           const expectedHash = opts.expectedHash ?? pre.hash;
@@ -999,20 +1002,45 @@ export class CellRunner {
               ? (args[1] as Array<[string, string]>)
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const pre = await readLocalFileWithHash(abs);
+          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
+          try {
+            pre = await readLocalFileWithHash(abs);
+          } catch (err) {
+            const eff = ledger.start({ toolName: "edit", op });
+            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
+              const msg = `Cannot edit "${filePath}": path is a directory`;
+              ledger.finish(eff, { status: "failed", detail: msg });
+              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "edit" });
+            }
+            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            throw err;
+          }
           if (!pre.exists || pre.bytes === null) {
-            throw Object.assign(new Error(`Cannot edit "${filePath}": file does not exist`), { code: "ENOENT", toolName: "edit" });
+            const msg = `Cannot edit "${filePath}": file does not exist`;
+            const eff = ledger.start({ toolName: "edit", op });
+            ledger.finish(eff, { status: "failed", detail: msg });
+            throw Object.assign(new Error(msg), { code: "ENOENT", toolName: "edit" });
           }
           let original: string;
           try {
             original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes);
           } catch (err) {
+            const msg = `Cannot edit "${filePath}": file is not valid UTF-8`;
+            const eff = ledger.start({ toolName: "edit", op });
+            ledger.finish(eff, { status: "failed", detail: msg });
             throw Object.assign(
-              new Error(`Cannot edit "${filePath}": file is not valid UTF-8`),
+              new Error(msg),
               { code: "INVALID_ENCODING", toolName: "edit", cause: err },
             );
           }
-          const nextContent = applyEdits(original, edits);
+          let nextContent: string;
+          try {
+            nextContent = applyEdits(original, edits);
+          } catch (err) {
+            const eff = ledger.start({ toolName: "edit", op });
+            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            throw err;
+          }
           const outcome = await runNestedTool("edit", "edit", {
             path: filePath,
             content: nextContent,
@@ -1034,9 +1062,24 @@ export class CellRunner {
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const pre = await readLocalFileWithHash(abs);
+          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
+          try {
+            pre = await readLocalFileWithHash(abs);
+          } catch (err) {
+            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
+              const msg = `Cannot modify "${filePath}": path is a directory`;
+              ledger.finish(eff, { status: "failed", detail: msg });
+              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "modify" });
+            }
+            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            throw err;
+          }
           if (!pre.exists || pre.bytes === null) {
-            throw Object.assign(new Error(`Cannot modify "${filePath}": file does not exist`), { code: "ENOENT", toolName: "modify" });
+            const msg = `Cannot modify "${filePath}": file does not exist`;
+            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            ledger.finish(eff, { status: "failed", detail: msg });
+            throw Object.assign(new Error(msg), { code: "ENOENT", toolName: "modify" });
           }
           // Extract strict UTF-8 LF view without altering original bytes.
           let lfView = "";
@@ -1166,6 +1209,7 @@ export class CellRunner {
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const cur = await readLocalFileWithHash(abs);
+          const currentTargetPath = await resolveUndoTargetPath(abs);
           let undoToken: string;
           try {
             undoToken = await this.deps.undoStore.prepareUndo({
@@ -1176,6 +1220,7 @@ export class CellRunner {
               filePath: abs,
               steps,
               currentHash: cur.hash,
+              currentTargetPath,
             });
           } catch (err) {
             if (cur.hash === ABSENT_PREIMAGE && this.trashedPaths.has(abs)) {
@@ -1331,7 +1376,17 @@ export class CellRunner {
         case "job_wait_for": {
           checkAdmission("job_wait_for", "job_wait_for");
           const jobId = String(args[0] ?? "");
-          const ms = args[1] == null ? defaultWaitForMs : Math.max(0, Number(args[1]));
+          let ms: number;
+          if (args[1] === undefined) {
+            ms = defaultWaitForMs;
+          } else if (typeof args[1] !== "number" || !Number.isFinite(args[1]) || args[1] < 0 || args[1] > 2_147_483_647) {
+            throw Object.assign(
+              new TypeError("handle.waitFor(ms?) requires a finite number from 0 to 2147483647"),
+              { code: "INVALID_OPTION", toolName: "bash" },
+            );
+          } else {
+            ms = Math.trunc(args[1]);
+          }
           const waitRes = await this.deps.jobManager.waitFor(
             jobId,
             ms,
