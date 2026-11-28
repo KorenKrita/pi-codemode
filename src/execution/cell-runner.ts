@@ -844,7 +844,7 @@ export class CellRunner {
           const sc = outcome.structuredContent ?? {};
           const deleted = sc.hash === ABSENT_PREIMAGE;
           const post = deleted ? null : await readLocalFileWithHash(abs);
-          const fmt = post && post.exists && post.bytes ? inspectTextFormat(post.bytes) : null;
+          const fmt = post && post.exists && post.bytes ? inspectTextFormatIfUtf8(post.bytes) : null;
           const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
           return {
             undone: steps,
@@ -1220,7 +1220,8 @@ export class CellRunner {
             }
             return parsed;
           }
-          return outcome.structuredContent ?? outcome.text;
+          if (outcome.structuredContent !== undefined) return outcome.structuredContent;
+          return external ? rebaseExternalFffGrepText(outcome.text, external) : outcome.text;
         }
 
         case "find": {
@@ -1701,6 +1702,39 @@ function compileGlobPattern(glob: string): RegExp {
   }
   re += "$";
   return new RegExp(re);
+}
+
+function inspectTextFormatIfUtf8(bytes: Buffer): ReturnType<typeof inspectTextFormat> | null {
+  if (bytes.includes(0)) return null;
+  try {
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  return inspectTextFormat(bytes);
+}
+
+function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => string): string {
+  const lines = raw.split(/\r?\n/);
+  let currentFile = "";
+  const out = lines.map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === "No matches found") return line;
+    if (/^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)) {
+      currentFile = "";
+      return line;
+    }
+    if (/^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.test(trimmed)) return line;
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) currentFile = "";
+      return line;
+    }
+    if (currentFile && (/^\s+\d+: ?/.test(line) || /^\s+\d+- ?/.test(line))) return line;
+    const rebased = rebase(line);
+    currentFile = rebased;
+    return rebased;
+  });
+  return out.join("\n");
 }
 
 function formatFilteredGrepText(

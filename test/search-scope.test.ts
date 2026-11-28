@@ -285,6 +285,7 @@ test("external FFF grep rebases both directory and glob hits, not cwd lookalikes
     f.reply = (name) => name === "grep" ? fff("nest/example.txt  [modified in git]\n 1: needle") : undefined;
     for (const path of [f.external, `${f.external}/**/*.txt`, "../external folder/**"]) {
       expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(path)}, structured:true})`))).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });
+      expect(value(await f.cell(`await grep("needle", ${JSON.stringify(path)})`))).toBe(`${file}\n 1: needle`);
     }
     const exact = value(await f.cell(`await grep("needle", {path:${JSON.stringify(file)}, structured:true})`));
     expect(exact).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });

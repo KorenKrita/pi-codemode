@@ -271,13 +271,33 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
     try {
       const target = join(dir, "sample.txt");
       await writeFile(target, "dup\ndup\n");
+      const queue = new FileMutationQueue();
       const nestedTools: NestedToolExecutor = {
-        executeTool: async (name) => {
+        executeTool: async (name, args) => {
           if (name === "bash") {
             return {
               isError: true,
               text: "Command failed (job=abc12345, exit_code=unknown, status=killed, killedBy=timeout, signal=SIGTERM):\npartial out",
             };
+          }
+          if (name === "write") {
+            const p = args as { path: string; content?: string; contentBase64?: string; expectedHash?: string; undoToken?: string };
+            if (p.undoToken) {
+              const undoTarget = undoStore.consumeUndoToken({ token: p.undoToken, sessionId: "sess-errs", filePath: p.path });
+              const res = await writeIfLocal({ filePath: p.path, bytes: undoTarget.targetBytes, expectedHash: undoTarget.expectedHash, queue });
+              return { isError: false, text: "undone", structuredContent: { hash: res.postHash } };
+            }
+            const bytes = p.contentBase64 !== undefined ? Buffer.from(p.contentBase64, "base64") : Buffer.from(p.content ?? "", "utf8");
+            const cur = await readLocalFileWithHash(p.path);
+            const res = await writeIfLocal({ filePath: p.path, bytes, expectedHash: p.expectedHash ?? cur.hash, queue });
+            await undoStore.recordMutation({
+              branchId: "br-errs",
+              filePath: p.path,
+              preHash: res.preHash,
+              postHash: res.postHash,
+              preBytes: res.preBytes,
+            });
+            return { isError: false, text: "wrote", structuredContent: { hash: res.postHash } };
           }
           return { isError: false, text: "ok" };
         },
@@ -345,6 +365,29 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       expect(parsed.editNotUnique).toMatchObject({ code: "EDIT_NOT_UNIQUE", toolName: "edit" });
       expect(parsed.modifyBadRet).toMatchObject({ code: "INVALID_RETURN", toolName: "modify" });
       expect(parsed.undoNoHistory).toMatchObject({ code: "UNDO_NO_HISTORY", toolName: "undo" });
+
+      // Binary undo omits hasBom/lineEndings while text undo keeps them
+      const binFile = join(dir, "raw.bin");
+      const txtFile = join(dir, "note.txt");
+      const undoFmtRes = await runner.run({
+        toolCallId: "tc-bin-1",
+        assistantEntryId: "asst-bin-1",
+        source: `
+          await write.bytes(${JSON.stringify(binFile)}, [0x00, 0x01, 0xde, 0xad, 0xbe, 0xef]);
+          await write.bytes(${JSON.stringify(binFile)}, [0x11, 0x22]);
+          const binUndo = await undo(${JSON.stringify(binFile)});
+          await write(${JSON.stringify(txtFile)}, "hello\\r\\n");
+          await write(${JSON.stringify(txtFile)}, "changed\\r\\n");
+          const txtUndo = await undo(${JSON.stringify(txtFile)});
+          return { binUndo, txtUndo };
+        `,
+      });
+      expect(undoFmtRes.ok).toBe(true);
+      const undoFmt = JSON.parse(undoFmtRes.text) as { binUndo: Record<string, unknown>; txtUndo: Record<string, unknown> };
+      expect("hasBom" in undoFmt.binUndo).toBe(false);
+      expect("lineEndings" in undoFmt.binUndo).toBe(false);
+      expect(undoFmt.txtUndo.hasBom).toBe(false);
+      expect(undoFmt.txtUndo.lineEndings).toBe("crlf");
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();
