@@ -1,0 +1,329 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { KeyStore } from "../src/crypto/index.ts";
+import {
+  ABSENT_PREIMAGE,
+  FileMutationQueue,
+  UndoStore,
+  applyEdits,
+  computeContentHash,
+  modify,
+  readLocalFileWithHash,
+  resolveCanonicalQueueKey,
+  writeIfLocal,
+} from "../src/files/index.ts";
+
+async function cleanDir(dir: string): Promise<void> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) await cleanDir(path);
+    else await unlink(path);
+  }
+  await rmdir(dir);
+}
+
+async function withFixture(fn: (dir: string) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(process.platform === "win32" ? tmpdir() : "/tmp", "codemode-files-"));
+  try {
+    await fn(dir);
+  } finally {
+    await cleanDir(dir);
+  }
+}
+
+const b = (text: string) => Buffer.from(text);
+const hash = (text: string) => computeContentHash(b(text));
+
+const mockKeyStore: KeyStore = {
+  backendName: "test-memory",
+  available: true,
+  async getOrCreateKey() { return Buffer.alloc(32, 0x42); },
+  async deleteKey() {},
+};
+
+describe("conditional local writes", () => {
+  test("shares canonical keys through symlinks and volume-specific case aliases before and after creation", () => withFixture(async (dir) => {
+    const real = join(dir, "Real");
+    const alias = join(dir, "link");
+    await mkdir(real);
+    await symlink(real, alias, "junction");
+    const insensitive = await stat(join(dir, "REAL")).then(() => true, () => false);
+    const first = join(real, "new.txt");
+    const second = join(alias, insensitive ? "NEW.txt" : "new.txt");
+    const beforeKey = await resolveCanonicalQueueKey(first);
+    expect(await resolveCanonicalQueueKey(second)).toBe(beforeKey);
+    if (insensitive) {
+      expect(await resolveCanonicalQueueKey(join(real, "CAFÉ", "new.txt")))
+        .toBe(await resolveCanonicalQueueKey(join(alias, "cafe\u0301", "NEW.txt")));
+    } else {
+      expect(await resolveCanonicalQueueKey(join(alias, "NEW.txt"))).not.toBe(beforeKey);
+    }
+    const queue = new FileMutationQueue();
+    const writes = await Promise.allSettled([first, second].map((filePath, i) =>
+      writeIfLocal({ filePath, bytes: b(`writer ${i}`), expectedHash: ABSENT_PREIMAGE, queue })));
+    expect(writes.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    expect(writes.find(({ status }) => status === "rejected")).toMatchObject({ reason: { code: "ALREADY_EXISTS" } });
+    expect(await resolveCanonicalQueueKey(second)).toBe(beforeKey);
+    expect(await readdir(real)).toHaveLength(1);
+  }));
+
+  test("kernel rejects competing exclusive creates even across independent queues", () => withFixture(async (dir) => {
+    const filePath = join(dir, "nested", "value");
+    const writes = await Promise.allSettled(["one", "two"].map((text) =>
+      writeIfLocal({ filePath, expectedHash: ABSENT_PREIMAGE, bytes: b(text), queue: new FileMutationQueue() })));
+    const winner = writes.findIndex(({ status }) => status === "fulfilled");
+    expect(winner).not.toBe(-1);
+    expect(writes[1 - winner]).toMatchObject({ status: "rejected", reason: { code: "ALREADY_EXISTS" } });
+    expect(await readFile(filePath, "utf8")).toBe(["one", "two"][winner]!);
+    expect(await readdir(join(dir, "nested"))).toEqual(["value"]);
+  }));
+
+  test("serializes callbacks and releases the queue after failure", () => withFixture(async (dir) => {
+    const queue = new FileMutationQueue();
+    const filePath = join(dir, "value");
+    const start = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const first = queue.run(filePath, async () => {
+      calls.push("first");
+      start.resolve();
+      await release.promise;
+      calls.push("released");
+      throw new Error("expected failure");
+    });
+    const failure = first.catch((err: unknown) => err);
+    await start.promise;
+    const second = queue.run(filePath, async () => calls.push("second"));
+    release.resolve();
+    const [error] = await Promise.all([failure, second]);
+    expect(error).toEqual(new Error("expected failure"));
+    expect(calls).toEqual(["first", "released", "second"]);
+  }));
+
+  test("checks inside the parent turn and overwrites atomically while preserving mode and symlinks", () => withFixture(async (dir) => {
+    const original = join(dir, "original");
+    const alias = join(dir, "link");
+    await writeFile(original, "initial", { mode: 0o751 });
+    const mode = (await stat(original)).mode;
+    await symlink(original, alias, "file");
+    let calls = 0;
+    const parentQueueAdapter = async <T>(path: string, fn: () => Promise<T>): Promise<T> => {
+      calls++;
+      expect(path).toBe(await realpath(original));
+      if (calls === 1) await writeFile(path, "native");
+      return fn();
+    };
+    const opts = { filePath: alias, bytes: b("result"), parentQueueAdapter };
+    await expect(writeIfLocal({ ...opts, expectedHash: hash("initial") })).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+    expect(await writeIfLocal({ ...opts, expectedHash: hash("native") })).toEqual({
+      preHash: hash("native"), postHash: hash("result"), preBytes: b("native"),
+    });
+    expect(calls).toBe(2);
+    expect(await readFile(original, "utf8")).toBe("result");
+    expect(await readFile(alias, "utf8")).toBe("result");
+    expect((await stat(original)).mode).toBe(mode);
+  }));
+
+  test("rejects a symlink retargeted while entering the parent turn", () => withFixture(async (dir) => {
+    const a = join(dir, "a");
+    const z = join(dir, "z");
+    const filePath = join(dir, "link");
+    await writeFile(a, "before");
+    await writeFile(z, "before");
+    await symlink(a, filePath, "file");
+    await expect(writeIfLocal({
+      filePath, bytes: b("after"), expectedHash: hash("before"),
+      parentQueueAdapter: async (_path, fn) => {
+        await unlink(filePath);
+        await symlink(z, filePath, "file");
+        return fn();
+      },
+    })).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+    expect(await readFile(a, "utf8")).toBe("before");
+    expect(await readFile(z, "utf8")).toBe("before");
+  }));
+
+  test("does not follow or replace a dangling leaf symlink on exclusive creation", () => withFixture(async (dir) => {
+    const missing = join(dir, "missing");
+    const filePath = join(dir, "alias");
+    await symlink(missing, filePath, "file");
+    await expect(writeIfLocal({ filePath, bytes: b("value"), expectedHash: ABSENT_PREIMAGE }))
+      .rejects.toMatchObject({ code: "ALREADY_EXISTS" });
+    expect(await readdir(dir)).toEqual(["alias"]);
+  }));
+});
+
+describe("precise edits", () => {
+  test("supports single and unordered batch edits against the same original", () => {
+    expect(applyEdits("abc", [["b", "X"]])).toBe("aXc");
+    expect(applyEdits("one two three", [["two", "TWO"], ["one", "two"], [" three", "!"]])).toBe("two TWO!");
+  });
+
+  test("rejects absent, empty, ambiguous and overlapping matches", () => {
+    expect(() => applyEdits("abc", [["other", ""]])).toThrow("no match");
+    expect(() => applyEdits("abc", [["", "X"]])).toThrow("empty match");
+    expect(() => applyEdits("aaa", [["aa", "X"]])).toThrow("not unique");
+    expect(() => applyEdits("abcdef", [["abcd", "X"], ["cde", "Y"]])).toThrow("overlapping");
+    expect(() => applyEdits("abcdef", [["abcdef", "X"], ["de", "Y"]])).toThrow("overlapping");
+    expect(() => applyEdits("abc", [["abc", "X"], ["abc", "Y"]])).toThrow("overlapping");
+  });
+});
+
+describe("line-preserving modify", () => {
+  test("preserves mixed terminators and BOM, including across replacement and insertion", () => {
+    const input = b("\ufefffirst\r\nsecond\rthird\nlast\r\n");
+    expect(modify(input, (view) => {
+      expect(view).toBe("first\nsecond\nthird\nlast\n");
+      return view.replace("second\nthird", "2\n3\nextra").trimEnd();
+    })).toEqual(b("\ufefffirst\r\n2\r3\nextra\nlast\r\n"));
+    expect(modify(input, (s) => s)).toEqual(input);
+    expect(modify(b("\ufeff\ufeffcontent"), (s) => s + "!")).toEqual(b("\ufeff\ufeffcontent!"));
+    expect(() => modify(Buffer.from([0xc0, 0x80]), (s) => s)).toThrow(expect.objectContaining({ code: "INVALID_ENCODING" }));
+  });
+
+  test("adds a dominant terminator to a formerly final line but keeps no-EOF-newline", () => {
+    expect(modify(b("a\r\nb\r\nc"), (s) => s + "\nd\ne\n")).toEqual(b("a\r\nb\r\nc\r\nd\r\ne"));
+    expect(modify(b("a\r\nb\rc"), (s) => "start\n" + s + "\nd")).toEqual(b("start\na\r\nb\rc\nd"));
+    expect(modify(b("a\r\nb"), () => "a\n")).toEqual(b("a"));
+    expect(modify(b(""), () => "one\n")).toEqual(b("one\n"));
+    expect(modify(b("\ufeffa\n"), () => "")).toEqual(b("\ufeff"));
+  });
+
+  test("uses deterministic Myers anchors around repetitions and distant hunks", () => {
+    const input = b("A\r\ndup\rdup\nB\r\ndup\rC\r\n");
+    const next = () => "A\ndup\nB\ndup\nnew\nC\n";
+    expect(modify(input, next)).toEqual(b("A\r\ndup\rB\r\ndup\rnew\rC\r\n"));
+    expect(modify(b("a\r\nb\rc\nd\n"), () => "b\nc\na\nd\n")).toEqual(b("b\rc\na\nd\n"));
+  });
+});
+
+describe("undo", () => {
+  test("validates the entire branch/file hash chain and consumes tokens only once", async () => {
+    const store = new UndoStore();
+    const filePath = "file";
+    const add = (pre: string, post: string, branchId = "main") => store.recordMutation({
+      branchId, filePath, preHash: hash(pre), postHash: hash(post), preBytes: b(pre),
+    });
+    const first = await add("A", "B");
+    const second = await add("B", "C");
+    await add("X", "Y", "other");
+    const opts = { sessionId: "session", branchId: "main", filePath, steps: 2, currentHash: hash("C") };
+    await expect(store.prepareUndo({ ...opts, currentHash: hash("external") })).rejects.toThrow("hash chain");
+    await expect(store.prepareUndo({ ...opts, branchId: "other" })).rejects.toThrow("Not enough");
+    await expect(store.prepareUndo({ ...opts, steps: 0 })).rejects.toThrow("positive integer");
+    const token = await store.prepareUndo(opts);
+    const req = { token, sessionId: "session", filePath };
+    expect(() => store.consumeUndoToken({ ...req, token: "forged" })).toThrow("Invalid or expired");
+    expect(() => store.consumeUndoToken({ ...req, sessionId: "foreign" })).toThrow("Invalid or expired");
+    expect(() => store.consumeUndoToken({ ...req, filePath: "wrong" })).toThrow("Invalid or expired");
+    const target = store.consumeUndoToken(req);
+    expect(target).toMatchObject({ expectedHash: hash("C"), targetHash: hash("A"), targetBytes: b("A"), undoEntryIds: [first.id, second.id] });
+    expect(() => store.consumeUndoToken(req)).toThrow("Invalid or expired");
+    expect(await store.list("main", filePath)).toEqual([first, second]);
+    await store.commitUndo(target.undoEntryIds);
+    expect(await store.list("main")).toEqual([]);
+    expect(await store.list("other")).toHaveLength(1);
+    await add("A", "B");
+    await add("external", "C");
+    await add("C", "D");
+    await expect(store.prepareUndo({ ...opts, steps: 3, currentHash: hash("D") })).rejects.toThrow("hash chain");
+  });
+
+  test("undoes a creation via hash-checked deletion and rejects absent-as-delete-preimage", () => withFixture(async (dir) => {
+    const store = new UndoStore();
+    const filePath = join(dir, "created");
+    const bytes = b("created contents");
+    const branchId = "main";
+    const created = await writeIfLocal({ filePath, bytes, expectedHash: ABSENT_PREIMAGE });
+    await store.recordMutation({ branchId, filePath, ...created });
+    const sessionId = "session";
+    const token = await store.prepareUndo({ sessionId, branchId, filePath, steps: 1, currentHash: created.postHash });
+    const target = store.consumeUndoToken({ token, sessionId, filePath });
+    expect(target.targetHash).toBe(ABSENT_PREIMAGE);
+    expect(target.targetBytes).toBeNull();
+    await expect(writeIfLocal({ filePath, bytes: null, expectedHash: "wrong" })).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+    expect(await writeIfLocal({ filePath, bytes: target.targetBytes, expectedHash: target.expectedHash })).toEqual({
+      preHash: created.postHash, preBytes: bytes, postHash: ABSENT_PREIMAGE,
+    });
+    await store.commitUndo(target.undoEntryIds);
+    expect(await readLocalFileWithHash(filePath)).toEqual({ exists: false, bytes: null, hash: ABSENT_PREIMAGE });
+    await expect(writeIfLocal({ filePath, bytes: null, expectedHash: ABSENT_PREIMAGE })).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+  }));
+
+  test("enforces FIFO entry and byte quotas; rejects oversize before evicting", async () => {
+    const store = new UndoStore();
+    const add = (i: number) => store.recordMutation({
+      branchId: "main", filePath: `file-${i}`, preBytes: null, preHash: ABSENT_PREIMAGE, postHash: hash(`${i}`),
+    });
+    const entries = await Promise.all(Array.from({ length: 101 }, (_, i) => add(i)));
+    expect((await store.list()).map(({ id }) => id)).toEqual(entries.slice(1).map(({ id }) => id));
+    await store.purge();
+    const fiftyMiB = 50 * 1024 * 1024;
+    const addBytes = (bytes: Buffer, preHash: string) => store.recordMutation({
+      branchId: "main", filePath: "file", preBytes: bytes, preHash, postHash: hash("change"),
+    });
+    const max = Buffer.alloc(fiftyMiB);
+    const full = await addBytes(max, computeContentHash(max));
+    await expect(addBytes(Buffer.alloc(fiftyMiB + 1), "not used")).rejects.toThrow("50 MiB quota");
+    expect(await store.list()).toEqual([full]);
+    const small = await addBytes(b("x"), hash("x"));
+    expect(await store.list()).toEqual([small]);
+  });
+
+  test("persists only authenticated ciphertext, reloads history, and purges by branch", () => withFixture(async (dir) => {
+    const directory = join(dir, "undo");
+    const options = { storageMode: "encrypted-disk", directory, keyStore: mockKeyStore } as const;
+    const store = new UndoStore(options);
+    const secret = "plaintext that must never be written to undo storage";
+    const filePath = join(dir, "file");
+    const record = { filePath, preBytes: b(secret), preHash: hash(secret), postHash: hash("updated") };
+    const entry = await store.recordMutation({ ...record, branchId: "main" });
+    const other = await store.recordMutation({ ...record, branchId: "other" });
+    const path = join(directory, `${entry.id}.undo`);
+    const ciphertext = await readFile(path);
+    expect(ciphertext.subarray(0, 4).toString()).toBe("PCM1");
+    expect(ciphertext.includes(b(secret))).toBe(false);
+    if (process.platform !== "win32") {
+      expect((await stat(directory)).mode & 0o777).toBe(0o700);
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+    }
+    const prepare = { sessionId: "session", branchId: "main", filePath, steps: 1, currentHash: record.postHash };
+    const first = await store.prepareUndo(prepare);
+    const reopened = new UndoStore(options);
+    expect(() => reopened.consumeUndoToken({ ...prepare, token: first })).toThrow("Invalid or expired");
+    expect(await reopened.list()).toEqual([entry, other]);
+    const token = await reopened.prepareUndo(prepare);
+    expect(reopened.consumeUndoToken({ ...prepare, token }).targetBytes).toEqual(b(secret));
+    const outstanding = await reopened.prepareUndo(prepare);
+    await reopened.purge("main");
+    expect(() => reopened.consumeUndoToken({ ...prepare, token: outstanding })).toThrow("Invalid or expired");
+    expect(await readdir(directory)).toEqual([`${other.id}.undo`]);
+    expect(await new UndoStore(options).list()).toEqual([other]);
+  }));
+
+  test("rejects authenticated undo data after ciphertext is changed on disk", () => withFixture(async (directory) => {
+    const store = new UndoStore({ storageMode: "encrypted-disk", directory, keyStore: mockKeyStore });
+    const entry = await store.recordMutation({
+      branchId: "main", filePath: "file", preHash: hash("before"), postHash: hash("after"), preBytes: b("before"),
+    });
+    const path = join(directory, `${entry.id}.undo`);
+    const ciphertext = await readFile(path);
+    const last = ciphertext.length - 1;
+    ciphertext[last] = ciphertext[last]! ^ 1;
+    await writeFile(path, ciphertext);
+    await expect(store.prepareUndo({ sessionId: "session", branchId: "main", filePath: "file", steps: 1, currentHash: hash("after") }))
+      .rejects.toThrow("authentication failed");
+  }));
+
+  test("refuses encrypted-disk writes when key store is unavailable or cannot verify a key", () => withFixture(async (directory) => {
+    expect(() => new UndoStore({ storageMode: "encrypted-disk", directory, keyStore: { ...mockKeyStore, available: false } }))
+      .toThrow("requires a verified key store");
+    const keyStore = { ...mockKeyStore, async getOrCreateKey() { throw new Error("verification failed"); } };
+    const store = new UndoStore({ storageMode: "encrypted-disk", directory, keyStore });
+    await expect(store.recordMutation({ branchId: "main", filePath: "file", preHash: hash("private"), preBytes: b("private"), postHash: hash("new") }))
+      .rejects.toThrow("verification failed");
+    expect(await readdir(directory)).toEqual([]);
+  }));
+});

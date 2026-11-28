@@ -1,0 +1,239 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { readdir, readFile, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import {
+  KeyStoreUnavailableError,
+  createSystemKeyStore,
+  openEncryptedGzip,
+  sealEncryptedGzip,
+  writePrivateFileAtomic,
+  type KeyStore,
+} from "../crypto/index.ts";
+import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
+
+const MAX_ENTRIES = 100;
+const MAX_BYTES = 50 * 1024 * 1024;
+const DISK_ENTRY = /^[0-9a-f-]{36}\.undo$/;
+
+export interface UndoMutation {
+  branchId: string;
+  filePath: string;
+  preHash: string;
+  postHash: string;
+  preBytes: Buffer | null;
+}
+
+export interface UndoEntry extends Omit<UndoMutation, "preBytes"> {
+  id: string;
+  byteLength: number;
+}
+
+export interface UndoTarget {
+  filePath: string;
+  expectedHash: string;
+  targetBytes: Buffer | null;
+  targetHash: string;
+  undoEntryIds: string[];
+}
+
+interface UndoTokenRequest {
+  token: string;
+  sessionId: string;
+  filePath: string;
+}
+
+export class UndoTokenVault {
+  private readonly tokens = new Map<string, { sessionId: string; target: UndoTarget }>();
+
+  issue(sessionId: string, target: UndoTarget): string {
+    const token = randomBytes(32).toString("hex");
+    this.tokens.set(token, {
+      sessionId,
+      target: {
+        ...target,
+        filePath: resolve(target.filePath),
+        targetBytes: target.targetBytes === null ? null : Buffer.from(target.targetBytes),
+        undoEntryIds: [...target.undoEntryIds],
+      },
+    });
+    return token;
+  }
+
+  consumeUndoToken({ token, sessionId, filePath }: UndoTokenRequest): UndoTarget {
+    const entry = this.tokens.get(token);
+    if (!entry || entry.sessionId !== sessionId || entry.target.filePath !== resolve(filePath)) {
+      throw new Error("Invalid or expired undo token for this session and file");
+    }
+    this.tokens.delete(token);
+    return entry.target;
+  }
+
+  revokeEntries(ids: ReadonlySet<string>): void {
+    for (const [token, { target }] of this.tokens) {
+      if (target.undoEntryIds.some((id) => ids.has(id))) this.tokens.delete(token);
+    }
+  }
+}
+
+export type UndoStoreOptions =
+  | { storageMode?: "memory" }
+  | { storageMode: "encrypted-disk"; directory: string; keyStore?: KeyStore };
+
+type DiskMetadata = UndoEntry & { sequence: number };
+type StoredEntry = { meta: DiskMetadata; preBytes?: Buffer | null };
+
+export class UndoStore {
+  private readonly entries = new Map<string, StoredEntry>();
+  private readonly vault = new UndoTokenVault();
+  private readonly disk?: { directory: string; keyStore: KeyStore };
+  private key?: Buffer;
+  private tail = Promise.resolve();
+  private nextSequence = 0;
+  private totalBytes = 0;
+
+  constructor(options: UndoStoreOptions = {}) {
+    if (options.storageMode === "encrypted-disk") {
+      const keyStore = options.keyStore ?? createSystemKeyStore();
+      if (!keyStore.available) {
+        throw new KeyStoreUnavailableError("Encrypted undo requires a verified key store", process.platform);
+      }
+      this.disk = { directory: resolve(options.directory), keyStore };
+    }
+  }
+
+  recordMutation(mutation: UndoMutation): Promise<UndoEntry> {
+    const byteLength = mutation.preBytes?.byteLength ?? 0;
+    if (byteLength > MAX_BYTES) return Promise.reject(new Error("Undo preimage exceeds the 50 MiB quota"));
+    const { branchId, filePath, preHash, postHash } = mutation;
+    const preBytes = mutation.preBytes === null ? null : Buffer.from(mutation.preBytes);
+    if ((preBytes === null ? ABSENT_PREIMAGE : computeContentHash(preBytes)) !== preHash) {
+      return Promise.reject(new Error("Undo preimage does not match its hash"));
+    }
+    const path = resolve(filePath);
+    return this.run(async () => {
+      while (this.entries.size >= MAX_ENTRIES || this.totalBytes + byteLength > MAX_BYTES) {
+        await this.removeEntries([this.entries.keys().next().value!]);
+      }
+      const meta: DiskMetadata = { id: randomUUID(), branchId, filePath: path, preHash, postHash, byteLength, sequence: this.nextSequence++ };
+      if (this.disk) {
+        const header = Buffer.from(JSON.stringify(meta) + "\n");
+        const data = preBytes === null ? header : Buffer.concat([header, preBytes]);
+        await writePrivateFileAtomic(this.diskPath(meta.id), sealEncryptedGzip(data, this.key!, meta.id));
+      }
+      this.entries.set(meta.id, this.disk ? { meta } : { meta, preBytes });
+      this.totalBytes += byteLength;
+      return this.summary(meta);
+    });
+  }
+
+  list(branchId?: string, filePath?: string): Promise<UndoEntry[]> {
+    const path = filePath === undefined ? undefined : resolve(filePath);
+    return this.run(() => [...this.entries.values()]
+      .filter(({ meta }) => (branchId === undefined || meta.branchId === branchId) && (path === undefined || meta.filePath === path))
+      .map(({ meta }) => this.summary(meta)));
+  }
+
+  purge(branchId?: string): Promise<void> {
+    return this.run(() => this.removeEntries([...this.entries.values()]
+      .filter(({ meta }) => branchId === undefined || meta.branchId === branchId)
+      .map(({ meta }) => meta.id)));
+  }
+
+  prepareUndo(opts: {
+    sessionId: string;
+    branchId: string;
+    filePath: string;
+    steps: number;
+    currentHash: string;
+  }): Promise<string> {
+    const { sessionId, branchId, steps, currentHash } = opts;
+    const filePath = resolve(opts.filePath);
+    if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(new Error("Undo steps must be a positive integer"));
+    return this.run(async () => {
+      const chain = [...this.entries.values()]
+        .filter(({ meta }) => meta.branchId === branchId && meta.filePath === filePath)
+        .slice(-steps);
+      if (chain.length !== steps) throw new Error("Not enough undo history for this branch and file");
+      let expected = currentHash;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const { meta } = chain[i]!;
+        if (meta.postHash !== expected) throw new Error("Undo hash chain mismatch; the file changed outside this history");
+        expected = meta.preHash;
+      }
+      const target = chain[0]!;
+      const targetBytes = this.disk ? (await this.readEntry(target.meta.id)).preBytes! : target.preBytes!;
+      return this.vault.issue(sessionId, {
+        filePath, expectedHash: currentHash, targetBytes, targetHash: target.meta.preHash,
+        undoEntryIds: chain.map(({ meta }) => meta.id),
+      });
+    });
+  }
+
+  consumeUndoToken(request: UndoTokenRequest): UndoTarget {
+    return this.vault.consumeUndoToken(request);
+  }
+
+  // Only retire history after the caller's conditional write has succeeded.
+  commitUndo(undoEntryIds: readonly string[]): Promise<void> {
+    const ids = [...undoEntryIds];
+    return this.run(() => this.removeEntries(ids));
+  }
+
+  private run<T>(fn: () => T | Promise<T>): Promise<T> {
+    const next = this.tail.then(async () => {
+      if (this.disk && !this.key) await this.loadDiskEntries(this.disk);
+      return fn();
+    });
+    this.tail = next.then(() => {}, () => {});
+    return next;
+  }
+
+  private summary({ sequence: _sequence, ...summary }: DiskMetadata): UndoEntry {
+    return summary;
+  }
+
+  private diskPath(id: string): string {
+    return join(this.disk!.directory, `${id}.undo`);
+  }
+
+  private async readEntry(id: string, key = this.key!): Promise<StoredEntry> {
+    const data = openEncryptedGzip(await readFile(this.diskPath(id)), key, id);
+    const separator = data.indexOf(0x0a);
+    const meta = JSON.parse(data.toString("utf8", 0, separator)) as DiskMetadata;
+    const bytes = data.subarray(separator + 1);
+    if (meta.id !== id || bytes.length !== meta.byteLength || (meta.preHash === ABSENT_PREIMAGE && bytes.length !== 0)) {
+      throw new Error("Invalid encrypted undo entry");
+    }
+    return { meta, preBytes: meta.preHash === ABSENT_PREIMAGE ? null : bytes };
+  }
+
+  private async loadDiskEntries({ directory, keyStore }: NonNullable<UndoStore["disk"]>): Promise<void> {
+    const key = await keyStore.getOrCreateKey();
+    if (key.length !== 32) throw new KeyStoreUnavailableError("Invalid key for encrypted undo", process.platform);
+    const files = await readdir(directory).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return [];
+      throw err;
+    });
+    const metadata: DiskMetadata[] = [];
+    for (const name of files) if (DISK_ENTRY.test(name)) metadata.push((await this.readEntry(name.slice(0, -5), key)).meta);
+    metadata.sort((a, b) => a.sequence - b.sequence);
+    for (const meta of metadata) {
+      this.entries.set(meta.id, { meta });
+      this.totalBytes += meta.byteLength;
+      this.nextSequence = meta.sequence + 1;
+    }
+    this.key = key;
+  }
+
+  private async removeEntries(ids: readonly string[]): Promise<void> {
+    // Revoke before awaiting disk I/O, so a pending purge can't race token consumption.
+    this.vault.revokeEntries(new Set(ids));
+    for (const id of ids) {
+      const entry = this.entries.get(id);
+      if (!entry) continue;
+      if (this.disk) await unlink(this.diskPath(id));
+      this.entries.delete(id);
+      this.totalBytes -= entry.meta.byteLength;
+    }
+  }
+}
