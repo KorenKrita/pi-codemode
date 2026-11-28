@@ -452,7 +452,7 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
     ...sliced.map((row) =>
       cols.map((c) => {
         if (row && typeof row === "object" && !Array.isArray(row)) {
-          return cellText((row as Record<string, unknown>)[c]);
+          return Object.hasOwn(row, c) ? cellText((row as Record<string, unknown>)[c]) : "";
         }
         return c === "value" ? cellText(row) : "";
       }),

@@ -319,6 +319,33 @@ declare const tools: {
     expect(help("files", snapshot)).toContain("offset/limit slices");
     expect(help("jobs", snapshot)).toContain("$.raw(val)");
     expect(help("shell", snapshot)).toBe(help("jobs", snapshot));
+    expect(describeTool("models", snapshot)).toContain('help("models")');
+    expect(describeTool("read.hex", snapshot)).toContain('help("read.hex")');
+    const writeSnap = {
+      callable: [{
+        name: "write",
+        description: "Write UTF-8 file",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            content: { type: "string" },
+            expectedHash: { type: "string" },
+            undoToken: { type: "string" },
+            mutationOp: { type: "string" },
+          },
+          required: ["path"],
+        },
+      }],
+    };
+    expect(describeTool("write", writeSnap)).not.toContain("undoToken");
+    expect(describeTool("write", writeSnap)).not.toContain("mutationOp");
+    const writeSchema = describeToolSchema("write", writeSnap);
+    expect(Object.keys((writeSchema?.parameters as { properties: Record<string, unknown> }).properties)).toEqual([
+      "path",
+      "content",
+      "expectedHash",
+    ]);
     expect(help("jobs", snapshot)).toContain(".quiet()");
     expect(help("state", snapshot)).toContain("exit(value?)");
     expect(help("state", snapshot)).toContain("sleep(ms)");

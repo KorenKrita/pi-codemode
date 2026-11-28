@@ -2154,6 +2154,64 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       );
       expect(rR10Async.ok).toBe(false);
       expect(rR10Async.text).toContain("kept helper r10AsyncBoom line");
+
+      // 15. Round-11 regressions: PNG CRC-32 rejection (exact sol6.2 bad-crc.png), read.lines throwing inherited getter,
+      //     table hasOwn cell lookup (no Object.prototype.constructor leak), safe text/console object formatting under
+      //     throwing Object.prototype.toJSON, and sync kept-helper error reporting BOTH cell line and kept helper line
+      const rR11 = await controller.executeCodemodeCall(
+        "df11-all",
+        `
+          const res = {};
+          const capAsync = async (k, makePromise) => {
+            try { await makePromise(); res[k] = { ok: true }; }
+            catch (e) { res[k] = { code: e.code || null, toolName: e.toolName || null }; }
+          };
+
+          // Exact bad-crc.png from Round-11 sol6.2: valid signature/IHDR/IDAT/IEND but corrupt CRC-32
+          const badCrcB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0wAAAABJRU5ErkJggg==";
+          await write.base64("r11-bad-crc.png", badCrcB64);
+          await capAsync("badCrcRead", () => read("r11-bad-crc.png"));
+          await capAsync("badCrcImage", () => image({ mimeType: "image/png", data: badCrcB64 }));
+
+          // Throwing inherited getters on Object.prototype.offset / limit must NOT fire in read.lines(file, {})
+          await write("r11-lines.txt", "line1\\nline2\\n");
+          Object.defineProperty(Object.prototype, "offset", { get() { throw new Error("INHERITED_OFFSET_BOOM"); }, configurable: true });
+          Object.defineProperty(Object.prototype, "limit", { get() { throw new Error("INHERITED_LIMIT_BOOM"); }, configurable: true });
+          let linesUnderGetter;
+          try {
+            linesUnderGetter = await read.lines("r11-lines.txt", {});
+          } finally {
+            delete Object.prototype.offset;
+            delete Object.prototype.limit;
+          }
+
+          // table() must not leak Object.prototype.constructor into missing cells
+          const tblCtor = await table([{ id: 1, constructor: "one" }, { id: 2 }]);
+
+          // text(obj) & console.log(obj) survive throwing Object.prototype.toJSON without losing object content
+          Object.prototype.toJSON = () => { throw new Error("TOJSON_OBJ_POISON"); };
+          try {
+            text({ textMarker: 42 });
+            console.log({ logMarker: 99 });
+          } finally {
+            delete Object.prototype.toJSON;
+          }
+
+          return { res, linesUnderGetter, tblHasNativeCtor: tblCtor.includes("native code") };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR11.ok, rR11.text).toBe(true);
+      expect(rR11.text).toContain("textMarker");
+      expect(rR11.text).toContain("logMarker");
+      const jsonTail11 = rR11.text.slice(rR11.text.indexOf("</console_output>") + "</console_output>".length).trim();
+      const parsedR11 = JSON.parse(jsonTail11);
+      expect(parsedR11.linesUnderGetter).toEqual(["line1", "line2"]);
+      expect(parsedR11.tblHasNativeCtor).toBe(false);
+      expect(parsedR11.res.badCrcRead).toEqual({ code: "INVALID_IMAGE", toolName: "read" });
+      expect(parsedR11.res.badCrcImage).toEqual({ code: "INVALID_IMAGE", toolName: "image" });
+      expect(rR9Boom.text).toContain("kept helper r9Boom line");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

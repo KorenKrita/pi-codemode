@@ -354,27 +354,28 @@ function clearPendingCellHandles(cell: ActiveCell): void {
 
 function extractCellLocation(stackText: string | undefined, wrappedSource: string): string | null {
   if (!stackText) return null;
+  const kept = /\bkept:([^:\n)]+)\.js:(\d+)(?::(\d+))?/.exec(stackText);
+  const keptLoc = kept ? `kept helper ${kept[1]} line ${kept[2]}${kept[3] ? `:${kept[3]}` : ""}` : null;
   const m = /\bcell\.js:(\d+)(?::(\d+))?/.exec(stackText);
-  if (!m) {
-    const kept = /\bkept:([^:\n)]+)\.js:(\d+)(?::(\d+))?/.exec(stackText);
-    if (kept) return `kept helper ${kept[1]} line ${kept[2]}${kept[3] ? `:${kept[3]}` : ""}`;
-    return null;
-  }
+  if (!m) return keptLoc;
   // cell-wrapper prepends a 1-line async IIFE header before user line 1.
   const stackLine = Number(m[1]);
-  const location = `cell line ${Math.max(1, stackLine - 1)}`;
-  if (!m[2]) return location;
-  const line = wrappedSource.split(/\r\n|[\r\n\u2028\u2029]/, stackLine)[stackLine - 1];
-  if (line === undefined) return location;
-  // QuickJS reports a one-based UTF-8 byte column; JS source excerpts use UTF-16 offsets.
-  const byteColumn = Number(m[2]);
-  let bytes = 1, column = 1;
-  for (const ch of line) {
-    if (bytes >= byteColumn) break;
-    bytes += Buffer.byteLength(ch);
-    column += ch.length;
+  let cellLoc = `cell line ${Math.max(1, stackLine - 1)}`;
+  if (m[2]) {
+    const line = wrappedSource.split(/\r\n|[\r\n\u2028\u2029]/, stackLine)[stackLine - 1];
+    if (line !== undefined) {
+      // QuickJS reports a one-based UTF-8 byte column; JS source excerpts use UTF-16 offsets.
+      const byteColumn = Number(m[2]);
+      let bytes = 1, column = 1;
+      for (const ch of line) {
+        if (bytes >= byteColumn) break;
+        bytes += Buffer.byteLength(ch);
+        column += ch.length;
+      }
+      cellLoc = `${cellLoc}:${column}`;
+    }
   }
-  return `${location}:${column}`;
+  return keptLoc ? `${cellLoc}; in ${keptLoc}` : cellLoc;
 }
 
 function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle, wrappedSource: string): string {

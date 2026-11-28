@@ -1,5 +1,31 @@
 import { inflateSync } from "node:zlib";
 
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+const VALID_PNG_DEPTHS: Record<number, readonly number[]> = {
+  0: [1, 2, 4, 8, 16],
+  2: [8, 16],
+  3: [1, 2, 4, 8],
+  4: [8, 16],
+  6: [8, 16],
+};
+
 /**
  * Structural integrity validator for PNG, JPEG, GIF, and WebP buffers.
  * Shared between `image()` and `read()` so corrupt/truncated image payloads
@@ -20,11 +46,25 @@ export function validateImageStructure(mime: string, data: Buffer): boolean {
       const len = data.readUInt32BE(off);
       const type = data.subarray(off + 4, off + 8).toString("ascii");
       if (off + 12 + len > data.length) return false;
+      // Verify IEEE CRC-32 over chunk type + chunk data; strict decoders (e.g. OpenAI/Responses) reject bad CRCs with HTTP 400.
+      const expectedCrc = data.readUInt32BE(off + 8 + len);
+      const actualCrc = crc32(data.subarray(off + 4, off + 8 + len));
+      if (actualCrc !== expectedCrc) return false;
       if (!seenIhdr) {
         if (type !== "IHDR" || len !== 13) return false;
         const w = data.readUInt32BE(off + 8);
         const h = data.readUInt32BE(off + 12);
-        if (w === 0 || h === 0) return false;
+        const bitDepth = data[off + 16]!;
+        const colorType = data[off + 17]!;
+        const compression = data[off + 18]!;
+        const filter = data[off + 19]!;
+        const interlace = data[off + 20]!;
+        const allowedDepths = VALID_PNG_DEPTHS[colorType];
+        if (
+          w === 0 || h === 0 ||
+          !allowedDepths || !allowedDepths.includes(bitDepth) ||
+          compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)
+        ) return false;
         seenIhdr = true;
       } else if (type === "IDAT") {
         if (len > 0) idatChunks.push(data.subarray(off + 8, off + 8 + len));

@@ -285,13 +285,14 @@ export class SessionController {
           if (combined.signal.aborted || this.disposed) return;
           if (res.outcome === "finished") {
             const exitCode = res.receipt?.exitCode;
-            const summary = opts?.quiet
+            const rawSummary = opts?.quiet
               ? `Background job ${jobId} finished (status=${res.status}${
                   exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
                 }) (quiet).`
               : `Background job ${jobId} finished (status=${res.status}${
                   exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
                 }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
+            const summary = rawSummary.endsWith("\n") ? rawSummary : `${rawSummary}\n`;
             this.enqueueJobWakeup({
               jobId,
               text: summary,

@@ -46,12 +46,12 @@ const TOPICS = {
     "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; other types String()-coerced, e.g. arrays join with ','); wrap intentional raw shell fragments in $.raw(val). Template text uses JS cooked strings — use $(String.raw`...`) or raw(NAME) for backslashes.",
     "- Modifiers: .cwd(dir) (expands ~); .timeout(ms) (kill deadline 1..14400000; cell wall-timeout does not kill running jobs); .waitFor(ms) (observation budget 0..2147483647; positive .waitFor(ms) schedules a wakeup if still running at expiry); .nothrow(flag?) (returns nonzero/killed instead of throwing — rg/grep exit 1 on no match); .quiet() / .quiet(flag?) (default true; redacts displayed output on initial $ result, Effect Ledger, thrown errors & completion wakeups — captured output remains accessible via job handles like handle.tail()/waitFor(); quiet(true) cannot combine with .text()/.lines()/.json()/.background(); quiet(false) clears quiet mode); .survive(flag?) (keeps job past host exit).",
     "- Output capture: last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on plain await $() when exceeded; redirect large or binary output to a file for exact bytes).",
-    "- Background jobs: await $(cmd).background({ wake: true | false }) (boolean required; terminal builder method — put cwd/timeout/survive before it). Directly observing completion via handle.status()/waitFor() cancels pending wakeup; listing jobs() does not. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) may still schedule one (use .background({ wake: false }) for guaranteed silent waits).",
+    "- Background jobs: await $(cmd).background({ wake: true | false }) (boolean required; terminal builder method — put cwd/timeout/survive before it). Directly observing completion via handle.status()/waitFor() cancels pending (not-yet-queued) wakeups; listing jobs() does not. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) may still schedule one (use .background({ wake: false }) for guaranteed silent waits).",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> reusable thenable resolving to { jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, signal?, killedBy? } (each await launches a new job — retain the resolved handle to re-observe; exitCode omitted while running, null when killed by signal; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
     "- $(cmd).text(): Promise<string | JobHandle> (strips trailing newline; returns running JobHandle if .waitFor(ms) expires before exit); same JobHandle fallback for $(cmd).json() and $(cmd).lines() (.text()/.lines() do not signal 64 KiB truncation — check .truncated on plain await $()); $.raw(val) for unquoted fragments inside tagged $ templates",
     "- jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?: number | null, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
-    "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
+    "- job(id) -> validates id synchronously and returns a chainable handle/thenable (both `await job(id).tail()` and `(await job(id)).tail()` work; handle.tail(opts) and handle.waitFor(ms) reject asynchronously on invalid arguments)",
     "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?: number | null, output?, reachable, ... }> (ms 0..2147483647, default 45000; pending snapshots may omit output; `outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode: number | null, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: "",
@@ -118,7 +118,7 @@ const GLOBALS = {
 
 const SUBHELPERS = {
   "$.raw": ["$.raw(val: unknown)", "Interpolate intentional raw shell text instead of shell-quoting it."],
-  "describeTool.schema": ["describeTool.schema(nameOrHit: string | { call: string }): Promise<ToolSchemaInfo | null>", "Return a tool descriptor (name, scriptName, description, parameters JSON Schema, outputSchema, namespace) or null if not found; read .parameters for the input JSON Schema."],
+  "describeTool.schema": ["describeTool.schema(nameOrHit: string | { call: string }): Promise<ToolSchemaInfo | null>", "Return a tool descriptor ({ call, name, scriptName, description, parameters, outputSchema?, namespace?, promptGuidelines? }) or null if not found; read .parameters for the input JSON Schema."],
   "keep.save": ["keep.save(name: string)", "Terminal control: seals the current cell and asks for approval to save a branch helper in personal.<name>."],
   "models.classify": ["models.classify(args: ClassifyArgs)", "Classify an input."],
   "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
@@ -199,7 +199,7 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM, per-line EOL & trailing-newline style even on mixed CRLF/LF files; rejects invalid UTF-8 with INVALID_ENCODING without writing)",
     ...(hasGrep ? [FILES_GREP_LINE] : []),
     ...(findParts.length > 0 ? [`- ${findParts.join("; ")}`] : []),
-    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (history is keyed by supplied path and refuses retargeted symlinks with SYMLINK_RETARGETED; restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<Array<{ id, filePath, op, createdAt, preHash, postHash, byteLength }>> (byteLength is pre-image size, 0 for create)",
+    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (history is keyed by supplied path and refuses retargeted symlinks with SYMLINK_RETARGETED; restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restored bytes are not valid UTF-8); undo.list(path?): Promise<Array<{ id, filePath, targetPath, branchId, toolCallId, op: 'write' | 'edit' | 'modify' | 'write_bytes', createdAt, preHash, postHash, byteLength }>> (byteLength is pre-image size, 0 for create)",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
     "- trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing unless { ignoreMissing: true })",
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
@@ -258,8 +258,31 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
   return undefined;
 }
 
+function sanitizePublicParameters(toolName: string, parameters: unknown): unknown {
+  if (toolName !== "write" || !parameters || typeof parameters !== "object" || Array.isArray(parameters)) {
+    return parameters;
+  }
+  const rec = parameters as Record<string, unknown>;
+  if (!rec.properties || typeof rec.properties !== "object" || Array.isArray(rec.properties)) {
+    return parameters;
+  }
+  const filteredProps: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
+    if (!INTERNAL_OVERRIDE_PARAMS.has(k)) filteredProps[k] = v;
+  }
+  const filteredRequired = Array.isArray(rec.required)
+    ? rec.required.filter((r) => typeof r === "string" && !INTERNAL_OVERRIDE_PARAMS.has(r))
+    : rec.required;
+  return {
+    ...rec,
+    properties: filteredProps,
+    ...(filteredRequired !== undefined ? { required: filteredRequired } : {}),
+  };
+}
+
 function toolDoc(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string {
-  const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema);
+  const pubParams = sanitizePublicParameters(tool.name, tool.parameters);
+  const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", pubParams, tool.outputSchema);
   const hint = preferredCallHint(tool, snapshot);
   return withGuidelines(hint ? `${hint}\n${body}` : body, snapshot.getPromptGuidelines?.(tool.name));
 }
@@ -612,6 +635,10 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
   const ffindFallback = !directTool && name === "ffind" ? toolByName("find", snapshot) : undefined;
   const tool = directTool ?? ffindFallback;
   if (!tool) {
+    const trimmedName = name.trim();
+    if (trimmedName && globalDocs.has(trimmedName)) {
+      return `${JSON.stringify(trimmedName)} is a built-in codemode global (not an MCP/external tool). Call help(${JSON.stringify(trimmedName)}) for its signature and usage.`;
+    }
     const suggestions = searchTools(name, snapshot, { namesOnly: true, limit: 5 });
     const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.map((s) => s.call).join(", ")}?` : "";
     return `No callable tool named ${JSON.stringify(name)}.${hint}`;
@@ -620,8 +647,9 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
     ? `// NOTE: Global ffind(args) aliases find(args) when no separate ffind tool is registered (see help("files")).`
     : "";
   const renderedName = ffindFallback ? "ffind" : scriptToolName(tool.name);
+  const pubParams = sanitizePublicParameters(tool.name, tool.parameters);
   if (opts?.signatureOnly || opts?.argsOnly) {
-    const body = formatJsonSchemaAsTs(renderedName, tool.description ?? "", tool.parameters, tool.outputSchema, {
+    const body = formatJsonSchemaAsTs(renderedName, tool.description ?? "", pubParams, tool.outputSchema, {
       signatureOnly: opts.signatureOnly,
       argsOnly: opts.argsOnly,
     });
@@ -664,7 +692,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
     scriptName: ffindFallback ? "ffind" : sName,
     description: tool.description ?? "",
     ...(nsScript ? { namespace: nsScript } : {}),
-    ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+    ...(tool.parameters !== undefined ? { parameters: sanitizePublicParameters(tool.name, tool.parameters) } : {}),
     ...(tool.outputSchema !== undefined ? { outputSchema: unwrapMcpOutputSchemaForInfo(tool.outputSchema) } : {}),
     ...(guidelines?.length ? { promptGuidelines: [...new Set(guidelines)] } : {}),
   };

@@ -1360,13 +1360,17 @@ export const PRELUDE_SOURCE = `
             );
           }
         }
-        if (optsOrStart.offset !== undefined && (typeof optsOrStart.offset !== "number" || !nativeNumberIsInteger(optsOrStart.offset) || optsOrStart.offset < 1)) {
+        const off = ownOpt(optsOrStart, "offset");
+        if (off !== undefined && (typeof off !== "number" || !nativeNumberIsInteger(off) || off < 1)) {
           throw invalidOptionError("read.lines", "read.lines(path, opts): offset must be a finite integer >= 1");
         }
-        if (optsOrStart.limit !== undefined && (typeof optsOrStart.limit !== "number" || !nativeNumberIsInteger(optsOrStart.limit) || optsOrStart.limit < 1)) {
+        const lim = ownOpt(optsOrStart, "limit");
+        if (lim !== undefined && (typeof lim !== "number" || !nativeNumberIsInteger(lim) || lim < 1)) {
           throw invalidOptionError("read.lines", "read.lines(path, opts): limit must be a finite integer >= 1");
         }
-        readOpts = { ...optsOrStart, attach: false };
+        readOpts = Object.create(null);
+        for (const k of nativeObjectKeys(optsOrStart)) readOpts[k] = optsOrStart[k];
+        readOpts.attach = false;
       } else {
         throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?) or read.lines(path, { offset?, limit?, lineNumbers? })");
       }
@@ -1690,8 +1694,29 @@ export const PRELUDE_SOURCE = `
   };
   keepFn.save = (name) => callHost("keep_save", [name]);
 
+  const safeFormatDiagValue = (val, pretty) => {
+    if (typeof val === "string") return val;
+    if (val === undefined) return "undefined";
+    try {
+      const s = pretty ? nativeStringify(val, null, 2) : nativeStringify(val);
+      if (typeof s === "string") {
+        // Detect inherited Object.prototype.toJSON collapsing a non-empty plain object to "{}"
+        if (s === "{}" && val && typeof val === "object" && !nativeArrayIsArray(val) && !nativeHasOwn(val, "toJSON")) {
+          const ownKeys = nativeObjectKeys(val);
+          if (ownKeys.length > 0) return formatPreviewVm(val, { maxDepth: 4, maxItems: 50, maxStringChars: 500 });
+        }
+        return s;
+      }
+    } catch {}
+    try {
+      return formatPreviewVm(val, { maxDepth: 4, maxItems: 50, maxStringChars: 500 });
+    } catch {
+      return String(val);
+    }
+  };
+
   const formatConsoleArgs = (args) =>
-    args.map((a) => (typeof a === "string" ? a : (() => { try { return JSON.stringify(a); } catch { return String(a); } })())).join(" ");
+    nativeArrayMap.call(args, (a) => safeFormatDiagValue(a, false)).join(" ");
 
   const consoleObj = Object.freeze({
     log: (...args) => emitSync("console", { level: "log", text: formatConsoleArgs(args) }),
@@ -1716,7 +1741,7 @@ export const PRELUDE_SOURCE = `
   };
 
   const globalsMap = {
-    text: (val) => emitSync("text", { text: typeof val === "string" ? val : JSON.stringify(val, null, 2) }),
+    text: (val) => emitSync("text", { text: safeFormatDiagValue(val, true) }),
     image: (val) => callHost("image", [val]),
     tools: toolsProxy,
     mcp: mcpFn,
@@ -1891,7 +1916,7 @@ export const PRELUDE_SOURCE = `
         for (const k of keys) {
           let v;
           try {
-            v = row[k];
+            v = nativeHasOwn(row, k) ? row[k] : undefined;
           } catch (e) {
             v = "[Thrown: " + safeErrMsg(e) + "]";
           }

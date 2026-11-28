@@ -2196,7 +2196,7 @@ export class CellRunner {
       }
     } else {
       const errMsg = cellExec.error ?? "unknown error";
-      const lineMatch = /\(cell line (\d+)(?::(\d+))?\)/.exec(errMsg);
+      const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:\)|;)/.exec(errMsg);
       const sourceSnippet = lineMatch
         ? formatSourceSnippet(Number(lineMatch[1]), lineMatch[2] ? Number(lineMatch[2]) : undefined)
         : "";
