@@ -1,0 +1,43 @@
+{
+  "name": "pi-codemode",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Codemode-only execution plane for Pi: persistent QuickJS-WASI runtime, dual-track continuity, unified jobs, and privacy-aligned file editing.",
+  "license": "MIT",
+  "keywords": ["pi-package", "pi-extension", "codemode"],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": ["src", "SPEC.md"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "dependencies": {
+    "acorn": "^8.14.0",
+    "quickjs-wasi": "3.7.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": ">=1.6.0 <2.0.0",
+    "@earendil-works/pi-ai": ">=1.6.0 <2.0.0",
+    "@earendil-works/pi-coding-agent": ">=1.6.0 <2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-agent-core": { "optional": true },
+    "@earendil-works/pi-ai": { "optional": true },
+    "@earendil-works/pi-coding-agent": { "optional": true }
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "verify": "bun run typecheck && bun test"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@types/bun": "^1.2.0",
+    "@types/node": "^24.10.0",
+    "typescript": "^5.9.3"
+  }
+}
