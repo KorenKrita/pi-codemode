@@ -239,7 +239,7 @@
 - **搜索与多模态**：
   - `find`：精确 glob / `fd` 路径检索；
   - `ffind`：封装 `opensec-pi-fff` 模糊 frecency 检索；
-  - `grep`：结构化 `rg --json` 内容检索；
+  - `grep`：调用当前宿主的内容搜索工具。FFF 的 `limit` 是每页目标条数；为保留最后一个文件的全部命中，一页可能多于 `limit`。用返回的 `cursor` 继续查询，直到没有游标，不按 `matches.length` 判断是否翻完；
   - `image(dataUrlOrBlock)`：向结果附加图片；
   - `models`：`classify` / `generateImages`；
   - `text(val)`、`console.log(...)`、`exit()`、`sleep(ms)`。
