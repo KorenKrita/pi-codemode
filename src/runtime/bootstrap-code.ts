@@ -466,6 +466,173 @@ export const PRELUDE_SOURCE = `
     return path;
   };
 
+  // In-VM preview() formatter so circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray
+  // and throwing getters are inspected directly without crossing host JSON.stringify.
+  const formatPreviewVm = (value, rawOpts) => {
+    const opts = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
+    const clampInt = (v, fb, min, max) =>
+      typeof v !== "number" || !Number.isFinite(v) ? fb : Math.max(min, Math.min(max, Math.trunc(v)));
+    const maxDepth = clampInt(opts.maxDepth, 3, 0, 12);
+    const maxItems = clampInt(opts.maxItems, 20, 0, 200);
+    const maxStr = clampInt(opts.maxStringChars, 200, 1, 4000);
+    const maxTotal = clampInt(opts.maxTotalChars, 16000, 64, 64000);
+    const active = new Set();
+    let budgetRemaining = maxTotal;
+    const consume = (chunk) => {
+      budgetRemaining -= chunk.length;
+      return chunk;
+    };
+    const renderKey = (k) => (k.length <= 80 ? k : k.slice(0, 79) + "…");
+    const joinBlock = (open, close, items, depth, spaceInside) => {
+      if (items.length === 0) return open + close;
+      const inline = spaceInside ? open + " " + items.join(", ") + " " + close : open + items.join(", ") + close;
+      if (!items.some((s) => s.includes("\\n")) && inline.length <= 80) return inline;
+      const pad = "  ".repeat(depth + 1);
+      const closePad = "  ".repeat(depth);
+      return open + "\\n" + items.map((it) => pad + it).join(",\\n") + "\\n" + closePad + close;
+    };
+    const render = (v, depth) => {
+      if (budgetRemaining <= 0) return "…";
+      if (v === null) return consume("null");
+      if (v === undefined) return consume("undefined");
+      const t = typeof v;
+      if (t === "string") {
+        const strLimit = depth === 0 && opts.maxStringChars === undefined ? Math.max(maxStr, 800) : maxStr;
+        if (v.length <= strLimit) return consume(nativeStringify(v));
+        return consume(nativeStringify(v.slice(0, strLimit)) + "… (" + v.length + " chars)");
+      }
+      if (t === "bigint") return consume(String(v) + "n");
+      if (t === "number" || t === "boolean" || t === "symbol") return consume(String(v));
+      if (t === "function") return consume(v.name ? "[Function: " + v.name + "]" : "[Function (anonymous)]");
+      if (t === "object") {
+        if (v instanceof Date) {
+          const ts = Date.prototype.getTime.call(v);
+          return consume(Number.isNaN(ts) ? "Invalid Date" : "Date(" + Date.prototype.toISOString.call(v) + ")");
+        }
+        if (v instanceof RegExp) return consume(RegExp.prototype.toString.call(v));
+        if (active.has(v)) return consume("[Circular]");
+        active.add(v);
+        try {
+          if (v instanceof Error) {
+            const eName = typeof v.name === "string" && v.name ? v.name : "Error";
+            const eMsg = typeof v.message === "string" ? v.message : "";
+            const header = eName + (eMsg ? ": " + eMsg : "");
+            const extraKeys = nativeObjectKeys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
+            if (extraKeys.length === 0 || depth >= maxDepth) return consume(header);
+            const shown = [];
+            const limit = Math.min(extraKeys.length, maxItems);
+            for (let i = 0; i < limit; i++) {
+              const k = extraKeys[i];
+              let propVal;
+              try {
+                propVal = v[k];
+              } catch (err) {
+                shown.push(consume(renderKey(k)) + ": " + consume("[Thrown: " + (err && err.message ? err.message : String(err)) + "]"));
+                continue;
+              }
+              shown.push(consume(renderKey(k)) + ": " + render(propVal, depth + 1));
+            }
+            if (extraKeys.length > maxItems) shown.push("… +" + (extraKeys.length - maxItems) + " keys");
+            return consume(header) + " " + joinBlock("{", "}", shown, depth, true);
+          }
+          if (nativeIsView(v)) {
+            const name = safeCtorName(v, "TypedArray");
+            if (v instanceof DataView) {
+              const bl = nativeDvByteLength ? nativeDvByteLength.call(v) : v.byteLength;
+              return consume("DataView(" + bl + ")");
+            }
+            const len = v.length;
+            if (depth >= maxDepth) return consume(name + "(" + len + ")");
+            const shown = [];
+            const limit = Math.min(len, maxItems);
+            for (let i = 0; i < limit; i++) {
+              if (budgetRemaining <= 0) {
+                shown.push("… +" + (len - i) + " more");
+                return consume(name + "(" + len + ")") + " " + joinBlock("[", "]", shown, depth, false);
+              }
+              const item = v[i];
+              shown.push(consume(typeof item === "bigint" ? String(item) + "n" : String(item)));
+            }
+            if (len > maxItems) shown.push("… +" + (len - maxItems) + " more");
+            return consume(name + "(" + len + ")") + " " + joinBlock("[", "]", shown, depth, false);
+          }
+          if (v instanceof Map) {
+            const sz = nativeMapSize ? nativeMapSize.call(v) : v.size;
+            if (depth >= maxDepth) return consume("Map(" + sz + ")");
+            const shown = [];
+            let i = 0;
+            for (const pair of Map.prototype.entries.call(v)) {
+              if (i >= maxItems || budgetRemaining <= 0) {
+                shown.push("… +" + (sz - i) + " more");
+                return consume("Map(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
+              }
+              shown.push(render(pair[0], depth + 1) + " => " + render(pair[1], depth + 1));
+              i++;
+            }
+            return consume("Map(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
+          }
+          if (v instanceof Set) {
+            const sz = nativeSetSize ? nativeSetSize.call(v) : v.size;
+            if (depth >= maxDepth) return consume("Set(" + sz + ")");
+            const shown = [];
+            let i = 0;
+            for (const sv of Set.prototype.values.call(v)) {
+              if (i >= maxItems || budgetRemaining <= 0) {
+                shown.push("… +" + (sz - i) + " more");
+                return consume("Set(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
+              }
+              shown.push(render(sv, depth + 1));
+              i++;
+            }
+            return consume("Set(" + sz + ")") + " " + joinBlock("{", "}", shown, depth, true);
+          }
+          if (nativeArrayIsArray(v)) {
+            if (depth >= maxDepth) return consume("Array(" + v.length + ")");
+            const shown = [];
+            const limit = Math.min(v.length, maxItems);
+            for (let i = 0; i < limit; i++) {
+              if (budgetRemaining <= 0) {
+                shown.push("… +" + (v.length - i) + " more");
+                return joinBlock("[", "]", shown, depth, false);
+              }
+              shown.push(render(v[i], depth + 1));
+            }
+            if (v.length > maxItems) shown.push("… +" + (v.length - maxItems) + " more");
+            return joinBlock("[", "]", shown, depth, false);
+          }
+          const keys = nativeObjectKeys(v);
+          if (depth >= maxDepth) return consume("Object(" + keys.length + " keys)");
+          const shown = [];
+          const limit = Math.min(keys.length, maxItems);
+          for (let i = 0; i < limit; i++) {
+            if (budgetRemaining <= 0) {
+              shown.push("… +" + (keys.length - i) + " keys");
+              return joinBlock("{", "}", shown, depth, true);
+            }
+            const k = keys[i];
+            let propVal;
+            try {
+              propVal = v[k];
+            } catch (err) {
+              shown.push(consume(renderKey(k)) + ": " + consume("[Thrown: " + (err && err.message ? err.message : String(err)) + "]"));
+              continue;
+            }
+            shown.push(consume(renderKey(k)) + ": " + render(propVal, depth + 1));
+          }
+          if (keys.length > maxItems) shown.push("… +" + (keys.length - maxItems) + " keys");
+          return joinBlock("{", "}", shown, depth, true);
+        } finally {
+          active.delete(v);
+        }
+      }
+      return consume(String(v));
+    };
+    const out = render(value, 0);
+    if (out.length <= maxTotal) return out;
+    const omitted = out.length - maxTotal;
+    return out.slice(0, Math.max(0, maxTotal - 32)) + "… (" + omitted + " chars truncated)";
+  };
+
   const readFn = (path, opts) => callHost("read", [requirePathArg("read(path, opts?)", path), opts]);
   readFn.json = async (path) => JSON.parse(await callHost("read", [requirePathArg("read.json(path)", path)]));
   readFn.lines = async (path, optsOrStart, endLine) => {
@@ -722,7 +889,7 @@ export const PRELUDE_SOURCE = `
         { paths: async (first, second) => parseFindPaths(await callHost("ffind", [normalizeFindArgs(first, second), true])) },
       );
     })(),
-    preview: (val, opts) => callHost("preview", [val, opts]),
+    preview: (val, opts) => Promise.resolve().then(() => formatPreviewVm(val, opts)),
     table: (rows, opts) => callHost("table", [rows, opts]),
     diff: (a, b, opts) => callHost("diff", [a, b, opts]),
     vars: () => JSON.parse(globalThis.__cm_vars_json()),

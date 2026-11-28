@@ -370,4 +370,60 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("preview() handles circular refs, shared DAG refs, BigInt, built-in JS types, and throwing getters inside VM", async () => {
+    const client = new VmClient();
+    try {
+      const res = await client.runCell({
+        source: `
+          const circ = { name: "root" };
+          circ.self = circ;
+          const shared = { x: 1 };
+          const dag = { a: shared, b: shared };
+          const err = Object.assign(new Error("boom"), { code: "ENOENT" });
+          const hostile = {};
+          Object.defineProperty(hostile, "bad", {
+            enumerable: true,
+            get() { throw new Error("getter-fail"); },
+          });
+          return {
+            circ: await preview(circ),
+            dag: await preview(dag),
+            big: await preview({ n: 12345678901234567890n }),
+            special: await preview({
+              u8: new Uint8Array([1, 2, 3]),
+              map: new Map([["k", 7]]),
+              set: new Set(["a", "b"]),
+              err,
+              date: new Date("2026-11-28T00:00:00.000Z"),
+              re: /abc/gi,
+              undef: undefined,
+              fn: function demo() {},
+              sym: Symbol("s"),
+            }),
+            hostile: await preview(hostile),
+          };
+        `,
+      });
+      expect(res.ok).toBe(true);
+      const val = res.value as Record<string, string>;
+      expect(val.circ).toContain("[Circular]");
+      expect(val.dag).not.toContain("[Circular]");
+      expect(val.dag).toContain("a: { x: 1 }");
+      expect(val.dag).toContain("b: { x: 1 }");
+      expect(val.big).toContain("12345678901234567890n");
+      expect(val.special).toContain("Uint8Array(3) [1, 2, 3]");
+      expect(val.special).toContain('Map(1) { "k" => 7 }');
+      expect(val.special).toContain('Set(2) { "a", "b" }');
+      expect(val.special).toContain('Error: boom { code: "ENOENT" }');
+      expect(val.special).toContain("Date(2026-11-28T00:00:00.000Z)");
+      expect(val.special).toContain("/abc/gi");
+      expect(val.special).toContain("undef: undefined");
+      expect(val.special).toContain("[Function: demo]");
+      expect(val.special).toContain("Symbol(s)");
+      expect(val.hostile).toContain("[Thrown: getter-fail]");
+    } finally {
+      await client.dispose();
+    }
+  });
 });

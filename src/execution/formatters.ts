@@ -36,7 +36,7 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
   const maxStr = clampInt(opts.maxStringChars, 200, 1, 4000);
   const maxTotal = clampInt(opts.maxTotalChars, MAX_PREVIEW_TOTAL_CHARS, 64, 64_000);
 
-  const seen = new WeakSet<object>();
+  const active = new Set<object>();
   let budgetRemaining = maxTotal;
 
   const consume = (chunk: string): string => {
@@ -65,41 +65,125 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
       if (v.length <= strLimit) return consume(JSON.stringify(v));
       return consume(`${JSON.stringify(v.slice(0, strLimit))}… (${v.length} chars)`);
     }
-    if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") {
+    if (typeof v === "bigint") return consume(`${v}n`);
+    if (typeof v === "number" || typeof v === "boolean" || typeof v === "symbol") {
       return consume(String(v));
     }
+    if (typeof v === "function") {
+      return consume(v.name ? `[Function: ${v.name}]` : "[Function (anonymous)]");
+    }
     if (typeof v === "object") {
-      if (seen.has(v)) return consume("[Circular]");
-      seen.add(v);
-      if (Array.isArray(v)) {
-        if (depth >= maxDepth) return consume(`Array(${v.length})`);
+      if (v instanceof Date) {
+        return consume(Number.isNaN(v.getTime()) ? "Invalid Date" : `Date(${v.toISOString()})`);
+      }
+      if (v instanceof RegExp) return consume(String(v));
+      if (active.has(v)) return consume("[Circular]");
+      active.add(v);
+      try {
+        if (v instanceof Error) {
+          const header = `${v.name || "Error"}${v.message ? `: ${v.message}` : ""}`;
+          const extraKeys = Object.keys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
+          if (extraKeys.length === 0 || depth >= maxDepth) return consume(header);
+          const shown: string[] = [];
+          const limit = Math.min(extraKeys.length, maxItems);
+          for (let i = 0; i < limit; i++) {
+            const k = extraKeys[i]!;
+            let propVal: unknown;
+            try {
+              propVal = (v as unknown as Record<string, unknown>)[k];
+            } catch (err) {
+              shown.push(`${consume(renderKey(k))}: ${consume(`[Thrown: ${err instanceof Error ? err.message : String(err)}]`)}`);
+              continue;
+            }
+            shown.push(`${consume(renderKey(k))}: ${render(propVal, depth + 1)}`);
+          }
+          if (extraKeys.length > maxItems) shown.push(`… +${extraKeys.length - maxItems} keys`);
+          return `${consume(header)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+        }
+        if (ArrayBuffer.isView(v)) {
+          const name = v.constructor?.name || "TypedArray";
+          if (v instanceof DataView) return consume(`DataView(${v.byteLength})`);
+          const ta = v as unknown as ArrayLike<number | bigint> & { length: number };
+          if (depth >= maxDepth) return consume(`${name}(${ta.length})`);
+          const shown: string[] = [];
+          const limit = Math.min(ta.length, maxItems);
+          for (let i = 0; i < limit; i++) {
+            if (budgetRemaining <= 0) {
+              shown.push(`… +${ta.length - i} more`);
+              return `${consume(`${name}(${ta.length})`)} ${joinPreviewBlock("[", "]", shown, depth, false)}`;
+            }
+            const item = ta[i]!;
+            shown.push(consume(typeof item === "bigint" ? `${item}n` : String(item)));
+          }
+          if (ta.length > maxItems) shown.push(`… +${ta.length - maxItems} more`);
+          return `${consume(`${name}(${ta.length})`)} ${joinPreviewBlock("[", "]", shown, depth, false)}`;
+        }
+        if (v instanceof Map) {
+          if (depth >= maxDepth) return consume(`Map(${v.size})`);
+          const shown: string[] = [];
+          let i = 0;
+          for (const [mk, mv] of v.entries()) {
+            if (i >= maxItems || budgetRemaining <= 0) {
+              shown.push(`… +${v.size - i} more`);
+              return `${consume(`Map(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+            }
+            shown.push(`${render(mk, depth + 1)} => ${render(mv, depth + 1)}`);
+            i++;
+          }
+          return `${consume(`Map(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+        }
+        if (v instanceof Set) {
+          if (depth >= maxDepth) return consume(`Set(${v.size})`);
+          const shown: string[] = [];
+          let i = 0;
+          for (const sv of v.values()) {
+            if (i >= maxItems || budgetRemaining <= 0) {
+              shown.push(`… +${v.size - i} more`);
+              return `${consume(`Set(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+            }
+            shown.push(render(sv, depth + 1));
+            i++;
+          }
+          return `${consume(`Set(${v.size})`)} ${joinPreviewBlock("{", "}", shown, depth, true)}`;
+        }
+        if (Array.isArray(v)) {
+          if (depth >= maxDepth) return consume(`Array(${v.length})`);
+          const shown: string[] = [];
+          const limit = Math.min(v.length, maxItems);
+          for (let i = 0; i < limit; i++) {
+            if (budgetRemaining <= 0) {
+              shown.push(`… +${v.length - i} more`);
+              return joinPreviewBlock("[", "]", shown, depth, false);
+            }
+            shown.push(render(v[i], depth + 1));
+          }
+          if (v.length > maxItems) shown.push(`… +${v.length - maxItems} more`);
+          return joinPreviewBlock("[", "]", shown, depth, false);
+        }
+        const keys = Object.keys(v);
+        if (depth >= maxDepth) return consume(`Object(${keys.length} keys)`);
         const shown: string[] = [];
-        const limit = Math.min(v.length, maxItems);
+        const limit = Math.min(keys.length, maxItems);
         for (let i = 0; i < limit; i++) {
           if (budgetRemaining <= 0) {
-            shown.push(`… +${v.length - i} more`);
-            return joinPreviewBlock("[", "]", shown, depth, false);
+            shown.push(`… +${keys.length - i} keys`);
+            return joinPreviewBlock("{", "}", shown, depth, true);
           }
-          shown.push(render(v[i], depth + 1));
+          const k = keys[i]!;
+          let val: unknown;
+          try {
+            val = (v as Record<string, unknown>)[k];
+          } catch (err) {
+            shown.push(`${consume(renderKey(k))}: ${consume(`[Thrown: ${err instanceof Error ? err.message : String(err)}]`)}`);
+            continue;
+          }
+          shown.push(`${consume(renderKey(k))}: ${render(val, depth + 1)}`);
         }
-        if (v.length > maxItems) shown.push(`… +${v.length - maxItems} more`);
-        return joinPreviewBlock("[", "]", shown, depth, false);
+        if (keys.length > maxItems) shown.push(`… +${keys.length - maxItems} keys`);
+        return joinPreviewBlock("{", "}", shown, depth, true);
+      } finally {
+        active.delete(v);
       }
-      const keys = Object.keys(v);
-      if (depth >= maxDepth) return consume(`Object(${keys.length} keys)`);
-      const shown: string[] = [];
-      const limit = Math.min(keys.length, maxItems);
-      for (let i = 0; i < limit; i++) {
-        if (budgetRemaining <= 0) {
-          shown.push(`… +${keys.length - i} keys`);
-          return joinPreviewBlock("{", "}", shown, depth, true);
-        }
-        const k = keys[i]!;
-        const val = (v as Record<string, unknown>)[k];
-        shown.push(`${consume(renderKey(k))}: ${render(val, depth + 1)}`);
-      }
-      if (keys.length > maxItems) shown.push(`… +${keys.length - maxItems} keys`);
-      return joinPreviewBlock("{", "}", shown, depth, true);
     }
     return consume(String(v));
   };
