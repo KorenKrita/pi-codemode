@@ -159,12 +159,16 @@ export const PRELUDE_SOURCE = `
     });
   }, false);
 
+  const nativeStringify = JSON.stringify;
+  const nativeDefProp = Object.defineProperty;
   const callHost = (op, args) => {
-    return globalThis.__cm_host_call(op, JSON.stringify(args ?? []));
+    const safeArgs = Array.isArray(args) ? [...args] : [];
+    nativeDefProp(safeArgs, "toJSON", { value: undefined, enumerable: false, configurable: true });
+    return globalThis.__cm_host_call(op, nativeStringify(safeArgs));
   };
 
   const emitSync = (kind, payload) => {
-    globalThis.__cm_host_sync(kind, JSON.stringify(payload));
+    globalThis.__cm_host_sync(kind, nativeStringify(payload));
   };
 
   // Exit sentinel

@@ -37,8 +37,11 @@ export interface WrapCellResult {
   hasTailReturnRewrite: boolean;
   /** 1-indexed user line where `return (...)` was injected, if any (column shifts by +8). */
   tailReturnUserLine: number | null;
-  /** All identifier names declared anywhere in the cell (including nested blocks/functions), used to detect shadowed builtins in keep(). */
-  allLocalDeclaredNames: string[];
+  /** Scoped shadowed declarations visible at each keep() call site (prevents false rejects from sibling scopes). */
+  keepCallShadows: {
+    byName: Record<string, { any: string[]; nested: string[] }>;
+    fallback: { any: string[]; nested: string[] };
+  };
 }
 
 const PARSE_PREFIX = '(async () => { "use strict";\n';
@@ -278,59 +281,132 @@ export function wrapCellSource(
   }
 
   const declaredBindings = Array.from(declaredMap.values());
-  const allLocalDeclaredSet = new Set<string>(declaredMap.keys());
-  const collectAnyDecls = (node: AcornNode | null | undefined): void => {
-    if (!node || typeof node !== "object") return;
-    if (node.type === "VariableDeclaration") {
-      for (const decl of (node.declarations as AcornNode[]) ?? []) {
-        const ids: AcornNode[] = [];
-        collectPatternIdentifiers(decl.id as AcornNode, ids);
-        for (const id of ids) {
-          if (typeof id.name === "string") allLocalDeclaredSet.add(id.name);
+  const keepByName = new Map<string, { any: Set<string>; nested: Set<string> }>();
+  const keepFallbackAny = new Set<string>();
+  const keepFallbackNested = new Set<string>();
+  const topScopeDecls = new Set<string>(declaredMap.keys());
+
+  const collectDirectScopeDecls = (stmts: AcornNode[], into: Set<string>): void => {
+    for (const s of stmts) {
+      if (!s || typeof s !== "object") continue;
+      if (s.type === "VariableDeclaration") {
+        for (const decl of (s.declarations as AcornNode[]) ?? []) {
+          const ids: AcornNode[] = [];
+          collectPatternIdentifiers(decl.id as AcornNode, ids);
+          for (const id of ids) if (typeof id.name === "string") into.add(id.name);
         }
-      }
-    } else if (
-      (node.type === "FunctionDeclaration" ||
-        node.type === "FunctionExpression" ||
-        node.type === "ClassDeclaration" ||
-        node.type === "ClassExpression") &&
-      node.id &&
-      typeof (node.id as AcornNode).name === "string"
-    ) {
-      allLocalDeclaredSet.add((node.id as AcornNode).name as string);
-    } else if (node.type === "CatchClause" && node.param) {
-      const ids: AcornNode[] = [];
-      collectPatternIdentifiers(node.param as AcornNode, ids);
-      for (const id of ids) {
-        if (typeof id.name === "string") allLocalDeclaredSet.add(id.name);
+      } else if (
+        (s.type === "FunctionDeclaration" || s.type === "ClassDeclaration") &&
+        s.id &&
+        typeof (s.id as AcornNode).name === "string"
+      ) {
+        into.add((s.id as AcornNode).name as string);
       }
     }
+  };
+
+  const recordKeepCallAt = (callNode: AcornNode, nestedStack: Set<string>[]): void => {
+    const nested = new Set<string>();
+    for (const s of nestedStack) for (const n of s) nested.add(n);
+    const any = new Set<string>(topScopeDecls);
+    for (const n of nested) any.add(n);
+
+    const firstArg = (callNode.arguments as AcornNode[] | undefined)?.[0];
+    if (firstArg && firstArg.type === "Literal" && typeof firstArg.value === "string") {
+      let bucket = keepByName.get(firstArg.value);
+      if (!bucket) {
+        bucket = { any: new Set<string>(), nested: new Set<string>() };
+        keepByName.set(firstArg.value, bucket);
+      }
+      for (const n of any) bucket.any.add(n);
+      for (const n of nested) bucket.nested.add(n);
+    } else {
+      for (const n of any) keepFallbackAny.add(n);
+      for (const n of nested) keepFallbackNested.add(n);
+    }
+  };
+
+  const walkForKeepScopes = (node: AcornNode | null | undefined, nestedStack: Set<string>[]): void => {
+    if (!node || typeof node !== "object") return;
     if (
+      node.type === "CallExpression" &&
+      node.callee &&
+      (node.callee as AcornNode).type === "Identifier" &&
+      (node.callee as AcornNode).name === "keep"
+    ) {
+      recordKeepCallAt(node, nestedStack);
+    }
+
+    let pushed: Set<string> | null = null;
+    if (node.type === "BlockStatement") {
+      pushed = new Set<string>();
+      collectDirectScopeDecls((node.body as AcornNode[]) ?? [], pushed);
+    } else if (
       node.type === "FunctionDeclaration" ||
       node.type === "FunctionExpression" ||
       node.type === "ArrowFunctionExpression"
     ) {
+      pushed = new Set<string>();
+      if (node.id && typeof (node.id as AcornNode).name === "string") {
+        pushed.add((node.id as AcornNode).name as string);
+      }
       for (const p of (node.params as AcornNode[]) ?? []) {
         const ids: AcornNode[] = [];
         collectPatternIdentifiers(p, ids);
-        for (const id of ids) {
-          if (typeof id.name === "string") allLocalDeclaredSet.add(id.name);
-        }
+        for (const id of ids) if (typeof id.name === "string") pushed.add(id.name);
+      }
+      if (node.body && (node.body as AcornNode).type === "BlockStatement") {
+        collectDirectScopeDecls(((node.body as AcornNode).body as AcornNode[]) ?? [], pushed);
+      }
+    } else if (node.type === "CatchClause") {
+      pushed = new Set<string>();
+      if (node.param) {
+        const ids: AcornNode[] = [];
+        collectPatternIdentifiers(node.param as AcornNode, ids);
+        for (const id of ids) if (typeof id.name === "string") pushed.add(id.name);
+      }
+    } else if (
+      node.type === "ForStatement" ||
+      node.type === "ForInStatement" ||
+      node.type === "ForOfStatement"
+    ) {
+      pushed = new Set<string>();
+      const initNode = (node.init ?? node.left) as AcornNode | undefined;
+      if (initNode && initNode.type === "VariableDeclaration") {
+        collectDirectScopeDecls([initNode], pushed);
       }
     }
-    for (const [k, v] of Object.entries(node)) {
-      if (k === "loc" || k === "start" || k === "end") continue;
-      if (Array.isArray(v)) {
-        for (const item of v) {
-          if (item && typeof item === "object" && "type" in item) collectAnyDecls(item as AcornNode);
+
+    if (pushed) nestedStack.push(pushed);
+    try {
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "loc" || k === "start" || k === "end") continue;
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            if (item && typeof item === "object" && "type" in item) walkForKeepScopes(item as AcornNode, nestedStack);
+          }
+        } else if (v && typeof v === "object" && "type" in v) {
+          walkForKeepScopes(v as AcornNode, nestedStack);
         }
-      } else if (v && typeof v === "object" && "type" in v) {
-        collectAnyDecls(v as AcornNode);
       }
+    } finally {
+      if (pushed) nestedStack.pop();
     }
   };
-  for (const stmt of userStmts) collectAnyDecls(stmt);
-  const allLocalDeclaredNames = Array.from(allLocalDeclaredSet).sort();
+  for (const stmt of userStmts) walkForKeepScopes(stmt, []);
+
+  const keepCallShadows = {
+    byName: Object.fromEntries(
+      Array.from(keepByName.entries()).map(([k, v]) => [
+        k,
+        { any: Array.from(v.any).sort(), nested: Array.from(v.nested).sort() },
+      ]),
+    ),
+    fallback: {
+      any: Array.from(keepFallbackAny).sort(),
+      nested: Array.from(keepFallbackNested).sort(),
+    },
+  };
   const skipImport = new Set(declaredMap.keys());
 
   // 3. Advisory escape lint on edit/write/modify template literals.
@@ -417,6 +493,6 @@ export function wrapCellSource(
     lintWarnings,
     hasTailReturnRewrite,
     tailReturnUserLine,
-    allLocalDeclaredNames,
+    keepCallShadows,
   };
 }

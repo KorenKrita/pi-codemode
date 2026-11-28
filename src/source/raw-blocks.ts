@@ -72,12 +72,12 @@ function isIdentPart(ch: string): boolean {
 }
 
 function isRegexAllowedAfter(
-  lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_paren",
+  lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_kw" | "control_paren",
   lastToken: string,
 ): boolean {
   if (lastTokenKind === "none" || lastTokenKind === "control_paren") return true;
   if (lastTokenKind === "keyword") return REGEX_PRECEDING_KEYWORDS.has(lastToken);
-  if (lastTokenKind === "value") return false;
+  if (lastTokenKind === "value" || lastTokenKind === "control_kw") return false;
   // After punctuation: ')' and ']' and '++'/'--' usually precede division, not regex.
   return lastToken !== ")" && lastToken !== "]" && lastToken !== "++" && lastToken !== "--";
 }
@@ -145,7 +145,7 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
   const templateExprBraceDepths: number[] = [];
   // Track whether each open '(' belongs to an if/while/for/with condition header.
   const parenControlStack: boolean[] = [];
-  let lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_paren" = "none";
+  let lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_kw" | "control_paren" = "none";
   let lastToken = "";
 
   while (i < len) {
@@ -243,7 +243,7 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
       }
 
       if (ch === "(") {
-        parenControlStack.push(lastTokenKind === "value" && CONTROL_COND_KEYWORDS.has(lastToken));
+        parenControlStack.push(lastTokenKind === "control_kw");
         lastTokenKind = "punct";
         lastToken = "(";
         i++;
@@ -259,6 +259,7 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
 
       const firstChar = readCharAt(source, i);
       if (isIdentStart(firstChar.ch)) {
+        const wasPropertyAccess = lastTokenKind === "punct" && lastToken === ".";
         const start = i;
         i += firstChar.width;
         while (i < len) {
@@ -267,7 +268,11 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
           i += cur.width;
         }
         const word = source.slice(start, i);
-        if (REGEX_PRECEDING_KEYWORDS.has(word)) {
+        if (wasPropertyAccess) {
+          lastTokenKind = "value";
+        } else if (CONTROL_COND_KEYWORDS.has(word)) {
+          lastTokenKind = "control_kw";
+        } else if (REGEX_PRECEDING_KEYWORDS.has(word)) {
           lastTokenKind = "keyword";
         } else {
           lastTokenKind = "value";

@@ -339,11 +339,11 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       async executeTool(name: string, args: unknown, opts?: { signal?: AbortSignal }) {
         const callId = `sub-${Math.random().toString(36).slice(2, 8)}`;
         if (policyDenyTools.has(name)) {
-          return { isError: true, durationMs: 0, result: { content: [{ type: "text", text: "policy denied" }] } };
+          return { isError: true, result: { content: [{ type: "text", text: "policy denied" }] } };
         }
         const def = tools.get(name);
         if (!def) {
-          return { isError: true, durationMs: 0, result: { content: [{ type: "text", text: `Tool ${name} not found` }] } };
+          return { isError: true, result: { content: [{ type: "text", text: `Tool ${name} not found` }] } };
         }
         await emit("tool_execution_start", { toolName: name, toolCallId: callId, parentToolCallId }, makeCtx(callId));
         try {
@@ -547,6 +547,97 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       );
       expect(shadowRes.ok).toBe(false);
       expect(shadowRes.text).toContain("shadowed identifier Math");
+
+      // R2-1 (B1/A1): member calls .for/.if/.with(1) / template must treat / as division, NOT regex!
+      const memberDivCell = await controller.executeCodemodeCall(
+        "cm-r2-b1",
+        [
+          'const obj = { for: () => 6, if: () => 4 };',
+          'const v1 = obj.for(1) / `2/3`.length;',
+          'const v2 = obj.if(1) / 2 + `/` ;',
+          '[v1, v2, raw.A]',
+          "=== raw:A ===",
+          "hello",
+          "=== end:A ===",
+        ].join("\n"),
+        undefined,
+        makeCtx("cm-r2-b1") as any,
+      );
+      expect(memberDivCell.ok).toBe(true);
+      expect(memberDivCell.text).toContain("hello");
+
+      // R2-2 (B3): tampering Array.prototype.toJSON must NOT break publishedBindings reporting
+      const toJsonCell = await controller.executeCodemodeCall(
+        "cm-r2-b3",
+        `Array.prototype.toJSON = function() { return this.join(";"); }; const keptVal = 7; keptVal`,
+        undefined,
+        makeCtx("cm-r2-b3") as any,
+      );
+      expect(toJsonCell.ok).toBe(true);
+      expect(toJsonCell.cellExec?.publishedBindings).toContain("keptVal");
+      expect(toJsonCell.cellExec?.discardedBindings).not.toContain("keptVal");
+
+      // R2-3 (A3/B4): sibling function declaring Array does NOT reject top-level keep("isArr", ...),
+      // while nested block shadowing existing helper plusOne IS rejected!
+      const siblingKeepRes = await controller.executeCodemodeCall(
+        "cm-r2-a3",
+        `function unrelated() { const Array = 1; return Array; } await keep("isArr", () => Array.isArray([]));`,
+        undefined,
+        makeCtx("cm-r2-a3") as any,
+      );
+      expect(siblingKeepRes.ok).toBe(true);
+
+      const nestedHelperShadowRes = await controller.executeCodemodeCall(
+        "cm-r2-b4",
+        `{ const plusOne = () => 99; await keep("usesPlusOne", () => plusOne(1)); }`,
+        undefined,
+        makeCtx("cm-r2-b4") as any,
+      );
+      expect(nestedHelperShadowRes.ok).toBe(false);
+      expect(nestedHelperShadowRes.text).toContain("shadowed identifier plusOne");
+
+      // R2-4 (B9): navigating back to shared assistant node (without old toolResult) isolates sibling branch undo
+      const b9File = join(dir, "branch-iso.txt");
+      await writeFile(b9File, "before", "utf8");
+      const sharedAsstId = "asst-shared-b9";
+      branchEntries.push({
+        id: sharedAsstId,
+        message: { role: "assistant", content: [{ type: "toolCall", id: "cm-b9-left", name: "codemode" }] },
+      });
+      leafId = sharedAsstId;
+      await controller.executeCodemodeCall(
+        "cm-b9-left",
+        `await write("branch-iso.txt", "left");`,
+        undefined,
+        makeCtx("cm-b9-left") as any,
+      );
+      expect(await readFile(b9File, "utf8")).toBe("left");
+      // Fork right off sharedAsstId WITHOUT cm-b9-left's toolResult: undo.list & undo MUST exclude it!
+      branchEntries.push({ id: "user-right-fork", message: { role: "user", content: "new branch" } });
+      leafId = "user-right-fork";
+      const rightUndoRes = await controller.executeCodemodeCall(
+        "cm-b9-right",
+        `const lst = await undo.list("branch-iso.txt"); lst.length`,
+        undefined,
+        makeCtx("cm-b9-right") as any,
+      );
+      expect(rightUndoRes.ok).toBe(true);
+      expect(rightUndoRes.cellExec?.value).toBe(0);
+
+      // R2-6 (INC2): ordinary non-zero bash printing "status=killed" must stay `failed`, NOT `killed`
+      const exit7Cell = await controller.executeCodemodeCall(
+        "cm-r2-exit7",
+        `try { await tools.bash({ command: "echo status=killed; exit 7", mode: "job" }); } catch {}`,
+        undefined,
+        makeCtx("cm-r2-exit7") as any,
+      );
+      expect(exit7Cell.ledger.find((e) => e.toolName === "bash")?.status).toBe("failed");
+
+      // R2-7 (B12): multi-word quoted password is fully redacted without leaking trailing words
+      const multiWord = redactLedgerDetail('{"token":"TOK_12345","password":"blue green"}');
+      expect(multiWord).not.toContain("blue");
+      expect(multiWord).not.toContain("green");
+      expect(multiWord).not.toContain("TOK_12345");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

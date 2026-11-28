@@ -97,6 +97,7 @@ export class SessionController {
   private startedNestedCallCounts = new Map<string, number>();
   private watchedWakeupJobs = new Set<string>();
   private shutdownAbort = new AbortController();
+  private activeCodemodeCallId: string | null = null;
   private initBannerPending: string | null = null;
 
   // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
@@ -156,6 +157,47 @@ export class SessionController {
 
   getJobManager(): JobManager {
     return this.jobManager;
+  }
+
+  getActiveOuterCallId(): string | null {
+    return this.activeCodemodeCallId;
+  }
+
+  createUndoBranchFilter(currentOuterCallId?: string): (meta: { branchId: string; toolCallId?: string }) => boolean {
+    const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    const ancestorIds = new Set<string>(["root"]);
+    const completedToolCallIds = new Set<string>();
+    const issuedToolCallIds = new Set<string>();
+    for (const entry of liveEntries) {
+      if (entry && typeof entry.id === "string") ancestorIds.add(entry.id);
+      const msg = entry?.message;
+      if (!msg) continue;
+      if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
+        completedToolCallIds.add(msg.toolCallId);
+      } else if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (
+            part &&
+            typeof part === "object" &&
+            (part as { type?: unknown }).type === "toolCall" &&
+            typeof (part as { id?: unknown }).id === "string"
+          ) {
+            issuedToolCallIds.add((part as { id: string }).id);
+          }
+        }
+      }
+    }
+    ancestorIds.add(this.branchId);
+
+    return (meta) => {
+      if (meta.toolCallId) {
+        if (currentOuterCallId && meta.toolCallId === currentOuterCallId) return true;
+        if (completedToolCallIds.has(meta.toolCallId)) return true;
+        // Shared assistant node on a sibling branch without this call's toolResult -> strictly excluded!
+        if (issuedToolCallIds.has(meta.toolCallId)) return false;
+      }
+      return ancestorIds.has(meta.branchId);
+    };
   }
 
   markToolExecutionStarted(parentToolCallId: string | undefined, toolName: string): void {
@@ -414,11 +456,7 @@ export class SessionController {
         };
       },
       executeTool: async (name, args, callSignal): Promise<NestedToolOutcome> => {
-        const startKey = `${toolCallId}:${name}`;
-        const countBefore = this.startedNestedCallCounts.get(startKey) ?? 0;
         const outcome = await ctx.executeTool(name, args, { signal: callSignal });
-        const countAfter = this.startedNestedCallCounts.get(startKey) ?? 0;
-        const bodyStarted = countAfter > countBefore;
         const resultObj = (outcome as { result?: { content?: unknown[]; structuredContent?: Record<string, unknown>; details?: Record<string, unknown> } }).result;
         const content = Array.isArray(resultObj?.content) ? resultObj.content : [];
         const textParts: string[] = [];
@@ -433,15 +471,13 @@ export class SessionController {
           }
         }
         const isError = Boolean((outcome as { isError?: boolean }).isError);
+        const durationMs = (outcome as { durationMs?: number }).durationMs;
         const explicitImmediate = (outcome as { immediate?: boolean }).immediate;
-        // Use real tool_execution_start observation when Pi events are wired; NEVER guess from durationMs === 0!
+        // In Pi 1.6.0 agent-loop.js:runToolCall(), `preparation.kind === "immediate"` (unknown tool,
+        // schema error, or beforeToolCall policy block) ALWAYS omits `durationMs` (`undefined`),
+        // whereas executePreparedToolCall ALWAYS populates a numeric `durationMs` (even 0).
         const immediate =
-          isError &&
-          (explicitImmediate !== undefined
-            ? explicitImmediate
-            : this.hasSeenToolExecutionStart
-              ? !bodyStarted
-              : false);
+          isError && (explicitImmediate !== undefined ? explicitImmediate : durationMs === undefined);
         return {
           isError,
           text: textParts.join("\n"),
@@ -469,6 +505,7 @@ export class SessionController {
       sessionId: this.sessionId,
       branchId: this.branchId,
       branchAncestorIds: this.getBranchAncestorIds(),
+      undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId) => this.watchJobForWakeup(jobId),
       cwd: ctx.cwd,
       vm,
@@ -500,13 +537,20 @@ export class SessionController {
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),
     });
 
-    const result = await runner.run({
-      toolCallId,
-      assistantEntryId,
-      source: code,
-      signal,
-      defaultWaitForMs: this.config.defaultWaitForMs,
-    });
+    const prevOuter = this.activeCodemodeCallId;
+    this.activeCodemodeCallId = toolCallId;
+    let result: RunCodemodeCellResult;
+    try {
+      result = await runner.run({
+        toolCallId,
+        assistantEntryId,
+        source: code,
+        signal,
+        defaultWaitForMs: this.config.defaultWaitForMs,
+      });
+    } finally {
+      this.activeCodemodeCallId = prevOuter;
+    }
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested) {

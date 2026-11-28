@@ -43,7 +43,11 @@ const SECRET_PATTERNS = [
   /(basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   /(sk-[A-Za-z0-9_-]{12,})/g,
   /(ghp_[A-Za-z0-9]{16,})/g,
-  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*["']?)([^\s"',}]{4,})/gi,
+  // Quoted values (e.g. JSON "password": "blue green") must redact the ENTIRE quoted string including spaces.
+  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*")([^"\r\n]{4,})/gi,
+  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*')([^'\r\n]{4,})/gi,
+  // Unquoted values stop at whitespace or delimiters.
+  /((?:api[_-]?key|token|secret|password|passwd|credential|authorization)\s*[:=]\s*)([^\s"',}]{4,})/gi,
 ];
 
 export function redactLedgerDetail(raw: string): string {

@@ -77,10 +77,16 @@ export class VmClient {
 
   private child: ChildProcess | null = null;
   private initInfo: VmInitInfo | null = null;
-  private currentCellLocalDeclaredNames: string[] = [];
+  private currentKeepCallShadows: {
+    byName: Record<string, { any: string[]; nested: string[] }>;
+    fallback: { any: string[]; nested: string[] };
+  } = { byName: {}, fallback: { any: [], nested: [] } };
 
-  getCurrentCellLocalDeclaredNames(): readonly string[] {
-    return this.currentCellLocalDeclaredNames;
+  getCurrentKeepCallShadows(): {
+    byName: Record<string, { any: string[]; nested: string[] }>;
+    fallback: { any: string[]; nested: string[] };
+  } {
+    return this.currentKeepCallShadows;
   }
   private pendingReqs = new Map<string, PendingReq>();
   private reqSeq = 1;
@@ -180,7 +186,7 @@ export class VmClient {
     // 2. Fetch existing bindings meta & wrap cell
     const meta = (await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>;
     const wrapped = wrapCellSource(stripped.jsSource, meta);
-    this.currentCellLocalDeclaredNames = wrapped.allLocalDeclaredNames;
+    this.currentKeepCallShadows = wrapped.keepCallShadows;
     const cpuBudgetMs = options.cpuBudgetMs ?? this.defaultCpuBudgetMs;
     const wallTimeoutMs = options.wallTimeoutMs ?? parsedOpts.options.timeout_ms ?? this.defaultWallTimeoutMs;
 
@@ -226,7 +232,7 @@ export class VmClient {
       if (wallTimer) clearTimeout(wallTimer);
       if (killTimer) clearTimeout(killTimer);
       if (options.signal) options.signal.removeEventListener("abort", onAbort);
-      this.currentCellLocalDeclaredNames = [];
+      this.currentKeepCallShadows = { byName: {}, fallback: { any: [], nested: [] } };
     }
   }
 

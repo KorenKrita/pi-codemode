@@ -131,12 +131,12 @@ function invokeCellPublish(
   declaredNames: readonly string[],
 ): { publishedBindings: string[]; discardedBindings: string[] } {
   try {
-    const raw = targetVm
+    // Dump directly from QuickJS host API (bypasses guest JSON.stringify / Array.prototype.toJSON tampering).
+    const parsed = targetVm
       .evalCode(
-        '(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; return typeof fn === "function" ? JSON.stringify(fn() ?? []) : "[]"; })()',
+        '(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; return typeof fn === "function" ? fn() : []; })()',
       )
-      .consume((h) => h.toString());
-    const parsed = JSON.parse(raw);
+      .consume((h) => targetVm.dump(h));
     const published = Array.isArray(parsed)
       ? parsed.filter((x): x is string => typeof x === "string")
       : [];

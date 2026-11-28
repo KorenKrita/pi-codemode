@@ -21,6 +21,7 @@ import type { CodemodeConfig } from "./config.ts";
 export interface OverrideRuntimeRefs {
   getSessionId: () => string;
   getBranchId: () => string;
+  getActiveOuterCallId?: () => string | null;
   getUndoStore: () => UndoStore;
   getJobManager: () => JobManager;
   fileQueue: FileMutationQueue;
@@ -198,10 +199,12 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
+        beforeCommit: (preBytes) => undoStore.assertCanRecord(preBytes),
       });
 
       await undoStore.recordMutation({
         branchId,
+        toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
         filePath: absPath,
         preHash: res.preHash,
         postHash: res.postHash,
@@ -270,10 +273,12 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
+        beforeCommit: (preBytes) => undoStore.assertCanRecord(preBytes),
       });
 
       await undoStore.recordMutation({
         branchId,
+        toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
         filePath: absPath,
         preHash: res.preHash,
         postHash: res.postHash,

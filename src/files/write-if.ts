@@ -38,8 +38,9 @@ export async function writeIfLocal(opts: {
   expectedHash: string;
   queue?: FileMutationQueue;
   parentQueueAdapter?: <T>(path: string, fn: () => Promise<T>) => Promise<T>;
+  beforeCommit?: (preBytes: Buffer | null) => void;
 }): Promise<{ preHash: string; postHash: string; preBytes: Buffer | null }> {
-  const { expectedHash, queue = defaultQueue, parentQueueAdapter } = opts;
+  const { expectedHash, queue = defaultQueue, parentQueueAdapter, beforeCommit } = opts;
   const filePath = resolve(opts.filePath);
   const bytes = opts.bytes === null ? null : Buffer.from(opts.bytes);
   const mismatch = (currentHash: string) => new WriteIfError(
@@ -86,6 +87,7 @@ export async function writeIfLocal(opts: {
       await verifyReferent();
       const pre = creating ? { bytes: null, hash: ABSENT_PREIMAGE } : await readLocalFileWithHash(target);
       if (pre.hash !== expectedHash) throw mismatch(pre.hash);
+      if (beforeCommit) beforeCommit(pre.bytes);
       if (bytes === null) {
         await unlink(target);
         return { preHash: pre.hash, postHash: ABSENT_PREIMAGE, preBytes: pre.bytes };

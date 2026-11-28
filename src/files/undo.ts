@@ -17,6 +17,7 @@ const DISK_ENTRY = /^[0-9a-f-]{36}\.undo$/;
 
 export interface UndoMutation {
   branchId: string;
+  toolCallId?: string;
   filePath: string;
   preHash: string;
   postHash: string;
@@ -111,7 +112,7 @@ export class UndoStore {
   recordMutation(mutation: UndoMutation): Promise<UndoEntry> {
     const byteLength = mutation.preBytes?.byteLength ?? 0;
     if (byteLength > MAX_BYTES) return Promise.reject(new Error("Undo preimage exceeds the 50 MiB quota"));
-    const { branchId, filePath, preHash, postHash } = mutation;
+    const { branchId, toolCallId, filePath, preHash, postHash } = mutation;
     const preBytes = mutation.preBytes === null ? null : Buffer.from(mutation.preBytes);
     if ((preBytes === null ? ABSENT_PREIMAGE : computeContentHash(preBytes)) !== preHash) {
       return Promise.reject(new Error("Undo preimage does not match its hash"));
@@ -121,7 +122,7 @@ export class UndoStore {
       while (this.entries.size >= MAX_ENTRIES || this.totalBytes + byteLength > MAX_BYTES) {
         await this.removeEntries([this.entries.keys().next().value!]);
       }
-      const meta: DiskMetadata = { id: randomUUID(), branchId, filePath: path, preHash, postHash, byteLength, sequence: this.nextSequence++ };
+      const meta: DiskMetadata = { id: randomUUID(), branchId, ...(toolCallId ? { toolCallId } : {}), filePath: path, preHash, postHash, byteLength, sequence: this.nextSequence++ };
       if (this.disk) {
         const header = Buffer.from(JSON.stringify(meta) + "\n");
         const data = preBytes === null ? header : Buffer.concat([header, preBytes]);
@@ -133,13 +134,20 @@ export class UndoStore {
     });
   }
 
-  list(branchId?: string, filePath?: string, branchAncestorIds?: ReadonlySet<string>): Promise<UndoEntry[]> {
+  list(
+    branchId?: string,
+    filePath?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+    branchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean,
+  ): Promise<UndoEntry[]> {
     const path = filePath === undefined ? undefined : resolve(filePath);
     return this.run(() => [...this.entries.values()]
       .filter(({ meta }) => {
-        const branchOk = branchAncestorIds
-          ? branchAncestorIds.has(meta.branchId)
-          : branchId === undefined || meta.branchId === branchId;
+        const branchOk = branchFilter
+          ? branchFilter(meta)
+          : branchAncestorIds
+            ? branchAncestorIds.has(meta.branchId)
+            : branchId === undefined || meta.branchId === branchId;
         return branchOk && (path === undefined || meta.filePath === path);
       })
       .map(({ meta }) => this.summary(meta)));
@@ -155,17 +163,22 @@ export class UndoStore {
     sessionId: string;
     branchId: string;
     branchAncestorIds?: ReadonlySet<string>;
+    branchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
     filePath: string;
     steps: number;
     currentHash: string;
   }): Promise<string> {
-    const { sessionId, branchId, branchAncestorIds, steps, currentHash } = opts;
+    const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash } = opts;
     const filePath = resolve(opts.filePath);
     if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(new Error("Undo steps must be a positive integer"));
     return this.run(async () => {
       const chain = [...this.entries.values()]
         .filter(({ meta }) => {
-          const branchOk = branchAncestorIds ? branchAncestorIds.has(meta.branchId) : meta.branchId === branchId;
+          const branchOk = branchFilter
+            ? branchFilter(meta)
+            : branchAncestorIds
+              ? branchAncestorIds.has(meta.branchId)
+              : meta.branchId === branchId;
           return branchOk && meta.filePath === filePath;
         })
         .slice(-steps);

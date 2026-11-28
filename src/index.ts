@@ -31,6 +31,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     registerToolOverrides(pi, {
       getSessionId: () => controller.getSessionId(),
       getBranchId: () => controller.getBranchId(),
+      getActiveOuterCallId: () => controller.getActiveOuterCallId(),
       getUndoStore: () => controller.getUndoStore(),
       getJobManager: () => controller.getJobManager(),
       fileQueue: controller.fileQueue,

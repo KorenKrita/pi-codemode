@@ -80,6 +80,7 @@ export interface CellRunnerDeps {
   sessionId: string;
   branchId: string;
   branchAncestorIds?: ReadonlySet<string>;
+  undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string) => void;
   cwd: string;
   vm: VmClient;
@@ -249,7 +250,7 @@ export class CellRunner {
         errSc?.status === "killed" ||
         errSc?.status === "timed_out" ||
         Boolean(errDetails?.killedBy) ||
-        /\bstatus=(?:killed|timed_out)\b|\bkilledBy=/i.test(outcome.text);
+        /^Command failed \(job=[^,\n]+, exit_code=[^,\n]+, status=(?:killed|timed_out)\b/.test(outcome.text);
       ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
         detail: outcome.text,
@@ -530,6 +531,7 @@ export class CellRunner {
             sessionId: this.deps.sessionId,
             branchId: this.deps.branchId,
             branchAncestorIds: this.deps.branchAncestorIds,
+            branchFilter: this.deps.undoBranchFilter,
             filePath: abs,
             steps,
             currentHash: cur.hash,
@@ -552,7 +554,12 @@ export class CellRunner {
 
         case "undo_list": {
           const filePath = args[0] ? resolvePath(String(args[0])) : undefined;
-          return this.deps.undoStore.list(this.deps.branchId, filePath, this.deps.branchAncestorIds);
+          return this.deps.undoStore.list(
+            this.deps.branchId,
+            filePath,
+            this.deps.branchAncestorIds,
+            this.deps.undoBranchFilter,
+          );
         }
 
         // ---- Shell & Unified Jobs ----
@@ -710,9 +717,17 @@ export class CellRunner {
           const name = String(args[0] ?? "");
           const fnSource = String(args[1] ?? "");
           const existingNames = new Set(this.deps.getActiveKeepHelpers().keys());
-          const shadowedNames = new Set(
-            this.deps.vm.getCurrentCellLocalDeclaredNames().filter((n) => !existingNames.has(n)),
-          );
+          const shadows = this.deps.vm.getCurrentKeepCallShadows();
+          const bucket = shadows.byName[name] ?? shadows.fallback;
+          // Builtin shadows: any enclosing declaration not in existingNames;
+          // Helper shadows: any nested block/function declaration shadowing an existing helper!
+          const shadowedNames = new Set<string>();
+          for (const n of bucket.any) {
+            if (!existingNames.has(n)) shadowedNames.add(n);
+          }
+          for (const n of bucket.nested) {
+            shadowedNames.add(n);
+          }
           const validation = validateKeepHelper(name, fnSource, existingNames, shadowedNames);
           if (!validation.ok) {
             throw new Error(validation.error);
