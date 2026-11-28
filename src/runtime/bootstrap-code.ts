@@ -454,7 +454,16 @@ export const PRELUDE_SOURCE = `
   };
 
   // Exit sentinel + optional return payload
-  const EXIT_SENTINEL = Object.freeze({ __cm_exit_sentinel: true });
+  const EXIT_SENTINEL = Object.freeze(
+    Object.defineProperties(
+      { __cm_exit_sentinel: true },
+      {
+        name: { value: "CodemodeExit", enumerable: false },
+        message: { value: "exit() early cell termination (rethrow or avoid catching inside try/catch)", enumerable: false },
+        toString: { value: () => "CodemodeExit: early cell termination (do not catch exit() inside try/catch)", enumerable: false },
+      },
+    ),
+  );
   let exitHasValue = false;
   let exitValue = undefined;
   defineLocked(globalThis, "__cm_is_exit_sentinel", (e) => e === EXIT_SENTINEL, false);
@@ -687,6 +696,19 @@ export const PRELUDE_SOURCE = `
     return builder;
   };
 
+  const validateShellCmd = (cmd) => {
+    if (typeof cmd !== "string" || cmd.trim() === "") {
+      const e = new TypeError("$(cmd) requires a non-empty command string or tagged $ template");
+      e.code = "INVALID_OPTION"; e.toolName = "bash";
+      throw e;
+    }
+    if (cmd.indexOf("\\0") !== -1) {
+      const e = new TypeError("Shell command must not contain NUL (\\\\0) bytes");
+      e.code = "INVALID_OPTION"; e.toolName = "bash";
+      throw e;
+    }
+    return cmd;
+  };
   const dollarFn = (first, ...rest) => {
     if (Array.isArray(first) && Object.prototype.hasOwnProperty.call(first, "raw")) {
       let cmd = first[0] ?? "";
@@ -695,9 +717,14 @@ export const PRELUDE_SOURCE = `
         const rendered = arg && arg.__cm_raw_shell ? arg.value : shellEscapeArg(arg);
         cmd += rendered + (first[i + 1] ?? "");
       }
-      return makeShellBuilder(cmd);
+      return makeShellBuilder(validateShellCmd(cmd));
     }
-    return makeShellBuilder(String(first), rest[0] || {});
+    if (typeof first !== "string") {
+      const e = new TypeError("$(cmd) requires a command string or tagged $ template, not " + (Array.isArray(first) ? "an array" : typeof first));
+      e.code = "INVALID_OPTION"; e.toolName = "bash";
+      throw e;
+    }
+    return makeShellBuilder(validateShellCmd(first), rest[0] || {});
   };
   dollarFn.raw = (val) => {
     const marker = { __cm_raw_shell: true, value: String(val) };
@@ -1012,22 +1039,43 @@ export const PRELUDE_SOURCE = `
       throw e;
     }
   };
+  const READ_LINES_ALLOWED_KEYS = new Set(["offset", "limit", "lineNumbers", "attach", "includeData"]);
   readFn.lines = async (path, optsOrStart, endLine) => {
     const p = requirePathArg("read.lines(path, opts?)", path);
-    let readOpts = optsOrStart && typeof optsOrStart === "object" ? { ...optsOrStart, attach: false } : { attach: false };
+    let readOpts = { attach: false };
     let emptyRange = false;
-    if (typeof optsOrStart === "number") {
-      const offset = Math.max(1, Math.trunc(optsOrStart));
-      if (typeof endLine === "number") {
-        const end = Math.trunc(endLine);
-        if (end < offset) {
-          emptyRange = true;
-          readOpts = { offset, limit: 1, attach: false };
-        } else {
-          readOpts = { offset, limit: end - offset + 1, attach: false };
+    if (optsOrStart !== undefined) {
+      if (typeof optsOrStart === "number") {
+        if (!Number.isFinite(optsOrStart)) {
+          throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): startLine must be a finite number");
         }
+        const offset = Math.max(1, Math.trunc(optsOrStart));
+        if (endLine !== undefined) {
+          if (typeof endLine !== "number" || !Number.isFinite(endLine)) {
+            throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): endLine must be a finite number");
+          }
+          const end = Math.trunc(endLine);
+          if (end < offset) {
+            emptyRange = true;
+            readOpts = { offset, limit: 1, attach: false };
+          } else {
+            readOpts = { offset, limit: end - offset + 1, attach: false };
+          }
+        } else {
+          readOpts = { offset, attach: false };
+        }
+      } else if (optsOrStart && typeof optsOrStart === "object" && !Array.isArray(optsOrStart)) {
+        for (const k of nativeObjectKeys(optsOrStart)) {
+          if (!READ_LINES_ALLOWED_KEYS.has(k)) {
+            throw invalidOptionError(
+              "read.lines",
+              'read.lines(path, opts): unknown option "' + k + '" (use read.lines(path, startLine, endLine) or read.lines(path, { offset?, limit? }))',
+            );
+          }
+        }
+        readOpts = { ...optsOrStart, attach: false };
       } else {
-        readOpts = { offset, attach: false };
+        throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?) or read.lines(path, { offset?, limit? })");
       }
     }
     let content;
@@ -1098,15 +1146,39 @@ export const PRELUDE_SOURCE = `
     e.toolName = toolName;
     return e;
   };
+  const validateWriteOpts = (toolName, opts, allowIndent) => {
+    if (opts === undefined) return undefined;
+    if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+      throw invalidOptionError(
+        toolName,
+        toolName + " options must be an object (e.g. { expectedHash: ... }), not " + (opts === null ? "null" : Array.isArray(opts) ? "an array" : typeof opts),
+      );
+    }
+    const allowed = allowIndent ? ["expectedHash", "indent"] : ["expectedHash"];
+    for (const k of nativeObjectKeys(opts)) {
+      if (!allowed.includes(k)) {
+        throw invalidOptionError(
+          toolName,
+          toolName + ': unknown option "' + k + '" (allowed: ' + allowed.join(", ") + ")",
+        );
+      }
+    }
+    if (opts.expectedHash !== undefined && (typeof opts.expectedHash !== "string" || !opts.expectedHash.trim())) {
+      throw invalidOptionError(toolName, toolName + ': expectedHash must be a non-empty SHA-256 hex string or "absent"');
+    }
+    return opts;
+  };
   const writeFn = (path, content, opts) => {
     const p = requirePathArg("write(path, content, opts?)", path);
     if (typeof content !== "string") {
       throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
     }
+    validateWriteOpts("write", opts, false);
     return callHost("write", [p, content, opts]);
   };
   writeFn.json = async (path, val, opts) => {
     const p = requirePathArg("write.json(path, val, opts?)", path);
+    validateWriteOpts("write.json", opts, true);
     const indent = opts?.indent ?? 2;
     let serialized;
     try {
@@ -1121,10 +1193,12 @@ export const PRELUDE_SOURCE = `
       err.code = "INVALID_JSON"; err.toolName = "write.json";
       throw err;
     }
-    return callHost("write", [p, serialized + "\\n", opts]);
+    const hostOpts = opts?.expectedHash !== undefined ? { expectedHash: opts.expectedHash } : undefined;
+    return callHost("write", [p, serialized + "\\n", hostOpts]);
   };
   writeFn.bytes = (path, data, opts) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
+    validateWriteOpts("write.bytes", opts, false);
     const u8 = toUint8Array(data);
     return callHost("write_bytes", [p, encodeBytesToBase64(u8), opts]);
   };
@@ -1133,6 +1207,7 @@ export const PRELUDE_SOURCE = `
     if (typeof b64 !== "string") {
       throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) requires a base64 string");
     }
+    validateWriteOpts("write.base64", opts, false);
     return callHost("write_bytes", [p, b64, opts]);
   };
 
@@ -1456,7 +1531,12 @@ export const PRELUDE_SOURCE = `
     undo: undoFn,
     trash: trashFn,
     store: Object.assign(async (k, v) => {
-      const keyStr = String(k ?? "");
+      if (typeof k !== "string" || !k) {
+        const err = new TypeError("store(key, value) requires a non-empty string key");
+        err.code = "INVALID_OPTION"; err.toolName = "store";
+        throw err;
+      }
+      const keyStr = k;
       let serialized;
       try {
         serialized = nativeStringify(v);

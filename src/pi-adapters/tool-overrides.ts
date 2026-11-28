@@ -506,6 +506,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             status: initial.status,
             state: initial.status,
             output: safeOutput,
+            truncated: Boolean(initial.receipt?.truncated),
+            ...(typeof initial.receipt?.outputBytes === "number" ? { outputBytes: initial.receipt.outputBytes } : {}),
             ...(killedBy ? { killedBy } : {}),
             ...(initial.receipt?.signal ? { signal: initial.receipt.signal } : {}),
           },
@@ -524,6 +526,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             }
           : {}),
         output,
+        truncated: Boolean(initial.receipt?.truncated),
+        ...(typeof initial.receipt?.outputBytes === "number" ? { outputBytes: initial.receipt.outputBytes } : {}),
       };
       const completion = wasKilled
         ? `(${["terminated", killedBy ?? (initial.status === "killed" ? "killed" : undefined), signalName].filter(Boolean).join(": ")})`

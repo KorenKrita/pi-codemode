@@ -19,6 +19,7 @@ import {
   ContinuityCoordinator,
   PersonalLibraryStore,
   SnapshotStore,
+  installTrackAIntoVm,
   projectActiveKeepHelpers,
   computeBranchHelpersHash,
   type ActiveKeepHelper,
@@ -792,6 +793,9 @@ export class SessionController {
         return { text: `keep.save("${helperName}") cancelled by user.`, isError: false };
       }
       const saved = await this.personalLibrary.save(helperName, helper.source);
+      if (this.vm && this.vm.isRunning) {
+        await installTrackAIntoVm(this.vm, new Map(), [{ name: helperName, source: helper.source, sha256: saved.sha256 }]).catch(() => {});
+      }
       return {
         text: `Saved helper "${helperName}" to personal library (sha256=${saved.sha256.slice(0, 12)}). Available as personal.${helperName}.`,
         isError: false,

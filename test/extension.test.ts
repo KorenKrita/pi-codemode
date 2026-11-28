@@ -1209,4 +1209,149 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     await controller.shutdown();
     await rm(dir, { recursive: true, force: true });
   });
+
+  test("dogfood round-1 regressions: image validation, strict write/read opts, shell truncated/jobs/cmd validation, wall timeout, overlapping edit count, store key validation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-df1-"));
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+      },
+    };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const ctx = mock.makeCtx() as any;
+
+    try {
+      // 1. image() rejects invalid mime, invalid base64, and non-PNG bytes before attaching
+      const rImg = await controller.executeCodemodeCall(
+        "df1-img",
+        `
+          const bad = [
+            "data:text/plain;base64,SGVsbG8=",
+            "data:image/png;base64,!!!not-b64!!!",
+            "data:image/png;base64,SGVsbG8gd29ybGQ=",
+            { mimeType: "image/png", data: "SGVsbG8gd29ybGQ=" },
+          ];
+          const codes = [];
+          for (const item of bad) {
+            try { await image(item); codes.push("OK"); }
+            catch (e) { codes.push(e.code); }
+          }
+          // Valid 1x1 PNG
+          const okPng = await image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+          return { codes, okPng };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rImg.ok, rImg.text).toBe(true);
+      expect(JSON.parse(rImg.text)).toEqual({
+        codes: ["INVALID_IMAGE", "INVALID_IMAGE", "INVALID_IMAGE", "INVALID_IMAGE"],
+        okPng: { attached: true, mimeType: "image/png" },
+      });
+      expect(rImg.images).toHaveLength(1);
+
+      // 2. write() rejects unknown option keys & non-object opts BEFORE overwriting
+      const rWriteGuard = await controller.executeCodemodeCall(
+        "df1-write",
+        `
+          await write("guard.txt", "safe");
+          const errs = [];
+          for (const badOpt of [{ expectHash: "0".repeat(64) }, "0".repeat(64), ["a"]]) {
+            try { await write("guard.txt", "corrupted", badOpt); errs.push("WROTE"); }
+            catch (e) { errs.push(e.code); }
+          }
+          return { errs, content: await read("guard.txt") };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rWriteGuard.ok, rWriteGuard.text).toBe(true);
+      expect(JSON.parse(rWriteGuard.text)).toEqual({
+        errs: ["INVALID_OPTION", "INVALID_OPTION", "INVALID_OPTION"],
+        content: "safe",
+      });
+
+      // 3. read.hex maxBytes: 0 returns "", negative/unknown opts throw; read.lines rejects unknown keys; edit overlap counts accurately
+      const rReadEdit = await controller.executeCodemodeCall(
+        "df1-read-edit",
+        `
+          await write("h.txt", "abc");
+          const zeroHex = await read.hex("h.txt", { maxBytes: 0 });
+          let negCode = null, badLinesCode = null, overlapMsg = null;
+          try { await read.hex("h.txt", { maxBytes: -1 }); } catch (e) { negCode = e.code; }
+          try { await read.lines("h.txt", { start: 2, end: 2 }); } catch (e) { badLinesCode = e.code; }
+          await write("ov.txt", "aaa");
+          try { await edit("ov.txt", "aa", "X"); } catch (e) { overlapMsg = e.message; }
+          return { zeroHex, negCode, badLinesCode, overlapMsg };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rReadEdit.ok, rReadEdit.text).toBe(true);
+      const parsedRE = JSON.parse(rReadEdit.text);
+      expect(parsedRE.zeroHex).toBe("");
+      expect(parsedRE.negCode).toBe("INVALID_OPTION");
+      expect(parsedRE.badLinesCode).toBe("INVALID_OPTION");
+      expect(parsedRE.overlapMsg).toContain("found 2 matches");
+
+      // 4. Shell: non-string & NUL command rejected, >64KiB sets truncated=true, jobs({running:false}) excludes running
+      const rShell = await controller.executeCodemodeCall(
+        "df1-shell",
+        `
+          const errs = [];
+          for (const fn of [() => $(123), () => $(["echo", "hi"]), () => $\`printf '%s' \${"a\\0b"}\`]) {
+            try { await fn(); errs.push("RAN"); } catch (e) { errs.push(e.code); }
+          }
+          const big = await $("head -c 70000 /dev/zero | tr '\\\\000' x");
+          const small = await $("printf ok");
+          const bomJson = await $("printf '\\\\357\\\\273\\\\277{\\\"n\\\":1}'").json();
+          const bg = await $("sleep 2").background({ wake: false });
+          const nonRunning = await jobs({ running: false });
+          const runningHasBg = nonRunning.some((j) => j.jobId === bg.jobId);
+          await bg.kill();
+          return { errs, bigTrunc: big.truncated, smallTrunc: small.truncated, bomJson, runningHasBg };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rShell.ok, rShell.text).toBe(true);
+      expect(JSON.parse(rShell.text)).toEqual({
+        errs: ["INVALID_OPTION", "INVALID_OPTION", "INVALID_OPTION"],
+        bigTrunc: true,
+        smallTrunc: false,
+        bomJson: { n: 1 },
+        runningHasBg: false,
+      });
+
+      // 5. store() rejects non-string keys, and cell wall timeout reports Error (timeout)
+      const rStoreTimeout = await controller.executeCodemodeCall(
+        "df1-store",
+        `
+          let kErr = null;
+          try { await store({}, "v"); } catch (e) { kErr = e.code; }
+          return { kErr };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rStoreTimeout.ok, rStoreTimeout.text).toBe(true);
+      expect(JSON.parse(rStoreTimeout.text)).toEqual({ kErr: "INVALID_OPTION" });
+
+      const rTimeout = await controller.executeCodemodeCall(
+        "df1-timeout",
+        `// @options: {"timeout_ms": 150}\nawait sleep(1500);`,
+        undefined,
+        ctx,
+      );
+      expect(rTimeout.ok).toBe(false);
+      expect(rTimeout.text).toContain("Error (timeout):");
+      expect(rTimeout.text).toContain("150 ms");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

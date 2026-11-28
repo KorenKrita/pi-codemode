@@ -183,7 +183,7 @@ export function applyEdits(original: string, edits: Array<[string, string]>): st
           }
           lines.push(lineNo);
         }
-        pos += Math.max(1, oldStr.length);
+        pos += 1;
       }
       const suffix = count > lines.length ? ", ..." : "";
       throw Object.assign(new Error(`Edit ${i + 1}: match is not unique (found ${count} matches at lines ${lines.join(", ")}${suffix})`), { code: "EDIT_NOT_UNIQUE", toolName: "edit" });

@@ -67,7 +67,7 @@ export interface CellExecResult {
   ok: boolean;
   value?: unknown;
   error?: string;
-  errorKind?: "syntax" | "runtime" | "oom" | "cancelled" | "cpu_budget" | "sealed" | "host_error";
+  errorKind?: "syntax" | "runtime" | "oom" | "cancelled" | "timeout" | "cpu_budget" | "sealed" | "host_error";
   publishedBindings: string[];
   discardedBindings: string[];
   outputs: CellOutputEvent[];

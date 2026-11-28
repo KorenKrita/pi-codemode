@@ -99,10 +99,10 @@ describe("buildCodemodeLoadout", () => {
     expect(covered.indexedExternalTools.find(({ name }) => name === "session_search")?.summary).toBe("Search past sessions.");
     expect(covered.description).toStartWith(buildCoreCodemodeDescription(new Set(loadout.callable.map((t) => t.name))));
     expect(covered.description).not.toContain("notes(...)");
-    expect(CORE_CODEMODE_DESCRIPTION).toEndWith('help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output") for details.');
+    expect(CORE_CODEMODE_DESCRIPTION).toEndWith('help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output" | "options") for details.');
     expect(CORE_CODEMODE_DESCRIPTION).toContain("not a third editor");
     expect(CORE_CODEMODE_DESCRIPTION).toContain("write.bytes");
-    expect(CORE_CODEMODE_DESCRIPTION).toContain("reserved host global names like text, raw");
+    expect(CORE_CODEMODE_DESCRIPTION).toContain("reserved host global names (see help(), e.g. text, raw");
     expect(CORE_CODEMODE_DESCRIPTION).not.toMatch(/\bmodels\b/);
 
     const names = (t3IndexPrefixes?: string[]) => buildCodemodeLoadout(loadout, {

@@ -35,6 +35,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   let output = Buffer.alloc(0);
   let outputRevision = 0;
   let logBytes = 0;
+  let totalOutputBytes = 0;
   let parentClosed = false;
   let shutdown: Promise<ExitReceipt> | undefined;
   let stopping: KillReason | null = null;
@@ -127,6 +128,8 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
       }
       const receipt: ExitReceipt = {
         ...metadata, ...terminal, killedBy: stopping, elapsedMs: elapsed(), finishedAt: Date.now(), adoptions,
+        outputBytes: totalOutputBytes,
+        truncated: totalOutputBytes > MAX_TAIL_BYTES,
       };
       writeReceipt(join(receiptDir, "exit.json"), receipt);
       return receipt;
@@ -177,6 +180,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   }
 
   function capture(chunk: Buffer) {
+    totalOutputBytes += chunk.length;
     const suffix = chunk.subarray(Math.max(0, chunk.length - MAX_TAIL_BYTES));
     output = Buffer.concat([output.subarray(Math.max(0, output.length + suffix.length - MAX_TAIL_BYTES)), suffix]);
     outputRevision++;

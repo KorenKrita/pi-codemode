@@ -161,6 +161,7 @@ interface ShellBuilderConfig {
 
 export class CellRunner {
   private readonly deps: CellRunnerDeps;
+  private readonly trashedPaths = new Set<string>();
 
   constructor(deps: CellRunnerDeps) {
     this.deps = deps;
@@ -741,14 +742,30 @@ export class CellRunner {
           const ledgerDetailOverride = rangeBits.length > 0
             ? `read ${filePath} (${rangeBits.join(", ")})`
             : `read ${filePath}`;
-          const outcome = await runNestedTool(
-            "read",
-            "read",
-            { path: filePath, ...nestedOpts },
-            undefined,
-            undefined,
-            { suppressImageAttach: !shouldAttach, ledgerDetailOverride },
-          );
+          let outcome: NestedToolOutcome;
+          try {
+            outcome = await runNestedTool(
+              "read",
+              "read",
+              { path: filePath, ...nestedOpts },
+              undefined,
+              undefined,
+              { suppressImageAttach: !shouldAttach, ledgerDetailOverride },
+            );
+          } catch (err) {
+            if (
+              err instanceof Error &&
+              (err as { code?: string }).code === "EISDIR" &&
+              !liveCatalog().callable.some((t) => t.name === "find") &&
+              err.message.includes("use find() or find.paths()")
+            ) {
+              err.message = err.message.replace(
+                "use find() or find.paths() to list files",
+                "use $ with fd or ls to list files",
+              );
+            }
+            throw err;
+          }
           if (outcome.images?.length) {
             const meta = (outcome.details?.imageMeta ?? outcome.structuredContent?.imageMeta) as Record<string, unknown> | undefined;
             const mappedImages = outcome.images.map((img, i) => {
@@ -792,7 +809,42 @@ export class CellRunner {
         case "read_hex": {
           checkAdmission("read.hex", "read.hex");
           const filePath = String(args[0] ?? "");
-          const opts = (args[1] as { offsetBytes?: number; maxBytes?: number } | undefined) ?? {};
+          const rawOpts = args[1];
+          if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
+            throw Object.assign(new TypeError("read.hex(path, opts?) options must be an object ({ offsetBytes?, maxBytes? })"), {
+              code: "INVALID_OPTION",
+              toolName: "read.hex",
+            });
+          }
+          const opts = (rawOpts as { offsetBytes?: unknown; maxBytes?: unknown } | undefined) ?? {};
+          for (const k of Object.keys(opts)) {
+            if (k !== "offsetBytes" && k !== "maxBytes") {
+              throw Object.assign(new TypeError(`read.hex(): unknown option "${k}" (allowed: offsetBytes, maxBytes)`), {
+                code: "INVALID_OPTION",
+                toolName: "read.hex",
+              });
+            }
+          }
+          let start = 0;
+          if (opts.offsetBytes !== undefined) {
+            if (typeof opts.offsetBytes !== "number" || !Number.isFinite(opts.offsetBytes) || opts.offsetBytes < 0) {
+              throw Object.assign(new TypeError("read.hex(): offsetBytes must be a non-negative finite number"), {
+                code: "INVALID_OPTION",
+                toolName: "read.hex",
+              });
+            }
+            start = Math.trunc(opts.offsetBytes);
+          }
+          let maxBytes = 65536;
+          if (opts.maxBytes !== undefined) {
+            if (typeof opts.maxBytes !== "number" || !Number.isFinite(opts.maxBytes) || opts.maxBytes < 0) {
+              throw Object.assign(new TypeError("read.hex(): maxBytes must be a non-negative finite number"), {
+                code: "INVALID_OPTION",
+                toolName: "read.hex",
+              });
+            }
+            maxBytes = Math.min(Math.trunc(opts.maxBytes), 1024 * 1024);
+          }
           const eff = ledger.start({ toolName: "read.hex", op: "read.hex" });
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           let buf: Buffer;
@@ -805,9 +857,12 @@ export class CellRunner {
               throw Object.assign(new Error(`File not found: ${filePath}`), { code: "ENOENT", toolName: "read.hex" });
             }
             if (code === "EISDIR") {
+              const listHint = liveCatalog().callable.some((t) => t.name === "find")
+                ? "use find() or find.paths() to list files"
+                : "use $ with fd or ls to list files";
               ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail: `Cannot read "${filePath}": path is a directory` });
               throw Object.assign(
-                new Error(`Cannot read "${filePath}": path is a directory (use find() or find.paths() to list files)`),
+                new Error(`Cannot read "${filePath}": path is a directory (${listHint})`),
                 { code: "EISDIR", toolName: "read.hex" },
               );
             }
@@ -818,9 +873,7 @@ export class CellRunner {
             }
             throw err;
           }
-          const start = typeof opts.offsetBytes === "number" && opts.offsetBytes > 0 ? Math.trunc(opts.offsetBytes) : 0;
-          const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? Math.min(Math.trunc(opts.maxBytes), 1024 * 1024) : 65536;
-          const slice = buf.subarray(start, start + maxBytes);
+          const slice = maxBytes === 0 ? Buffer.alloc(0) : buf.subarray(start, start + maxBytes);
           ledger.finish(eff, { status: "ok", detail: `read.hex ${filePath} (${slice.byteLength} bytes)` });
           return slice.toString("hex");
         }
@@ -828,7 +881,22 @@ export class CellRunner {
         case "write": {
           const filePath = String(args[0] ?? "");
           const content = String(args[1] ?? "");
-          const opts = (args[2] as { expectedHash?: string } | undefined) ?? {};
+          const rawOpts = args[2];
+          if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
+            throw Object.assign(new TypeError("write(path, content, opts?) options must be an object ({ expectedHash? })"), {
+              code: "INVALID_OPTION",
+              toolName: "write",
+            });
+          }
+          const opts = (rawOpts as { expectedHash?: string } | undefined) ?? {};
+          for (const k of Object.keys(opts)) {
+            if (k !== "expectedHash") {
+              throw Object.assign(new TypeError(`write(): unknown option "${k}" (allowed: expectedHash)`), {
+                code: "INVALID_OPTION",
+                toolName: "write",
+              });
+            }
+          }
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
             throw Object.assign(
               new Error(
@@ -845,6 +913,7 @@ export class CellRunner {
             content,
             expectedHash,
           });
+          this.trashedPaths.delete(abs);
           const fmt = inspectTextFormat(Buffer.from(content, "utf8"));
           return outcome.structuredContent && typeof outcome.structuredContent === "object"
             ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
@@ -854,7 +923,22 @@ export class CellRunner {
         case "write_bytes": {
           const filePath = String(args[0] ?? "");
           const contentBase64 = String(args[1] ?? "");
-          const opts = (args[2] as { expectedHash?: string } | undefined) ?? {};
+          const rawOpts = args[2];
+          if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
+            throw Object.assign(new TypeError("write.bytes/base64 options must be an object ({ expectedHash? })"), {
+              code: "INVALID_OPTION",
+              toolName: "write",
+            });
+          }
+          const opts = (rawOpts as { expectedHash?: string } | undefined) ?? {};
+          for (const k of Object.keys(opts)) {
+            if (k !== "expectedHash") {
+              throw Object.assign(new TypeError(`write.bytes/base64: unknown option "${k}" (allowed: expectedHash)`), {
+                code: "INVALID_OPTION",
+                toolName: "write",
+              });
+            }
+          }
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
             throw Object.assign(
               new Error(
@@ -871,6 +955,7 @@ export class CellRunner {
             contentBase64,
             expectedHash,
           });
+          this.trashedPaths.delete(abs);
           return outcome.structuredContent && typeof outcome.structuredContent === "object"
             ? { ...outcome.structuredContent }
             : outcome.text;
@@ -1005,6 +1090,9 @@ export class CellRunner {
             if (entryExists(abs)) {
               throw Object.assign(new Error(`trash exited 0 but path still exists: ${filePath}`), { code: "ETRASH", toolName: "trash" });
             }
+            this.trashedPaths.add(abs);
+            const canonicalTrashPath = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => abs);
+            this.trashedPaths.add(canonicalTrashPath);
             ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
             return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
           } catch (err) {
@@ -1031,15 +1119,28 @@ export class CellRunner {
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const cur = await readLocalFileWithHash(abs);
-          const undoToken = await this.deps.undoStore.prepareUndo({
-            sessionId: this.deps.sessionId,
-            branchId: this.deps.branchId,
-            branchAncestorIds: this.deps.branchAncestorIds,
-            branchFilter: this.deps.undoBranchFilter,
-            filePath: abs,
-            steps,
-            currentHash: cur.hash,
-          });
+          let undoToken: string;
+          try {
+            undoToken = await this.deps.undoStore.prepareUndo({
+              sessionId: this.deps.sessionId,
+              branchId: this.deps.branchId,
+              branchAncestorIds: this.deps.branchAncestorIds,
+              branchFilter: this.deps.undoBranchFilter,
+              filePath: abs,
+              steps,
+              currentHash: cur.hash,
+            });
+          } catch (err) {
+            if (cur.hash === ABSENT_PREIMAGE && this.trashedPaths.has(abs)) {
+              throw Object.assign(
+                new Error(
+                  `Cannot undo "${filePath}": file was moved to Trash via trash() (trash is not tracked in undo history; restore from Trash first)`,
+                ),
+                { code: "HASH_MISMATCH", toolName: "undo" },
+              );
+            }
+            throw err;
+          }
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
           const outcome = await runNestedTool("write", "undo", {
             path: filePath,
@@ -1124,12 +1225,16 @@ export class CellRunner {
           if (cfg.mode === "text") return wrapShell("value", stdout.replace(/\r?\n$/, ""));
           if (cfg.mode === "json") {
             try {
-              return wrapShell("value", JSON.parse(stdout));
+              const cleanJson = stdout.startsWith("\uFEFF") ? stdout.slice(1) : stdout;
+              return wrapShell("value", JSON.parse(cleanJson));
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);
+              const truncHint = sc.truncated
+                ? " (output exceeded the 64 KiB tail cap and was truncated; redirect to a file and use read.json())"
+                : "";
               throw Object.assign(
-                new Error(`bash .json(): invalid JSON output: ${detail}`),
-                { code: "INVALID_JSON", toolName: "bash", output: stdout },
+                new Error(`bash .json(): invalid JSON output: ${detail}${truncHint}`),
+                { code: "INVALID_JSON", toolName: "bash", output: stdout, truncated: Boolean(sc.truncated) },
               );
             }
           }
@@ -1152,7 +1257,8 @@ export class CellRunner {
             ids.map((id) => this.deps.jobManager.status(id, this.deps.branchId, this.deps.branchAncestorIds)),
           );
           const filtered = snaps.filter((s) => {
-            if (opts?.running) return s.status === "running" || s.status === "starting";
+            if (opts?.running === true) return s.status === "running" || s.status === "starting";
+            if (opts?.running === false) return s.status !== "running" && s.status !== "starting";
             if (typeof opts?.status === "string" && opts.status) return s.status === opts.status;
             return true;
           });
@@ -1520,30 +1626,63 @@ export class CellRunner {
           checkAdmission("image", "image");
           const item = args[0];
           const eff = ledger.start({ toolName: "image", op: "image" });
+          const failImage = (detail: string, msg: string): never => {
+            ledger.finish(eff, { status: "failed", detail });
+            throw Object.assign(new Error(msg), { code: "INVALID_IMAGE", toolName: "image" });
+          };
+          let rawMime = "";
+          let rawData = "";
           if (typeof item === "string" && item.startsWith("data:")) {
-            const m = /^data:([^;]+);base64,(.+)$/.exec(item);
+            const m = /^data:([^;]+);base64,([\s\S]+)$/.exec(item);
             if (!m) {
-              ledger.finish(eff, { status: "failed", detail: "invalid data URL" });
-              throw Object.assign(new Error("image() data URL must be base64-encoded"), {
-                code: "INVALID_IMAGE",
-                toolName: "image",
-              });
+              failImage("invalid data URL", "image() data URL must be base64-encoded (data:image/<type>;base64,<data>)");
             }
-            images.push({ mimeType: m[1]!, data: m[2]! });
-            ledger.finish(eff, { status: "ok", detail: `attached ${m[1]!}` });
-            return { attached: true, mimeType: m[1]! };
+            rawMime = m![1]!.trim().toLowerCase();
+            rawData = m![2]!;
+          } else if (item && typeof item === "object" && "data" in item && "mimeType" in item) {
+            const rec = item as { data: unknown; mimeType: unknown };
+            if (typeof rec.mimeType !== "string" || typeof rec.data !== "string") {
+              failImage("invalid image block", "image() block requires string mimeType and base64 data");
+            }
+            rawMime = (rec.mimeType as string).trim().toLowerCase();
+            rawData = rec.data as string;
+          } else {
+            failImage("invalid image argument", "image() expects a base64 data URL or { data, mimeType } block");
           }
-          if (item && typeof item === "object" && "data" in item && "mimeType" in item) {
-            const rec = item as { data: string; mimeType: string };
-            images.push({ data: rec.data, mimeType: rec.mimeType });
-            ledger.finish(eff, { status: "ok", detail: `attached ${rec.mimeType}` });
-            return { attached: true, mimeType: rec.mimeType };
+          const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+          if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mimeType)) {
+            failImage(
+              `unsupported mimeType ${mimeType}`,
+              `image() unsupported MIME type "${rawMime}" (supported: image/png, image/jpeg, image/gif, image/webp)`,
+            );
           }
-          ledger.finish(eff, { status: "failed", detail: "invalid image argument" });
-          throw Object.assign(new Error("image() expects a base64 data URL or { data, mimeType } block"), {
-            code: "INVALID_IMAGE",
-            toolName: "image",
-          });
+          const cleanB64 = rawData.replace(/\s+/g, "");
+          if (!cleanB64 || cleanB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+            failImage("invalid base64", "image() data is not valid base64");
+          }
+          const buf = Buffer.from(cleanB64, "base64");
+          const validMagic =
+            (mimeType === "image/png" &&
+              buf.length >= 8 &&
+              buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+              buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) ||
+            (mimeType === "image/jpeg" && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) ||
+            (mimeType === "image/gif" &&
+              buf.length >= 6 &&
+              (buf.subarray(0, 6).toString("ascii") === "GIF87a" || buf.subarray(0, 6).toString("ascii") === "GIF89a")) ||
+            (mimeType === "image/webp" &&
+              buf.length >= 12 &&
+              buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+              buf.subarray(8, 12).toString("ascii") === "WEBP");
+          if (!validMagic) {
+            failImage(
+              `magic header mismatch for ${mimeType}`,
+              `image() decoded bytes do not match ${mimeType} header (refusing to attach invalid image data)`,
+            );
+          }
+          images.push({ mimeType, data: cleanB64 });
+          ledger.finish(eff, { status: "ok", detail: `attached ${mimeType}` });
+          return { attached: true, mimeType };
         }
 
         case "preview":

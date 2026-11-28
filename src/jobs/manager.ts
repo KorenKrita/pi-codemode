@@ -528,7 +528,10 @@ export class JobManager {
     this.validateWait(ms);
     const entry = this.requireJob(jobId);
     const deadline = performance.now() + ms;
-    let snapshot: JobSnapshot & { tail?: string } = this.snapshot(entry, "unknown", false);
+    const initiallyOwned = this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds);
+    let snapshot: JobSnapshot & { tail?: string } = entry.ready
+      ? this.snapshot(entry, "running", true, undefined, initiallyOwned)
+      : this.snapshot(entry, entry.launching ? "starting" : "unknown", false, undefined, initiallyOwned);
     let cachedTail: WaitTail | undefined;
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };

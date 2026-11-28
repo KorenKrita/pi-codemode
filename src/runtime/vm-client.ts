@@ -262,6 +262,7 @@ export class VmClient {
 
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let wallTimedOut = false;
 
     try {
       const execPromise = this.sendRequest({
@@ -274,6 +275,7 @@ export class VmClient {
 
       if (wallTimeoutMs > 0) {
         wallTimer = setTimeout(() => {
+          wallTimedOut = true;
           this.cancelCurrentCell();
           // Hard SIGKILL fallback if worker refuses to exit within 2s after cancel.
           killTimer = setTimeout(() => {
@@ -283,8 +285,16 @@ export class VmClient {
       }
 
       const result = await execPromise;
+      const adjusted =
+        wallTimedOut && !result.ok && result.errorKind === "cancelled"
+          ? {
+              ...result,
+              errorKind: "timeout" as const,
+              error: `Cell wall timeout exceeded (${wallTimeoutMs} ms); use $(cmd).background() for long-running work or raise // @options: {"timeout_ms": ...}`,
+            }
+          : result;
       return {
-        ...result,
+        ...adjusted,
         ...(parsedOpts.options.max_output_tokens !== undefined ? { maxOutputTokens: parsedOpts.options.max_output_tokens } : {}),
         lintWarnings: wrapped.lintWarnings,
       };

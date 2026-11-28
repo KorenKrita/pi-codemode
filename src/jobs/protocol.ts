@@ -88,6 +88,8 @@ export interface ExitReceipt extends JobMetadata {
   elapsedMs: number;
   finishedAt: number;
   adoptions: Adoption[];
+  outputBytes?: number;
+  truncated?: boolean;
 }
 
 export function resolveControlEndpoint(runDir: string, jobId: string): string {
