@@ -118,6 +118,7 @@ export class SessionController {
   private activeJobLaunchListener: ((jobId: string) => void) | null = null;
   private currentActiveKeepMap: Map<string, ActiveKeepHelper> | null = null;
   private cachedVarsInventoryLine: string | null = null;
+  private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
   private initBannerPending: string | null = null;
 
   // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
@@ -693,10 +694,7 @@ export class SessionController {
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested) {
       const vars = await vm.getVars().catch(() => [] as VarSummary[]);
-      this.cachedVarsInventoryLine =
-        !Array.isArray(vars) || vars.length === 0
-          ? null
-          : `Live codemode VM variables: ${vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
+      this.cachedVarsInventoryLine = formatVarsInventoryLine(vars);
       const prep = await this.coordinator.prepareCheckpoint({
         vm,
         sessionId: this.sessionId,
@@ -714,6 +712,29 @@ export class SessionController {
         this.pendingStagedByCallId.set(toolCallId, prep);
       } else if (prep.kind === "gap") {
         result.text = `${result.text}\n\n[${prep.banner}]`;
+      }
+
+      const memStats = result.cellExec.memoryStats;
+      const memLevel: "none" | "bloat" | "hard_cap" = memStats.exceedsHardCap
+        ? "hard_cap"
+        : memStats.bloatDetected
+          ? "bloat"
+          : "none";
+      if (memLevel === "none") {
+        this.lastMemoryNoticeLevel = "none";
+      } else if (prep.kind === "gap" && (prep.reason === "memory_hard_cap" || prep.reason === "memory_bloat")) {
+        this.lastMemoryNoticeLevel = memLevel;
+      } else if (
+        memLevel !== this.lastMemoryNoticeLevel &&
+        !(memLevel === "bloat" && this.lastMemoryNoticeLevel === "hard_cap")
+      ) {
+        this.lastMemoryNoticeLevel = memLevel;
+        const mb = Math.round(memStats.linearMemoryBytes / (1024 * 1024));
+        const detail =
+          memLevel === "hard_cap"
+            ? `VM linear memory reached ${mb} MiB (above 64 MiB cap)`
+            : `VM linear memory bloat detected (${mb} MiB linear, live objects small)`;
+        result.text = `${result.text}\n\n[${detail}; call recycle() to reclaim memory.]`;
       }
     }
 
@@ -799,10 +820,7 @@ export class SessionController {
 
     if (req.kind === "new_context") {
       // Sync live vars inventory BEFORE invoking new_context so synchronous rollover hooks see current bindings.
-      this.cachedVarsInventoryLine =
-        !Array.isArray(req.vars) || req.vars.length === 0
-          ? null
-          : `Live codemode VM variables: ${req.vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
+      this.cachedVarsInventoryLine = formatVarsInventoryLine(req.vars);
       // Do NOT call ctx.abort() (SPEC §1.2)
       const opts = (req.args[0] as Record<string, unknown> | undefined) ?? {};
       const outcome = await ctx.executeTool("new_context", opts, { signal });
@@ -813,7 +831,7 @@ export class SessionController {
         .join("\n");
       const isErr = Boolean((outcome as { isError?: boolean }).isError);
       const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
-      const varInventory = req.vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary})`).join(", ") || "none";
+      const varInventory = formatVarsInventoryList(req.vars, false) || "none";
       return {
         text: refused
           ? text
@@ -932,11 +950,7 @@ export class SessionController {
       return null;
     }
     const vars = await this.vm.getVars().catch(() => [] as VarSummary[]);
-    if (!Array.isArray(vars) || vars.length === 0) {
-      this.cachedVarsInventoryLine = null;
-      return null;
-    }
-    const line = `Live codemode VM variables: ${vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
+    const line = formatVarsInventoryLine(vars);
     this.cachedVarsInventoryLine = line;
     return line;
   }
@@ -948,6 +962,7 @@ export class SessionController {
     }
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
+    this.lastMemoryNoticeLevel = "none";
     await this.ensureVmInitialized(ctx);
   }
 
@@ -958,6 +973,7 @@ export class SessionController {
     }
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
+    this.lastMemoryNoticeLevel = "none";
     this.pendingStagedByCallId.clear();
     this.pendingWakeups.length = 0;
     this.watchedWakeupJobs.clear();
@@ -983,4 +999,27 @@ export class SessionController {
     }
     await this.jobManager.disposeAllAttached();
   }
+}
+
+const MAX_VARS_INVENTORY_ITEMS = 25;
+
+function formatVarsInventoryList(
+  vars: readonly VarSummary[],
+  includeSize: boolean,
+): string {
+  if (!Array.isArray(vars) || vars.length === 0) return "";
+  const shown = vars.slice(0, MAX_VARS_INVENTORY_ITEMS).map((v) =>
+    includeSize
+      ? `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`
+      : `${v.name} (${v.kind}: ${v.typeSummary})`,
+  );
+  if (vars.length > MAX_VARS_INVENTORY_ITEMS) {
+    shown.push(`… (+${vars.length - MAX_VARS_INVENTORY_ITEMS} more; call vars() or forget.all())`);
+  }
+  return shown.join(", ");
+}
+
+function formatVarsInventoryLine(vars: readonly VarSummary[]): string | null {
+  const list = formatVarsInventoryList(vars, true);
+  return list ? `Live codemode VM variables: ${list}` : null;
 }

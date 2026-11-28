@@ -474,4 +474,54 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("caps vars inventory summary at 25 items and emits non-spammy VM memory notice when snapshots are off", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-mem9-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const ctx = mock.makeCtx() as any;
+    try {
+      // 1. Declare 30 top-level bindings -> inventory line caps at 25 + "(+5 more; call vars() or forget.all())"
+      const decls = Array.from({ length: 30 }, (_, i) => `const v${String(i).padStart(2, "0")} = ${i};`).join("\n");
+      const rVars = await controller.executeCodemodeCall("m9-1", `${decls}\nreturn "ok";`, undefined, ctx);
+      expect(rVars.ok, rVars.text).toBe(true);
+      const cachedLine = controller.getCachedVarsInventoryLine() ?? "";
+      const liveLine = (await controller.getVarsInventoryLine()) ?? "";
+      expect(cachedLine).toBe(liveLine);
+      expect(cachedLine).toContain("v00 (const: number, -)");
+      expect(cachedLine).toContain("v24 (const: number, -)");
+      expect(cachedLine).not.toContain("v25 (");
+      expect(cachedLine).toContain("… (+5 more; call vars() or forget.all())");
+
+      // 2. With snapshots: "off", allocating > 64 MiB linear memory emits a single recycle() hint (anti-spam on next cell)
+      const rBig = await controller.executeCodemodeCall(
+        "m9-2",
+        `const bigBuf = new Uint8Array(68 * 1024 * 1024); return bigBuf.byteLength;`,
+        undefined,
+        ctx,
+      );
+      expect(rBig.ok, rBig.text).toBe(true);
+      expect(rBig.text).toContain("call recycle() to reclaim memory");
+
+      const rNext = await controller.executeCodemodeCall("m9-3", `return 1 + 1;`, undefined, ctx);
+      expect(rNext.ok, rNext.text).toBe(true);
+      expect(rNext.text).not.toContain("call recycle() to reclaim memory");
+
+      // 3. After recycle(), notice state resets cleanly
+      const rRec = await controller.executeCodemodeCall("m9-4", `await recycle(); return "ok";`, undefined, ctx);
+      expect(rRec.ok, rRec.text).toBe(true);
+      const rBig2 = await controller.executeCodemodeCall(
+        "m9-5",
+        `const bigBuf2 = new Uint8Array(68 * 1024 * 1024); return bigBuf2.byteLength;`,
+        undefined,
+        ctx,
+      );
+      expect(rBig2.ok, rBig2.text).toBe(true);
+      expect(rBig2.text).toContain("call recycle() to reclaim memory");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
