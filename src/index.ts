@@ -206,7 +206,12 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
               return;
             }
           }
-          await controller.getUndoStore().purge();
+          try {
+            await controller.getUndoStore().purge();
+          } catch {
+            ctx.ui.notify("Could not fully purge pi-codemode undo history; some records may remain.", "error");
+            return;
+          }
           ctx.ui.notify("Purged pi-codemode undo history.", "info");
           return;
         }

@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPiCodemodeExtension } from "../src/index.ts";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { registerToolOverrides, type OverrideRuntimeRefs } from "../src/pi-adapters/tool-overrides.ts";
 
@@ -22,4 +26,23 @@ test("silent bash jobs show the actual signal, kill reason, unknown code or nume
     expect(result.structuredContent).toMatchObject({ status, exitCode });
     if (killedBy) await expect(run("bash", { command: "true" })).rejects.toThrow(/exit_code=unknown, status=killed/);
   }
+});
+
+test("undo-purge distinguishes an incomplete purge from a successful one", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cm-purge-ui-"));
+  let run!: (args: string, ctx: unknown) => Promise<void>;
+  const pi = { on() {}, registerTool() {}, registerCommand(name: string, command: { handler: typeof run }) {
+    if (name === "codemode") run = command.handler;
+  } } as unknown as ExtensionAPI;
+  const { controller } = createPiCodemodeExtension({ settings: { codemode: { baseDir: dir, jobRunDir: join(dir, "run") } } })(pi);
+  const events: string[] = [], ctx = { hasUI: false, ui: { notify: (_message: string, level: string) => events.push(level) } };
+  try {
+    const store = controller.getUndoStore();
+    store.purge = async () => { throw new Error("unreadable record"); };
+    await run("undo-purge", ctx);
+    expect(events).toEqual(["error"]);
+    store.purge = async () => {};
+    await run("undo-purge", ctx);
+    expect(events).toEqual(["error", "info"]);
+  } finally { await controller.shutdown(); await rm(dir, { recursive: true, force: true }); }
 });
