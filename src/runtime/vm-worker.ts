@@ -391,6 +391,72 @@ function safeDeletePublish(targetVm: QuickJSType): void {
   }
 }
 
+const MAX_RETURN_DEPTH = 64;
+
+function sanitizeReturnValue(val: unknown, ancestors = new Set<object>(), depth = 0): unknown {
+  if (val === null || val === undefined) return val;
+  const t = typeof val;
+  if (t === "string" || t === "number" || t === "boolean") return val;
+  if (t === "bigint") return `${val}n`;
+  if (t === "symbol") return String(val);
+  if (t === "function") {
+    const name = (val as { name?: string }).name;
+    return name ? `[Function: ${name}]` : "[Function]";
+  }
+  if (t !== "object") return String(val);
+  const obj = val as object;
+  if (ancestors.has(obj)) return "[Circular]";
+  if (depth >= MAX_RETURN_DEPTH) return "[MaxDepth]";
+  if (obj instanceof Date) {
+    return Number.isNaN(obj.getTime()) ? "Invalid Date" : obj.toISOString();
+  }
+  if (obj instanceof RegExp) return obj.toString();
+  if (obj instanceof Error) {
+    const out: Record<string, unknown> = { name: obj.name, message: obj.message };
+    ancestors.add(obj);
+    try {
+      for (const [k, v] of Object.entries(obj)) {
+        out[k] = sanitizeReturnValue(v, ancestors, depth + 1);
+      }
+    } finally {
+      ancestors.delete(obj);
+    }
+    return out;
+  }
+  if (ArrayBuffer.isView(obj)) {
+    if (obj instanceof DataView) return Array.from(new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength));
+    return Array.from(obj as unknown as ArrayLike<number | bigint>, (item) =>
+      typeof item === "bigint" ? `${item}n` : item,
+    );
+  }
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      return obj.map((item) => sanitizeReturnValue(item, ancestors, depth + 1));
+    }
+    if (obj instanceof Set) {
+      return Array.from(obj, (item) => sanitizeReturnValue(item, ancestors, depth + 1));
+    }
+    if (obj instanceof Map) {
+      return Array.from(obj.entries(), ([k, v]) => [
+        sanitizeReturnValue(k, ancestors, depth + 1),
+        sanitizeReturnValue(v, ancestors, depth + 1),
+      ]);
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(obj)) {
+      try {
+        out[key] = sanitizeReturnValue((obj as Record<string, unknown>)[key], ancestors, depth + 1);
+      } catch (err) {
+        out[key] = `[Thrown: ${err instanceof Error ? err.message : String(err)}]`;
+      }
+    }
+    return out;
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
 function captureReturnHandle(
   targetVm: QuickJSType,
   handle: JSValueHandle,
@@ -421,7 +487,35 @@ function captureReturnHandle(
       text: `Returned object contains un-awaited Promise/thenable field(s): ${unawaitedKeys} (serialized as {}). Did you forget await?`,
     });
   }
-  return targetVm.dump(handle);
+  // Serialize inside the guest using tamper-resistant native helpers so arbitrary-precision
+  // BigInts (which QuickJS-WASI dump() truncates to signed int64) and cyclic graphs never
+  // corrupt values or crash the vm-host JSON IPC channel.
+  targetVm.setProp(targetVm.global, "__cm_tmp_res", handle);
+  try {
+    const jsonText = targetVm
+      .evalCode(
+        `(() => {
+          const v = globalThis.__cm_tmp_res;
+          delete globalThis.__cm_tmp_res;
+          return typeof globalThis.__cm_serialize_return === "function"
+            ? globalThis.__cm_serialize_return(v)
+            : "";
+        })()`,
+      )
+      .consume((h) => h.toString());
+    return jsonText === "" ? undefined : JSON.parse(jsonText);
+  } catch {
+    try {
+      targetVm.evalCode("delete globalThis.__cm_tmp_res;").dispose();
+    } catch {
+      // ignore cleanup failure
+    }
+    try {
+      return sanitizeReturnValue(targetVm.dump(handle));
+    } catch {
+      return "[Unserializable return value]";
+    }
+  }
 }
 
 async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {

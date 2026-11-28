@@ -510,4 +510,109 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("return values containing BigInt or circular refs serialize safely without crashing vm-host", async () => {
+    const client = new VmClient();
+    try {
+      const init = await client.runCell({ source: "const alive = 'still-here'; return alive;" });
+      expect(init.ok).toBe(true);
+
+      const bigRes = await client.runCell({
+        source: "return { big: 12345678901234567890n, list: [1n, -2n] };",
+      });
+      expect(bigRes.ok).toBe(true);
+      expect(bigRes.value).toEqual({ big: "12345678901234567890n", list: ["1n", "-2n"] });
+
+      const circRes = await client.runCell({
+        source: `
+          const shared = { ok: true };
+          const obj = { name: "loop", a: shared, b: shared };
+          obj.self = obj;
+          return obj;
+        `,
+      });
+      expect(circRes.ok).toBe(true);
+      expect(circRes.value).toEqual({
+        name: "loop",
+        a: { ok: true },
+        b: { ok: true },
+        self: "[Circular]",
+      });
+
+      // Live memory must survive both cells without vm-host restart
+      const after = await client.runCell({ source: "return alive;" });
+      expect(after.ok).toBe(true);
+      expect(after.value).toBe("still-here");
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("async host errors include cell call-site line and column on uncaught rejection", async () => {
+    const client = new VmClient({
+      bridge: async (op) => {
+        if (op === "read") {
+          throw Object.assign(new Error("File not found: /missing.txt"), { code: "ENOENT", toolName: "read" });
+        }
+        return "ok";
+      },
+    });
+    try {
+      const res = await client.runCell({
+        source: [
+          "const a = 1;",
+          "const b = 2;",
+          "await read('/missing.txt');",
+          "return a + b;",
+        ].join("\n"),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("File not found: /missing.txt");
+      expect(res.error).toMatch(/\(cell line 3:\d+\)/);
+
+      // Caught errors preserve clean message and expose cell.js frame on stack
+      const caught = await client.runCell({
+        source: [
+          "try {",
+          "  await read('/missing.txt');",
+          "} catch (e) {",
+          "  return { message: e.message, code: e.code, toolName: e.toolName, hasCellFrame: /cell\\.js:3:\\d+/.test(e.stack || '') };",
+          "}",
+        ].join("\n"),
+      });
+      expect(caught.ok).toBe(true);
+      expect(caught.value).toEqual({
+        message: "File not found: /missing.txt",
+        code: "ENOENT",
+        toolName: "read",
+        hasCellFrame: true,
+      });
+
+      // Deferred shell builder ($().text()) also reports its call-site line
+      const shClient = new VmClient({
+        bridge: async (op) => {
+          if (op === "shell") {
+            throw Object.assign(new Error("Command failed (exit_code=2)"), { code: "EXIT_NONZERO", exitCode: 2, toolName: "bash" });
+          }
+          return "ok";
+        },
+      });
+      try {
+        const shRes = await shClient.runCell({
+          source: [
+            "const prefix = 'hi';",
+            "await $('false').text();",
+            "return prefix;",
+          ].join("\n"),
+        });
+        expect(shRes.ok).toBe(false);
+        expect(shRes.error).toContain("Command failed (exit_code=2)");
+        expect(shRes.error).toMatch(/\(cell line 2:\d+\)/);
+      } finally {
+        await shClient.dispose();
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
 });

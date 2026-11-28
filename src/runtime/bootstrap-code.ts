@@ -248,6 +248,124 @@ export const PRELUDE_SOURCE = `
   }, false);
   defineLocked(globalThis, "__cm_set_last_result", (v) => { lastResult = v; }, false);
   defineLocked(globalThis, "__cm_get_last_result", () => lastResult, false);
+
+  const sanitizeGuestReturn = (() => {
+    const _Set = Set;
+    const _setHas = Set.prototype.has;
+    const _setAdd = Set.prototype.add;
+    const _setDelete = Set.prototype.delete;
+    const _setValues = Set.prototype.values;
+    const _mapEntries = Map.prototype.entries;
+    const _isArray = Array.isArray;
+    const _arrayFrom = Array.from;
+    const _isView = ArrayBuffer.isView;
+    const _objToString = Object.prototype.toString;
+    const _dateGetTime = Date.prototype.getTime;
+    const _dateToIso = Date.prototype.toISOString;
+    const _regExpToString = RegExp.prototype.toString;
+    const _bigIntToString = BigInt.prototype.toString;
+    const _symbolToString = Symbol.prototype.toString;
+    const _create = Object.create;
+
+    return (root) => {
+      const ancestors = new _Set();
+      const walk = (v, depth) => {
+        if (v === null || v === undefined) return v;
+        const t = typeof v;
+        if (t === "string" || t === "number" || t === "boolean") return v;
+        if (t === "bigint") return _bigIntToString.call(v) + "n";
+        if (t === "symbol") return _symbolToString.call(v);
+        if (t === "function") {
+          let fnName = "";
+          try { fnName = typeof v.name === "string" ? v.name : ""; } catch {}
+          return fnName ? "[Function: " + fnName + "]" : "[Function]";
+        }
+        if (t !== "object") return String(v);
+        if (_setHas.call(ancestors, v)) return "[Circular]";
+        if (depth >= 64) return "[MaxDepth]";
+        const tag = _objToString.call(v);
+        if (tag === "[object Date]") {
+          try {
+            const ts = _dateGetTime.call(v);
+            return Number.isNaN(ts) ? "Invalid Date" : _dateToIso.call(v);
+          } catch {
+            return "Invalid Date";
+          }
+        }
+        if (tag === "[object RegExp]") {
+          try { return _regExpToString.call(v); } catch { return "[RegExp]"; }
+        }
+        if (_isView(v)) {
+          try {
+            const view = tag === "[object DataView]"
+              ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+              : v;
+            return _arrayFrom(view, (item) => typeof item === "bigint" ? _bigIntToString.call(item) + "n" : item);
+          } catch {
+            return "[TypedArray]";
+          }
+        }
+        _setAdd.call(ancestors, v);
+        try {
+          if (_isArray(v)) {
+            const arr = [];
+            nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
+            for (let i = 0; i < v.length; i++) {
+              try { arr.push(walk(v[i], depth + 1)); } catch (e) { arr.push("[Thrown: " + (e && e.message ? e.message : String(e)) + "]"); }
+            }
+            return arr;
+          }
+          if (tag === "[object Set]") {
+            const arr = [];
+            nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
+            try {
+              for (const item of _setValues.call(v)) arr.push(walk(item, depth + 1));
+            } catch {
+              return "[Set]";
+            }
+            return arr;
+          }
+          if (tag === "[object Map]") {
+            const arr = [];
+            nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
+            try {
+              for (const pair of _mapEntries.call(v)) {
+                const entry = [walk(pair[0], depth + 1), walk(pair[1], depth + 1)];
+                nativeDefProp(entry, "toJSON", { value: undefined, enumerable: false, configurable: true });
+                arr.push(entry);
+              }
+            } catch {
+              return "[Map]";
+            }
+            return arr;
+          }
+          const out = _create(null);
+          if (tag === "[object Error]") {
+            try { out.name = typeof v.name === "string" ? v.name : "Error"; } catch {}
+            try { out.message = typeof v.message === "string" ? v.message : ""; } catch {}
+          }
+          let keys;
+          try { keys = nativeObjectKeys(v); } catch (e) { return "[Thrown: " + (e && e.message ? e.message : String(e)) + "]"; }
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            try {
+              const propVal = v[k];
+              if (propVal !== undefined) out[k] = walk(propVal, depth + 1);
+            } catch (e) {
+              out[k] = "[Thrown: " + (e && e.message ? e.message : String(e)) + "]";
+            }
+          }
+          return out;
+        } finally {
+          _setDelete.call(ancestors, v);
+        }
+      };
+      const sanitized = walk(root, 0);
+      if (sanitized === undefined) return "";
+      return nativeStringify(sanitized);
+    };
+  })();
+  defineLocked(globalThis, "__cm_serialize_return", sanitizeGuestReturn, false);
   defineLocked(globalThis, "__cm_set_personal", (name, fn) => { personalLib[name] = fn; }, false);
   defineLocked(globalThis, "__cm_delete_personal", (name) => { delete personalLib[name]; }, false);
   defineLocked(globalThis, "__cm_def_pub", (fn) => {
@@ -259,14 +377,36 @@ export const PRELUDE_SOURCE = `
     });
   }, false);
 
+  const extractCellFrames = (stack) => {
+    if (typeof stack !== "string") return "";
+    return stack.split("\\n").filter((l) => /\\bcell\\.js:\\d+/.test(l)).join("\\n");
+  };
+  const attachCallSiteStack = (err, callStack) => {
+    if (!err || typeof err !== "object" || !callStack) return err;
+    const existing = typeof err.stack === "string" ? err.stack : "";
+    if (/\\bcell\\.js:\\d+/.test(existing)) return err;
+    const cellFrames = extractCellFrames(callStack);
+    if (!cellFrames) return err;
+    const nextStack = existing ? existing + "\\n" + cellFrames : cellFrames;
+    try {
+      nativeDefProp(err, "stack", { value: nextStack, writable: true, configurable: true, enumerable: false });
+    } catch {
+      // Ignore non-configurable stack property.
+    }
+    return err;
+  };
+
   // nativeStringify & nativeDefProp captured above before any user code runs
-  const callHost = (op, args) => {
+  const callHost = (op, args, explicitCallStack) => {
     const safeArgs = Array.isArray(args) ? [...args] : [];
     while (safeArgs.length > 0 && safeArgs[safeArgs.length - 1] === undefined) {
       safeArgs.pop();
     }
     nativeDefProp(safeArgs, "toJSON", { value: undefined, enumerable: false, configurable: true });
-    return globalThis.__cm_host_call(op, nativeStringify(safeArgs));
+    const callStack = explicitCallStack || (new Error().stack || "");
+    return globalThis.__cm_host_call(op, nativeStringify(safeArgs)).catch((err) => {
+      throw attachCallSiteStack(err, callStack);
+    });
   };
 
   const emitSync = (kind, payload) => {
@@ -361,7 +501,8 @@ export const PRELUDE_SOURCE = `
     return "'" + s.replace(/'/g, "'\\\\''") + "'";
   };
 
-  const makeShellBuilder = (command, opts = {}) => {
+  const makeShellBuilder = (command, opts = {}, capturedStack = "") => {
+    const callStack = capturedStack || (new Error().stack || "");
     const cfg = {
       command,
       cwd: opts.cwd,
@@ -411,34 +552,34 @@ export const PRELUDE_SOURCE = `
       }
       return val;
     };
-    const run = () => callHost("shell", [cfg]).then(attachJobMethods);
+    const run = () => callHost("shell", [cfg], callStack).then(attachJobMethods);
     const builder = {
-      cwd(dir) { return makeShellBuilder(command, { ...cfg, cwd: dir }); },
-      timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }); },
-      waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }); },
+      cwd(dir) { return makeShellBuilder(command, { ...cfg, cwd: dir }, callStack); },
+      timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }, callStack); },
+      waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }, callStack); },
       background(options) {
         const wake = options?.wake;
         if (typeof wake !== "boolean") throw new TypeError("background({wake}): wake must be a boolean");
         if (cfg.waitForMs !== undefined || cfg.mode !== "full") throw new TypeError("background() returns a job handle; use it instead of waitFor(), text(), lines() or json()");
-        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }]).then(attachJobMethods);
+        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }], callStack).then(attachJobMethods);
       },
-      nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }); },
+      nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }, callStack); },
       quiet() {
         if (cfg.mode !== "full") throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
-        return makeShellBuilder(command, { ...cfg, quiet: true });
+        return makeShellBuilder(command, { ...cfg, quiet: true }, callStack);
       },
-      survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }); },
+      survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }, callStack); },
       text() {
         if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
-        return makeShellBuilder(command, { ...cfg, mode: "text" });
+        return makeShellBuilder(command, { ...cfg, mode: "text" }, callStack);
       },
       json() {
         if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
-        return makeShellBuilder(command, { ...cfg, mode: "json" });
+        return makeShellBuilder(command, { ...cfg, mode: "json" }, callStack);
       },
       lines() {
         if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
-        return makeShellBuilder(command, { ...cfg, mode: "lines" });
+        return makeShellBuilder(command, { ...cfg, mode: "lines" }, callStack);
       },
       then(onFulfilled, onRejected) {
         return run().then(onFulfilled, onRejected);

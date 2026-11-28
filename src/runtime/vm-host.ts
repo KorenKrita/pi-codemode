@@ -24,8 +24,24 @@ const worker = new Worker(workerUrl, {
 });
 
 function sendToParent(msg: HostToParentMessage): void {
-  if (typeof process.send === "function") {
+  if (typeof process.send !== "function") return;
+  try {
     process.send(msg);
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    console.error(`[pi-codemode vm-host] IPC send failed: ${errText}`);
+    if (msg.type === "response") {
+      try {
+        process.send({
+          type: "response",
+          reqId: msg.reqId,
+          ok: false,
+          error: `Failed to serialize VM response: ${errText}`,
+        } satisfies HostToParentMessage);
+      } catch {
+        // Give up only if the IPC channel itself is broken.
+      }
+    }
   }
 }
 

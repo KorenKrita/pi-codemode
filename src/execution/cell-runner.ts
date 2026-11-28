@@ -1511,7 +1511,7 @@ export class CellRunner {
     if (cellExec.ok) {
       if (cellExec.value !== undefined) {
         sections.push(
-          typeof cellExec.value === "string" ? cellExec.value : JSON.stringify(cellExec.value, null, 2),
+          typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
         );
       }
       if (cellExec.lintWarnings.length > 0) {
@@ -1602,6 +1602,29 @@ function unwrapToolOutcome(outcome: NestedToolOutcome): unknown {
     return sc;
   }
   return outcome.text;
+}
+
+function safeJsonStringify(value: unknown): string {
+  const ancestors: object[] = [];
+  try {
+    return JSON.stringify(
+      value,
+      function (this: unknown, _key, v) {
+        if (typeof v === "bigint") return `${v}n`;
+        if (v && typeof v === "object") {
+          const parentIdx = this && typeof this === "object" ? ancestors.indexOf(this as object) : -1;
+          if (parentIdx >= 0) ancestors.length = parentIdx + 1;
+          else if (ancestors.length > 0 && this !== undefined) ancestors.length = 0;
+          if (ancestors.includes(v as object)) return "[Circular]";
+          ancestors.push(v as object);
+        }
+        return v;
+      },
+      2,
+    );
+  } catch {
+    return String(value);
+  }
 }
 
 function boundGuestText(text: string, maxOutputTokens?: number): string {
