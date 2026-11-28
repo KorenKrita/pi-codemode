@@ -761,10 +761,14 @@ export class SessionController {
         .filter((c) => c.type === "text" && typeof c.text === "string")
         .map((c) => c.text)
         .join("\n");
+      const isErr = Boolean((outcome as { isError?: boolean }).isError);
+      const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
       const varInventory = req.vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary})`).join(", ") || "none";
       return {
-        text: `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
-        isError: Boolean((outcome as { isError?: boolean }).isError),
+        text: refused
+          ? text
+          : `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
+        isError: isErr,
       };
     }
 

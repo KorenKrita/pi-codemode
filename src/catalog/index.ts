@@ -22,10 +22,13 @@ export { formatJsonSchemaAsTs } from "./schema-ts.ts";
 export {
   describeNamespace,
   describeTool,
+  describeToolSchema,
   help,
   searchTools,
   type CatalogSnapshot,
+  type DescribeNamespaceOptions,
   type KeptHelperInfo,
   type SearchToolsOptions,
+  type ToolSchemaInfo,
   type ToolSearchResult,
 } from "./help.ts";

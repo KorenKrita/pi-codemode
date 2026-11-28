@@ -295,6 +295,7 @@ export const PRELUDE_SOURCE = `
         if (MCP_RESERVED.has(prop)) return undefined;
         if (prop === "$tools") return () => callHost("mcp_tools", [serverName]);
         if (prop === "$help") return (toolName) => callHost("help", [toolName ? serverName + "." + toolName : serverName]);
+        if (prop === "$schema") return (toolName) => callHost("describeToolSchema", [serverName + "." + toolName]);
         if (prop === "$call") return (exactName, args) => callHost("mcp_call", [serverName, exactName, args ?? {}, true]);
         return (args) => callHost("mcp_call", [serverName, prop, args ?? {}]);
       },
@@ -322,7 +323,9 @@ export const PRELUDE_SOURCE = `
     const attachJobMethods = (val) => {
       if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
       const id = val.jobId;
+      const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
       return Object.assign(val, {
+        ...(state !== undefined ? { state } : {}),
         waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
         tail: (opts) => callHost("job_tail", [id, opts]),
         kill: () => callHost("job_kill", [id]),
@@ -442,9 +445,39 @@ export const PRELUDE_SOURCE = `
     edit: editFn,
     write: writeFn,
     modify: modifyFn,
-    grep: (args) => callHost("grep", [args]),
-    find: (args) => callHost("find", [args]),
-    ffind: (args) => callHost("ffind", [args]),
+    grep: (first, second) => {
+      const normalized =
+        typeof first === "string"
+          ? typeof second === "string"
+            ? { pattern: first, path: second }
+            : second && typeof second === "object"
+              ? { ...second, pattern: first }
+              : { pattern: first }
+          : first;
+      return callHost("grep", [normalized]);
+    },
+    find: (first, second) => {
+      const normalized =
+        typeof first === "string"
+          ? typeof second === "string"
+            ? { pattern: first, path: second }
+            : second && typeof second === "object"
+              ? { ...second, pattern: first }
+              : { pattern: first }
+          : first;
+      return callHost("find", [normalized]);
+    },
+    ffind: (first, second) => {
+      const normalized =
+        typeof first === "string"
+          ? typeof second === "string"
+            ? { pattern: first, path: second }
+            : second && typeof second === "object"
+              ? { ...second, pattern: first }
+              : { pattern: first }
+          : first;
+      return callHost("ffind", [normalized]);
+    },
     preview: (val, opts) => callHost("preview", [val, opts]),
     table: (rows, opts) => callHost("table", [rows, opts]),
     diff: (a, b, opts) => callHost("diff", [a, b, opts]),
@@ -456,17 +489,29 @@ export const PRELUDE_SOURCE = `
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
     jobs: () => callHost("jobs", []),
-    job: (id) => callHost("job", [id]).then((val) => {
-      if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
-      const jid = val.jobId;
-      return Object.assign(val, {
-        waitFor: (ms) => callHost("job_wait_for", [jid, ms]),
+    job: (id) => {
+      const jid = String(id ?? "");
+      const attach = (val) => {
+        if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
+        const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
+        return Object.assign(val, {
+          ...(state !== undefined ? { state } : {}),
+          waitFor: (ms) => callHost("job_wait_for", [val.jobId, ms]).then(attach),
+          tail: (opts) => callHost("job_tail", [val.jobId, opts]),
+          kill: () => callHost("job_kill", [val.jobId]),
+          status: () => callHost("job_status", [val.jobId]).then(attach),
+          adopt: (reason) => callHost("job_adopt", [val.jobId, reason]),
+        });
+      };
+      const p = callHost("job", [jid]).then(attach);
+      return Object.assign(p, {
+        waitFor: (ms) => callHost("job_wait_for", [jid, ms]).then(attach),
         tail: (opts) => callHost("job_tail", [jid, opts]),
         kill: () => callHost("job_kill", [jid]),
-        status: () => callHost("job_status", [jid]),
+        status: () => callHost("job_status", [jid]).then(attach),
         adopt: (reason) => callHost("job_adopt", [jid, reason]),
       });
-    }),
+    },
     undo: undoFn,
     store: (k, v) => callHost("store", [k, v]),
     load: (k) => callHost("load", [k]),
@@ -480,8 +525,10 @@ export const PRELUDE_SOURCE = `
     sleep: (ms) => callHost("sleep", [ms]),
     exit: () => { throw EXIT_SENTINEL; },
     searchTools: (query, opts) => callHost("searchTools", [query, opts]),
-    describeTool: (name) => callHost("describeTool", [name]),
-    describeNamespace: (name) => callHost("describeNamespace", [name]),
+    describeTool: Object.assign((name) => callHost("describeTool", [name]), {
+      schema: (name) => callHost("describeToolSchema", [name]),
+    }),
+    describeNamespace: (name, opts) => callHost("describeNamespace", opts === undefined ? (name === undefined ? [] : [name]) : [name, opts]),
     personal: personalProxy,
     notes: (args) => callHost("notes", [args]),
     history: (args) => callHost("history", [args]),

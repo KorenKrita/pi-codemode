@@ -627,4 +627,133 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("UX polish: positional grep/find/ffind, no-arg & compact describeNamespace, describeTool.schema & $schema, MCP structuredContent unwrap, $.lines()/state/exitCode, chainable job(id).tail(), refused new_context footer", async () => {
+    // Compact describeNamespace when >12 tools, and no-arg live namespace listing
+    const manyTools = Array.from({ length: 15 }, (_, i) => ({
+      name: `mcp__big_srv__op_${i}`,
+      description: `Operation ${i} does work. Extra detail.`,
+      parameters: { type: "object", required: ["id"], properties: { id: { type: "string" }, limit: { type: "integer" } } },
+    }));
+    const snap = { callable: manyTools, getExposure: () => "deferred" };
+    expect(describeNamespace(undefined, snap)).toContain("Live MCP namespaces (1):");
+    expect(describeNamespace(undefined, snap)).toContain("mcp__big_srv (15 tools)");
+    expect(help("mcp", snap)).toContain("mcp__big_srv (15 tools)");
+    const compact = describeNamespace("big_srv", snap);
+    expect(compact).toContain("compact summary");
+    expect(compact).toContain("op_0({ id, limit? })");
+    const full = describeNamespace("big_srv", snap, { full: true });
+    expect(full).toContain("declare const tools:");
+
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-ux-polish-"));
+    try {
+      const seenCalls: Array<{ name: string; args: unknown }> = [];
+      const jm = new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") });
+      const runner = new CellRunner({
+        sessionId: "s-ux",
+        branchId: "b-ux",
+        cwd: tmpDir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: jm,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "grep", description: "Search text", parameters: { type: "object", required: ["pattern"], properties: { pattern: { type: "string" }, path: { type: "string" } } } },
+            { name: "find", description: "Find paths" },
+            {
+              name: "mcp__demo__list_items",
+              description: "List demo items.",
+              parameters: { type: "object", required: ["query"], properties: { query: { type: "string" } } },
+            },
+          ],
+          getExposure: () => "codemode",
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, args) => {
+            seenCalls.push({ name, args });
+            if (name === "mcp__demo__list_items") {
+              return {
+                isError: false,
+                text: '{"items":["x"]}',
+                structuredContent: {
+                  content: [{ type: "text", text: '{"items":["x"]}' }],
+                  structuredContent: { items: ["x"] },
+                  isError: false,
+                },
+              };
+            }
+            if (name === "bash") {
+              const p = args as { command: string; nothrow?: boolean; waitForMs?: number };
+              const h = await jm.launch({ command: p.command, cwd: tmpDir, branchId: "b-ux", waitForMs: p.waitForMs ?? 2000 });
+              const exitCode = h.initial.receipt?.exitCode ?? null;
+              return {
+                isError: false,
+                text: h.initial.tail ?? "",
+                structuredContent: {
+                  jobId: h.jobId,
+                  status: h.initial.status,
+                  exitCode,
+                  exit_code: exitCode,
+                  output: h.initial.tail ?? "",
+                },
+              };
+            }
+            return { isError: false, text: `ok:${name}`, structuredContent: { name, args } };
+          },
+        },
+        onTerminalControl: async (req) => ({ text: "new_context refused: short history", isError: false }),
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-ux-1",
+        assistantEntryId: "a-ux-1",
+        source: [
+          "await grep('needle', 'src');",
+          "await grep('needle2', { path: 'test', limit: 5 });",
+          "await find('*.ts', 'src');",
+          "await ffind('*.md', 'docs');",
+          "const schema1 = await describeTool.schema('mcp__demo__list_items');",
+          "const schema2 = await mcp('demo').$schema('list_items');",
+          "const nsList = await describeNamespace();",
+          "const itemsRes = await mcp('demo').list_items({ query: 'all' });",
+          "const lines = await $('printf \"a\\\\nb\\\\n\"').lines();",
+          "const nt = await $('exit 7').nothrow();",
+          "const bg = await $('echo chain-ok').waitFor(0);",
+          "await job(bg.jobId).waitFor(3000);",
+          "const chainedTail = await job(bg.jobId).tail();",
+          "return { schemaReq: schema1.parameters.required, sameSchema: schema1.name === schema2.name, hasNs: nsList.includes('mcp__demo'), itemsRes, lines, ntState: nt.state, ntExitCode: nt.exitCode, ntExitSnake: nt.exit_code, chainedTail: chainedTail.trim() };",
+        ].join("\n"),
+      });
+      expect(res.ok).toBe(true);
+      expect(res.cellExec?.value).toEqual({
+        schemaReq: ["query"],
+        sameSchema: true,
+        hasNs: true,
+        itemsRes: { items: ["x"] },
+        lines: ["a", "b"],
+        ntState: "exited",
+        ntExitCode: 7,
+        ntExitSnake: 7,
+        chainedTail: "chain-ok",
+      });
+      expect(seenCalls.slice(0, 4)).toEqual([
+        { name: "grep", args: { pattern: "needle", path: "src" } },
+        { name: "grep", args: { pattern: "needle2", path: "test", limit: 5 } },
+        { name: "find", args: { pattern: "*.ts", path: "src" } },
+        { name: "find", args: { pattern: "*.md", path: "docs" } },
+      ]);
+    } finally {
+      await vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

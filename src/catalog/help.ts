@@ -29,10 +29,34 @@ export interface ToolSearchResult {
 }
 
 const TOPICS = {
-  files: "Read with read(path), read.json(path), or read.lines(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content. Use a postlude raw block for literal text. Use grep or find to locate content, and undo or undo.list for tracked edits.",
-  jobs: "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. Use jobs() or job(id) to inspect jobs.",
-  state: "Use vars(), forget(name), and recycle() for VM state. keep(name, fn) retains a pure helper on this branch; keep.save(name) requests approval to promote it to the personal library. store(key, val) and load(key) use session storage, not encrypted snapshots.",
-  mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. Use ns.$tools(), ns.$help(method?), or ns.$call("exactName", args) for reserved names and exact lookup.',
+  files: [
+    "Read with read(path), read.json(path), or read.lines(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content. Use a postlude raw block for literal text. Use grep or find to locate content, and undo or undo.list for tracked edits.",
+    "Signatures:",
+    "- read(path, opts?: { offset?: number; limit?: number }): Promise<string>",
+    "- read.json(path): Promise<any>; read.lines(path, opts?): Promise<string[]>",
+    "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes }>",
+    "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes }>",
+    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes }>",
+    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string>",
+    "- find(pattern, pathOrOpts?) | find({ pattern, path?, exclude?, limit? }): Promise<string>",
+    "- undo(path, steps = 1): Promise<{ undone, path, restoredHash, deleted, detail }>; undo.list(path?): Promise<UndoEntry[]>",
+  ].join("\n"),
+  jobs: [
+    "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. Use jobs() or job(id) to inspect jobs.",
+    "Signatures & return shapes:",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, exit_code, output, waitFor, tail, kill, status, adopt }>",
+    "- $(cmd).text(): Promise<string>; $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
+    "- jobs(): Promise<JobSnapshot[]>; job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
+    "- handle.status(): Promise<{ jobId, commandSummary, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy } }>",
+  ].join("\n"),
+  state: [
+    "Use vars(), forget(name), and recycle() for VM state. keep(name, fn) retains a pure helper on this branch; keep.save(name) requests approval to promote it to the personal library. store(key, val) and load(key) use session storage, not encrypted snapshots.",
+    "Terminal controls (immediately seal and end the current cell; code after `await` will not run):",
+    "- await ask(questions): returns structured { status, dialogId, response }",
+    "- await advisor(): forwards cell outputs + effect ledger to advisor",
+    "- await new_context(opts?): schedules context rollover and appends live vars when accepted",
+  ].join("\n"),
+  mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
 } as const;
 
 type GlobalDoc = [signature: string, usage: string];
@@ -154,24 +178,124 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
   return opts.limit === undefined ? results : results.slice(0, Math.max(0, opts.limit));
 }
 
+export interface ToolSchemaInfo {
+  name: string;
+  scriptName: string;
+  description: string;
+  namespace?: string;
+  parameters?: unknown;
+  promptGuidelines?: string[];
+}
+
+export interface DescribeNamespaceOptions {
+  full?: boolean;
+}
+
+const COMPACT_NAMESPACE_THRESHOLD = 12;
+
 export function describeTool(name: string, snapshot: CatalogSnapshot): string {
   const tool = toolByName(name, snapshot);
   return tool ? toolDoc(tool, snapshot) : `No callable tool named ${JSON.stringify(name)}.`;
 }
 
-function namespaceDoc(resolution: NonNullable<ReturnType<typeof resolveNamespace>>, snapshot: CatalogSnapshot): string {
-  const methods = resolution.$tools().map((method) => {
+export function describeToolSchema(name: string, snapshot: CatalogSnapshot): ToolSchemaInfo | null {
+  const tool = toolByName(name, snapshot);
+  if (!tool) return null;
+  const ns = namespaceOf(tool.name, snapshot);
+  const guidelines = snapshot.getPromptGuidelines?.(tool.name);
+  return {
+    name: tool.name,
+    scriptName: scriptToolName(tool.name),
+    description: tool.description ?? "",
+    ...(ns ? { namespace: ns } : {}),
+    ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+    ...(guidelines?.length ? { promptGuidelines: [...new Set(guidelines)] } : {}),
+  };
+}
+
+function summarizeParamsInline(parameters: unknown): string {
+  if (!parameters || typeof parameters !== "object") return "";
+  const schema = parameters as { properties?: Record<string, unknown>; required?: unknown };
+  if (!schema.properties || typeof schema.properties !== "object") return "";
+  const req = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : []);
+  const keys = Object.keys(schema.properties).sort((a, b) => {
+    const ar = req.has(a) ? 0 : 1;
+    const br = req.has(b) ? 0 : 1;
+    return ar !== br ? ar - br : a < b ? -1 : a > b ? 1 : 0;
+  });
+  const preview = keys.slice(0, 6).map((k) => (req.has(k) ? k : `${k}?`));
+  if (keys.length > 6) preview.push(`+${keys.length - 6}`);
+  return preview.join(", ");
+}
+
+function compactFirstSentence(description = ""): string {
+  const compact = description.trim().replace(/\s+/g, " ");
+  if (!compact) return "";
+  const end = compact.search(/[.!?](?=\s|$)/);
+  const sentence = end === -1 ? compact : compact.slice(0, end + 1);
+  return sentence.length > 100 ? `${sentence.slice(0, 99).trimEnd()}…` : sentence;
+}
+
+function listLiveNamespacesText(snapshot: CatalogSnapshot): string {
+  const tools = searchTools("", snapshot);
+  const counts = new Map<string, number>();
+  for (const t of tools) {
+    if (!t.namespace) continue;
+    counts.set(t.namespace, (counts.get(t.namespace) ?? 0) + 1);
+  }
+  const names = [...counts.keys()].sort();
+  if (names.length === 0) return "Live MCP namespaces: none";
+  const lines = names.map((ns) => {
+    const short = ns.replace(/^mcp__/, "").replace(/-/g, "_");
+    return `- ${ns} (${counts.get(ns)} tools) — mcp("${short}") / describeNamespace("${short}")`;
+  });
+  return [`Live MCP namespaces (${names.length}):`, ...lines].join("\n");
+}
+
+function namespaceDoc(
+  resolution: NonNullable<ReturnType<typeof resolveNamespace>>,
+  snapshot: CatalogSnapshot,
+  opts?: DescribeNamespaceOptions,
+): string {
+  const methodNames = resolution.$tools();
+  if (!opts?.full && methodNames.length > COMPACT_NAMESPACE_THRESHOLD) {
+    const short = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_");
+    const lines = methodNames.map((method) => {
+      const tool = resolution.$call(method)!;
+      const params = summarizeParamsInline(tool.parameters);
+      const summary = compactFirstSentence(tool.description);
+      return `- ${method}({ ${params} })${summary ? `: ${summary}` : ""}`;
+    });
+    return [
+      `MCP namespace: ${resolution.namespace} (${methodNames.length} tools — compact summary)`,
+      resolution.description,
+      resolution.instructions,
+      lines.join("\n"),
+      `Use describeTool("${short}.<method>") or describeTool.schema("${short}.<method>") for full schema, or describeNamespace("${short}", { full: true }).`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  const methods = methodNames.map((method) => {
     // $call intentionally uses exact lookup, so all colliding alias spellings can be documented.
     const tool = resolution.$call(method)!;
     return `${method}:\n${toolDoc(tool, snapshot)}`;
   });
   return [`MCP namespace: ${resolution.namespace}`, resolution.description, resolution.instructions, ...methods]
-    .filter(Boolean).join("\n\n");
+    .filter(Boolean)
+    .join("\n\n");
 }
 
-export function describeNamespace(name: string, snapshot: CatalogSnapshot): string {
+export function describeNamespace(
+  name: string | undefined,
+  snapshot: CatalogSnapshot,
+  opts?: DescribeNamespaceOptions,
+): string {
+  if (!name || !name.trim()) {
+    return listLiveNamespacesText(snapshot);
+  }
   const resolution = resolveNamespace(name, snapshot);
-  return resolution ? namespaceDoc(resolution, snapshot) : `No callable MCP namespace named ${JSON.stringify(name)}.`;
+  return resolution ? namespaceDoc(resolution, snapshot, opts) : `No callable MCP namespace named ${JSON.stringify(name)}.\n${listLiveNamespacesText(snapshot)}`;
 }
 
 export function help(topic: string | undefined, snapshot: CatalogSnapshot): string {
@@ -188,7 +312,9 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       `Kept helpers: ${kept.join(", ") || "none"}`,
     ].join("\n");
   }
-  if (topic === "mcp") return GLOBALS.mcp.join("\n");
+  if (topic === "mcp") {
+    return `${GLOBALS.mcp.join("\n")}\n\n${listLiveNamespacesText(snapshot)}`;
+  }
   if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
   const global = globalDocs.get(topic);
   if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(topic));

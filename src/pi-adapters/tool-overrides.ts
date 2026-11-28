@@ -418,6 +418,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const structured: Record<string, string | number | boolean | null> = {
         jobId: handle.jobId,
         status: initial.status,
+        exitCode,
         exit_code: exitCode,
         output,
       };

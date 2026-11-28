@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
   describeNamespace,
   describeTool,
+  describeToolSchema,
   formatJsonSchemaAsTs,
   help,
   scriptToolName,
@@ -392,7 +393,7 @@ export class CellRunner {
             return triggerTerminalControl("new_context", [toolArgs]);
           }
           const outcome = await runNestedTool(toolName, "tool", toolArgs);
-          return outcome.structuredContent ?? outcome.text;
+          return unwrapToolOutcome(outcome);
         }
 
         case "mcp_tools": {
@@ -434,7 +435,7 @@ export class CellRunner {
             throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${hint}`);
           }
           const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs);
-          return outcome.structuredContent ?? outcome.text;
+          return unwrapToolOutcome(outcome);
         }
 
         // ---- File Primitives ----
@@ -631,7 +632,10 @@ export class CellRunner {
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
           if (cfg.mode === "text") return stdout.trimEnd();
           if (cfg.mode === "json") return JSON.parse(stdout);
-          if (cfg.mode === "lines") return stdout.split(/\r?\n/);
+          if (cfg.mode === "lines") {
+            const trimmed = stdout.replace(/\r?\n$/, "");
+            return trimmed === "" ? [] : trimmed.split(/\r?\n/);
+          }
           return sc;
         }
 
@@ -816,8 +820,14 @@ export class CellRunner {
           );
         case "describeTool":
           return describeTool(String(args[0] ?? ""), liveCatalog());
+        case "describeToolSchema":
+          return describeToolSchema(String(args[0] ?? ""), liveCatalog());
         case "describeNamespace":
-          return describeNamespace(String(args[0] ?? ""), liveCatalog());
+          return describeNamespace(
+            args[0] == null ? undefined : String(args[0]),
+            liveCatalog(),
+            args[1] != null && typeof args[1] === "object" ? (args[1] as { full?: boolean }) : undefined,
+          );
 
         case "models_classify":
         case "models_generate_images": {
@@ -944,6 +954,26 @@ export class CellRunner {
       cellExec,
     };
   }
+}
+
+function unwrapToolOutcome(outcome: NestedToolOutcome): unknown {
+  const sc = outcome.structuredContent;
+  if (sc !== undefined) {
+    // Avoid duplicating full payloads when an MCP adapter wraps `{ content, structuredContent, isError }`.
+    if (
+      sc &&
+      typeof sc === "object" &&
+      Array.isArray((sc as { content?: unknown }).content) &&
+      "structuredContent" in sc &&
+      (sc as { structuredContent?: unknown }).structuredContent !== undefined &&
+      (sc as { structuredContent?: unknown }).structuredContent !== null &&
+      !(sc as { isError?: unknown }).isError
+    ) {
+      return (sc as { structuredContent: unknown }).structuredContent;
+    }
+    return sc;
+  }
+  return outcome.text;
 }
 
 function formatCellOutputs(outputs: CellOutputEvent[]): string {
