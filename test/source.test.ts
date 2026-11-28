@@ -351,5 +351,11 @@ describe("DP1 src/source: SyntaxError location formatting", () => {
     expect(() => wrapCellSource("/x (2:1){3,2}/")).toThrow(
       /^SyntaxError at line 1:2: Invalid regular expression: \/x \(2:1\)\{3,2\}\/: numbers out of order in \{\} quantifier$/,
     );
+    expect(() => wrapCellSource("if (true) {")).toThrow(
+      /^SyntaxError at line 1:12: Unexpected token$/,
+    );
+    expect(() => wrapCellSource("const a = 1;\nif (true) {")).toThrow(
+      /^SyntaxError at line 2:12: Unexpected token$/,
+    );
   });
 });

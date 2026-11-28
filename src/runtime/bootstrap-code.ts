@@ -596,7 +596,15 @@ export const PRELUDE_SOURCE = `
       return val;
     };
     const activeStack = () => (cellGen === activeCellGen ? callStack : (new Error().stack || ""));
-    const run = () => callHost("shell", [cfg], activeStack()).then(attachJobMethods);
+    const run = () => cfg.mode === "full"
+      ? callHost("shell", [cfg], activeStack()).then(attachJobMethods)
+      : callHost("shell", [{ ...cfg, envelope: true }], activeStack()).then((res) =>
+          res && res.kind === "job"
+            ? attachJobMethods(res.value)
+            : res && res.kind === "value"
+              ? res.value
+              : res,
+        );
     const nextBuilder = (nextOpts) => makeShellBuilder(command, nextOpts, cellGen === activeCellGen ? callStack : "", cellGen === activeCellGen ? cellGen : activeCellGen);
     const builder = {
       cwd(dir) { return nextBuilder({ ...cfg, cwd: dir }); },

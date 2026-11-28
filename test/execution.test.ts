@@ -826,4 +826,109 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("ux polish: non-zero bash err.state, transparent .json() with jobId, and grep structured+context auto raw", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-ux-polish-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    try {
+      const fffText = "a.ts\n 1- before\n 2: hit line\n 3- after";
+      const runner = new CellRunner({
+        sessionId: "sess-ux2",
+        branchId: "branch-ux2",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: (name) =>
+            name === "grep"
+              ? { description: "grep", parameters: { type: "object", properties: { pattern: {}, path: {}, context: {}, regex: {}, caseSensitive: {} } } }
+              : undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          async executeTool(name, args) {
+            const p = (args ?? {}) as Record<string, unknown>;
+            if (name === "bash") {
+              if (p.command === "exit 7") {
+                return { isError: true, text: "Command failed (job=j7, exit_code=7):\nboom\n" };
+              }
+              if (p.command === "emit_job_json") {
+                const payload = JSON.stringify({ jobId: "biz-123", status: "exited", exit_code: 0, stdout: "raw" });
+                return { isError: false, text: payload, structuredContent: { jobId: "real-job", status: "exited", exitCode: 0, output: payload } };
+              }
+              if (p.command === "emit_envelope_lookalike") {
+                const payload = JSON.stringify({ kind: "job", value: { jobId: "fake" } });
+                return { isError: false, text: payload, structuredContent: { jobId: "real-job-2", status: "exited", exitCode: 0, output: payload } };
+              }
+              if (p.command === "slow_pending") {
+                return { isError: false, text: "launched pending-1; exit unknown", structuredContent: { jobId: "pending-1", status: "running", output: "" } };
+              }
+            }
+            if (name === "grep") {
+              return { isError: false, text: fffText };
+            }
+            return { text: "ok", isError: false };
+          },
+        },
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-ux2-1",
+        assistantEntryId: "asst-ux2-1",
+        source: `
+          let exit7Err;
+          try { await $("exit 7"); }
+          catch (e) { exit7Err = { code: e.code, status: e.status, state: e.state, exitCode: e.exitCode, toolName: e.toolName }; }
+          const bizJson = await $("emit_job_json").json();
+          const lookalike = await $("emit_envelope_lookalike").json();
+          const pendingJson = await $("slow_pending").waitFor(8).json();
+          const pendingText = await $("slow_pending").waitFor(0).text();
+          const grepCtxAuto = await grep({ pattern: "hit", structured: true, context: 1 });
+          const grepCtxFrac = await grep({ pattern: "hit", structured: true, context: 0.5 });
+          const grepCtxNoRaw = await grep({ pattern: "hit", structured: true, context: 1, includeRaw: false });
+          const grepNoCtx = await grep({ pattern: "hit", structured: true });
+          return {
+            exit7Err,
+            bizJson,
+            bizKeys: Object.keys(bizJson).sort(),
+            bizStatusType: typeof bizJson.status,
+            bizHasKill: typeof bizJson.kill,
+            lookalike,
+            pendingJson: { jobId: pendingJson.jobId, state: pendingJson.state, hasWaitFor: typeof pendingJson.waitFor, hasKill: typeof pendingJson.kill },
+            pendingText: { jobId: pendingText.jobId, state: pendingText.state, hasKill: typeof pendingText.kill },
+            grepCtxAuto,
+            grepCtxFrac,
+            grepCtxNoRaw,
+            grepNoCtx,
+          };
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      const val = JSON.parse(res.text) as Record<string, unknown>;
+      expect(val.exit7Err).toEqual({ code: "EXIT_NONZERO", status: "exited", state: "exited", exitCode: 7, toolName: "bash" });
+      expect(val.bizJson).toEqual({ jobId: "biz-123", status: "exited", exit_code: 0, stdout: "raw" });
+      expect(val.bizKeys).toEqual(["exit_code", "jobId", "status", "stdout"]);
+      expect(val.bizStatusType).toBe("string");
+      expect(val.bizHasKill).toBe("undefined");
+      expect(val.lookalike).toEqual({ kind: "job", value: { jobId: "fake" } });
+      expect(val.pendingJson).toEqual({ jobId: "pending-1", state: "running", hasWaitFor: "function", hasKill: "function" });
+      expect(val.pendingText).toEqual({ jobId: "pending-1", state: "running", hasKill: "function" });
+      expect(val.grepCtxAuto).toMatchObject({ matches: [{ file: "a.ts", line: 2, text: "hit line" }], raw: fffText });
+      expect((val.grepCtxFrac as Record<string, unknown>).raw).toBeUndefined();
+      expect((val.grepCtxNoRaw as Record<string, unknown>).raw).toBeUndefined();
+      expect((val.grepNoCtx as Record<string, unknown>).raw).toBeUndefined();
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -148,6 +148,7 @@ interface ShellBuilderConfig {
   quiet?: boolean;
   survive?: boolean;
   mode?: "full" | "text" | "json" | "lines";
+  envelope?: boolean;
 }
 
 export class CellRunner {
@@ -232,6 +233,9 @@ export class CellRunner {
         if (cmdMatch[3]) {
           props.status = cmdMatch[3];
           props.state = cmdMatch[3];
+        } else if (props.exitCode !== null) {
+          props.status = "exited";
+          props.state = "exited";
         }
         if (cmdMatch[4]) props.killedBy = cmdMatch[4];
         if (cmdMatch[5]) props.signal = cmdMatch[5];
@@ -947,10 +951,11 @@ export class CellRunner {
             else this.deps.onJobCancelWakeup?.(jobId);
             return sc;
           }
+          const wrapShell = (kind: "job" | "value", value: unknown) => (cfg.envelope ? { kind, value } : value);
           if (pending) {
             if (explicitWaitFor && waitForMs === 0) {
               // Explicit .waitFor(0) returns job handle WITHOUT sealing the cell (SPEC §6.2.2)
-              return sc;
+              return wrapShell("job", sc);
             }
             if (jobId) {
               this.deps.onJobWatchForWakeup?.(jobId);
@@ -963,14 +968,14 @@ export class CellRunner {
               await this.deps.vm.sealCurrentCell("wait_for_seal");
               return new Promise<never>(() => {});
             }
-            return sc;
+            return wrapShell("job", sc);
           }
 
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
-          if (cfg.mode === "text") return stdout.replace(/\r?\n$/, "");
+          if (cfg.mode === "text") return wrapShell("value", stdout.replace(/\r?\n$/, ""));
           if (cfg.mode === "json") {
             try {
-              return JSON.parse(stdout);
+              return wrapShell("value", JSON.parse(stdout));
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);
               throw Object.assign(
@@ -981,7 +986,7 @@ export class CellRunner {
           }
           if (cfg.mode === "lines") {
             const trimmed = stdout.replace(/\r?\n$/, "");
-            return trimmed === "" ? [] : trimmed.split(/\r?\n/);
+            return wrapShell("value", trimmed === "" ? [] : trimmed.split(/\r?\n/));
           }
           if (cfg.quiet && sc && typeof sc === "object") {
             return { ...sc, output: "" };
@@ -1108,7 +1113,9 @@ export class CellRunner {
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
           const wantStructured = Boolean(raw.structured);
-          const includeRaw = Boolean(raw.includeRaw);
+          const ctxRaw = typeof raw.context === "number" ? raw.context : (typeof raw.context === "string" && raw.context.trim() !== "" ? Number(raw.context) : 0);
+          const hasContext = Number.isFinite(ctxRaw) && Math.floor(ctxRaw) >= 1;
+          const includeRaw = raw.includeRaw !== undefined ? Boolean(raw.includeRaw) : (wantStructured && hasContext);
           if ("structured" in raw) delete raw.structured;
           if ("includeRaw" in raw) delete raw.includeRaw;
           if ("literal" in raw && "regex" in raw && Boolean(raw.literal) === Boolean(raw.regex)) {

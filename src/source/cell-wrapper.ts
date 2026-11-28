@@ -225,8 +225,12 @@ export function wrapCellSource(
     }) as unknown as AcornNode;
   } catch (err) {
     const syntaxErr = err as Error & { loc?: { line: number; column: number } };
-    const line = syntaxErr.loc ? Math.max(1, syntaxErr.loc.line - 1) : 1;
-    const column = syntaxErr.loc ? syntaxErr.loc.column + 1 : 1;
+    const userLines = jsSource.split(/\r\n|\r|\n|\u2028|\u2029/);
+    const rawLine = syntaxErr.loc ? Math.max(1, syntaxErr.loc.line - 1) : 1;
+    const rawColumn = syntaxErr.loc ? syntaxErr.loc.column + 1 : 1;
+    const clampedToEof = rawLine > userLines.length;
+    const line = clampedToEof ? userLines.length : rawLine;
+    const column = clampedToEof ? (userLines[userLines.length - 1]?.length ?? 0) + 1 : rawColumn;
     const locSuffix = syntaxErr.loc ? ` (${syntaxErr.loc.line}:${syntaxErr.loc.column})` : "";
     const cleanMessage =
       locSuffix && syntaxErr.message.endsWith(locSuffix)

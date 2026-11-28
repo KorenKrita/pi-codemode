@@ -473,5 +473,6 @@ declare const tools: {
 
     expect(help("files", snap)).toContain("strips leading UTF-8 BOM on line 1");
     expect(help("files", snap)).toContain("context lines appear in plain output");
+    expect(help("files", snap)).toContain("context >= 1");
   });
 });
