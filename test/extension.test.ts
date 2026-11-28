@@ -1,0 +1,290 @@
+import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ToolDefinition, ToolLoadout } from "@earendil-works/pi-coding-agent";
+import { createPiCodemodeExtension } from "../src/index.ts";
+
+// Import Pi's REAL NestedCallRecorder to verify A12/B11 zero-plaintext-preimage guarantee!
+const { NestedCallRecorder } = (await import(
+  join(import.meta.dir, "../node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js")
+)) as {
+  NestedCallRecorder: new () => {
+    start(id: string, name: string, args: unknown): void;
+    end(id: string, isError: boolean, resultText?: string): void;
+    finish(): unknown[];
+  };
+};
+
+function createMockPi(cwd: string, settings: Record<string, unknown> = {}) {
+  const tools = new Map<string, ToolDefinition>();
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const commands = new Map<string, any>();
+  const appendedEntries: Array<{ customType: string; data: unknown }> = [];
+  const sentMessages: Array<{ msg: any; opts: any }> = [];
+  const eventsBus = new EventEmitter();
+
+  let branchEntries: any[] = [];
+  const pi = {
+    registerTool(def: ToolDefinition) {
+      tools.set(def.name, def);
+    },
+    registerCommand(name: string, opts: any) {
+      commands.set(name, opts);
+    },
+    on(event: string, fn: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return () => {};
+    },
+    events: {
+      on: (e: string, fn: any) => { eventsBus.on(e, fn); return () => eventsBus.off(e, fn); },
+      emit: (e: string, payload?: any) => eventsBus.emit(e, payload),
+    },
+    appendEntry(customType: string, data?: unknown) {
+      appendedEntries.push({ customType, data });
+      branchEntries.push({ id: `custom-${appendedEntries.length}`, type: "custom", customType, data });
+    },
+    sendMessage(msg: any, opts?: any) {
+      sentMessages.push({ msg, opts });
+    },
+    getSettings() {
+      return settings;
+    },
+    getAllTools() {
+      return [...tools.values()].map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+        exposure: "direct" as const,
+        sourceInfo: { path: "/test/pi-codemode", source: "extension" as const },
+      }));
+    },
+  } as unknown as ExtensionAPI;
+
+  const makeCtx = (recorder?: InstanceType<typeof NestedCallRecorder>, blockWrite?: boolean) => ({
+    cwd,
+    sessionManager: {
+      getSessionId: () => "sess-ext-1",
+      getLeafId: () => "branch-1",
+      getBranch: () => branchEntries,
+    },
+    ui: {
+      confirm: async () => true,
+      notify: () => {},
+    },
+    tools: [...tools.values()],
+    async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+      const callId = `nested-${Math.random().toString(36).slice(2, 8)}`;
+      recorder?.start(callId, name, args);
+      if (blockWrite && name === "write") {
+        const msg = "Blocked by policy hook";
+        recorder?.end(callId, true, msg);
+        return { isError: true, durationMs: 0, result: { content: [{ type: "text", text: msg }] } };
+      }
+      const def = tools.get(name);
+      if (!def) {
+        const msg = `Tool ${name} not found`;
+        recorder?.end(callId, true, msg);
+        return { isError: true, durationMs: 0, result: { content: [{ type: "text", text: msg }] } };
+      }
+      try {
+        const res = await def.execute(callId, args as any, options?.signal, undefined, makeCtx(recorder, blockWrite) as any);
+        const text = (res.content ?? [])
+          .filter((c: any) => c.type === "text")
+          .map((c: any) => c.text)
+          .join("\n");
+        recorder?.end(callId, false, text);
+        return { isError: false, durationMs: 2, result: res };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        recorder?.end(callId, true, msg);
+        return { isError: true, durationMs: 2, result: { content: [{ type: "text", text: msg }] } };
+      }
+    },
+  });
+
+  const emitEvent = async (name: string, event: any, ctx: any) => {
+    for (const h of handlers.get(name) ?? []) {
+      await h(event, ctx);
+    }
+  };
+
+  return {
+    pi,
+    tools,
+    commands,
+    appendedEntries,
+    sentMessages,
+    eventsBus,
+    setBranch: (entries: any[]) => { branchEntries = entries; },
+    makeCtx,
+    emitEvent,
+  };
+}
+
+describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRecorder verification", () => {
+  test("A12/B11: real write override + undoToken leaks ZERO plaintext preimage on ok, blocked, and error branches", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-ext-"));
+    const mock = createMockPi(dir, {
+      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    try {
+      const secretPreimage = "TOP_SECRET_SENTINEL_XYZ_987654321";
+      const filePath = join(dir, "secret.txt");
+      await writeFile(filePath, secretPreimage, "utf8");
+
+      const codemodeTool = mock.tools.get("codemode")!;
+      expect(codemodeTool.executionMode).toBe("sequential");
+
+      // Step 1: edit file via codemode (records preimage in UndoStore memory)
+      await codemodeTool.execute(
+        "tc-edit",
+        { code: `await edit("secret.txt", "TOP_SECRET_SENTINEL_XYZ_987654321", "CLEAN_NEW_TEXT");` },
+        undefined,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(await readFile(filePath, "utf8")).toBe("CLEAN_NEW_TEXT");
+
+      // Step 2a: undo when blocked by permission hook -> verify real NestedCallRecorder has ZERO plaintext!
+      const recBlocked = new NestedCallRecorder();
+      const resBlocked = await codemodeTool.execute(
+        "tc-undo-blocked",
+        { code: `await undo("secret.txt", 1);` },
+        undefined,
+        undefined,
+        mock.makeCtx(recBlocked, true) as any,
+      );
+      const blockedJson = JSON.stringify({ nestedCalls: recBlocked.finish(), outer: resBlocked });
+      expect(blockedJson).not.toContain(secretPreimage);
+
+      // Step 2b: undo succeeds -> verify real NestedCallRecorder has ZERO plaintext and file restored!
+      const recOk = new NestedCallRecorder();
+      const resOk = await codemodeTool.execute(
+        "tc-undo-ok",
+        { code: `await undo("secret.txt", 1);` },
+        undefined,
+        undefined,
+        mock.makeCtx(recOk, false) as any,
+      );
+      const okJson = JSON.stringify({ nestedCalls: recOk.finish(), outer: resOk });
+      expect(okJson).not.toContain(secretPreimage);
+      expect(await readFile(filePath, "utf8")).toBe(secretPreimage);
+
+      // Step 2c: forged/replayed undoToken directly against write override -> rejected with ZERO plaintext
+      const writeTool = mock.tools.get("write")!;
+      await expect(
+        writeTool.execute(
+          "tc-replay",
+          { path: "secret.txt", undoToken: "forged-token" },
+          undefined,
+          undefined,
+          mock.makeCtx() as any,
+        ),
+      ).rejects.toThrow(/Undo token rejected/);
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("prepareLoadout hides registered + historical tools and preserves external plugin guidelines", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-loadout-"));
+    const mock = createMockPi(dir, {
+      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    try {
+      mock.setBranch([
+        {
+          id: "sys-1",
+          message: { role: "system", toolsAdded: [{ name: "mcp__gone__old_tool" }] },
+        },
+      ]);
+      controller.syncSessionMeta(mock.makeCtx() as any);
+
+      const codemodeTool = mock.tools.get("codemode")!;
+      const loadout: ToolLoadout = {
+        declared: [
+          { name: "codemode", description: "", parameters: {} } as any,
+          { name: "read_audio", description: "Listen to audio file.", parameters: {} } as any,
+        ],
+        callable: [
+          { name: "read_audio", description: "Listen to audio file.", parameters: {} } as any,
+          { name: "mcp__exa__search", description: "Search web.", parameters: {} } as any,
+        ],
+        registered: [
+          { name: "codemode", description: "", parameters: {} } as any,
+          { name: "tool_search", description: "", parameters: {} } as any,
+          { name: "mcp__old__hidden", description: "", parameters: {} } as any,
+          { name: "read_audio", description: "Listen to audio file.", parameters: {} } as any,
+          { name: "mcp__exa__search", description: "Search web.", parameters: {} } as any,
+        ],
+        getExposure: (n) =>
+          n === "tool_search"
+            ? "model-only"
+            : n === "mcp__old__hidden"
+              ? "hidden"
+              : n === "mcp__exa__search"
+                ? "codemode"
+                : "direct",
+        getNamespace: (n) => (n.startsWith("mcp__exa__") ? { name: "mcp__exa" } : undefined),
+        getPromptGuidelines: (n) => (n === "mcp__exa__search" ? ["Cite URLs inline."] : []),
+      };
+
+      const changes = codemodeTool.prepareLoadout!(loadout)!;
+      expect(changes.hiddenDeclarations).toContain("tool_search");
+      expect(changes.hiddenDeclarations).toContain("mcp__old__hidden");
+      expect(changes.hiddenDeclarations).toContain("mcp__gone__old_tool");
+      expect(changes.hiddenDeclarations).not.toContain("codemode");
+      expect(changes.descriptions?.codemode).toContain("read_audio");
+      expect(changes.descriptions?.codemode).toContain("Cite URLs inline.");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("sole job-mode bash override emits 'launched <id>; exit unknown' with exit_code omitted, and pi-note-context:idle drains wakeups", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-bash-"));
+    const mock = createMockPi(dir, {
+      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    try {
+      const bashTool = mock.tools.get("bash")!;
+      const res = await bashTool.execute(
+        "tc-bg",
+        { command: "sleep 2", mode: "job", waitForMs: 0 },
+        undefined,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      const text = (res.content[0] as { text: string }).text;
+      expect(text).toMatch(/^launched .+; exit unknown$/);
+      expect((res.structuredContent as Record<string, unknown>).exit_code).toBeUndefined();
+      expect((res.details as Record<string, unknown>).exitCode).toBeUndefined();
+
+      // Verify pi-note-context busy/idle coordination never drops or deadlocks job wakeup
+      mock.eventsBus.emit("pi-note-context:busy");
+      controller.enqueueJobWakeup({ jobId: "J1", text: "Job J1 finished" });
+      expect(mock.sentMessages).toHaveLength(0);
+
+      // Even if agent_settled fires while note-context is still busy, wakeup stays queued
+      await mock.emitEvent("agent_settled", { type: "agent_settled", aborted: false }, mock.makeCtx());
+      expect(mock.sentMessages).toHaveLength(0);
+
+      // When pi-note-context transitions to idle and emits pi-note-context:idle, wakeup delivers immediately!
+      mock.eventsBus.emit("pi-note-context:idle");
+      expect(mock.sentMessages).toHaveLength(1);
+      expect(mock.sentMessages[0]!.msg.content).toBe("Job J1 finished");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

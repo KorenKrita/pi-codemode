@@ -1,0 +1,643 @@
+import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionToolContext,
+  ToolLoadout,
+} from "@earendil-works/pi-coding-agent";
+import {
+  buildCodemodeLoadout,
+  type CatalogSnapshot,
+  type CodemodeLoadout,
+} from "../catalog/index.ts";
+import {
+  ContinuityCoordinator,
+  PersonalLibraryStore,
+  SnapshotStore,
+  projectActiveKeepHelpers,
+  type ActiveKeepHelper,
+  type BranchMessageRef,
+  type KeepBranchEntry,
+  type PreparedCheckpoint,
+  type ReusableCheckpoint,
+} from "../continuity/index.ts";
+import { createSystemKeyStore } from "../crypto/index.ts";
+import {
+  AssistantBatchLatch,
+  CellRunner,
+  findAssistantEntryIdForToolCall,
+  type BranchEntryLike,
+  type NestedToolExecutor,
+  type NestedToolOutcome,
+  type RunCodemodeCellResult,
+  type TerminalControlOutcome,
+  type TerminalControlRequest,
+} from "../execution/index.ts";
+import { FileMutationQueue, UndoStore } from "../files/index.ts";
+import { JobManager } from "../jobs/index.ts";
+import { VmClient, type VarSummary } from "../runtime/index.ts";
+import { PRELUDE_HASH } from "../runtime/bootstrap-code.ts";
+import type { CodemodeConfig } from "./config.ts";
+import { checkOwnFileOverrideActive } from "./tool-overrides.ts";
+
+export const KEEP_BRANCH_ENTRY_TYPE = "pi-codemode:keep";
+const REWRITER_HASH = createHash("sha256").update("pi-codemode-rewriter-v1").update(PRELUDE_HASH).digest("hex");
+
+interface RawBranchEntry extends BranchEntryLike {
+  customType?: string;
+  data?: unknown;
+  message?: {
+    role?: string;
+    content?: unknown;
+    toolCallId?: string;
+    toolsAdded?: Array<{ name: string }>;
+  };
+}
+
+export interface PendingWakeupNotice {
+  jobId: string;
+  text: string;
+}
+
+export class SessionController {
+  readonly config: CodemodeConfig;
+  readonly processEpoch = randomUUID();
+  readonly fileQueue = new FileMutationQueue();
+  readonly batchLatch = new AssistantBatchLatch();
+  readonly personalLibrary: PersonalLibraryStore;
+  readonly snapshotStore: SnapshotStore;
+  readonly coordinator: ContinuityCoordinator;
+
+  private readonly pi: ExtensionAPI;
+  private readonly extensionPathHint?: string;
+
+  private sessionId = "default";
+  private branchId = "root";
+  private vm: VmClient | null = null;
+  private activeContextHash: {
+    fingerprints?: unknown;
+    context?: Parameters<ContinuityCoordinator["prepareCheckpoint"]>[0]["context"];
+  } = {};
+  private lastCheckpoint?: ReusableCheckpoint;
+  private pendingStagedByCallId = new Map<string, PreparedCheckpoint>();
+  private sessionKvStore = new Map<string, unknown>();
+  private undoStore: UndoStore;
+  private jobManager: JobManager;
+  private lastLoadout: ToolLoadout | null = null;
+  private latestBranchEntries: RawBranchEntry[] = [];
+  private initBannerPending: string | null = null;
+
+  // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
+  private noteContextBusy = false;
+  private pendingWakeups: PendingWakeupNotice[] = [];
+
+  constructor(
+    pi: ExtensionAPI,
+    config: CodemodeConfig,
+    opts: { extensionPathHint?: string; keyStore?: ReturnType<typeof createSystemKeyStore> } = {},
+  ) {
+    this.pi = pi;
+    this.config = config;
+    this.extensionPathHint = opts.extensionPathHint;
+
+    const keyStore = opts.keyStore ?? createSystemKeyStore();
+    this.personalLibrary = new PersonalLibraryStore(join(config.baseDir, "library"));
+    this.snapshotStore = new SnapshotStore({
+      baseDir: join(config.baseDir, "snap"),
+      keyStore,
+    });
+    this.coordinator = new ContinuityCoordinator({
+      snapshots: config.snapshots,
+      snapshotStore: this.snapshotStore,
+      personalLibrary: this.personalLibrary,
+    });
+
+    this.undoStore = this.createUndoStore("default", keyStore);
+    this.jobManager = new JobManager({
+      runDir: config.jobRunDir,
+      receiptDir: join(config.baseDir, "jobs"),
+    });
+  }
+
+  private createUndoStore(sessionId: string, keyStore = createSystemKeyStore()): UndoStore {
+    if (this.config.undoStorage === "encrypted-disk") {
+      return new UndoStore({
+        storageMode: "encrypted-disk",
+        directory: join(this.config.baseDir, "undo", sessionId),
+        keyStore,
+      });
+    }
+    return new UndoStore({ storageMode: "memory" });
+  }
+
+  getSessionId(): string {
+    return this.sessionId;
+  }
+
+  getBranchId(): string {
+    return this.branchId;
+  }
+
+  getUndoStore(): UndoStore {
+    return this.undoStore;
+  }
+
+  getJobManager(): JobManager {
+    return this.jobManager;
+  }
+
+  setNoteContextBusy(busy: boolean): void {
+    this.noteContextBusy = busy;
+  }
+
+  enqueueJobWakeup(notice: PendingWakeupNotice): void {
+    this.pendingWakeups.push(notice);
+    if (!this.noteContextBusy) {
+      this.flushJobWakeups();
+    }
+  }
+
+  /**
+   * Drains queued job completion wakeups ONLY when pi-note-context reports idle
+   * (eliminating load-order deadlock on TIDY_CONTINUE, SPEC §1.5 & §6.4).
+   */
+  flushJobWakeups(): number {
+    if (this.noteContextBusy || this.pendingWakeups.length === 0) return 0;
+    const batch = this.pendingWakeups.splice(0, this.pendingWakeups.length);
+    for (const notice of batch) {
+      this.pi.sendMessage(
+        {
+          customType: "pi-codemode:job-done",
+          content: notice.text,
+          display: true,
+          details: { jobId: notice.jobId },
+        },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
+    }
+    return batch.length;
+  }
+
+  syncSessionMeta(ctx: ExtensionContext): void {
+    const sm = ctx.sessionManager as {
+      getSessionId?: () => string;
+      getLeafId?: () => string | null;
+      getBranch?: () => RawBranchEntry[];
+    };
+    const nextSessionId = sm.getSessionId?.() ?? this.sessionId;
+    if (nextSessionId !== this.sessionId) {
+      this.sessionId = nextSessionId;
+      this.undoStore = this.createUndoStore(nextSessionId);
+      this.sessionKvStore.clear();
+    }
+    this.branchId = sm.getLeafId?.() ?? "root";
+    this.latestBranchEntries = sm.getBranch?.() ?? [];
+  }
+
+  extractBranchHistoricalTools(entries: readonly RawBranchEntry[]): string[] {
+    const names = new Set<string>();
+    for (const entry of entries) {
+      if (entry.message?.role === "system" && Array.isArray(entry.message.toolsAdded)) {
+        for (const tool of entry.message.toolsAdded) {
+          if (tool && typeof tool.name === "string") names.add(tool.name);
+        }
+      }
+    }
+    return Array.from(names);
+  }
+
+  extractKeepEntries(entries: readonly RawBranchEntry[]): KeepBranchEntry[] {
+    const out: KeepBranchEntry[] = [];
+    for (const entry of entries) {
+      if (entry.type === "custom" && entry.customType === KEEP_BRANCH_ENTRY_TYPE && entry.data) {
+        out.push(entry.data as KeepBranchEntry);
+      }
+    }
+    return out;
+  }
+
+  extractBranchMessageRefs(entries: readonly RawBranchEntry[]): BranchMessageRef[] {
+    const refs: BranchMessageRef[] = [];
+    for (const entry of entries) {
+      const msg = entry.message;
+      if (!msg) continue;
+      if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        const toolCalls: Array<{ toolCallId: string; name: string }> = [];
+        for (const part of msg.content) {
+          if (
+            part &&
+            typeof part === "object" &&
+            (part as { type?: unknown }).type === "toolCall" &&
+            typeof (part as { id?: unknown }).id === "string" &&
+            typeof (part as { name?: unknown }).name === "string"
+          ) {
+            toolCalls.push({
+              toolCallId: (part as { id: string }).id,
+              name: (part as { name: string }).name,
+            });
+          }
+        }
+        if (toolCalls.length > 0) {
+          refs.push({ entryId: entry.id, role: "assistant", toolCalls });
+        }
+      } else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
+        refs.push({ entryId: entry.id, role: "toolResult", toolCallId: msg.toolCallId });
+      }
+    }
+    return refs;
+  }
+
+  prepareLoadout(loadout: ToolLoadout): CodemodeLoadout {
+    this.lastLoadout = loadout;
+    const historicalTools = this.extractBranchHistoricalTools(this.latestBranchEntries);
+    return buildCodemodeLoadout(loadout, {
+      fallback: this.config.fallback,
+      branchHistoricalToolNames: historicalTools,
+      hasMcpServersSection: true,
+      t3IndexPrefixes: ["mcp__t3-code__"],
+    });
+  }
+
+  async ensureVmInitialized(ctx: ExtensionContext): Promise<VmClient> {
+    this.syncSessionMeta(ctx);
+    if (this.vm && this.vm.isRunning) {
+      return this.vm;
+    }
+
+    const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
+    const branchRefs = this.extractBranchMessageRefs(this.latestBranchEntries);
+    const init = await this.coordinator.initialize({
+      sessionId: this.sessionId,
+      keepEntries,
+      branchEntries: branchRefs,
+      rewriterHash: REWRITER_HASH,
+      trustContext: { cwd: ctx.cwd, mode: this.config.snapshots },
+      createVm: () =>
+        new VmClient({
+          defaultCpuBudgetMs: this.config.defaultCpuBudgetMs,
+        }),
+    });
+
+    this.vm = init.vm;
+    this.activeContextHash.context = init.context;
+    if (init.kind === "restored") {
+      this.lastCheckpoint = init.checkpoint;
+      this.initBannerPending = init.banner;
+    } else {
+      this.lastCheckpoint = undefined;
+      if (init.lostVarNames.length > 0 || init.quarantined.length > 0) {
+        this.initBannerPending = init.banner;
+      }
+    }
+    return this.vm;
+  }
+
+  async executeCodemodeCall(
+    toolCallId: string,
+    code: string,
+    signal: AbortSignal | undefined,
+    ctx: ExtensionToolContext,
+  ): Promise<RunCodemodeCellResult> {
+    this.syncSessionMeta(ctx);
+    const assistantEntryId = findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId);
+
+    // Check batch latch BEFORE even lazily booting the VM!
+    if (assistantEntryId && this.batchLatch.checkSibling(assistantEntryId, toolCallId)) {
+      return {
+        ok: true,
+        skippedByLatch: true,
+        text: "skipped: control request pending",
+        images: [],
+        ledger: [],
+        outputs: [],
+        recycleRequested: false,
+      };
+    }
+
+    const vm = await this.ensureVmInitialized(ctx);
+    const bannerPrefix = this.initBannerPending;
+    this.initBannerPending = null;
+
+    const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
+    const activeKeepMap: Map<string, ActiveKeepHelper> = projectActiveKeepHelpers(keepEntries);
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: (name) => checkOwnFileOverrideActive(this.pi, name, this.extensionPathHint),
+      getToolSchema: (name) => {
+        const t = ctx.tools.find((tool) => tool.name === name);
+        return t ? { description: t.description ?? "", parameters: t.parameters } : undefined;
+      },
+      getValidationHooks: (name) => {
+        const t = ctx.tools.find((tool) => tool.name === name);
+        if (!t) {
+          return { exists: false, validateArguments: () => ({ valid: false, error: "Tool not found" }) };
+        }
+        return {
+          exists: true,
+          prepareArguments: (t as { prepareArguments?: (a: unknown) => unknown }).prepareArguments,
+          validateArguments: (preparedArgs) => {
+            try {
+              validateToolArguments(t, { type: "toolCall", id: "validate", name, arguments: preparedArgs as Parameters<typeof validateToolArguments>[1]["arguments"] });
+              return { valid: true };
+            } catch (err) {
+              return { valid: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          },
+        };
+      },
+      async executeTool(name, args, callSignal): Promise<NestedToolOutcome> {
+        const outcome = await ctx.executeTool(name, args, { signal: callSignal });
+        const resultObj = (outcome as { result?: { content?: unknown[]; structuredContent?: Record<string, unknown>; details?: Record<string, unknown> } }).result;
+        const content = Array.isArray(resultObj?.content) ? resultObj.content : [];
+        const textParts: string[] = [];
+        const imgParts: Array<{ data: string; mimeType: string }> = [];
+        for (const item of content) {
+          if (item && typeof item === "object") {
+            const rec = item as { type?: string; text?: string; data?: string; mimeType?: string };
+            if (rec.type === "text" && typeof rec.text === "string") textParts.push(rec.text);
+            else if (rec.type === "image" && typeof rec.data === "string" && typeof rec.mimeType === "string") {
+              imgParts.push({ data: rec.data, mimeType: rec.mimeType });
+            }
+          }
+        }
+        const isError = Boolean((outcome as { isError?: boolean }).isError);
+        const durationMs = (outcome as { durationMs?: number }).durationMs;
+        return {
+          isError,
+          text: textParts.join("\n"),
+          structuredContent: resultObj?.structuredContent,
+          details: resultObj?.details,
+          immediate: isError && (durationMs === undefined || durationMs === 0),
+          images: imgParts.length > 0 ? imgParts : undefined,
+        };
+      },
+    };
+
+    const getCatalogSnapshot = (): CatalogSnapshot => {
+      if (this.lastLoadout) {
+        return {
+          callable: this.lastLoadout.callable,
+          getExposure: (n) => this.lastLoadout!.getExposure(n),
+          getNamespace: (n) => this.lastLoadout!.getNamespace(n),
+          getPromptGuidelines: (n) => this.lastLoadout!.getPromptGuidelines(n),
+        };
+      }
+      return { callable: ctx.tools };
+    };
+
+    const runner = new CellRunner({
+      sessionId: this.sessionId,
+      branchId: this.branchId,
+      cwd: ctx.cwd,
+      vm,
+      undoStore: this.undoStore,
+      jobManager: this.jobManager,
+      batchLatch: this.batchLatch,
+      sessionKvStore: this.sessionKvStore,
+      getCatalogSnapshot,
+      getActiveKeepHelpers: () => activeKeepMap,
+      appendKeepEntry: (entry) => {
+        this.pi.appendEntry(KEEP_BRANCH_ENTRY_TYPE, entry);
+        if (entry.type === "keep_set" && entry.source && entry.sha256) {
+          activeKeepMap.set(entry.name, {
+            name: entry.name,
+            source: entry.source,
+            sha256: entry.sha256,
+            revision: entry.revision,
+          });
+        }
+      },
+      nestedTools,
+      onTerminalControl: (req, termSignal) =>
+        this.handleTerminalControl(req, toolCallId, ctx, termSignal),
+    });
+
+    const result = await runner.run({
+      toolCallId,
+      assistantEntryId,
+      source: code,
+      signal,
+      defaultWaitForMs: this.config.defaultWaitForMs,
+    });
+
+    // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
+    if (result.cellExec && this.activeContextHash.context && !result.recycleRequested) {
+      const vars = await vm.getVars().catch(() => [] as VarSummary[]);
+      const prep = await this.coordinator.prepareCheckpoint({
+        vm,
+        sessionId: this.sessionId,
+        cellCallId: toolCallId,
+        invocationNonce: randomUUID(),
+        context: this.activeContextHash.context,
+        memoryStats: result.cellExec.memoryStats,
+        vars,
+        bridgeSealed: true,
+        guestQuiescent: !result.jobPending && result.cellExec.ok,
+        heapUnchanged: false,
+        previousCheckpoint: this.lastCheckpoint,
+      });
+      if (prep.kind === "staged" || prep.kind === "reuse") {
+        this.pendingStagedByCallId.set(toolCallId, prep);
+      } else if (prep.kind === "gap") {
+        result.text = `${result.text}\n\n[${prep.banner}]`;
+      }
+    }
+
+    if (result.recycleRequested) {
+      await this.recycleVm(ctx);
+      result.text = `${result.text}\n\n[VM recycled; Track A helpers preserved.]`;
+    }
+
+    if (bannerPrefix) {
+      result.text = `[${bannerPrefix}]\n\n${result.text}`;
+    }
+
+    return result;
+  }
+
+  private async handleTerminalControl(
+    req: TerminalControlRequest,
+    outerToolCallId: string,
+    ctx: ExtensionToolContext,
+    signal?: AbortSignal,
+  ): Promise<TerminalControlOutcome> {
+    if (req.kind === "ask") {
+      const dialogId = randomUUID();
+      const rawQuestions = req.args[0];
+      const questions = Array.isArray(rawQuestions) ? rawQuestions : [];
+      const outcome = await ctx.executeTool(
+        "ask_user_question",
+        {
+          questions,
+          __cmMeta: { processEpoch: this.processEpoch, outerToolCallId, dialogId },
+        },
+        { signal },
+      );
+      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
+      const text = (resultObj?.content ?? [])
+        .filter((c) => c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+      const status = signal?.aborted
+        ? "interrupted"
+        : (resultObj?.details?.status as string | undefined) ??
+          ((outcome as { isError?: boolean }).isError ? "not_displayed" : "answered");
+      return {
+        text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: text }, null, 2),
+        details: { status, dialogId, processEpoch: this.processEpoch },
+        isError: false,
+      };
+    }
+
+    if (req.kind === "advisor") {
+      // Forward only bounded published cell evidence + effect ledger (SPEC §1.2)
+      const evidenceLines = req.publishedOutputs.map((o) => o.text).join("\n").slice(0, 4000);
+      const outcome = await ctx.executeTool(
+        "advisor",
+        {
+          __cmCellEvidence: {
+            outputs: evidenceLines,
+            ledger: req.ledgerEntries,
+          },
+        },
+        { signal },
+      );
+      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }> } }).result;
+      const text = (resultObj?.content ?? [])
+        .filter((c) => c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+      return {
+        text: text || "(advisor returned no text)",
+        isError: Boolean((outcome as { isError?: boolean }).isError),
+      };
+    }
+
+    if (req.kind === "new_context") {
+      // Do NOT call ctx.abort() (SPEC §1.2)
+      const opts = (req.args[0] as Record<string, unknown> | undefined) ?? {};
+      const outcome = await ctx.executeTool("new_context", opts, { signal });
+      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }> } }).result;
+      const text = (resultObj?.content ?? [])
+        .filter((c) => c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+      const varInventory = req.vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary})`).join(", ") || "none";
+      return {
+        text: `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
+        isError: Boolean((outcome as { isError?: boolean }).isError),
+      };
+    }
+
+    if (req.kind === "keep_save") {
+      const helperName = String(req.args[0] ?? "");
+      const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
+      const active = projectActiveKeepHelpers(keepEntries);
+      const helper = active.get(helperName);
+      if (!helper) {
+        return { text: `keep.save failed: helper "${helperName}" is not kept on this branch.`, isError: true };
+      }
+      const approved = await ctx.ui.confirm(
+        `Save helper "${helperName}" to personal library (~/.pi/agent/codemode/library/)?`,
+        helper.source,
+      );
+      if (!approved) {
+        return { text: `keep.save("${helperName}") cancelled by user.`, isError: false };
+      }
+      const saved = await this.personalLibrary.save(helperName, helper.source);
+      return {
+        text: `Saved helper "${helperName}" to personal library (sha256=${saved.sha256.slice(0, 12)}). Available as personal.${helperName}.`,
+        isError: false,
+      };
+    }
+
+    return { text: `Unsupported terminal control: ${req.kind}`, isError: true };
+  }
+
+  /**
+   * Commits Phase-2 Track B checkpoint mappings at Pi's `turn_end` boundary by
+   * reading back each `entryId` in `toolResultEntryIds` and pairing on exact
+   * `role === "toolResult"` + `toolCallId` (NEVER zipping by index, SPEC §3.3.3).
+   */
+  async handleTurnEnd(toolResultEntryIds: readonly string[], ctx: ExtensionContext): Promise<void> {
+    this.syncSessionMeta(ctx);
+    if (this.pendingStagedByCallId.size === 0) return;
+
+    const byId = new Map<string, RawBranchEntry>();
+    for (const entry of this.latestBranchEntries) {
+      byId.set(entry.id, entry);
+    }
+
+    for (const entryId of toolResultEntryIds) {
+      const entry = byId.get(entryId);
+      if (!entry?.message || entry.message.role !== "toolResult") continue;
+      const callId = entry.message.toolCallId;
+      if (!callId) continue;
+      const staged = this.pendingStagedByCallId.get(callId);
+      if (!staged) continue;
+      this.pendingStagedByCallId.delete(callId);
+
+      const committed = await this.coordinator.commitCheckpoint(staged, entryId);
+      if (committed.kind === "committed") {
+        this.lastCheckpoint = committed.checkpoint;
+      }
+    }
+  }
+
+  /**
+   * Latches the issuing assistant message when a top-level fallback terminal tool
+   * (`ask_user_question`, `advisor`, `new_context`) starts executing (SPEC §1.2.2).
+   */
+  handleTopLevelTerminalStart(toolName: string, toolCallId: string, ctx: ExtensionContext): void {
+    const kind =
+      toolName === "ask_user_question"
+        ? "ask"
+        : toolName === "advisor"
+          ? "advisor"
+          : toolName === "new_context"
+            ? "new_context"
+            : null;
+    if (!kind) return;
+    this.syncSessionMeta(ctx);
+    const assistantId = findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId);
+    if (assistantId) {
+      this.batchLatch.latch(assistantId, kind, toolCallId);
+    }
+  }
+
+  async getVarsInventoryLine(): Promise<string | null> {
+    if (!this.vm || !this.vm.isRunning) return null;
+    const vars = await this.vm.getVars().catch(() => [] as VarSummary[]);
+    if (vars.length === 0) return null;
+    return `Live codemode VM variables: ${vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
+  }
+
+  async recycleVm(ctx: ExtensionContext): Promise<void> {
+    if (this.vm) {
+      await this.vm.dispose();
+      this.vm = null;
+    }
+    this.lastCheckpoint = undefined;
+    await this.ensureVmInitialized(ctx);
+  }
+
+  async resetForBranchOrSession(ctx: ExtensionContext): Promise<void> {
+    if (this.vm) {
+      await this.vm.dispose();
+      this.vm = null;
+    }
+    this.lastCheckpoint = undefined;
+    this.pendingStagedByCallId.clear();
+    this.syncSessionMeta(ctx);
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.vm) {
+      await this.vm.dispose();
+      this.vm = null;
+    }
+    await this.jobManager.disposeAllAttached();
+  }
+}

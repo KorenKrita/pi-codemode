@@ -1,0 +1,85 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { FallbackConfig } from "../catalog/index.ts";
+import type { SnapshotMode } from "../continuity/index.ts";
+
+export type UndoStorageMode = "memory" | "encrypted-disk";
+
+export interface CodemodeConfig {
+  snapshots: SnapshotMode;
+  undoStorage: UndoStorageMode;
+  fallback: FallbackConfig;
+  allowUnsafeLinuxSurvive: boolean;
+  baseDir: string;
+  jobRunDir: string;
+  defaultWaitForMs: number;
+  defaultCpuBudgetMs: number;
+}
+
+export interface RawSettingsLike {
+  codemode?: {
+    snapshots?: unknown;
+    undoStorage?: unknown;
+    topLevelAsk?: unknown;
+    topLevelAdvisor?: unknown;
+    topLevelNewContext?: unknown;
+    allowUnsafeLinuxSurvive?: unknown;
+    baseDir?: unknown;
+    jobRunDir?: unknown;
+    defaultWaitForMs?: unknown;
+    defaultCpuBudgetMs?: unknown;
+  };
+}
+
+export function resolveCodemodeConfig(
+  settings?: RawSettingsLike,
+  env: NodeJS.ProcessEnv = process.env,
+): CodemodeConfig {
+  const cm = settings?.codemode ?? {};
+
+  const rawSnap = env.PI_CODEMODE_SNAPSHOTS ?? cm.snapshots;
+  const snapshots: SnapshotMode =
+    rawSnap === "on" || rawSnap === "t3" || rawSnap === "off" ? rawSnap : "off";
+
+  const rawUndo = env.PI_CODEMODE_UNDO_STORAGE ?? cm.undoStorage;
+  // Privacy alignment (SPEC §5.4): default strictly to "memory"; encrypted-disk requires explicit opt-in.
+  const undoStorage: UndoStorageMode = rawUndo === "encrypted-disk" ? "encrypted-disk" : "memory";
+
+  const boolVal = (envVal: string | undefined, settingVal: unknown): boolean => {
+    if (envVal === "1" || envVal === "true") return true;
+    if (envVal === "0" || envVal === "false") return false;
+    return settingVal === true;
+  };
+
+  const baseDir =
+    typeof cm.baseDir === "string" && cm.baseDir.length > 0
+      ? cm.baseDir
+      : join(homedir(), ".pi", "agent", "codemode");
+
+  // Keep Unix socket path short (< 104 B Darwin sun_path limit, SPEC §6.3).
+  const jobRunDir =
+    typeof cm.jobRunDir === "string" && cm.jobRunDir.length > 0
+      ? cm.jobRunDir
+      : join(homedir(), ".pi", "agent", "cm", "run");
+
+  return {
+    snapshots,
+    undoStorage,
+    fallback: {
+      topLevelAsk: boolVal(env.PI_CODEMODE_TOP_LEVEL_ASK, cm.topLevelAsk),
+      topLevelAdvisor: boolVal(env.PI_CODEMODE_TOP_LEVEL_ADVISOR, cm.topLevelAdvisor),
+      topLevelNewContext: boolVal(env.PI_CODEMODE_TOP_LEVEL_NEW_CONTEXT, cm.topLevelNewContext),
+    },
+    allowUnsafeLinuxSurvive: boolVal(env.PI_CODEMODE_ALLOW_UNSAFE_LINUX_SURVIVE, cm.allowUnsafeLinuxSurvive),
+    baseDir,
+    jobRunDir,
+    defaultWaitForMs:
+      typeof cm.defaultWaitForMs === "number" && cm.defaultWaitForMs > 0
+        ? cm.defaultWaitForMs
+        : 45_000,
+    defaultCpuBudgetMs:
+      typeof cm.defaultCpuBudgetMs === "number" && cm.defaultCpuBudgetMs > 0
+        ? cm.defaultCpuBudgetMs
+        : 30_000,
+  };
+}
