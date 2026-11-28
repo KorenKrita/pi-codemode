@@ -44,11 +44,11 @@ const TOPICS = {
   jobs: [
     "Shell execution & unified jobs ($(cmd) or $`...` in configured bash shell from settings.json shellPath, falling back to bash/sh):",
     "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; other types String()-coerced, e.g. arrays join with ','); wrap intentional raw shell fragments in $.raw(val). Template text uses JS cooked strings — use $(String.raw`...`) or raw(NAME) for backslashes.",
-    "- Modifiers: .cwd(dir) (expands ~); .timeout(ms) (kill deadline 1..14400000; cell wall-timeout does not kill running jobs); .waitFor(ms) (observation budget 0..2147483647; positive .waitFor(ms) schedules a wakeup if still running at expiry); .nothrow(flag?) (returns nonzero/killed instead of throwing — rg/grep exit 1 on no match); .quiet() / .quiet(flag?) (default true; suppresses output on resolved object, Effect Ledger, thrown errors & completion wakeups; quiet(true) cannot combine with .text()/.lines()/.json()/.background(); quiet(false) clears quiet mode); .survive(flag?) (keeps job past host exit).",
+    "- Modifiers: .cwd(dir) (expands ~); .timeout(ms) (kill deadline 1..14400000; cell wall-timeout does not kill running jobs); .waitFor(ms) (observation budget 0..2147483647; positive .waitFor(ms) schedules a wakeup if still running at expiry); .nothrow(flag?) (returns nonzero/killed instead of throwing — rg/grep exit 1 on no match); .quiet() / .quiet(flag?) (default true; redacts displayed output on initial $ result, Effect Ledger, thrown errors & completion wakeups — captured output remains accessible via job handles like handle.tail()/waitFor(); quiet(true) cannot combine with .text()/.lines()/.json()/.background(); quiet(false) clears quiet mode); .survive(flag?) (keeps job past host exit).",
     "- Output capture: last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on plain await $() when exceeded; redirect large or binary output to a file for exact bytes).",
     "- Background jobs: await $(cmd).background({ wake: true | false }) (boolean required; terminal builder method — put cwd/timeout/survive before it). Directly observing completion via handle.status()/waitFor() cancels pending wakeup; listing jobs() does not. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) may still schedule one (use .background({ wake: false }) for guaranteed silent waits).",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> Promise<{ jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running, null when killed by signal; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> reusable thenable resolving to { jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, signal?, killedBy? } (each await launches a new job — retain the resolved handle to re-observe; exitCode omitted while running, null when killed by signal; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
     "- $(cmd).text(): Promise<string | JobHandle> (strips trailing newline; returns running JobHandle if .waitFor(ms) expires before exit); same JobHandle fallback for $(cmd).json() and $(cmd).lines() (.text()/.lines() do not signal 64 KiB truncation — check .truncated on plain await $()); $.raw(val) for unquoted fragments inside tagged $ templates",
     "- jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?: number | null, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
@@ -60,7 +60,7 @@ const TOPICS = {
     "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }). Cell output order: text() blocks, then <console_output>, then return value.",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
     "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 100 for <=3 cols / 60 for >3 cols; e.g. `text(await table(rows))`)",
-    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; returns '(no differences)', or '' with patch: true, when equal; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1)",
+    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; returns '(no differences)', or '' with patch: true, when equal; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1, rejects with DIFF_TOO_LARGE if patch exceeds maxLines/maxTotalChars)",
     "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview; handles circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray; defaults: maxDepth 3, maxItems 20, maxStringChars 200 [depth-0 800], maxTotalChars 16000)",
   ].join("\n"),
   options: [
@@ -196,7 +196,7 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, integer opts, default max 65536)",
     "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?: { expectedHash?: string; indent?: number }) (default indent 2, trailing \\n); write.bytes(path, ArrayBufferView | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
     "- edit(path, oldStr, newStr) | edit(path, [[oldStr, newStr], ...]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
-    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM, per-line EOL & original trailing-newline state even on mixed CRLF/LF files)",
+    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM, per-line EOL & trailing-newline style even on mixed CRLF/LF files; rejects invalid UTF-8 with INVALID_ENCODING without writing)",
     ...(hasGrep ? [FILES_GREP_LINE] : []),
     ...(findParts.length > 0 ? [`- ${findParts.join("; ")}`] : []),
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (history is keyed by supplied path and refuses retargeted symlinks with SYMLINK_RETARGETED; restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
@@ -367,11 +367,15 @@ function resolveToolCallExpr(
 }
 
 export function searchTools(query: string, snapshot: CatalogSnapshot, opts: SearchToolsOptions = {}): ToolSearchResult[] {
-  const trimmed = query.trim();
+  const rawTrimmed = query.trim();
+  const mcpPartialMatch = /^mcp\(\s*(['"])([^'"]+)\1\s*\)(?:\.([A-Za-z0-9_$-]*))?$/.exec(rawTrimmed);
+  const inferredNs = mcpPartialMatch ? mcpPartialMatch[2] : undefined;
+  const trimmed = mcpPartialMatch ? (mcpPartialMatch[3] ?? "") : rawTrimmed;
   const tokens = scriptToolName(trimmed.toLowerCase()).split(/\s+/).filter(Boolean);
   const tools = callable(snapshot);
-  const namespace = opts.namespace === undefined ? undefined : resolveNamespace(opts.namespace, snapshot, tools)?.namespace;
-  if (opts.namespace !== undefined && namespace === undefined) return [];
+  const requestedNs = opts.namespace ?? inferredNs;
+  const namespace = requestedNs === undefined ? undefined : resolveNamespace(requestedNs, snapshot, tools)?.namespace;
+  if (requestedNs !== undefined && namespace === undefined) return [];
 
   const compact = !opts.full;
   const ranked: Array<{ rank: number; intentBias: number; descWordHit: boolean; result: ToolSearchResult }> = [];
@@ -579,7 +583,7 @@ export interface StructuredNamespaceTool {
   name: string;
   call: string;
   params?: string;
-  description: string;
+  description?: string;
 }
 
 export interface StructuredNamespaceInfo {
@@ -666,12 +670,14 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   };
 }
 
+const INTERNAL_OVERRIDE_PARAMS = new Set(["undoToken", "mutationOp", "contentBase64"]);
+
 function summarizeParamsInline(parameters: unknown): string {
   if (!parameters || typeof parameters !== "object") return "";
   const schema = parameters as { properties?: Record<string, unknown>; required?: unknown };
   if (!schema.properties || typeof schema.properties !== "object") return "";
   const req = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : []);
-  const keys = Object.keys(schema.properties).sort((a, b) => {
+  const keys = Object.keys(schema.properties).filter((k) => !INTERNAL_OVERRIDE_PARAMS.has(k)).sort((a, b) => {
     const ar = req.has(a) ? 0 : 1;
     const br = req.has(b) ? 0 : 1;
     return ar !== br ? ar - br : a < b ? -1 : a > b ? 1 : 0;
@@ -777,7 +783,6 @@ function namespaceDoc(
           return {
             name: method,
             call: `mcp("${short}").${method}`,
-            description: "",
           };
         }
         const params = summarizeParamsInline(tool.parameters) || undefined;

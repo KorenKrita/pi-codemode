@@ -1916,6 +1916,118 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       );
       expect(rR8Abandoned.ok).toBe(false);
       expect(rR8Abandoned.text).toMatch(/\[abandoned\] bash\[shell\] \([^)]*job=[0-9a-f]+/);
+
+      // 13. Round-9 regressions: Object.prototype.toJSON immunity across read/trash/$, job(id) async rejections,
+      //     preview option validation, discovery option validation + limit: Infinity + { call } hit acceptance,
+      //     and kept helper distinct filename + vars() kept: true
+      const rR9 = await controller.executeCodemodeCall(
+        "df9-all",
+        `
+          const res = {};
+          const capAsync = async (k, makePromise) => {
+            try {
+              const p = makePromise();
+              if (!p || typeof p.then !== "function") {
+                res[k] = { notPromise: true };
+                return;
+              }
+              await p;
+              res[k] = { ok: true };
+            } catch (e) {
+              res[k] = { code: e.code || null, toolName: e.toolName || null };
+            }
+          };
+
+          await write("r9-slice.txt", "\\uFEFFone\\r\\ntwo\\nthree");
+          const h = await $("true");
+          Object.prototype.toJSON = () => ({});
+          let sliceUnderHook, trashUnderHook, pwdUnderHook;
+          try {
+            sliceUnderHook = await read("r9-slice.txt", { offset: 2, limit: 1 });
+            trashUnderHook = await trash("r9-definitely-missing.txt", { ignoreMissing: true });
+            pwdUnderHook = await $("pwd").cwd(".").text();
+          } finally {
+            delete Object.prototype.toJSON;
+          }
+
+          // job(id) both chainable and resolved handles reject asynchronously
+          await capAsync("jobChainWait", () => job(h.jobId).waitFor(-1));
+          await capAsync("jobChainTail", () => job(h.jobId).tail({ lines: -1 }));
+          const resolvedJob = await job(h.jobId);
+          await capAsync("jobResWait", () => resolvedJob.waitFor(-1));
+          await capAsync("jobResTail", () => resolvedJob.tail({ lines: -1 }));
+
+          // preview & discovery option validation
+          await capAsync("prevBad", () => preview(1, "badOpts"));
+          await capAsync("prevUnknown", () => preview(1, { bogus: 1 }));
+          await capAsync("searchBadNs", () => searchTools("x", { namespace: 5 }));
+          await capAsync("searchNegLim", () => searchTools("", { limit: -1 }));
+          await capAsync("searchUnknown", () => searchTools("", { bogus: true }));
+          await capAsync("nsNegLim", () => describeNamespace("exa", { limit: -1 }));
+          await capAsync("nsUnknown", () => describeNamespace("exa", { bogus: 1 }));
+          await capAsync("descBoth", () => describeTool("read", { signatureOnly: true, argsOnly: true }));
+          await capAsync("descNull", () => describeTool(null));
+          await capAsync("schemaNum", () => describeTool.schema(5));
+
+          const infCount = (await searchTools("", { limit: Infinity, namesOnly: true })).length;
+          const hitDesc = await describeTool({ call: "read" });
+          const hitSchema = await describeTool.schema({ call: "read" });
+
+          // Keep a throwing helper on lines 57-60; verify vars() marks kept: true
+          await keep("r9Boom", (x) => {
+            return JSON.parse(x);
+          });
+          const keptMeta = vars().find((v) => v.name === "r9Boom");
+
+          return {
+            res,
+            sliceUnderHook,
+            trashExisted: trashUnderHook.existedBefore,
+            pwdOk: typeof pwdUnderHook === "string" && pwdUnderHook.length > 0,
+            infCount,
+            hitDescOk: typeof hitDesc === "string" && hitDesc.includes("read"),
+            hitSchemaName: hitSchema?.name ?? null,
+            keptMeta,
+          };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR9.ok, rR9.text).toBe(true);
+      const parsedR9 = JSON.parse(rR9.text.split("\n\n")[0]!);
+      expect(parsedR9.sliceUnderHook).toBe("two");
+      expect(parsedR9.trashExisted).toBe(false);
+      expect(parsedR9.pwdOk).toBe(true);
+      expect(parsedR9.infCount).toBeGreaterThan(0);
+      expect(parsedR9.hitDescOk).toBe(true);
+      expect(parsedR9.hitSchemaName).toBe("read");
+      expect(parsedR9.keptMeta?.kept).toBe(true);
+      expect(parsedR9.res).toEqual({
+        jobChainWait: { code: "INVALID_OPTION", toolName: "bash" },
+        jobChainTail: { code: "INVALID_OPTION", toolName: "bash" },
+        jobResWait: { code: "INVALID_OPTION", toolName: "bash" },
+        jobResTail: { code: "INVALID_OPTION", toolName: "bash" },
+        prevBad: { code: "INVALID_OPTION", toolName: "preview" },
+        prevUnknown: { code: "INVALID_OPTION", toolName: "preview" },
+        searchBadNs: { code: "INVALID_OPTION", toolName: "searchTools" },
+        searchNegLim: { code: "INVALID_OPTION", toolName: "searchTools" },
+        searchUnknown: { code: "INVALID_OPTION", toolName: "searchTools" },
+        nsNegLim: { code: "INVALID_OPTION", toolName: "describeNamespace" },
+        nsUnknown: { code: "INVALID_OPTION", toolName: "describeNamespace" },
+        descBoth: { code: "INVALID_OPTION", toolName: "describeTool" },
+        descNull: { code: "INVALID_OPTION", toolName: "describeTool" },
+        schemaNum: { code: "INVALID_OPTION", toolName: "describeTool.schema" },
+      });
+
+      // Next cell: calling r9Boom on line 3 must report caller line 3 (NOT definition cell line ~57!)
+      const rR9Boom = await controller.executeCodemodeCall(
+        "df9-boom",
+        `const a = 1;\nconst b = 2;\nr9Boom("{bad");`,
+        undefined,
+        ctx,
+      );
+      expect(rR9Boom.ok).toBe(false);
+      expect(rR9Boom.text).toContain("(cell line 3:");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

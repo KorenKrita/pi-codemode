@@ -35,6 +35,7 @@ export interface VarSummary {
   kind: BindingKind;
   typeSummary: string;
   sizeSummary: string;
+  kept?: boolean;
 }
 
 export interface CellOutputEvent {

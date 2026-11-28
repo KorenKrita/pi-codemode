@@ -302,6 +302,11 @@ declare const tools: {
     });
     const bashSnap = { callable: [{ name: "bash", description: "Shell" }, { name: "mcp__t3_code__request_secret", description: "Ask $ secret" }] };
     expect(searchTools("$", bashSnap, { namesOnly: true })[0]).toEqual({ call: "$" });
+    // Round-9 P2 regressions: partial mcp("ns") queries + omit description in structured namesOnly
+    expect(searchTools('mcp("alpha")', bigSnap, { namesOnly: true })).toHaveLength(12);
+    expect(searchTools('mcp("alpha").t1', bigSnap, { namesOnly: true }).some((r) => r.call === 'mcp("alpha").t1')).toBe(true);
+    const structNames = describeNamespace("alpha", bigSnap, { structured: true, namesOnly: true });
+    expect("tools" in structNames && structNames.tools?.[0]).toEqual({ name: "t0", call: 'mcp("alpha").t0' });
     expect(searchTools("secret", snapshot)).toEqual([]);
     const next = { ...snapshot, callable: [{ name: "late-registration" }] };
     expect(searchTools("late_registration", next)).toHaveLength(1);

@@ -225,24 +225,37 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     return targetVm.undefined;
   };
 
+  const compileKeptHandler = (nameHandle: JSValueHandle, srcHandle: JSValueHandle) => {
+    const helperName = targetVm.dump(nameHandle);
+    const src = targetVm.dump(srcHandle);
+    const safeName = typeof helperName === "string" && helperName ? helperName : "helper";
+    const fnSource = typeof src === "string" ? src : "";
+    return targetVm.evalCode(`(${fnSource})`, `kept:${safeName}.js`, EvalFlags.TYPE_GLOBAL);
+  };
+
   if (isRestore) {
     targetVm.registerHostCallback("__cm_host_call", hostCallHandler);
     targetVm.registerHostCallback("__cm_host_sync", hostSyncHandler);
+    targetVm.registerHostCallback("__cm_compile_kept", compileKeptHandler);
   } else {
     const hAsync = targetVm.newFunction("__cm_host_call", hostCallHandler);
     const hSync = targetVm.newFunction("__cm_host_sync", hostSyncHandler);
+    const hKeep = targetVm.newFunction("__cm_compile_kept", compileKeptHandler);
     try {
       targetVm.setProp(targetVm.global, "__cm_host_call", hAsync);
       targetVm.setProp(targetVm.global, "__cm_host_sync", hSync);
+      targetVm.setProp(targetVm.global, "__cm_compile_kept", hKeep);
       targetVm
         .evalCode(`
           Object.defineProperty(globalThis, "__cm_host_call", { writable: false, configurable: false, enumerable: false });
           Object.defineProperty(globalThis, "__cm_host_sync", { writable: false, configurable: false, enumerable: false });
+          Object.defineProperty(globalThis, "__cm_compile_kept", { writable: false, configurable: false, enumerable: false });
         `)
         .dispose();
     } finally {
       hAsync.dispose();
       hSync.dispose();
+      hKeep.dispose();
     }
   }
 }
