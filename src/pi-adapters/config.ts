@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { FallbackConfig } from "../catalog/index.ts";
+import { parseToolAdapters, type FallbackConfig, type ToolAdapterSpec } from "../catalog/index.ts";
 import type { SnapshotMode } from "../continuity/index.ts";
 
 export type UndoStorageMode = "memory" | "encrypted-disk";
@@ -9,6 +9,7 @@ export interface CodemodeConfig {
   snapshots: SnapshotMode;
   undoStorage: UndoStorageMode;
   fallback: FallbackConfig;
+  toolAdapters: ToolAdapterSpec[];
   allowUnsafeLinuxSurvive: boolean;
   baseDir: string;
   jobRunDir: string;
@@ -33,6 +34,7 @@ export interface RawSettingsLike {
     topLevelAsk?: unknown;
     topLevelAdvisor?: unknown;
     topLevelNewContext?: unknown;
+    toolAdapters?: unknown;
     allowUnsafeLinuxSurvive?: unknown;
     baseDir?: unknown;
     jobRunDir?: unknown;
@@ -86,6 +88,7 @@ export function resolveCodemodeConfig(
       topLevelAdvisor: boolVal(env.PI_CODEMODE_TOP_LEVEL_ADVISOR, cm.topLevelAdvisor),
       topLevelNewContext: boolVal(env.PI_CODEMODE_TOP_LEVEL_NEW_CONTEXT, cm.topLevelNewContext),
     },
+    toolAdapters: parseToolAdapters(cm.toolAdapters),
     allowUnsafeLinuxSurvive: boolVal(env.PI_CODEMODE_ALLOW_UNSAFE_LINUX_SURVIVE, cm.allowUnsafeLinuxSurvive),
     baseDir,
     jobRunDir,

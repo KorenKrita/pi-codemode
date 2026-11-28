@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import type { ToolLoadout } from "@earendil-works/pi-coding-agent";
 import {
   CORE_CODEMODE_DESCRIPTION,
+  buildCoreCodemodeDescription,
+  parseToolAdapters,
   McpAmbiguousMethodError,
   McpAmbiguousServerError,
   buildCodemodeLoadout,
@@ -95,7 +97,8 @@ describe("buildCodemodeLoadout", () => {
     });
     expect(covered.indexedExternalTools.find(({ name }) => name === "read_audio")?.summary).toBe("Transcribe audio.");
     expect(covered.indexedExternalTools.find(({ name }) => name === "session_search")?.summary).toBe("Search past sessions.");
-    expect(covered.description).toStartWith(CORE_CODEMODE_DESCRIPTION);
+    expect(covered.description).toStartWith(buildCoreCodemodeDescription(new Set(loadout.callable.map((t) => t.name))));
+    expect(covered.description).not.toContain("notes(...)");
     expect(CORE_CODEMODE_DESCRIPTION).toEndWith('help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output") for details.');
     expect(CORE_CODEMODE_DESCRIPTION).toContain("not a third editor");
     expect(CORE_CODEMODE_DESCRIPTION).toContain("write.bytes");
@@ -501,5 +504,46 @@ declare const tools: {
     expect(stateHelp).toContain("Sandbox runtime:");
     expect(stateHelp).toContain("await sleep(ms)");
     expect(stateHelp).toContain("Uint8Array/TextEncoder");
+  });
+
+  test("dynamically trims absent adapter tools in loadout/help and merges custom toolAdapters config", () => {
+    const bareLoadout = buildCodemodeLoadout({
+      declared: [{ name: "read" }, { name: "bash" }, { name: "codemode" }],
+      callable: [{ name: "read" }, { name: "bash" }, { name: "codex_research", description: "Web research." }],
+      registered: [{ name: "read" }, { name: "bash" }, { name: "codex_research" }, { name: "codemode" }],
+      getExposure: () => "direct",
+      getNamespace: () => undefined,
+      getPromptGuidelines: () => [],
+    });
+    expect(bareLoadout.description).toContain("Terminal controls (keep.save)");
+    expect(bareLoadout.description).not.toContain("ask_user_question");
+    expect(bareLoadout.description).not.toContain("advisor");
+    expect(bareLoadout.description).not.toContain("new_context");
+    expect(bareLoadout.description).not.toContain("notes(...)");
+    expect(bareLoadout.description).not.toContain("history(...)");
+
+    const bareSnap: CatalogSnapshot = {
+      callable: [{ name: "read" }, { name: "codex_research", description: "Web research." }],
+    };
+    const bareDir = help(undefined, bareSnap);
+    expect(bareDir).toContain("control: sleep, exit, models, _");
+    expect(bareDir).not.toContain("are also globals");
+    expect(help("state", bareSnap)).not.toContain("await ask(");
+    expect(help("state", bareSnap)).not.toContain("await advisor(");
+    expect(help("state", bareSnap)).toContain("await keep.save(");
+    expect(help("ask", bareSnap)).toContain("not available in this environment");
+    expect(help("notes", bareSnap)).toContain("not available in this environment");
+
+    const merged = parseToolAdapters([
+      { tool: "advisor", disabled: true },
+      { tool: "custom_gate", kind: "terminal", inject: "cellEvidence", responseFormat: "raw", stateDoc: "- await tools.custom_gate(): custom gate" },
+    ]);
+    expect(merged.some((a) => a.tool === "advisor")).toBe(false);
+    expect(merged.find((a) => a.tool === "custom_gate")).toMatchObject({
+      tool: "custom_gate",
+      kind: "terminal",
+      inject: "cellEvidence",
+      responseFormat: "raw",
+    });
   });
 });

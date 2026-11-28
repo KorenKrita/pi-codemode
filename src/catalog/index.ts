@@ -1,6 +1,19 @@
 export {
+  DEFAULT_TOOL_ADAPTERS,
+  findAdapterByGlobal,
+  findAdapterByTool,
+  isAdapterReadOnly,
+  parseToolAdapters,
+  type ToolAdapterSpec,
+  type ToolFallbackKey,
+  type ToolInjectMode,
+  type ToolReadOnlyRule,
+  type ToolResponseFormat,
+} from "./tool-adapters.ts";
+export {
   CORE_CODEMODE_DESCRIPTION,
   buildCodemodeLoadout,
+  buildCoreCodemodeDescription,
   scriptToolName,
   type CatalogNamespace,
   type CatalogNamespaceLookup,

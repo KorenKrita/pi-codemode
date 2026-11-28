@@ -2,6 +2,7 @@ import { HOST_GLOBAL_NAMES } from "../source/index.ts";
 import { compactFirstSentence, isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
 import { inferMcpNamespace, resolveMcpServerTools } from "./mcp-resolver.ts";
 import { formatJsonSchemaAsTs } from "./schema-ts.ts";
+import { DEFAULT_TOOL_ADAPTERS, findAdapterByGlobal, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
 
 export interface KeptHelperInfo {
   name: string;
@@ -14,6 +15,7 @@ export interface KeptHelperInfo {
 export interface CatalogSnapshot extends Pick<PrepareLoadoutInput, "callable">,
   Partial<Pick<PrepareLoadoutInput, "getNamespace" | "getPromptGuidelines" | "getExposure">> {
   keptHelpers?: readonly KeptHelperInfo[];
+  toolAdapters?: readonly ToolAdapterSpec[];
 }
 
 export interface SearchToolsOptions {
@@ -67,16 +69,7 @@ const TOPICS = {
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
     "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (`outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
-  state: [
-    "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name)/forget.all() clears VM bindings & kept helpers while store.delete()/store.clear() clears session store.",
-    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while declarations inside `{ ... }` block scope do not), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell), _ (previous cell's return value), exit(value?) (exits the cell early, committing prior bindings and optionally returning value), personal.<name> (approved read-only personal helpers). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await sleep(ms), await recycle() (schedules VM reset after the current cell completes).",
-    "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
-    "- await ask(questions): prompts the user and returns structured { status, dialogId, response } as the cell result",
-    "- await advisor(): forwards cell outputs + effect ledger to advisor and returns its reply as the cell result",
-    "- await new_context(opts?): schedules context rollover and appends live vars when accepted",
-    "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
-    "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, or process.",
-  ].join("\n"),
+  state: "",
   mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. Obtaining the namespace proxy `const ns = mcp(name)` is synchronous (no await), while all proxy methods are async: await ns.<method>(args), await ns.$tools(), await ns.$help(method?), await ns.$schema(method), or await ns.$call("exactName", args) for reserved names and exact lookup. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Call describeNamespace() with no args to list all live namespaces.',
   output: [
     "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }). Cell output order: text() blocks, then <console_output>, then return value.",
@@ -167,7 +160,41 @@ function resolveNamespace(name: string, snapshot: CatalogSnapshot, tools = calla
   return resolveMcpServerTools(name, tools, (tool) => snapshot.getNamespace?.(tool));
 }
 
-const DIRECT_GLOBAL_TOOLS = new Set(["notes", "history", "advisor", "new_context"]);
+function adaptersOf(snapshot: CatalogSnapshot): readonly ToolAdapterSpec[] {
+  return snapshot.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
+}
+
+function liveToolNameSet(snapshot: CatalogSnapshot): Set<string> {
+  const names = new Set<string>();
+  for (const t of callable(snapshot)) {
+    names.add(t.name);
+    names.add(scriptToolName(t.name));
+  }
+  return names;
+}
+
+function isAdapterPresent(adapter: ToolAdapterSpec, liveNames: ReadonlySet<string>): boolean {
+  return liveNames.has(adapter.tool) || liveNames.has(scriptToolName(adapter.tool));
+}
+
+function buildStateTopic(snapshot: CatalogSnapshot): string {
+  const liveNames = liveToolNameSet(snapshot);
+  const adapters = adaptersOf(snapshot);
+  const activeTerminals = adapters.filter((a) => a.kind === "terminal" && isAdapterPresent(a, liveNames));
+  const terminalLines = [
+    ...activeTerminals.map((a) =>
+      a.stateDoc ?? `- await ${a.global ? `${a.global}(args)` : `tools.${scriptToolName(a.tool)}(args)`}: terminal control for ${a.tool}`,
+    ),
+    "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
+  ];
+  return [
+    "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name)/forget.all() clears VM bindings & kept helpers while store.delete()/store.clear() clears session store.",
+    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while declarations inside `{ ... }` block scope do not), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell), _ (previous cell's return value), exit(value?) (exits the cell early, committing prior bindings and optionally returning value), personal.<name> (approved read-only personal helpers). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await sleep(ms), await recycle() (schedules VM reset after the current cell completes).",
+    "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
+    ...terminalLines,
+    "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, or process.",
+  ].join("\n");
+}
 
 function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string | undefined {
   const sName = scriptToolName(tool.name);
@@ -180,11 +207,12 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
       : sName;
     return `// Call via mcp("${shortNs}").${shortMethod}(args) (or tools.${sName}(args))`;
   }
-  if (sName === "ask_user_question") {
-    return "// Call directly as ask(questions) (or tools.ask_user_question({ questions }))";
-  }
-  if (DIRECT_GLOBAL_TOOLS.has(sName)) {
-    return `// Call directly as ${sName}(args) (or tools.${sName}(args))`;
+  const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
+  if (adapter?.global) {
+    if (adapter.positionalArgKey) {
+      return `// Call directly as ${adapter.global}(${adapter.positionalArgKey}) (or tools.${sName}({ ${adapter.positionalArgKey} }))`;
+    }
+    return `// Call directly as ${adapter.global}(args) (or tools.${sName}(args))`;
   }
   if (SHADOWED_BUILTIN_TOOLS.has(tool.name)) {
     const g = GLOBALS[tool.name as keyof typeof GLOBALS];
@@ -260,7 +288,11 @@ function toolIntentBias(shortMethodLower: string): number {
   return 1;
 }
 
-function resolveToolCallExpr(toolName: string, ns: string | undefined): { call: string; backendCall?: string } {
+function resolveToolCallExpr(
+  toolName: string,
+  ns: string | undefined,
+  adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
+): { call: string; backendCall?: string } {
   const sName = scriptToolName(toolName);
   if (ns) {
     const nsScript = scriptToolName(ns);
@@ -273,14 +305,12 @@ function resolveToolCallExpr(toolName: string, ns: string | undefined): { call: 
   if (Object.hasOwn(WRAPPED_GLOBAL_CALLS, toolName)) {
     return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
   }
-  if (sName === "ask_user_question") {
-    return { call: "ask", backendCall: "tools.ask_user_question" };
-  }
-  if (DIRECT_GLOBAL_TOOLS.has(sName)) {
-    if (sName === "advisor" || sName === "new_context") {
-      return { call: sName };
+  const adapter = findAdapterByTool(toolName, adapters);
+  if (adapter?.global) {
+    if (adapter.kind === "terminal" && adapter.global === sName) {
+      return { call: adapter.global };
     }
-    return { call: sName, backendCall: `tools.${sName}` };
+    return { call: adapter.global, backendCall: `tools.${sName}` };
   }
   return { call: `tools.${sName}` };
 }
@@ -363,7 +393,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
       }
     }
 
-    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns);
+    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot));
     const wantCompact = Boolean(opts.compact);
     const wantNamesOnly = Boolean(opts.namesOnly) && !wantCompact;
     const params = summarizeParamsInline(tool.parameters) || undefined;
@@ -555,7 +585,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   const ns = namespaceOf(tool.name, snapshot);
   const sName = scriptToolName(tool.name);
   const nsScript = ns ? scriptToolName(ns) : undefined;
-  const resolvedCall = ffindFallback ? { call: "ffind" } : resolveToolCallExpr(tool.name, ns);
+  const resolvedCall = ffindFallback ? { call: "ffind" } : resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot));
   const guidelines = snapshot.getPromptGuidelines?.(tool.name);
   return {
     call: resolvedCall.call,
@@ -764,6 +794,8 @@ export function describeNamespace(
 }
 
 export function help(topic: string | undefined, snapshot: CatalogSnapshot): string {
+  const adapters = adaptersOf(snapshot);
+  const liveNames = liveToolNameSet(snapshot);
   if (topic === undefined) {
     const tools = searchTools("", snapshot);
     const namespaces = [...new Set(tools.flatMap(({ namespace }) => (namespace ? [namespace] : [])))].sort();
@@ -773,10 +805,18 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       mcpTools.length <= COMPACT_HELP_MCP_THRESHOLD
         ? `MCP tools: ${mcpTools.map(({ scriptName }) => scriptName).join(", ") || "none"}`
         : `MCP tools: ${mcpTools.length} across ${namespaces.length} namespaces (use describeNamespace("<ns>") or searchTools("<query>"))`;
+    const activeAdapterGlobals = adapters
+      .filter((a) => a.global && isAdapterPresent(a, liveNames))
+      .map((a) => a.global!);
+    const controlGlobals = [...activeAdapterGlobals, "sleep", "exit", "models", "_"];
+    const directAliasNote =
+      activeAdapterGlobals.length > 0
+        ? `; ${activeAdapterGlobals.join("/")} ${activeAdapterGlobals.length === 1 ? "is also a global" : "are also globals"}`
+        : "";
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models"))`,
-      "Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ask, advisor, new_context, notes, history, sleep, exit, models, _",
-      `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...); notes/history/advisor/new_context are also globals)`,
+      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
+      `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => scriptToolName(ns)).join(", ") || "none"}`,
       mcpToolsLine,
       `Kept helpers: ${kept.join(", ") || "none"}`,
@@ -785,9 +825,16 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   if (topic === "mcp") {
     return `${GLOBALS.mcp.join("\n")}\n\n${listLiveNamespacesText(snapshot)}`;
   }
+  if (topic === "state") {
+    return buildStateTopic(snapshot);
+  }
   if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
+  const adapterForTopic = findAdapterByGlobal(topic, adapters);
+  if (adapterForTopic && !isAdapterPresent(adapterForTopic, liveNames)) {
+    return `${topic} is not available in this environment (backing tool ${JSON.stringify(adapterForTopic.tool)} is not registered).`;
+  }
   const global = globalDocs.get(topic);
-  if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(topic));
+  if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic?.tool ?? topic));
   const kept = snapshot.keptHelpers?.find(({ name }) => name === topic);
   if (kept) {
     return withGuidelines([kept.signature, kept.description].filter(Boolean).join("\n"), kept.promptGuidelines);

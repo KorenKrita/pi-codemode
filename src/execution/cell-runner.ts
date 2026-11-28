@@ -5,9 +5,13 @@ import { existsSync, lstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
+  DEFAULT_TOOL_ADAPTERS,
   describeNamespace,
   describeTool,
   describeToolSchema,
+  findAdapterByGlobal,
+  findAdapterByTool,
+  isAdapterReadOnly,
   normalizeArgsAgainstSchema,
   formatJsonSchemaAsTs,
   help,
@@ -16,6 +20,7 @@ import {
   searchTools,
   type CatalogSnapshot,
   type KeptHelperInfo,
+  type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
   validateKeepHelper,
@@ -73,6 +78,7 @@ export interface NestedToolExecutor {
 
 export interface TerminalControlRequest {
   kind: TerminalControlKind;
+  adapter?: ToolAdapterSpec;
   args: unknown[];
   publishedOutputs: CellOutputEvent[];
   ledgerEntries: EffectLedgerEntry[];
@@ -107,6 +113,7 @@ export interface CellRunnerDeps {
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
   appendKeepEntry: (entry: KeepBranchEntry) => void;
+  toolAdapters?: readonly ToolAdapterSpec[];
   nestedTools: NestedToolExecutor;
   onTerminalControl: TerminalControlHandler;
   onOutput?: (event: CellOutputEvent) => void;
@@ -186,7 +193,8 @@ export class CellRunner {
     const launchedJobIds: string[] = [];
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
-    let pendingTerminal: { kind: TerminalControlKind; args: unknown[] } | null = null;
+    const adapters = this.deps.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
+    let pendingTerminal: { kind: TerminalControlKind; adapter?: ToolAdapterSpec; args: unknown[] } | null = null;
     let jobPendingSeal = false;
     let recycleRequested = false;
 
@@ -301,7 +309,7 @@ export class CellRunner {
         : args;
       const validationArgsSnapshot = cloneArgsForValidation(normalizedArgs);
       let outcome: NestedToolOutcome;
-      const readOnlyFailAdvice = isReadOnlyLedgerToolCall(toolName, normalizedArgs) ? "safe_retry" : undefined;
+      const readOnlyFailAdvice = isReadOnlyLedgerToolCall(toolName, normalizedArgs, adapters) ? "safe_retry" : undefined;
       try {
         outcome = await this.deps.nestedTools.executeTool(toolName, normalizedArgs, effectiveSignal);
       } catch (err) {
@@ -511,10 +519,28 @@ export class CellRunner {
     const liveCatalog = (): CatalogSnapshot => ({
       ...this.deps.getCatalogSnapshot(),
       keptHelpers: buildKeptHelperInfos(),
+      toolAdapters: adapters,
     });
 
-    const triggerTerminalControl = async (kind: TerminalControlKind, args: unknown[]): Promise<never> => {
+    const triggerTerminalControl = async (
+      kind: TerminalControlKind,
+      args: unknown[],
+      explicitAdapter?: ToolAdapterSpec,
+    ): Promise<never> => {
       checkAdmission(kind, kind);
+      const adapter = explicitAdapter ?? (kind === "keep_save" ? undefined : findAdapterByGlobal(kind, adapters));
+      // Verify the backing Pi tool is actually registered BEFORE closing admission,
+      // latching siblings, or sealing the cell (so minimal hosts like barepi fail cleanly).
+      if (kind !== "keep_save") {
+        const backingTool = adapter?.tool ?? kind;
+        const hooks = this.deps.nestedTools.getValidationHooks(backingTool);
+        if (!hooks.exists) {
+          throw Object.assign(
+            new Error(`Tool "${backingTool}" is not available in this environment`),
+            { code: "TOOL_NOT_FOUND", toolName: kind },
+          );
+        }
+      }
       // 1. Close admission BEFORE awaiting UI/external call (SPEC §1.2.1)
       admission.close("terminal_control", kind);
       // 2. Latch issuing assistant message (SPEC §1.2.2)
@@ -523,7 +549,7 @@ export class CellRunner {
       }
       // 3. Mark any in-flight sibling calls as abandoned
       ledger.abandonAllInFlight(`terminal control ${kind}()`);
-      pendingTerminal = { kind, args };
+      pendingTerminal = { kind, adapter, args };
       // 4. Seal guest cell so initialized bindings are published via __cellPublish()
       await this.deps.vm.sealCurrentCell(`terminal:${kind}`);
       // Promise never resumes inside guest because cell is sealed.
@@ -599,26 +625,21 @@ export class CellRunner {
           }
           // Generic tools.<terminal> calls MUST route through the full terminal-control lifecycle
           // (admission close + batch latch + abandon in-flight + cell seal + post-seal execution).
-          const terminalKind: TerminalControlKind | null =
-            toolName === "ask_user_question"
-              ? "ask"
-              : toolName === "advisor"
-                ? "advisor"
-                : toolName === "new_context"
-                  ? "new_context"
-                  : null;
-          if (terminalKind) {
-            if (terminalKind === "ask") {
-              const qArg =
-                toolArgs && typeof toolArgs === "object" && "questions" in toolArgs
-                  ? (toolArgs as { questions: unknown }).questions
+          const terminalAdapter = findAdapterByTool(toolName, adapters);
+          if (terminalAdapter?.kind === "terminal") {
+            const termKind: TerminalControlKind = terminalAdapter.global ?? terminalAdapter.tool;
+            if (terminalAdapter.positionalArgKey) {
+              const key = terminalAdapter.positionalArgKey;
+              const unwrapped =
+                toolArgs && typeof toolArgs === "object" && key in toolArgs
+                  ? (toolArgs as Record<string, unknown>)[key]
                   : toolArgs;
-              return triggerTerminalControl("ask", [qArg]);
+              return triggerTerminalControl(termKind, [unwrapped], terminalAdapter);
             }
-            if (terminalKind === "advisor") {
-              return triggerTerminalControl("advisor", []);
+            if (terminalAdapter.inject === "cellEvidence") {
+              return triggerTerminalControl(termKind, [], terminalAdapter);
             }
-            return triggerTerminalControl("new_context", [toolArgs]);
+            return triggerTerminalControl(termKind, [toolArgs], terminalAdapter);
           }
           const outcome = await runNestedTool(toolName, "tool", toolArgs, undefined, extraOpts);
           return unwrapToolOutcome(outcome);
@@ -1753,11 +1774,16 @@ export class CellRunner {
 
     // Execute terminal control AFTER guest cell ends (still within outer codemode call, SPEC §1.2.3)
     if (pendingTerminal) {
-      const { kind, args } = pendingTerminal as { kind: TerminalControlKind; args: unknown[] };
+      const { kind, adapter, args } = pendingTerminal as {
+        kind: TerminalControlKind;
+        adapter?: ToolAdapterSpec;
+        args: unknown[];
+      };
       const vars = await this.deps.vm.getVars().catch(() => []);
       const termOutcome = await this.deps.onTerminalControl(
         {
           kind,
+          adapter,
           args,
           publishedOutputs: cellExec.outputs,
           ledgerEntries,
@@ -1912,14 +1938,13 @@ const READ_ONLY_LEDGER_TOOLS = new Set([
   "read_mcp_resource",
 ]);
 
-function isReadOnlyLedgerToolCall(toolName: string, args: unknown): boolean {
+function isReadOnlyLedgerToolCall(
+  toolName: string,
+  args: unknown,
+  adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
+): boolean {
   if (READ_ONLY_LEDGER_TOOLS.has(toolName)) return true;
-  if (toolName === "notes") {
-    if (args == null || typeof args !== "object") return true;
-    const rec = args as Record<string, unknown>;
-    return rec.sections === undefined && rec.replaceAll === undefined && rec.reviewed === undefined;
-  }
-  return false;
+  return isAdapterReadOnly(findAdapterByTool(toolName, adapters), args);
 }
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 

@@ -862,4 +862,87 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("minimal barepi-like host without ask/advisor/notes fails pre-seal with TOOL_NOT_FOUND, handles headless keep.save, and supports custom toolAdapters", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-bare-"));
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "custom_gate", kind: "terminal", inject: "cellEvidence", responseFormat: "raw" },
+        ],
+      },
+    };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const baseCtx = mock.makeCtx() as any;
+    const headlessCtx = {
+      ...baseCtx,
+      ui: { notify: () => {} },
+    };
+
+    try {
+      // 1. Missing ask/advisor/new_context throw TOOL_NOT_FOUND BEFORE sealing cell or latching sibling calls
+      const rMissing = await controller.executeCodemodeCall(
+        "bare-1",
+        `
+          const errs = {};
+          for (const [k, fn] of [["ask", () => ask([])], ["advisor", () => advisor()], ["new_context", () => new_context()]]) {
+            try { await fn(); } catch (e) { errs[k] = { code: e.code, toolName: e.toolName }; }
+          }
+          return { errs, stillRunning: true };
+        `,
+        undefined,
+        headlessCtx,
+      );
+      expect(rMissing.ok, rMissing.text).toBe(true);
+      expect(JSON.parse(rMissing.text)).toEqual({
+        errs: {
+          ask: { code: "TOOL_NOT_FOUND", toolName: "ask" },
+          advisor: { code: "TOOL_NOT_FOUND", toolName: "advisor" },
+          new_context: { code: "TOOL_NOT_FOUND", toolName: "new_context" },
+        },
+        stillRunning: true,
+      });
+
+      // 2. keep.save in headless mode returns a clean unavailable error instead of throwing TypeError
+      const rKeepSave = await controller.executeCodemodeCall(
+        "bare-2",
+        `await keep("inc", (x) => x + 1); await keep.save("inc");`,
+        undefined,
+        headlessCtx,
+      );
+      expect(rKeepSave.ok).toBe(false);
+      expect(rKeepSave.text).toContain("non-interactive mode");
+
+      // 3. Custom declarative terminal adapter injects __cmCellEvidence and seals cleanly
+      let receivedEvidence: unknown;
+      const customCtx = {
+        ...baseCtx,
+        tools: [...baseCtx.tools, { name: "custom_gate", description: "Custom terminal gate" }],
+        async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+          if (name === "custom_gate") {
+            receivedEvidence = (args as Record<string, unknown>).__cmCellEvidence;
+            return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "GATE_OK" }] } };
+          }
+          return baseCtx.executeTool(name, args, options);
+        },
+      };
+      const rGate = await controller.executeCodemodeCall(
+        "bare-3",
+        `text("cell-evidence-line"); await tools.custom_gate({}); return "NEVER_REACHED";`,
+        undefined,
+        customCtx,
+      );
+      expect(rGate.ok, rGate.text).toBe(true);
+      expect(rGate.text).toContain("GATE_OK");
+      expect(rGate.text).not.toContain("NEVER_REACHED");
+      expect((receivedEvidence as { outputs?: string })?.outputs).toContain("cell-evidence-line");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -9,8 +9,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   buildCodemodeLoadout,
+  findAdapterByGlobal,
+  findAdapterByTool,
   type CatalogSnapshot,
   type CodemodeLoadout,
+  type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
   ContinuityCoordinator,
@@ -468,6 +471,7 @@ export class SessionController {
       branchHistoricalToolNames: historicalTools,
       hasMcpServersSection: true,
       t3IndexPrefixes,
+      toolAdapters: this.config.toolAdapters,
     });
   }
 
@@ -559,7 +563,9 @@ export class SessionController {
           : undefined;
       },
       getValidationHooks: (name) => {
-        const t = ctx.tools.find((tool) => tool.name === name);
+        const t =
+          ctx.tools.find((tool) => tool.name === name) ??
+          this.lastLoadout?.callable.find((tool) => tool.name === name);
         if (!t) {
           return { exists: false, validateArguments: () => ({ valid: false, error: "Tool not found" }) };
         }
@@ -627,9 +633,10 @@ export class SessionController {
           getExposure: (n) => this.lastLoadout!.getExposure(n),
           getNamespace: (n) => this.lastLoadout!.getNamespace(n),
           getPromptGuidelines: (n) => this.lastLoadout!.getPromptGuidelines(n),
+          toolAdapters: this.config.toolAdapters,
         };
       }
-      return { callable: ctx.tools };
+      return { callable: ctx.tools, toolAdapters: this.config.toolAdapters };
     };
 
     const runner = new CellRunner({
@@ -669,6 +676,7 @@ export class SessionController {
           };
         }
       },
+      toolAdapters: this.config.toolAdapters,
       nestedTools,
       onTerminalControl: (req, termSignal) =>
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),
@@ -761,90 +769,6 @@ export class SessionController {
     ctx: ExtensionToolContext,
     signal?: AbortSignal,
   ): Promise<TerminalControlOutcome> {
-    if (req.kind === "ask") {
-      const dialogId = randomUUID();
-      const rawQuestions = req.args[0];
-      const questions = Array.isArray(rawQuestions) ? rawQuestions : [];
-      try {
-        const outcome = await ctx.executeTool(
-          "ask_user_question",
-          {
-            questions,
-            __cmMeta: { processEpoch: this.processEpoch, outerToolCallId, dialogId },
-          },
-          { signal },
-        );
-        const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
-        const text = (resultObj?.content ?? [])
-          .filter((c) => c.type === "text" && typeof c.text === "string")
-          .map((c) => c.text)
-          .join("\n");
-        const status = signal?.aborted
-          ? "interrupted"
-          : (resultObj?.details?.status as string | undefined) ??
-            ((outcome as { isError?: boolean }).isError ? "not_displayed" : "answered");
-        return {
-          text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: text }, null, 2),
-          details: { status, dialogId, processEpoch: this.processEpoch },
-          isError: false,
-        };
-      } catch (err) {
-        const status = signal?.aborted ? "interrupted" : "not_displayed";
-        const msg = err instanceof Error ? err.message : String(err);
-        return {
-          text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: msg }, null, 2),
-          details: { status, dialogId, processEpoch: this.processEpoch },
-          isError: false,
-        };
-      }
-    }
-
-    if (req.kind === "advisor") {
-      // Forward only bounded published cell evidence + effect ledger (SPEC §1.2)
-      const evidenceLines = req.publishedOutputs.map((o) => o.text).join("\n").slice(0, 4000);
-      const outcome = await ctx.executeTool(
-        "advisor",
-        {
-          __cmCellEvidence: {
-            outputs: evidenceLines,
-            ledger: req.ledgerEntries,
-          },
-        },
-        { signal },
-      );
-      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }> } }).result;
-      const text = (resultObj?.content ?? [])
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text)
-        .join("\n");
-      return {
-        text: text || "(advisor returned no text)",
-        isError: Boolean((outcome as { isError?: boolean }).isError),
-      };
-    }
-
-    if (req.kind === "new_context") {
-      // Sync live vars inventory BEFORE invoking new_context so synchronous rollover hooks see current bindings.
-      this.cachedVarsInventoryLine = formatVarsInventoryLine(req.vars);
-      // Do NOT call ctx.abort() (SPEC §1.2)
-      const opts = (req.args[0] as Record<string, unknown> | undefined) ?? {};
-      const outcome = await ctx.executeTool("new_context", opts, { signal });
-      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }> } }).result;
-      const text = (resultObj?.content ?? [])
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text)
-        .join("\n");
-      const isErr = Boolean((outcome as { isError?: boolean }).isError);
-      const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
-      const varInventory = formatVarsInventoryList(req.vars, false) || "none";
-      return {
-        text: refused
-          ? text
-          : `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
-        isError: isErr,
-      };
-    }
-
     if (req.kind === "keep_save") {
       const helperName = String(req.args[0] ?? "");
       const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
@@ -853,6 +777,12 @@ export class SessionController {
         projectActiveKeepHelpers(this.extractKeepEntries(liveEntries)).get(helperName);
       if (!helper) {
         return { text: `keep.save failed: helper "${helperName}" is not kept on this branch.`, isError: true };
+      }
+      if (typeof ctx.ui?.confirm !== "function") {
+        return {
+          text: `keep.save("${helperName}") is unavailable in non-interactive mode (no confirmation UI).`,
+          isError: true,
+        };
       }
       const approved = await ctx.ui.confirm(
         `Save helper "${helperName}" to personal library (~/.pi/agent/codemode/library/)?`,
@@ -868,7 +798,93 @@ export class SessionController {
       };
     }
 
-    return { text: `Unsupported terminal control: ${req.kind}`, isError: true };
+    const adapter: ToolAdapterSpec | undefined =
+      req.adapter ??
+      findAdapterByGlobal(req.kind, this.config.toolAdapters) ??
+      findAdapterByTool(req.kind, this.config.toolAdapters);
+    if (!adapter || adapter.kind !== "terminal") {
+      return { text: `Unsupported terminal control: ${req.kind}`, isError: true };
+    }
+
+    const dialogId = adapter.inject === "callMeta" || adapter.responseFormat === "dialogEnvelope" ? randomUUID() : undefined;
+    let payload: Record<string, unknown>;
+    if (adapter.positionalArgKey) {
+      const rawVal = req.args[0];
+      const wrappedVal = adapter.positionalArgKey === "questions" ? (Array.isArray(rawVal) ? rawVal : []) : rawVal;
+      payload = { [adapter.positionalArgKey]: wrappedVal };
+    } else if (req.args[0] && typeof req.args[0] === "object" && !Array.isArray(req.args[0])) {
+      payload = { ...(req.args[0] as Record<string, unknown>) };
+    } else {
+      payload = {};
+    }
+
+    if (adapter.inject === "callMeta") {
+      payload.__cmMeta = { processEpoch: this.processEpoch, outerToolCallId, dialogId };
+    } else if (adapter.inject === "cellEvidence") {
+      // Forward only bounded published cell evidence + effect ledger (SPEC §1.2)
+      const evidenceLines = req.publishedOutputs.map((o) => o.text).join("\n").slice(0, 4000);
+      payload.__cmCellEvidence = {
+        outputs: evidenceLines,
+        ledger: req.ledgerEntries,
+      };
+    }
+
+    if (adapter.responseFormat === "appendVars") {
+      // Sync live vars inventory BEFORE invoking rollover tool so synchronous rollover hooks see current bindings.
+      this.cachedVarsInventoryLine = formatVarsInventoryLine(req.vars);
+    }
+
+    try {
+      const outcome = await ctx.executeTool(adapter.tool, payload, { signal });
+      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
+      const text = (resultObj?.content ?? [])
+        .filter((c) => c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+      const isErr = Boolean((outcome as { isError?: boolean }).isError);
+
+      if (adapter.responseFormat === "dialogEnvelope") {
+        const status = signal?.aborted
+          ? "interrupted"
+          : (resultObj?.details?.status as string | undefined) ??
+            (isErr ? "not_displayed" : "answered");
+        return {
+          text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: text }, null, 2),
+          details: { status, dialogId, processEpoch: this.processEpoch },
+          isError: false,
+        };
+      }
+
+      if (adapter.responseFormat === "appendVars") {
+        const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
+        const varInventory = formatVarsInventoryList(req.vars, false) || "none";
+        return {
+          text: refused
+            ? text
+            : `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
+          isError: isErr,
+        };
+      }
+
+      return {
+        text: text || `(${adapter.global ?? adapter.tool} returned no text)`,
+        isError: isErr,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (adapter.responseFormat === "dialogEnvelope") {
+        const status = signal?.aborted ? "interrupted" : "not_displayed";
+        return {
+          text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: msg }, null, 2),
+          details: { status, dialogId, processEpoch: this.processEpoch },
+          isError: false,
+        };
+      }
+      return {
+        text: `${adapter.global ?? adapter.tool} failed: ${msg}`,
+        isError: true,
+      };
+    }
   }
 
   /**
@@ -922,15 +938,9 @@ export class SessionController {
     ctx: ExtensionContext,
   ): void {
     if (durationMs === undefined) return;
-    const kind =
-      toolName === "ask_user_question"
-        ? "ask"
-        : toolName === "advisor"
-          ? "advisor"
-          : toolName === "new_context"
-            ? "new_context"
-            : null;
-    if (!kind) return;
+    const adapter = findAdapterByTool(toolName, this.config.toolAdapters);
+    if (!adapter || adapter.kind !== "terminal") return;
+    const kind = adapter.global ?? adapter.tool;
     this.syncSessionMeta(ctx);
     const assistantId = findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId);
     if (assistantId) {

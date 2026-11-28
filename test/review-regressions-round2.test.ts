@@ -515,7 +515,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           confirm: async () => true,
           notify: () => {},
         },
-        tools: Array.from(tools.values()),
+        tools: [...Array.from(tools.values()), ...Object.keys(extraTools).map((name) => ({ name, description: name }))],
         sessionManager: {
           getSessionId: () => "sess-1",
           getLeafId: () => leafId,
