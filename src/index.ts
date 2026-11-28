@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CORE_CODEMODE_DESCRIPTION } from "./catalog/index.ts";
@@ -18,9 +21,20 @@ export interface CreatePiCodemodeOptions {
   extensionPathHint?: string;
 }
 
+function readAgentSettingsSync(): RawSettingsLike {
+  try {
+    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent");
+    const raw = readFileSync(join(agentDir, "settings.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as RawSettingsLike) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
   return function piCodemodeExtension(pi: ExtensionAPI): { controller: SessionController } {
-    const rawSettings = (opts.settings ?? (pi.getSettings?.() as RawSettingsLike | undefined)) ?? {};
+    const rawSettings = opts.settings ?? readAgentSettingsSync();
     const config = resolveCodemodeConfig(rawSettings);
     const controller = new SessionController(pi, config, {
       extensionPathHint: opts.extensionPathHint,
