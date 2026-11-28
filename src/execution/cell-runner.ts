@@ -1422,6 +1422,7 @@ export class CellRunner {
     }
 
     const ledgerEntries = ledger.snapshot();
+    const outText = formatCellOutputs(cellExec.outputs);
 
     // Execute terminal control AFTER guest cell ends (still within outer codemode call, SPEC §1.2.3)
     if (pendingTerminal) {
@@ -1438,8 +1439,7 @@ export class CellRunner {
         signal,
       );
       const sections: string[] = [];
-      const outText = formatCellOutputs(cellExec.outputs);
-      if (outText) sections.push(outText);
+      if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
       sections.push(termOutcome.text);
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
@@ -1457,8 +1457,7 @@ export class CellRunner {
 
     if (jobPendingSeal) {
       const sections: string[] = [];
-      const outText = formatCellOutputs(cellExec.outputs);
-      if (outText) sections.push(outText);
+      if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
       sections.push(`job_pending: implicit observation budget (${defaultWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
@@ -1475,8 +1474,7 @@ export class CellRunner {
     }
 
     const sections: string[] = [];
-    const outText = formatCellOutputs(cellExec.outputs);
-    if (outText) sections.push(outText);
+    if (outText) sections.push(cellExec.ok ? outText : boundGuestText(outText, cellExec.maxOutputTokens));
 
     if (cellExec.ok) {
       if (cellExec.value !== undefined) {
@@ -1529,19 +1527,10 @@ export class CellRunner {
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
     }
 
-    let finalText = sections.join("\n\n") || "(no output)";
-    if (cellExec.ok && typeof cellExec.maxOutputTokens === "number" && cellExec.maxOutputTokens > 0) {
-      const charBudget = Math.max(128, Math.floor(cellExec.maxOutputTokens * 4));
-      if (finalText.length > charBudget) {
-        const total = finalText.length;
-        const suffix = `\n… [output truncated to max_output_tokens=${cellExec.maxOutputTokens}; showed ${charBudget} of ${total} chars]`;
-        finalText = `${finalText.slice(0, charBudget)}${suffix}`;
-      }
-    }
-
+    const finalText = sections.join("\n\n") || "(no output)";
     return {
       ok: cellExec.ok,
-      text: finalText,
+      text: cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens) : finalText,
       images,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
@@ -1581,6 +1570,18 @@ function unwrapToolOutcome(outcome: NestedToolOutcome): unknown {
     return sc;
   }
   return outcome.text;
+}
+
+function boundGuestText(text: string, maxOutputTokens?: number): string {
+  if (maxOutputTokens === undefined || maxOutputTokens <= 0) return text;
+  const charBudget = Math.max(128, Math.floor(maxOutputTokens * 4));
+  if (text.length <= charBudget) return text;
+
+  const notice = `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`;
+  let end = charBudget - notice.length;
+  // The budget counts UTF-16 units, but a cut must not split a surrogate pair.
+  if (text.codePointAt(end - 1)! > 0xFFFF) end--;
+  return text.slice(0, end) + notice;
 }
 
 function formatCellOutputs(outputs: CellOutputEvent[]): string {
