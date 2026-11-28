@@ -290,7 +290,7 @@ export class VmClient {
           ? {
               ...result,
               errorKind: "timeout" as const,
-              error: `Cell wall timeout exceeded (${wallTimeoutMs} ms); use $(cmd).background() for long-running work or raise // @options: {"timeout_ms": ...}`,
+              error: `Cell wall timeout exceeded (${wallTimeoutMs} ms); use $(cmd).background({ wake: true }) for long-running work or raise // @options: {"timeout_ms": ...}`,
             }
           : result;
       return {

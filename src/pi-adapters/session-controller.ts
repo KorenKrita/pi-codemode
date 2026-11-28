@@ -542,6 +542,10 @@ export class SessionController {
 
     const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
     const activeKeepMap: Map<string, ActiveKeepHelper> = projectActiveKeepHelpers(keepEntries);
+    const maxKeepRevByName = new Map<string, number>();
+    for (const ke of keepEntries) {
+      maxKeepRevByName.set(ke.name, Math.max(maxKeepRevByName.get(ke.name) ?? 0, ke.revision));
+    }
 
     const nestedTools: NestedToolExecutor = {
       isOwnFileOverrideActive: (name) =>
@@ -658,8 +662,10 @@ export class SessionController {
       sessionKvStore: this.sessionKvStore,
       getCatalogSnapshot,
       getActiveKeepHelpers: () => activeKeepMap,
+      getNextKeepRevision: (name) => (maxKeepRevByName.get(name) ?? 0) + 1,
       appendKeepEntry: (entry) => {
         this.pi.appendEntry(KEEP_BRANCH_ENTRY_TYPE, entry);
+        maxKeepRevByName.set(entry.name, Math.max(maxKeepRevByName.get(entry.name) ?? 0, entry.revision));
         if (entry.type === "keep_set" && entry.source && entry.sha256) {
           activeKeepMap.set(entry.name, {
             name: entry.name,

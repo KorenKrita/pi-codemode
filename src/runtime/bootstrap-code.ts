@@ -1018,7 +1018,25 @@ export const PRELUDE_SOURCE = `
     return out.slice(0, Math.max(0, maxTotal - 32)) + "… (" + omitted + " chars truncated)";
   };
 
-  const readFn = (path, opts) => callHost("read", [requirePathArg("read(path, opts?)", path), opts]);
+  const READ_ALLOWED_KEYS = new Set(["offset", "limit", "lineNumbers", "attach", "includeData"]);
+  const readFn = (path, opts) => {
+    const p = requirePathArg("read(path, opts?)", path);
+    if (opts !== undefined) {
+      if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+        const e = new TypeError("read(path, opts?) options must be an object ({ offset?, limit?, lineNumbers?, attach?, includeData? })");
+        e.code = "INVALID_OPTION"; e.toolName = "read";
+        throw e;
+      }
+      for (const k of nativeObjectKeys(opts)) {
+        if (!READ_ALLOWED_KEYS.has(k)) {
+          const e = new TypeError('read(path, opts): unknown option "' + k + '" (allowed: offset, limit, lineNumbers, attach, includeData)');
+          e.code = "INVALID_OPTION"; e.toolName = "read";
+          throw e;
+        }
+      }
+    }
+    return callHost("read", [p, opts]);
+  };
   readFn.json = async (path) => {
     const p = requirePathArg("read.json(path)", path);
     const rawText = await callHost("read", [p, { attach: false }]);
@@ -1069,7 +1087,7 @@ export const PRELUDE_SOURCE = `
           if (!READ_LINES_ALLOWED_KEYS.has(k)) {
             throw invalidOptionError(
               "read.lines",
-              'read.lines(path, opts): unknown option "' + k + '" (use read.lines(path, startLine, endLine) or read.lines(path, { offset?, limit? }))',
+              'read.lines(path, opts): unknown option "' + k + '" (use read.lines(path, startLine, endLine) or read.lines(path, { offset?, limit?, lineNumbers? }))',
             );
           }
         }
@@ -1248,6 +1266,19 @@ export const PRELUDE_SOURCE = `
   const trashFn = (path, opts) => {
     if (typeof path !== "string" || !path.trim()) {
       throw invalidOptionError("trash", "trash(path) requires a non-empty file or directory path string");
+    }
+    if (opts !== undefined) {
+      if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+        throw invalidOptionError("trash", "trash(path, opts?) options must be an object ({ ignoreMissing? })");
+      }
+      for (const k of nativeObjectKeys(opts)) {
+        if (k !== "ignoreMissing") {
+          throw invalidOptionError("trash", 'trash(path, opts): unknown option "' + k + '" (allowed: ignoreMissing)');
+        }
+      }
+      if (opts.ignoreMissing !== undefined && typeof opts.ignoreMissing !== "boolean") {
+        throw invalidOptionError("trash", "trash(path, opts): ignoreMissing must be a boolean");
+      }
     }
     return callHost("trash", [path, opts]);
   };
@@ -1434,6 +1465,7 @@ export const PRELUDE_SOURCE = `
             globalThis.__cm_delete(key);
             emitSync("forget", { name: key });
           }
+          emitSync("forget", { name: "*" });
           // Suppress publishing newly declared bindings from this cleanup cell so
           // 'const cleared = forget.all(); return cleared;' leaves vars() empty.
           suppressPublishThisCell = true;

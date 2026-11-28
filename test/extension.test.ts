@@ -1349,6 +1349,66 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rTimeout.ok).toBe(false);
       expect(rTimeout.text).toContain("Error (timeout):");
       expect(rTimeout.text).toContain("150 ms");
+      expect(rTimeout.text).toContain("background({ wake: true })");
+
+      // 6. Round-2 regressions: keep -> forget -> re-keep survives recycle; truncated .json() throws TRUNCATED_OUTPUT;
+      //    truncated PNG rejected; read/trash reject unknown options; method shorthand error in keep(); help() lists options
+      const rKeepCycle1 = await controller.executeCodemodeCall(
+        "df2-keep1",
+        `
+          await keep("rk", (x) => x + 1);
+          forget("rk");
+          await keep("rk", (x) => x + 100);
+          const before = rk(5);
+          await recycle();
+          return { before };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rKeepCycle1.ok, rKeepCycle1.text).toBe(true);
+      expect(rKeepCycle1.text).toContain('"before": 105');
+
+      const rKeepCycle2 = await controller.executeCodemodeCall(
+        "df2-keep2",
+        `return { afterRecycle: typeof rk === "function" ? rk(5) : typeof rk };`,
+        undefined,
+        ctx,
+      );
+      expect(rKeepCycle2.ok, rKeepCycle2.text).toBe(true);
+      expect(JSON.parse(rKeepCycle2.text)).toEqual({ afterRecycle: 105 });
+
+      const rTruncJsonAndImgs = await controller.executeCodemodeCall(
+        "df2-misc",
+        `
+          await write("long.json", JSON.stringify('prefix"' + "x".repeat(65534)));
+          let truncJsonCode = null;
+          try { await $("cat long.json").json(); } catch (e) { truncJsonCode = e.code; }
+
+          // Truncated PNG (only 8-byte PNG signature + partial IHDR) must be rejected
+          let truncPngCode = null;
+          try { await image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="); } catch (e) { truncPngCode = e.code; }
+
+          // read & trash strict options
+          let readOptCode = null, trashOptCode = null, keepMethodMsg = null;
+          try { await read("long.json", { start: 1 }); } catch (e) { readOptCode = e.code; }
+          try { await trash("long.json", { force: true }); } catch (e) { trashOptCode = e.code; }
+          try { await keep("m", { m(n) { return n + 1; } }.m); } catch (e) { keepMethodMsg = e.message; }
+
+          const helpDir = await help();
+          return { truncJsonCode, truncPngCode, readOptCode, trashOptCode, keepMethodMsg, hasOptionsTopic: helpDir.includes("options") };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rTruncJsonAndImgs.ok, rTruncJsonAndImgs.text).toBe(true);
+      const parsedMisc = JSON.parse(rTruncJsonAndImgs.text);
+      expect(parsedMisc.truncJsonCode).toBe("TRUNCATED_OUTPUT");
+      expect(parsedMisc.truncPngCode).toBe("INVALID_IMAGE");
+      expect(parsedMisc.readOptCode).toBe("INVALID_OPTION");
+      expect(parsedMisc.trashOptCode).toBe("INVALID_OPTION");
+      expect(parsedMisc.keepMethodMsg).toContain("Method shorthand");
+      expect(parsedMisc.hasOptionsTopic).toBe(true);
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

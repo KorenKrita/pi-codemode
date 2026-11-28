@@ -112,6 +112,7 @@ export interface CellRunnerDeps {
   sessionKvStore: Map<string, unknown>;
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
+  getNextKeepRevision?: (name: string) => number;
   appendKeepEntry: (entry: KeepBranchEntry) => void;
   toolAdapters?: readonly ToolAdapterSpec[];
   nestedTools: NestedToolExecutor;
@@ -1066,7 +1067,30 @@ export class CellRunner {
         case "trash": {
           checkAdmission("trash", "trash");
           const filePath = String(args[0] ?? "");
-          const opts = (args[1] && typeof args[1] === "object" ? args[1] : undefined) as { ignoreMissing?: boolean } | undefined;
+          const rawOpts = args[1];
+          if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
+            throw Object.assign(new TypeError("trash(path, opts?) options must be an object ({ ignoreMissing? })"), {
+              code: "INVALID_OPTION",
+              toolName: "trash",
+            });
+          }
+          const opts = rawOpts as { ignoreMissing?: unknown } | undefined;
+          if (opts) {
+            for (const k of Object.keys(opts)) {
+              if (k !== "ignoreMissing") {
+                throw Object.assign(new TypeError(`trash(path, opts): unknown option "${k}" (allowed: ignoreMissing)`), {
+                  code: "INVALID_OPTION",
+                  toolName: "trash",
+                });
+              }
+            }
+            if (opts.ignoreMissing !== undefined && typeof opts.ignoreMissing !== "boolean") {
+              throw Object.assign(new TypeError("trash(path, opts): ignoreMissing must be a boolean"), {
+                code: "INVALID_OPTION",
+                toolName: "trash",
+              });
+            }
+          }
           if (!filePath.trim()) {
             throw Object.assign(new TypeError("trash(path) requires a non-empty path string"), {
               code: "INVALID_OPTION",
@@ -1224,17 +1248,23 @@ export class CellRunner {
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
           if (cfg.mode === "text") return wrapShell("value", stdout.replace(/\r?\n$/, ""));
           if (cfg.mode === "json") {
+            if (sc.truncated) {
+              const bytesInfo = typeof sc.outputBytes === "number" ? ` (${sc.outputBytes} bytes)` : "";
+              throw Object.assign(
+                new Error(
+                  `bash .json(): output exceeded the 64 KiB tail cap${bytesInfo} and was truncated; redirect to a file and use read.json()`,
+                ),
+                { code: "TRUNCATED_OUTPUT", toolName: "bash", truncated: true, outputBytes: sc.outputBytes },
+              );
+            }
             try {
               const cleanJson = stdout.startsWith("\uFEFF") ? stdout.slice(1) : stdout;
               return wrapShell("value", JSON.parse(cleanJson));
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);
-              const truncHint = sc.truncated
-                ? " (output exceeded the 64 KiB tail cap and was truncated; redirect to a file and use read.json())"
-                : "";
               throw Object.assign(
-                new Error(`bash .json(): invalid JSON output: ${detail}${truncHint}`),
-                { code: "INVALID_JSON", toolName: "bash", output: stdout, truncated: Boolean(sc.truncated) },
+                new Error(`bash .json(): invalid JSON output: ${detail}`),
+                { code: "INVALID_JSON", toolName: "bash", output: stdout, truncated: false },
               );
             }
           }
@@ -1661,23 +1691,112 @@ export class CellRunner {
             failImage("invalid base64", "image() data is not valid base64");
           }
           const buf = Buffer.from(cleanB64, "base64");
-          const validMagic =
-            (mimeType === "image/png" &&
-              buf.length >= 8 &&
-              buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
-              buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) ||
-            (mimeType === "image/jpeg" && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) ||
-            (mimeType === "image/gif" &&
-              buf.length >= 6 &&
-              (buf.subarray(0, 6).toString("ascii") === "GIF87a" || buf.subarray(0, 6).toString("ascii") === "GIF89a")) ||
-            (mimeType === "image/webp" &&
-              buf.length >= 12 &&
-              buf.subarray(0, 4).toString("ascii") === "RIFF" &&
-              buf.subarray(8, 12).toString("ascii") === "WEBP");
-          if (!validMagic) {
+          const validateImageStructure = (mime: string, data: Buffer): boolean => {
+            if (mime === "image/png") {
+              if (
+                data.length < 33 ||
+                data[0] !== 0x89 || data[1] !== 0x50 || data[2] !== 0x4e || data[3] !== 0x47 ||
+                data[4] !== 0x0d || data[5] !== 0x0a || data[6] !== 0x1a || data[7] !== 0x0a
+              ) return false;
+              let off = 8;
+              let seenIhdr = false;
+              let seenIdat = false;
+              let seenIend = false;
+              while (off + 12 <= data.length) {
+                const len = data.readUInt32BE(off);
+                const type = data.subarray(off + 4, off + 8).toString("ascii");
+                if (off + 12 + len > data.length) return false;
+                if (!seenIhdr) {
+                  if (type !== "IHDR" || len !== 13) return false;
+                  const w = data.readUInt32BE(off + 8);
+                  const h = data.readUInt32BE(off + 12);
+                  if (w === 0 || h === 0) return false;
+                  seenIhdr = true;
+                } else if (type === "IDAT") {
+                  if (len > 0) seenIdat = true;
+                } else if (type === "IEND") {
+                  if (len !== 0) return false;
+                  seenIend = true;
+                  off += 12;
+                  break;
+                }
+                off += 12 + len;
+              }
+              return seenIhdr && seenIdat && seenIend;
+            }
+            if (mime === "image/jpeg") {
+              if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return false;
+              let off = 2;
+              let seenSof = false;
+              let seenSos = false;
+              while (off + 1 < data.length) {
+                if (data[off] !== 0xff) return false;
+                while (off < data.length && data[off] === 0xff) off++;
+                if (off >= data.length) return false;
+                const marker = data[off++]!;
+                if (marker === 0xd9) return seenSof && seenSos;
+                if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+                if (off + 2 > data.length) return false;
+                const segLen = data.readUInt16BE(off);
+                if (segLen < 2 || off + segLen > data.length) return false;
+                if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+                  if (segLen < 7) return false;
+                  const h = data.readUInt16BE(off + 3);
+                  const w = data.readUInt16BE(off + 5);
+                  if (w === 0 || h === 0) return false;
+                  seenSof = true;
+                }
+                off += segLen;
+                if (marker === 0xda) {
+                  seenSos = true;
+                  // Scan entropy-coded payload until EOI (0xFF 0xD9)
+                  while (off + 1 < data.length) {
+                    if (data[off] === 0xff) {
+                      const next = data[off + 1]!;
+                      if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+                        off += 2;
+                        continue;
+                      }
+                      if (next === 0xd9) return seenSof;
+                      if (next === 0xff) { off++; continue; }
+                    }
+                    off++;
+                  }
+                  return false;
+                }
+              }
+              return false;
+            }
+            if (mime === "image/gif") {
+              if (data.length < 14) return false;
+              const hdr = data.subarray(0, 6).toString("ascii");
+              if (hdr !== "GIF87a" && hdr !== "GIF89a") return false;
+              const w = data.readUInt16LE(6);
+              const h = data.readUInt16LE(8);
+              if (w === 0 || h === 0) return false;
+              let end = data.length - 1;
+              while (end > 12 && data[end] === 0x00) end--;
+              return data[end] === 0x3b;
+            }
+            if (mime === "image/webp") {
+              if (
+                data.length < 20 ||
+                data.subarray(0, 4).toString("ascii") !== "RIFF" ||
+                data.subarray(8, 12).toString("ascii") !== "WEBP"
+              ) return false;
+              const riffSize = data.readUInt32LE(4);
+              if (riffSize < 12 || 8 + riffSize > data.length) return false;
+              const chunkType = data.subarray(12, 16).toString("ascii");
+              const chunkSize = data.readUInt32LE(16);
+              if (!["VP8 ", "VP8L", "VP8X"].includes(chunkType)) return false;
+              return chunkSize > 0 && 20 + chunkSize <= 8 + riffSize;
+            }
+            return false;
+          };
+          if (!validateImageStructure(mimeType, buf)) {
             failImage(
-              `magic header mismatch for ${mimeType}`,
-              `image() decoded bytes do not match ${mimeType} header (refusing to attach invalid image data)`,
+              `invalid or truncated ${mimeType} payload`,
+              `image() decoded bytes are not a valid complete ${mimeType} image (refusing to attach corrupt or truncated image data)`,
             );
           }
           images.push({ mimeType, data: cleanB64 });
@@ -1768,7 +1887,9 @@ export class CellRunner {
             throw Object.assign(new Error(validation.error), { code: "KEEP_INVALID", toolName: "keep" });
           }
           const prev = this.deps.getActiveKeepHelpers().get(name);
-          const nextRev = (prev?.revision ?? 0) + 1;
+          const nextRev = this.deps.getNextKeepRevision
+            ? this.deps.getNextKeepRevision(name)
+            : (prev?.revision ?? 0) + 1;
           const eff = ledger.start({ toolName: "keep", op: "keep" });
           this.deps.appendKeepEntry({
             type: "keep_set",
@@ -1843,13 +1964,33 @@ export class CellRunner {
     }));
 
     this.deps.vm.setForgetListener((name) => {
+      if (name === "*") {
+        const remaining = [...this.deps.getActiveKeepHelpers().values()];
+        for (const existing of remaining) {
+          const eff = ledger.start({ toolName: "forget", op: "forget" });
+          const nextRev = this.deps.getNextKeepRevision
+            ? this.deps.getNextKeepRevision(existing.name)
+            : existing.revision + 1;
+          this.deps.appendKeepEntry({
+            type: "keep_delete",
+            name: existing.name,
+            revision: nextRev,
+            createdAt: new Date().toISOString(),
+          });
+          ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${existing.name}` });
+        }
+        return;
+      }
       const existing = this.deps.getActiveKeepHelpers().get(name);
       if (existing) {
         const eff = ledger.start({ toolName: "forget", op: "forget" });
+        const nextRev = this.deps.getNextKeepRevision
+          ? this.deps.getNextKeepRevision(name)
+          : existing.revision + 1;
         this.deps.appendKeepEntry({
           type: "keep_delete",
           name,
-          revision: existing.revision + 1,
+          revision: nextRev,
           createdAt: new Date().toISOString(),
         });
         ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${name}` });

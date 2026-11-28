@@ -59,6 +59,10 @@ const TOPICS = {
     "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; emits # format headers on BOM/EOL diff or always with showFormat: true; patch: true emits strict git-applicable unified diff)",
     "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview; handles circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray; defaults: maxDepth 3, maxItems 20, maxStringChars 200 [depth-0 800], maxTotalChars 16000)",
   ].join("\n"),
+  options: [
+    '// @options: { "timeout_ms"?: number, "max_output_tokens"?: number }',
+    "Optional line-1 directive configuring cell wall timeout (default 120000 ms) and approximate display output token budget (minimum display floor ~128 tokens).",
+  ].join("\n"),
 } as const;
 
 type GlobalDoc = [signature: string, usage: string];
@@ -71,8 +75,8 @@ const GLOBALS = {
   ask: ["ask(questions: AskQuestion[])", "Ask the user and end this cell; inspect the structured outcome."],
   console: ["console.log(...args: unknown[])", "Emit a console message; also supports info, warn, and error."],
   describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean })", "List live MCP namespaces or inspect one namespace's tools (supports filter/prefix/namesOnly/limit/full)."],
-  describeTool: ["describeTool(name: string, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines. signatureOnly compacts param comments while keeping return types; argsOnly keeps full param comments and omits return types."],
-  diff: ["diff(a: string, b: string, opts?: DiffOptions): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return)."],
+  describeTool: ["describeTool(name: string, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines. signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
+  diff: ["diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applyable patches)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value)."],
   ffind: ["ffind(args: FfindArgs)", "Search paths by fuzzy frecency."],
@@ -115,10 +119,7 @@ const SUBHELPERS = {
   "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
   "read.lines": ["read.lines(path: string, startLine?: number, endLine?: number) | read.lines(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean })", "Read text and split it into lines (1-based inclusive)."],
-  options: [
-    '// @options: { "timeout_ms"?: number, "max_output_tokens"?: number }',
-    "Optional line-1 directive configuring cell wall timeout (default 120000 ms) and max display output token budget.",
-  ],
+
   "read.hex": ["read.hex(path: string, opts?: { offsetBytes?: number; maxBytes?: number })", "Read raw bytes as lowercase hex."],
   "find.paths": ["find.paths(pattern: string | FindArgs, pathOrOpts?)", "Return a single-page path array; external FFF paths are absolute. No matches returns []. For cursor pagination, use find({ ..., structured: true })."],
   "forget.all": ["forget.all(): string[]", "Remove all VM bindings and branch-kept helpers in one call without creating new top-level bindings."],
@@ -714,6 +715,8 @@ function namespaceDoc(
   const shownMethods = limitVal !== undefined ? filteredMethods.slice(0, limitVal) : filteredMethods;
   const omittedCount = Math.max(0, totalMatched - shownMethods.length);
   const short = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_");
+  const matchCriteria =
+    opts?.prefix && opts?.filter ? "prefix/filter" : opts?.prefix ? "prefix" : "filter";
   const countLabel =
     omittedCount > 0
       ? totalMatched === allMethodNames.length
@@ -721,7 +724,7 @@ function namespaceDoc(
         : `showing ${shownMethods.length} of ${totalMatched} matching (${allMethodNames.length} total)`
       : totalMatched === allMethodNames.length
         ? `${allMethodNames.length} tools`
-        : `${totalMatched} of ${allMethodNames.length} tools matching filter`;
+        : `${totalMatched} of ${allMethodNames.length} tools matching ${matchCriteria}`;
 
   if (opts?.structured) {
     return {
@@ -746,8 +749,13 @@ function namespaceDoc(
   }
   if (opts?.namesOnly) {
     const header = `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (namesOnly; call via mcp("${short}").<method>(args))`;
-    const body = shownMethods.length > 0 ? shownMethods.join(", ") : "(no matching tools)";
-    const more = omittedCount > 0 ? `\n… (+${omittedCount} more; raise limit or narrow prefix/filter)` : "";
+    const body =
+      shownMethods.length > 0
+        ? shownMethods.join(", ")
+        : totalMatched > 0
+          ? `(limit=0; ${totalMatched} matching tools omitted)`
+          : "(no matching tools)";
+    const more = shownMethods.length > 0 && omittedCount > 0 ? `\n… (+${omittedCount} more; raise limit or narrow prefix/filter)` : "";
     return `${header}\n${body}${more}`;
   }
   if (!opts?.full) {
@@ -770,7 +778,7 @@ function namespaceDoc(
       });
     return [
       `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
-      lines.length > 0 ? lines.join("\n") : "(no matching tools)",
+      lines.length > 0 ? lines.join("\n") : totalMatched > 0 ? `(limit=0; ${totalMatched} matching tools omitted)` : "(no matching tools)",
       ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}`] : []),
       `Use describeNamespace("${short}", { prefix?, filter?, namesOnly?, limit?, full?, structured? }) or describeTool("${short}.<method>", { signatureOnly?, argsOnly? }).`,
     ]

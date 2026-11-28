@@ -62,6 +62,12 @@ export function analyzeKeepHelper(
     // A function declaration parses as a function expression when parenthesized.
     fn = expression;
   } catch (err) {
+    if (/^(?:async\s+)?(?:\*\s*)?[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*\s*\(/u.test(fnSource.trim())) {
+      return {
+        ok: false,
+        error: "Method shorthand syntax is not supported in keep(); pass an arrow or function expression (e.g. (n) => ... or function(n) { ... })",
+      } as const;
+    }
     return { ok: false, error: `Invalid keep helper function: ${err instanceof Error ? err.message : String(err)}` } as const;
   }
 
