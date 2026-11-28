@@ -40,7 +40,7 @@ function compactComment(value: string, maxLen = 100): string {
   const c = comment(value);
   // Prefer the first sentence when compacting so signatureOnly stays meaningfully tighter than argsOnly.
   let first = c;
-  const re = /[.!?](?=\s|$)/g;
+  const re = /(?:[.!?](?=\s|$)|[。！？])/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(c)) !== null) {
     const before = c.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
@@ -187,15 +187,20 @@ function render(value: unknown, depth: number, commentMode: "all" | "compact" | 
 
 const MCP_ENVELOPE_KEYS = new Set(["content", "isError", "_meta"]);
 
-function unwrapMcpOutputSchema(schema: unknown): { kind: "schema"; value: unknown } | { kind: "unwrapped_envelope" } {
+function unwrapMcpOutputSchema(
+  toolName: string,
+  schema: unknown,
+): { kind: "schema"; value: unknown } | { kind: "unwrapped_envelope" } {
   const rec = record(schema);
   const props = rec ? record(rec.properties) : undefined;
   if (props && "content" in props) {
     if ("structuredContent" in props && props.structuredContent !== undefined) {
       return { kind: "schema", value: props.structuredContent };
     }
+    const contentSchema = record(props.content);
+    const isContentArray = contentSchema?.type === "array" || Boolean(contentSchema?.items);
     const keys = Object.keys(props);
-    if (keys.length > 0 && keys.every((k) => MCP_ENVELOPE_KEYS.has(k))) {
+    if (toolName.startsWith("mcp__") && isContentArray && keys.length > 0 && keys.every((k) => MCP_ENVELOPE_KEYS.has(k))) {
       return { kind: "unwrapped_envelope" };
     }
   }
@@ -224,7 +229,7 @@ export function formatJsonSchemaAsTs(
   } else if (outputSchema === undefined) {
     ret = toolName.startsWith("mcp__") ? "unknown /* unwrapped MCP object or string */" : "unknown";
   } else {
-    const unwrapped = unwrapMcpOutputSchema(outputSchema);
+    const unwrapped = unwrapMcpOutputSchema(toolName, outputSchema);
     if (unwrapped.kind === "unwrapped_envelope") {
       ret = "unknown /* unwrapped MCP object or string */";
     } else {

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -600,9 +600,9 @@ export class CellRunner {
           if (!lineNumbers) return rawText;
           const startLine = typeof nestedOpts.offset === "number" && nestedOpts.offset >= 1 ? Math.trunc(nestedOpts.offset) : 1;
           const normalized = startLine === 1 && rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+          if (normalized === "") return "";
           const hasTrailingNl = /\r?\n$/.test(normalized);
           const body = normalized.replace(/\r?\n$/, "");
-          if (body === "") return "";
           const numbered = body
             .split(/\r?\n/)
             .map((line, i) => `${startLine + i}: ${line}`)
@@ -810,7 +810,8 @@ export class CellRunner {
           }
           const abs = resolvePath(filePath);
           const eff = ledger.start({ toolName: "trash", op: "trash" });
-          if (!existsSync(abs)) {
+          const entryExists = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+          if (!entryExists(abs)) {
             if (opts?.ignoreMissing === true) {
               ledger.finish(eff, { status: "ok", detail: `absent (ignored): ${filePath}` });
               return { trashed: false, path: filePath, resolvedPath: abs, existedBefore: false };
@@ -821,7 +822,7 @@ export class CellRunner {
           try {
             const execFileAsync = promisify(execFile);
             await execFileAsync("trash", [abs]);
-            if (existsSync(abs)) {
+            if (entryExists(abs)) {
               throw Object.assign(new Error(`trash exited 0 but path still exists: ${filePath}`), { code: "ETRASH", toolName: "trash" });
             }
             ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
@@ -1145,29 +1146,22 @@ export class CellRunner {
               // regex, and auto modes.
               const explicitIgnoreCase = raw.caseSensitive === false;
               if (explicitIgnoreCase) {
+                const prependCaseInsensitive = (pat: string): string =>
+                  pat.startsWith("(?i)") ? pat : `(?i)${pat}`;
                 if (raw.regex === false) {
                   raw.pattern = raw.pattern.toLowerCase();
                 } else if (raw.regex === true) {
-                  if (!/^\(\?i[:)]/.test(raw.pattern)) {
-                    raw.pattern = `(?i:${raw.pattern})`;
-                  }
+                  raw.pattern = prependCaseInsensitive(raw.pattern);
                 } else if (!/[.*+?^${}()|[\]\\]/.test(raw.pattern)) {
                   raw.regex = false;
                   raw.pattern = raw.pattern.toLowerCase();
+                } else if (validateRegexSyntax(raw.pattern) !== null) {
+                  // Auto mode preserves FFF's literal fallback for non-regex strings like "FOO(".
+                  raw.regex = false;
+                  raw.pattern = raw.pattern.toLowerCase();
                 } else {
-                  if (!exactFile) {
-                    const syntaxErr = validateRegexSyntax(raw.pattern);
-                    if (syntaxErr) {
-                      throw Object.assign(
-                        new Error(`grep(): invalid regex ${JSON.stringify(raw.pattern)}: ${syntaxErr}`),
-                        { code: "INVALID_REGEX", toolName: "grep" },
-                      );
-                    }
-                  }
                   raw.regex = true;
-                  if (!/^\(\?i[:)]/.test(raw.pattern)) {
-                    raw.pattern = `(?i:${raw.pattern})`;
-                  }
+                  raw.pattern = prependCaseInsensitive(raw.pattern);
                 }
               }
             }
@@ -1678,13 +1672,22 @@ function validateRegexSyntax(pattern: string): string | null {
   let parenDepth = 0;
   let inClass = false;
   let classStart = false;
+  let sawNegation = false;
+  let prevClassChar: number | null = null;
+  let pendingRange = false;
   let escaped = false;
   let expectAtom = true;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
     if (escaped) {
       escaped = false;
-      expectAtom = false;
+      if (inClass) {
+        classStart = false;
+        prevClassChar = null;
+        pendingRange = false;
+      } else {
+        expectAtom = false;
+      }
       continue;
     }
     if (ch === "\\") {
@@ -1698,24 +1701,48 @@ function validateRegexSyntax(pattern: string): string | null {
         if (closePos !== -1) {
           i = closePos + 1;
           classStart = false;
+          prevClassChar = null;
+          pendingRange = false;
           continue;
         }
       }
-      if (classStart && ch === "^") {
-        // Negation marker at start of class still allows literal ']' immediately after it
+      if (classStart && !sawNegation && ch === "^") {
+        // Negation marker at start of class allows literal ']' immediately after it,
+        // but a second '^' (e.g. [^^]) is a normal character and clears classStart.
+        sawNegation = true;
         continue;
       }
       if (ch === "]" && !classStart) {
         inClass = false;
         expectAtom = false;
-      } else {
-        classStart = false;
+        prevClassChar = null;
+        pendingRange = false;
+        continue;
       }
+      if (ch === "-" && prevClassChar !== null && !pendingRange && pattern[i + 1] !== "]") {
+        pendingRange = true;
+        classStart = false;
+        continue;
+      }
+      const cp = ch.codePointAt(0)!;
+      if (pendingRange) {
+        if (prevClassChar !== null && prevClassChar > cp) {
+          return "invalid character class range";
+        }
+        pendingRange = false;
+        prevClassChar = null;
+      } else {
+        prevClassChar = cp;
+      }
+      classStart = false;
       continue;
     }
     if (ch === "[") {
       inClass = true;
       classStart = true;
+      sawNegation = false;
+      prevClassChar = null;
+      pendingRange = false;
       continue;
     }
     if (ch === "(") {
@@ -1740,6 +1767,15 @@ function validateRegexSyntax(pattern: string): string | null {
     if (ch === "|") {
       expectAtom = true;
       continue;
+    }
+    if (ch === "{") {
+      const rep = /^\{(\d+),(\d+)\}/.exec(pattern.slice(i));
+      if (rep) {
+        if (expectAtom) return `dangling quantifier '${rep[0]}'`;
+        if (Number(rep[1]) > Number(rep[2])) return "invalid repetition count range";
+        i += rep[0].length - 1;
+        continue;
+      }
     }
     if (expectAtom && (ch === "*" || ch === "+" || ch === "?")) {
       return `dangling quantifier '${ch}'`;

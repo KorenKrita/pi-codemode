@@ -348,9 +348,9 @@ test("FFF ignoreCase/caseSensitive bridges auto, regex, literal, and exact-file 
     expect(grepCalls).toEqual([
       { path: f.cwd, pattern: "foo_bar", regex: false, caseSensitive: false },
       { path: f.cwd, pattern: "foo_bar", regex: false, caseSensitive: false },
-      { path: f.cwd, pattern: "(?i:FOO.BAR)", regex: true, caseSensitive: false },
-      { path: f.cwd, pattern: "(?i:FOO|BAR)", regex: true, caseSensitive: false },
-      { path: f.cwd, pattern: "(?i:FOO.BAR)", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)FOO.BAR", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)FOO|BAR", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)FOO.BAR", regex: true, caseSensitive: false },
     ]);
 
     // 6. Exact-file path with caseSensitive: false matches both uppercase and lowercase lines
@@ -394,6 +394,41 @@ test("invalid regex fails with INVALID_REGEX across both FFF directory and exact
     for (const pat of ["(?i)alpha", "[[:alpha:]]+", "[]a]"]) {
       const ok = await f.cell(`await grep({ pattern: ${JSON.stringify(pat)}, path: ${JSON.stringify(f.cwd)}, regex: true })`);
       expect(ok.ok, `expected valid regex ${pat} to succeed, got: ${ok.text}`).toBe(true);
+    }
+  });
+});
+
+test("review round-1: FFF (?i) prefix preserves (?x) comments & partial groups, accepts [^^], rejects [z-a]/a{2,1}, and falls back to literal on auto invalid regex", async () => {
+  await fixture(async (f) => {
+    // B5: (?x) comment and partial (?i:FOO)BAR must use leading (?i), never wrap trailing )
+    await f.cell(`await grep({ pattern: "(?x)alpha # note", path: ${JSON.stringify(f.cwd)}, regex: true, ignoreCase: true })`);
+    await f.cell(`await grep({ pattern: "(?i:FOO)BAR", path: ${JSON.stringify(f.cwd)}, regex: true, caseSensitive: false })`);
+    // B6: [^^] is valid Rust regex (not caret)
+    await f.cell(`await grep({ pattern: "[^^]", path: ${JSON.stringify(f.cwd)}, regex: true })`);
+    await f.cell(`await grep({ pattern: "[^^]", path: ${JSON.stringify(f.cwd)}, regex: true, ignoreCase: true })`);
+    // A3 note: auto mode with unclosed paren + ignoreCase falls back to lowercase literal instead of throwing
+    await f.cell(`await grep({ pattern: "FOO(", path: ${JSON.stringify(f.cwd)}, ignoreCase: true })`);
+
+    const grepCalls = f.calls.filter((c) => c.name === "grep").map((c) => c.args);
+    expect(grepCalls).toEqual([
+      { path: f.cwd, pattern: "(?i)(?x)alpha # note", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)(?i:FOO)BAR", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "[^^]", regex: true },
+      { path: f.cwd, pattern: "(?i)[^^]", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "foo(", regex: false, caseSensitive: false },
+    ]);
+
+    // A4 & B7: reversed character class range [z-a] and reversed repetition range a{2,1} fail with INVALID_REGEX
+    for (const bad of ["[z-a]", "a{2,1}"]) {
+      const errRes = value(await f.cell(`
+        try {
+          await grep({ pattern: ${JSON.stringify(bad)}, path: ${JSON.stringify(f.cwd)}, regex: true });
+          return { threw: false };
+        } catch (e) {
+          return { threw: true, code: e.code, toolName: e.toolName };
+        }
+      `)) as { threw: boolean; code?: string; toolName?: string };
+      expect(errRes).toEqual({ threw: true, code: "INVALID_REGEX", toolName: "grep" });
     }
   });
 });

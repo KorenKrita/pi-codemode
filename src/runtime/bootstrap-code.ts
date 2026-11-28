@@ -300,7 +300,9 @@ export const PRELUDE_SOURCE = `
             const view = tag === "[object DataView]"
               ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
               : v;
-            return _arrayFrom(view, (item) => typeof item === "bigint" ? _bigIntToString.call(item) + "n" : item);
+            const rawArr = _arrayFrom(view, (item) => typeof item === "bigint" ? _bigIntToString.call(item) + "n" : item);
+            nativeDefProp(rawArr, "toJSON", { value: undefined, enumerable: false, configurable: true });
+            return rawArr;
           } catch {
             return "[TypedArray]";
           }
@@ -311,7 +313,7 @@ export const PRELUDE_SOURCE = `
             const arr = [];
             nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
             for (let i = 0; i < v.length; i++) {
-              try { arr.push(walk(v[i], depth + 1)); } catch (e) { arr.push("[Thrown: " + (e && e.message ? e.message : String(e)) + "]"); }
+              try { arr[i] = walk(v[i], depth + 1); } catch (e) { arr[i] = "[Thrown: " + (e && e.message ? e.message : String(e)) + "]"; }
             }
             return arr;
           }
@@ -319,7 +321,8 @@ export const PRELUDE_SOURCE = `
             const arr = [];
             nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
             try {
-              for (const item of _setValues.call(v)) arr.push(walk(item, depth + 1));
+              let idx = 0;
+              for (const item of _setValues.call(v)) arr[idx++] = walk(item, depth + 1);
             } catch {
               return "[Set]";
             }
@@ -329,10 +332,11 @@ export const PRELUDE_SOURCE = `
             const arr = [];
             nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
             try {
+              let idx = 0;
               for (const pair of _mapEntries.call(v)) {
                 const entry = [walk(pair[0], depth + 1), walk(pair[1], depth + 1)];
                 nativeDefProp(entry, "toJSON", { value: undefined, enumerable: false, configurable: true });
-                arr.push(entry);
+                arr[idx++] = entry;
               }
             } catch {
               return "[Map]";
@@ -377,9 +381,19 @@ export const PRELUDE_SOURCE = `
     });
   }, false);
 
+  const nativeStrSplit = String.prototype.split;
+  const nativeRegExpTest = RegExp.prototype.test;
+  const cellFrameRe = /\\bcell\\.js:\\d+/;
   const extractCellFrames = (stack) => {
     if (typeof stack !== "string") return "";
-    return stack.split("\\n").filter((l) => /\\bcell\\.js:\\d+/.test(l)).join("\\n");
+    const lines = nativeStrSplit.call(stack, "\\n");
+    let out = "";
+    for (let i = 0; i < lines.length; i++) {
+      if (nativeRegExpTest.call(cellFrameRe, lines[i])) {
+        out = out ? out + "\\n" + lines[i] : lines[i];
+      }
+    }
+    return out;
   };
   const attachCallSiteStack = (err, callStack) => {
     if (!err || typeof err !== "object" || !callStack) return err;
@@ -501,8 +515,10 @@ export const PRELUDE_SOURCE = `
     return "'" + s.replace(/'/g, "'\\\\''") + "'";
   };
 
-  const makeShellBuilder = (command, opts = {}, capturedStack = "") => {
-    const callStack = capturedStack || (new Error().stack || "");
+  const makeShellBuilder = (command, opts = {}, capturedStack = "", capturedGen = activeCellGen) => {
+    const isSameCell = capturedGen === activeCellGen;
+    const callStack = (isSameCell && capturedStack) ? capturedStack : (new Error().stack || "");
+    const cellGen = activeCellGen;
     const cfg = {
       command,
       cwd: opts.cwd,
@@ -552,11 +568,13 @@ export const PRELUDE_SOURCE = `
       }
       return val;
     };
-    const run = () => callHost("shell", [cfg], callStack).then(attachJobMethods);
+    const activeStack = () => (cellGen === activeCellGen ? callStack : (new Error().stack || ""));
+    const run = () => callHost("shell", [cfg], activeStack()).then(attachJobMethods);
+    const nextBuilder = (nextOpts) => makeShellBuilder(command, nextOpts, cellGen === activeCellGen ? callStack : "", cellGen === activeCellGen ? cellGen : activeCellGen);
     const builder = {
-      cwd(dir) { return makeShellBuilder(command, { ...cfg, cwd: dir }, callStack); },
-      timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }, callStack); },
-      waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }, callStack); },
+      cwd(dir) { return nextBuilder({ ...cfg, cwd: dir }); },
+      timeout(ms) { return nextBuilder({ ...cfg, timeoutMs: ms }); },
+      waitFor(ms) { return nextBuilder({ ...cfg, waitForMs: ms }); },
       background(options) {
         const wake = options?.wake;
         if (typeof wake !== "boolean") {
@@ -569,25 +587,25 @@ export const PRELUDE_SOURCE = `
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }], callStack).then(attachJobMethods);
+        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }], activeStack()).then(attachJobMethods);
       },
-      nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }, callStack); },
+      nothrow() { return nextBuilder({ ...cfg, nothrow: true }); },
       quiet() {
         if (cfg.mode !== "full") {
           const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        return makeShellBuilder(command, { ...cfg, quiet: true }, callStack);
+        return nextBuilder({ ...cfg, quiet: true });
       },
-      survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }, callStack); },
+      survive(flag = true) { return nextBuilder({ ...cfg, survive: Boolean(flag) }); },
       text() {
         if (cfg.quiet) {
           const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        return makeShellBuilder(command, { ...cfg, mode: "text" }, callStack);
+        return nextBuilder({ ...cfg, mode: "text" });
       },
       json() {
         if (cfg.quiet) {
@@ -595,7 +613,7 @@ export const PRELUDE_SOURCE = `
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        return makeShellBuilder(command, { ...cfg, mode: "json" }, callStack);
+        return nextBuilder({ ...cfg, mode: "json" });
       },
       lines() {
         if (cfg.quiet) {
@@ -603,7 +621,7 @@ export const PRELUDE_SOURCE = `
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        return makeShellBuilder(command, { ...cfg, mode: "lines" }, callStack);
+        return nextBuilder({ ...cfg, mode: "lines" });
       },
       then(onFulfilled, onRejected) {
         return run().then(onFulfilled, onRejected);

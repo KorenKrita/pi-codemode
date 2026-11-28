@@ -364,4 +364,35 @@ declare const tools: {
     expect(help("output", snapshot)).toContain("text() blocks");
     expect(help("output", snapshot)).toContain("<console_output>");
   });
+
+  test("review round-1: non-MCP { content: string } schema is preserved and signatureOnly splits Chinese sentences", () => {
+    const snap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "local_document",
+          description: "Read local document.",
+          parameters: {
+            type: "object",
+            properties: {
+              lang: { type: "string", description: "指定搜索语言。省略时使用默认语言。" },
+            },
+          },
+          outputSchema: {
+            type: "object",
+            properties: {
+              content: { type: "string" },
+            },
+            required: ["content"],
+          },
+        },
+      ],
+    };
+    const full = describeTool("local_document", snap);
+    const sig = describeTool("local_document", snap, { signatureOnly: true });
+    expect(full).toContain("content: string;");
+    expect(full).not.toContain("unwrapped MCP object or string");
+    expect(sig).toContain("content: string;");
+    expect(sig).toContain("指定搜索语言。");
+    expect(sig).not.toContain("省略时使用默认语言。");
+  });
 });

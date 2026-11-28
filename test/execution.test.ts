@@ -530,4 +530,76 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("review round-1: read lineNumbers preserves BOM-only empty line and trash moves dangling symlinks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-exec-r1-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    try {
+      const bomEmptyLine = join(dir, "bom-empty.txt");
+      const bomOnly = join(dir, "bom-only.txt");
+      await writeFile(bomEmptyLine, "\uFEFF\n");
+      await writeFile(bomOnly, "\uFEFF");
+
+      // Create a dangling symlink inside dir
+      const { symlink } = await import("node:fs/promises");
+      const dangling = join(dir, "dangling-link");
+      await symlink(join(dir, "nonexistent-target"), dangling);
+
+      const runner = new CellRunner({
+        sessionId: "sess-r1",
+        branchId: "branch-r1",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: (name) => name === "write",
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          async executeTool(name, args) {
+            const rec = (args ?? {}) as Record<string, unknown>;
+            if (name === "read") {
+              const content = await readFile(String(rec.path ?? ""), "utf8");
+              return { text: content, structuredContent: { content }, isError: false };
+            }
+            return { text: "ok", isError: false };
+          },
+        },
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-r1-1",
+        assistantEntryId: "asst-r1-1",
+        source: `
+          return {
+            bomEmptyLine: await read(${JSON.stringify(bomEmptyLine)}, { lineNumbers: true }),
+            bomOnly: await read(${JSON.stringify(bomOnly)}, { lineNumbers: true }),
+            trashDangling: await trash(${JSON.stringify(dangling)}, { ignoreMissing: true }),
+          };
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      const parsed = JSON.parse(res.text) as {
+        bomEmptyLine: string;
+        bomOnly: string;
+        trashDangling: { trashed: boolean; existedBefore: boolean };
+      };
+      expect(parsed.bomEmptyLine).toBe("1: \n");
+      expect(parsed.bomOnly).toBe("");
+      expect(parsed.trashDangling.trashed).toBe(true);
+      expect(parsed.trashDangling.existedBefore).toBe(true);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

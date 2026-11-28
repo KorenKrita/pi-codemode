@@ -615,4 +615,65 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("review round-1: sanitizeGuestReturn resists Array.prototype.push/toJSON tampering and cross-cell shell builder does not point to stale cell line", async () => {
+    const client = new VmClient({
+      bridge: async (op) => {
+        if (op === "shell") {
+          throw Object.assign(new Error("Command failed (exit_code=3)"), { code: "EXIT_NONZERO", exitCode: 3, toolName: "bash" });
+        }
+        return "ok";
+      },
+    });
+    try {
+      // B3 & A1: tampered Array.prototype.toJSON and Array.prototype.push must not affect Uint8Array / Array returns
+      const tamper = await client.runCell({
+        source: `
+          globalThis.__toJsonCalls = 0;
+          Array.prototype.toJSON = function() { globalThis.__toJsonCalls++; return this; };
+          Array.prototype.push = function() { return 0; };
+          return {
+            view: new Uint8Array([1, 2]),
+            arr: [10, 20],
+            set: new Set(["a"]),
+            map: new Map([["k", 1n]]),
+          };
+        `,
+      });
+      expect(tamper.ok, tamper.error).toBe(true);
+      expect(tamper.value).toEqual({
+        view: [1, 2],
+        arr: [10, 20],
+        set: ["a"],
+        map: [["k", "1n"]],
+      });
+      const callsCheck = await client.runCell({ source: "return [globalThis.__toJsonCalls, [3, 4]];" });
+      expect(callsCheck.ok, callsCheck.error).toBe(true);
+      expect(callsCheck.value).toEqual([0, [3, 4]]);
+
+      // B4: shell builder created in cell 1 and awaited in cell 2 must NOT report cell 1's line number
+      const prep = await client.runCell({
+        source: [
+          "// line 1",
+          "const savedCmd = $('exit 3').cwd('.');",
+          "return true;",
+        ].join("\n"),
+      });
+      expect(prep.ok, prep.error).toBe(true);
+
+      const execInCell2 = await client.runCell({
+        source: [
+          "// line 1",
+          "// unrelated comment on line 2",
+          "// line 3",
+          "await savedCmd.text();",
+        ].join("\n"),
+      });
+      expect(execInCell2.ok).toBe(false);
+      expect(execInCell2.error).toContain("Command failed (exit_code=3)");
+      expect(execInCell2.error).not.toMatch(/\(cell line 2:\d+\)/);
+    } finally {
+      await client.dispose();
+    }
+  });
 });
