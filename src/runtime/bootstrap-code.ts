@@ -580,6 +580,15 @@ export const PRELUDE_SOURCE = `
     deleteProperty() { throw new TypeError("personal library namespace is read-only"); },
   });
 
+  const parseFindPaths = (rawOut) => {
+    // FFF's result details aren't exposed here; recognize only its exact, standalone no-hit response.
+    if (rawOut === "No files found matching pattern") return [];
+    return String(rawOut)
+      .split(/\\r?\\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\b|^Truncated\\b/i.test(line));
+  };
+
   const globalsMap = {
     text: (val) => emitSync("text", { text: typeof val === "string" ? val : JSON.stringify(val, null, 2) }),
     image: (val) => callHost("image", [val]),
@@ -633,14 +642,9 @@ export const PRELUDE_SOURCE = `
         }
         return obj;
       };
-      const parsePaths = (rawOut) =>
-        String(rawOut)
-          .split(/\\r?\\n/)
-          .map((line) => line.trim())
-          .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\b|^Truncated\\b/i.test(line));
       return Object.assign(
         (first, second) => callHost("find", [normalizeFindArgs(first, second)]),
-        { paths: async (first, second) => parsePaths(await callHost("find", [normalizeFindArgs(first, second)])) },
+        { paths: async (first, second) => parseFindPaths(await callHost("find", [normalizeFindArgs(first, second)])) },
       );
     })(),
     ffind: (() => {
@@ -673,14 +677,9 @@ export const PRELUDE_SOURCE = `
         }
         return obj;
       };
-      const parsePaths = (rawOut) =>
-        String(rawOut)
-          .split(/\\r?\\n/)
-          .map((line) => line.trim())
-          .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\b|^Truncated\\b/i.test(line));
       return Object.assign(
         (first, second) => callHost("ffind", [normalizeFindArgs(first, second)]),
-        { paths: async (first, second) => parsePaths(await callHost("ffind", [normalizeFindArgs(first, second)])) },
+        { paths: async (first, second) => parseFindPaths(await callHost("ffind", [normalizeFindArgs(first, second)])) },
       );
     })(),
     preview: (val, opts) => callHost("preview", [val, opts]),
