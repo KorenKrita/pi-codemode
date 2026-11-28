@@ -8,10 +8,20 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
   checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint,
-  sliceTail, validateKillAfterMs, type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt,
+  sliceTail, validateKillAfterMs, writeReceipt, type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt,
   type HandoffReceipt, type JobMetadata, type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage,
   type TailOptions,
 } from "./protocol.ts";
+
+function summarizeCommand(command: string): string {
+  const flat = command.replace(/\s+/g, " ").trim();
+  if (!flat) return "Shell command";
+  const redacted = flat
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, "$1[REDACTED]")
+    .replace(/(\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi, "$1[REDACTED]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
+  return redacted.length > 80 ? `${redacted.slice(0, 77)}...` : redacted;
+}
 
 export interface JobManagerOptions {
   runDir?: string;
@@ -28,6 +38,7 @@ export interface LaunchOptions {
   survive?: boolean;
   signal?: AbortSignal;
   allowUnsafeLinuxSurvive?: boolean;
+  onJobLaunched?: (jobId: string) => void;
 }
 
 export interface JobSnapshot {
@@ -152,12 +163,24 @@ export class JobManager {
     return readReceipt<ExitReceipt>(join(entry.receiptDir, "exit.json"), entry.jobId);
   }
 
-  private snapshot(entry: Entry, status: JobStatus, reachable: boolean, elapsedMs = Math.max(0, Date.now() - entry.startedAt)): JobSnapshot {
-    return { jobId: entry.jobId, commandSummary: entry.commandSummary, status, reachable, elapsedMs };
+  private snapshot(
+    entry: Entry,
+    status: JobStatus,
+    reachable: boolean,
+    elapsedMs = Math.max(0, Date.now() - entry.startedAt),
+    owned = false,
+  ): JobSnapshot {
+    return {
+      jobId: entry.jobId,
+      commandSummary: owned ? entry.commandSummary : "Shell command",
+      status,
+      reachable,
+      elapsedMs,
+    };
   }
 
-  private terminal(entry: Entry, receipt: ExitReceipt) {
-    return this.snapshot(entry, receipt.killedBy ? "killed" : "exited", false, receipt.elapsedMs);
+  private terminal(entry: Entry, receipt: ExitReceipt, owned = false) {
+    return this.snapshot(entry, receipt.killedBy ? "killed" : "exited", false, receipt.elapsedMs, owned);
   }
 
   private control(entry: Entry, command: ControlCommand, timeoutMs = 2000, signal?: AbortSignal): Promise<Extract<ControlResponse, { ok: true }>> {
@@ -199,11 +222,12 @@ export class JobManager {
     }
     const jobId = randomBytes(4).toString("hex");
     const receiptDir = join(this.receiptDir, jobId);
+    const summary = summarizeCommand(opts.command);
     const entry: Entry = {
-      jobId, commandSummary: "Shell command", ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
+      jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
     };
     const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial);
-    if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false) });
+    if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false, undefined, true) });
     resolveControlEndpoint(this.runDir, jobId);
     mkdirSync(receiptDir, { mode: 0o700 });
     const token = randomBytes(32).toString("hex");
@@ -227,6 +251,7 @@ export class JobManager {
     Object.assign(entry, { child, closed, token, launching: true, launchSettled: launchSettled.promise });
     void closed.then(() => { entry.child = undefined; });
     this.jobs.set(jobId, entry);
+    opts.onJobLaunched?.(jobId);
     const ready = Promise.withResolvers<ReadyMessage>();
     const committed = Promise.withResolvers<void>();
     readJsonLines(child.stdout, value => {
@@ -243,7 +268,7 @@ export class JobManager {
 
     const terminalHandle = () => {
       const receipt = this.exit(entry);
-      if (receipt) return handle({ outcome: "finished", ...this.terminal(entry, receipt), receipt });
+      if (receipt) return handle({ outcome: "finished", ...this.terminal(entry, receipt, true), receipt });
       throw new Error(`Supervisor closed without an exit receipt${diagnostic ? `: ${diagnostic.trim()}` : ""}`);
     };
     const cancel = async (duringCommit: boolean) => {
@@ -283,30 +308,61 @@ export class JobManager {
     return handle(observed);
   }
 
-  async status(jobId: string, branchId?: string): Promise<JobSnapshot & { receipt?: ExitReceipt }> {
+  private isBranchOwned(
+    ownerBranchId: string,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): boolean {
+    if (branchId === undefined) return false;
+    return ownerBranchId === branchId || Boolean(branchAncestorIds?.has(ownerBranchId));
+  }
+
+  async status(
+    jobId: string,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): Promise<JobSnapshot & { receipt?: ExitReceipt }> {
     const entry = this.requireJob(jobId);
     const exit = this.exit(entry);
-    const terminal = (receipt: ExitReceipt) => ({
-      ...this.terminal(entry, receipt), ...(branchId === receipt.ownerBranchId ? { receipt } : {}),
-    });
+    const terminal = (receipt: ExitReceipt) => {
+      const owned = this.isBranchOwned(receipt.ownerBranchId, branchId, branchAncestorIds);
+      return {
+        ...this.terminal(entry, receipt, owned),
+        ...(owned ? { receipt } : {}),
+      };
+    };
     if (exit) return terminal(exit);
-    if (entry.launching && !entry.ready) return this.snapshot(entry, "starting", false);
+    if (entry.launching && !entry.ready) {
+      return this.snapshot(entry, "starting", false, undefined, this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds));
+    }
     try {
       const response = await this.control(entry, { type: "status" });
-      if (response.type === "status") return this.snapshot(entry, response.status, true, response.elapsedMs);
+      if (response.type === "status") {
+        entry.ownerBranchId = response.ownerBranchId;
+        const owned = this.isBranchOwned(response.ownerBranchId, branchId, branchAncestorIds);
+        return this.snapshot(entry, response.status, true, response.elapsedMs, owned);
+      }
     } catch (error) {
       if (!(error instanceof ControlUnavailable)) throw error;
     }
     const racedExit = this.exit(entry);
-    return racedExit ? terminal(racedExit) : this.snapshot(entry, "unknown", false);
+    return racedExit
+      ? terminal(racedExit)
+      : this.snapshot(entry, "unknown", false, undefined, this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds));
   }
 
-  async tail(jobId: string, opts?: TailOptions & { branchId?: string }): Promise<string> {
+  async tail(
+    jobId: string,
+    opts?: TailOptions & { branchId?: string; branchAncestorIds?: ReadonlySet<string> },
+  ): Promise<string> {
     const entry = this.requireJob(jobId);
     if (opts?.branchId === undefined) throw new Error("Branch ID required to read job output");
     const branchId = opts.branchId;
+    const branchAncestorIds = opts.branchAncestorIds;
     const terminalTail = (receipt: ExitReceipt) => {
-      if (receipt.ownerBranchId !== branchId) throw new Error("Job belongs to another branch");
+      if (!this.isBranchOwned(receipt.ownerBranchId, branchId, branchAncestorIds)) {
+        throw new Error("Job belongs to another branch");
+      }
       const path = join(entry.receiptDir, "output.log");
       const fd = openSync(path, "r");
       try {
@@ -321,7 +377,24 @@ export class JobManager {
     const exit = this.exit(entry);
     if (exit) return terminalTail(exit);
     try {
-      const response = await this.control(entry, { type: "tail", branchId, lines: opts.lines, bytes: opts.bytes });
+      // Refresh live ownerBranchId when ancestor chain is provided so post-turn leafId advances stay authorized,
+      // while still rejecting sibling/adopted branches cleanly.
+      let effectiveBranchId = branchId;
+      if (branchAncestorIds && branchAncestorIds.size > 0) {
+        const st = await this.control(entry, { type: "status" }).catch(() => undefined);
+        if (st?.type === "status") {
+          entry.ownerBranchId = st.ownerBranchId;
+          if (this.isBranchOwned(st.ownerBranchId, branchId, branchAncestorIds)) {
+            effectiveBranchId = st.ownerBranchId;
+          }
+        }
+      }
+      const response = await this.control(entry, {
+        type: "tail",
+        branchId: effectiveBranchId,
+        lines: opts.lines,
+        bytes: opts.bytes,
+      });
       if (response.type === "tail") return response.tail;
     } catch (error) {
       const racedExit = this.exit(entry);
@@ -335,7 +408,13 @@ export class JobManager {
     if (!Number.isInteger(ms) || ms < 0 || ms > 2_147_483_647) throw new RangeError("Invalid waitForMs");
   }
 
-  async waitFor(jobId: string, ms: number, signal?: AbortSignal, branchId?: string): Promise<WaitResult> {
+  async waitFor(
+    jobId: string,
+    ms: number,
+    signal?: AbortSignal,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): Promise<WaitResult> {
     this.validateWait(ms);
     const entry = this.requireJob(jobId);
     const deadline = performance.now() + ms;
@@ -344,21 +423,28 @@ export class JobManager {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
       const exit = this.exit(entry);
       if (exit) {
-        const owned = branchId === exit.ownerBranchId;
-        const tail = owned ? await this.tail(jobId, { branchId }).catch(() => undefined) : undefined;
-        return { outcome: "finished", ...this.terminal(entry, exit), ...(owned ? { receipt: exit, tail } : {}) };
+        const owned = this.isBranchOwned(exit.ownerBranchId, branchId, branchAncestorIds);
+        const tail = owned
+          ? await this.tail(jobId, { branchId, branchAncestorIds }).catch(() => undefined)
+          : undefined;
+        return { outcome: "finished", ...this.terminal(entry, exit, owned), ...(owned ? { receipt: exit, tail } : {}) };
       }
       const remaining = deadline - performance.now();
       if (remaining <= 0) return { outcome: "pending", ...snapshot };
       try {
         const response = await this.control(entry, { type: "status" }, Math.min(2000, remaining), signal);
         if (response.type === "status") {
-          snapshot = this.snapshot(entry, response.status, true, response.elapsedMs);
+          entry.ownerBranchId = response.ownerBranchId;
+          const owned = this.isBranchOwned(response.ownerBranchId, branchId, branchAncestorIds);
+          snapshot = this.snapshot(entry, response.status, true, response.elapsedMs, owned);
           const tailBudget = deadline - performance.now();
-          if (branchId !== undefined && branchId === response.ownerBranchId && tailBudget > 0) {
-            // The supervisor rechecks ownership in case an adoption raced the status read.
-            const output = await this.control(entry, { type: "tail", branchId }, Math.min(2000, tailBudget), signal)
-              .catch(() => undefined);
+          if (this.isBranchOwned(response.ownerBranchId, branchId, branchAncestorIds) && tailBudget > 0) {
+            const output = await this.control(
+              entry,
+              { type: "tail", branchId: response.ownerBranchId },
+              Math.min(2000, tailBudget),
+              signal,
+            ).catch(() => undefined);
             if (output?.type === "tail") snapshot.tail = output.tail;
           }
         }
@@ -378,18 +464,72 @@ export class JobManager {
     }
   }
 
-  async kill(jobId: string, branchId: string): Promise<ExitReceipt> {
+  async kill(jobId: string, branchId: string, branchAncestorIds?: ReadonlySet<string>): Promise<ExitReceipt> {
     const entry = this.requireJob(jobId);
-    const response = await this.control(entry, { type: "kill", branchId });
-    if (response.type !== "kill") throw new Error("Unexpected kill response");
-    return response.receipt;
+    const existingExit = this.exit(entry);
+    if (existingExit) {
+      if (!this.isBranchOwned(existingExit.ownerBranchId, branchId, branchAncestorIds)) {
+        throw new Error("Job belongs to another branch");
+      }
+      return existingExit;
+    }
+    let effectiveBranchId = branchId;
+    if (branchAncestorIds && branchAncestorIds.size > 0) {
+      const st = await this.control(entry, { type: "status" }).catch(() => undefined);
+      if (st?.type === "status") {
+        entry.ownerBranchId = st.ownerBranchId;
+        if (this.isBranchOwned(st.ownerBranchId, branchId, branchAncestorIds)) {
+          effectiveBranchId = st.ownerBranchId;
+        }
+      }
+    }
+    try {
+      const response = await this.control(entry, { type: "kill", branchId: effectiveBranchId });
+      if (response.type !== "kill") throw new Error("Unexpected kill response");
+      return response.receipt;
+    } catch (error) {
+      const racedExit = this.exit(entry);
+      if (error instanceof ControlUnavailable && racedExit) {
+        if (!this.isBranchOwned(racedExit.ownerBranchId, branchId, branchAncestorIds)) {
+          throw new Error("Job belongs to another branch");
+        }
+        return racedExit;
+      }
+      throw error;
+    }
   }
 
   async adopt(jobId: string, newBranchId: string, auditNote?: string): Promise<Adoption> {
     const entry = this.requireJob(jobId);
     if (entry.launching) throw new Error("Job handoff is in progress");
+    const existingExit = this.exit(entry);
+    if (existingExit) {
+      const adoption: Adoption = {
+        fromBranchId: existingExit.ownerBranchId,
+        toBranchId: newBranchId,
+        at: Date.now(),
+        ...(auditNote === undefined ? {} : { note: auditNote }),
+      };
+      const updatedExit: ExitReceipt = {
+        ...existingExit,
+        ownerBranchId: newBranchId,
+        adoptions: [...existingExit.adoptions, adoption],
+      };
+      writeReceipt(join(entry.receiptDir, "exit.json"), updatedExit);
+      const handoff = readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), entry.jobId);
+      if (handoff) {
+        writeReceipt(join(entry.receiptDir, "handoff.json"), {
+          ...handoff,
+          ownerBranchId: newBranchId,
+          adoptions: [...handoff.adoptions, adoption],
+        });
+      }
+      entry.ownerBranchId = newBranchId;
+      return adoption;
+    }
     const response = await this.control(entry, { type: "adopt", newBranchId, auditNote });
     if (response.type !== "adopt") throw new Error("Unexpected adoption response");
+    entry.ownerBranchId = newBranchId;
     return response.adoption;
   }
 

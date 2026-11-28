@@ -40,11 +40,16 @@ import { FileMutationQueue, UndoStore } from "../files/index.ts";
 import { JobManager } from "../jobs/index.ts";
 import { VmClient, type VarSummary } from "../runtime/index.ts";
 import { PRELUDE_HASH } from "../runtime/bootstrap-code.ts";
+import { CELL_WRAPPER_HASH } from "../source/index.ts";
 import type { CodemodeConfig } from "./config.ts";
 import { checkOwnFileOverrideActive } from "./tool-overrides.ts";
 
 export const KEEP_BRANCH_ENTRY_TYPE = "pi-codemode:keep";
-const REWRITER_HASH = createHash("sha256").update("pi-codemode-rewriter-v1").update(PRELUDE_HASH).digest("hex");
+const REWRITER_HASH = createHash("sha256")
+  .update("pi-codemode-rewriter-v2")
+  .update(PRELUDE_HASH)
+  .update(CELL_WRAPPER_HASH)
+  .digest("hex");
 
 interface RawBranchEntry extends BranchEntryLike {
   customType?: string;
@@ -60,6 +65,14 @@ interface RawBranchEntry extends BranchEntryLike {
 export interface PendingWakeupNotice {
   jobId: string;
   text: string;
+  sessionId?: string;
+  ownerBranchId?: string;
+}
+
+function sanitizeSessionSegment(sessionId: string): string {
+  const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 32) || "default";
+  const digest = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+  return `${cleaned}-${digest}`;
 }
 
 export class SessionController {
@@ -73,6 +86,8 @@ export class SessionController {
 
   private readonly pi: ExtensionAPI;
   private readonly extensionPathHint?: string;
+  private readonly ownToolMarker?: symbol;
+  private readonly keyStore: ReturnType<typeof createSystemKeyStore>;
 
   private sessionId = "default";
   private branchId = "root";
@@ -97,28 +112,36 @@ export class SessionController {
   private startedNestedCallCounts = new Map<string, number>();
   private watchedWakeupJobs = new Set<string>();
   private shutdownAbort = new AbortController();
+  private sessionWakeupAbort = new AbortController();
+  private disposed = false;
   private activeCodemodeCallId: string | null = null;
+  private activeJobLaunchListener: ((jobId: string) => void) | null = null;
+  private currentActiveKeepMap: Map<string, ActiveKeepHelper> | null = null;
   private cachedVarsInventoryLine: string | null = null;
   private initBannerPending: string | null = null;
 
   // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
   private noteContextBusy = false;
   private pendingWakeups: PendingWakeupNotice[] = [];
-
   constructor(
     pi: ExtensionAPI,
     config: CodemodeConfig,
-    opts: { extensionPathHint?: string; keyStore?: ReturnType<typeof createSystemKeyStore> } = {},
+    opts: {
+      extensionPathHint?: string;
+      ownToolMarker?: symbol;
+      keyStore?: ReturnType<typeof createSystemKeyStore>;
+    } = {},
   ) {
     this.pi = pi;
     this.config = config;
     this.extensionPathHint = opts.extensionPathHint;
+    this.ownToolMarker = opts.ownToolMarker;
 
-    const keyStore = opts.keyStore ?? createSystemKeyStore();
+    this.keyStore = opts.keyStore ?? createSystemKeyStore();
     this.personalLibrary = new PersonalLibraryStore(join(config.baseDir, "library"));
     this.snapshotStore = new SnapshotStore({
       baseDir: join(config.baseDir, "snap"),
-      keyStore,
+      keyStore: this.keyStore,
     });
     this.coordinator = new ContinuityCoordinator({
       snapshots: config.snapshots,
@@ -126,24 +149,31 @@ export class SessionController {
       personalLibrary: this.personalLibrary,
     });
 
-    this.undoStore = this.createUndoStore("default", keyStore);
-    this.jobManager = new JobManager({
-      runDir: config.jobRunDir,
-      receiptDir: join(config.baseDir, "jobs"),
-    });
+    this.undoStore = this.createUndoStore("default", this.keyStore);
+    this.jobManager = this.createJobManager("default");
   }
 
-  private createUndoStore(sessionId: string, keyStore = createSystemKeyStore()): UndoStore {
+  private createUndoStore(sessionId: string, keyStore = this.keyStore): UndoStore {
     if (this.config.undoStorage === "encrypted-disk") {
       return new UndoStore({
         storageMode: "encrypted-disk",
-        directory: join(this.config.baseDir, "undo", sessionId),
+        directory: join(this.config.baseDir, "undo", sanitizeSessionSegment(sessionId)),
         keyStore,
       });
     }
     return new UndoStore({ storageMode: "memory" });
   }
 
+  private createJobManager(sessionId: string): JobManager {
+    return new JobManager({
+      runDir: this.config.jobRunDir,
+      receiptDir: join(this.config.baseDir, "jobs", sanitizeSessionSegment(sessionId)),
+    });
+  }
+
+  notifyJobLaunched(jobId: string): void {
+    this.activeJobLaunchListener?.(jobId);
+  }
   getSessionId(): string {
     return this.sessionId;
   }
@@ -220,19 +250,41 @@ export class SessionController {
   }
 
   watchJobForWakeup(jobId: string): void {
-    if (this.watchedWakeupJobs.has(jobId) || this.shutdownAbort.signal.aborted) return;
+    if (this.disposed || this.watchedWakeupJobs.has(jobId) || this.shutdownAbort.signal.aborted) return;
     this.watchedWakeupJobs.add(jobId);
-    const branchId = this.branchId;
+    const watchedSessionId = this.sessionId;
+    const watchedBranchId = this.branchId;
+    const watchedAncestors = new Set(this.getBranchAncestorIds());
+    const watchedJobManager = this.jobManager;
+    const sessionSignal = this.sessionWakeupAbort.signal;
+    const combined = new AbortController();
+    const onStop = () => combined.abort();
+    this.shutdownAbort.signal.addEventListener("abort", onStop, { once: true });
+    sessionSignal.addEventListener("abort", onStop, { once: true });
+    if (this.shutdownAbort.signal.aborted || sessionSignal.aborted) combined.abort();
+
     void (async () => {
       try {
-        while (!this.shutdownAbort.signal.aborted) {
-          const res = await this.jobManager.waitFor(jobId, 30_000, this.shutdownAbort.signal, branchId);
+        while (!combined.signal.aborted && !this.disposed) {
+          const res = await watchedJobManager.waitFor(
+            jobId,
+            30_000,
+            combined.signal,
+            watchedBranchId,
+            watchedAncestors,
+          );
+          if (combined.signal.aborted || this.disposed) return;
           if (res.outcome === "finished") {
             const exitCode = res.receipt?.exitCode;
             const summary = `Background job ${jobId} finished (status=${res.status}${
               exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
             }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
-            this.enqueueJobWakeup({ jobId, text: summary });
+            this.enqueueJobWakeup({
+              jobId,
+              text: summary,
+              sessionId: watchedSessionId,
+              ownerBranchId: watchedBranchId,
+            });
             return;
           }
           if (res.status === "unknown") {
@@ -243,6 +295,8 @@ export class SessionController {
       } catch {
         // Shutdown or unreachable job: do not fabricate completion
       } finally {
+        this.shutdownAbort.signal.removeEventListener("abort", onStop);
+        sessionSignal.removeEventListener("abort", onStop);
         this.watchedWakeupJobs.delete(jobId);
       }
     })();
@@ -253,7 +307,14 @@ export class SessionController {
   }
 
   enqueueJobWakeup(notice: PendingWakeupNotice): void {
-    this.pendingWakeups.push(notice);
+    if (this.disposed || this.shutdownAbort.signal.aborted) return;
+    const tagged: PendingWakeupNotice = {
+      ...notice,
+      sessionId: notice.sessionId ?? this.sessionId,
+      ownerBranchId: notice.ownerBranchId ?? this.branchId,
+    };
+    if (tagged.sessionId !== this.sessionId) return;
+    this.pendingWakeups.push(tagged);
     if (!this.noteContextBusy) {
       this.flushJobWakeups();
     }
@@ -264,9 +325,15 @@ export class SessionController {
    * (eliminating load-order deadlock on TIDY_CONTINUE, SPEC §1.5 & §6.4).
    */
   flushJobWakeups(): number {
-    if (this.noteContextBusy || this.pendingWakeups.length === 0) return 0;
+    if (this.disposed || this.shutdownAbort.signal.aborted || this.noteContextBusy || this.pendingWakeups.length === 0) {
+      return 0;
+    }
     const batch = this.pendingWakeups.splice(0, this.pendingWakeups.length);
+    const ancestors = this.getBranchAncestorIds();
+    let delivered = 0;
     for (const notice of batch) {
+      if (notice.sessionId !== undefined && notice.sessionId !== this.sessionId) continue;
+      if (notice.ownerBranchId !== undefined && !ancestors.has(notice.ownerBranchId)) continue;
       this.pi.sendMessage(
         {
           customType: "pi-codemode:job-done",
@@ -276,8 +343,9 @@ export class SessionController {
         },
         { triggerTurn: true, deliverAs: "followUp" },
       );
+      delivered++;
     }
-    return batch.length;
+    return delivered;
   }
 
   syncSessionMeta(ctx: ExtensionContext): void {
@@ -289,9 +357,16 @@ export class SessionController {
     this.sessionManagerRef = sm;
     const nextSessionId = sm.getSessionId?.() ?? this.sessionId;
     if (nextSessionId !== this.sessionId) {
+      const prevJobManager = this.jobManager;
       this.sessionId = nextSessionId;
       this.undoStore = this.createUndoStore(nextSessionId);
+      this.jobManager = this.createJobManager(nextSessionId);
+      void prevJobManager.disposeAllAttached().catch(() => {});
       this.sessionKvStore.clear();
+      this.pendingWakeups.length = 0;
+      this.watchedWakeupJobs.clear();
+      this.sessionWakeupAbort.abort();
+      this.sessionWakeupAbort = new AbortController();
     }
     this.branchId = sm.getLeafId?.() ?? "root";
     this.latestBranchEntries = sm.getBranch?.() ?? [];
@@ -433,7 +508,8 @@ export class SessionController {
     const activeKeepMap: Map<string, ActiveKeepHelper> = projectActiveKeepHelpers(keepEntries);
 
     const nestedTools: NestedToolExecutor = {
-      isOwnFileOverrideActive: (name) => checkOwnFileOverrideActive(this.pi, name, this.extensionPathHint),
+      isOwnFileOverrideActive: (name) =>
+        checkOwnFileOverrideActive(this.pi, name, this.extensionPathHint, this.ownToolMarker),
       getToolSchema: (name) => {
         const t = ctx.tools.find((tool) => tool.name === name);
         return t ? { description: t.description ?? "", parameters: t.parameters } : undefined;
@@ -492,8 +568,13 @@ export class SessionController {
 
     const getCatalogSnapshot = (): CatalogSnapshot => {
       if (this.lastLoadout) {
+        const merged = new Map<string, { name: string; description?: string; parameters?: unknown }>();
+        for (const t of this.lastLoadout.callable) merged.set(t.name, t);
+        for (const t of ctx.tools) {
+          if (!merged.has(t.name)) merged.set(t.name, t);
+        }
         return {
-          callable: this.lastLoadout.callable,
+          callable: [...merged.values()],
           getExposure: (n) => this.lastLoadout!.getExposure(n),
           getNamespace: (n) => this.lastLoadout!.getNamespace(n),
           getPromptGuidelines: (n) => this.lastLoadout!.getPromptGuidelines(n),
@@ -508,6 +589,9 @@ export class SessionController {
       branchAncestorIds: this.getBranchAncestorIds(),
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId) => this.watchJobForWakeup(jobId),
+      registerActiveJobLaunchListener: (cb) => {
+        this.activeJobLaunchListener = cb;
+      },
       cwd: ctx.cwd,
       vm,
       undoStore: this.undoStore,
@@ -539,7 +623,9 @@ export class SessionController {
     });
 
     const prevOuter = this.activeCodemodeCallId;
+    const prevKeepMap = this.currentActiveKeepMap;
     this.activeCodemodeCallId = toolCallId;
+    this.currentActiveKeepMap = activeKeepMap;
     let result: RunCodemodeCellResult;
     try {
       result = await runner.run({
@@ -551,6 +637,7 @@ export class SessionController {
       });
     } finally {
       this.activeCodemodeCallId = prevOuter;
+      this.currentActiveKeepMap = prevKeepMap;
     }
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
@@ -602,28 +689,38 @@ export class SessionController {
       const dialogId = randomUUID();
       const rawQuestions = req.args[0];
       const questions = Array.isArray(rawQuestions) ? rawQuestions : [];
-      const outcome = await ctx.executeTool(
-        "ask_user_question",
-        {
-          questions,
-          __cmMeta: { processEpoch: this.processEpoch, outerToolCallId, dialogId },
-        },
-        { signal },
-      );
-      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
-      const text = (resultObj?.content ?? [])
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text)
-        .join("\n");
-      const status = signal?.aborted
-        ? "interrupted"
-        : (resultObj?.details?.status as string | undefined) ??
-          ((outcome as { isError?: boolean }).isError ? "not_displayed" : "answered");
-      return {
-        text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: text }, null, 2),
-        details: { status, dialogId, processEpoch: this.processEpoch },
-        isError: false,
-      };
+      try {
+        const outcome = await ctx.executeTool(
+          "ask_user_question",
+          {
+            questions,
+            __cmMeta: { processEpoch: this.processEpoch, outerToolCallId, dialogId },
+          },
+          { signal },
+        );
+        const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
+        const text = (resultObj?.content ?? [])
+          .filter((c) => c.type === "text" && typeof c.text === "string")
+          .map((c) => c.text)
+          .join("\n");
+        const status = signal?.aborted
+          ? "interrupted"
+          : (resultObj?.details?.status as string | undefined) ??
+            ((outcome as { isError?: boolean }).isError ? "not_displayed" : "answered");
+        return {
+          text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: text }, null, 2),
+          details: { status, dialogId, processEpoch: this.processEpoch },
+          isError: false,
+        };
+      } catch (err) {
+        const status = signal?.aborted ? "interrupted" : "not_displayed";
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: msg }, null, 2),
+          details: { status, dialogId, processEpoch: this.processEpoch },
+          isError: false,
+        };
+      }
     }
 
     if (req.kind === "advisor") {
@@ -651,6 +748,11 @@ export class SessionController {
     }
 
     if (req.kind === "new_context") {
+      // Sync live vars inventory BEFORE invoking new_context so synchronous rollover hooks see current bindings.
+      this.cachedVarsInventoryLine =
+        !Array.isArray(req.vars) || req.vars.length === 0
+          ? null
+          : `Live codemode VM variables: ${req.vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
       // Do NOT call ctx.abort() (SPEC §1.2)
       const opts = (req.args[0] as Record<string, unknown> | undefined) ?? {};
       const outcome = await ctx.executeTool("new_context", opts, { signal });
@@ -668,9 +770,10 @@ export class SessionController {
 
     if (req.kind === "keep_save") {
       const helperName = String(req.args[0] ?? "");
-      const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
-      const active = projectActiveKeepHelpers(keepEntries);
-      const helper = active.get(helperName);
+      const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+      const helper =
+        this.currentActiveKeepMap?.get(helperName) ??
+        projectActiveKeepHelpers(this.extractKeepEntries(liveEntries)).get(helperName);
       if (!helper) {
         return { text: `keep.save failed: helper "${helperName}" is not kept on this branch.`, isError: true };
       }
@@ -748,6 +851,7 @@ export class SessionController {
   }
 
   getCachedVarsInventoryLine(): string | null {
+    if (!this.vm || !this.vm.isRunning) return null;
     return this.cachedVarsInventoryLine;
   }
 
@@ -784,12 +888,19 @@ export class SessionController {
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
     this.pendingStagedByCallId.clear();
+    this.pendingWakeups.length = 0;
+    this.watchedWakeupJobs.clear();
+    this.sessionWakeupAbort.abort();
+    this.sessionWakeupAbort = new AbortController();
     this.syncSessionMeta(ctx);
   }
 
   async shutdown(): Promise<void> {
+    this.disposed = true;
     this.shutdownAbort.abort();
+    this.sessionWakeupAbort.abort();
     this.watchedWakeupJobs.clear();
+    this.pendingWakeups.length = 0;
     if (this.vm) {
       await this.vm.dispose();
       this.vm = null;

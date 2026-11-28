@@ -2,6 +2,7 @@ export { HOST_GLOBAL_NAMES, HOST_GLOBAL_NAME_SET, isReservedHostName } from "./r
 export { RawBlockError, stripPostludeRawBlocks, type StripRawBlocksResult } from "./raw-blocks.ts";
 export { CellOptionsError, parseCellOptions, type CellOptions, type ParseCellOptionsResult } from "./options.ts";
 export {
+  CELL_WRAPPER_HASH,
   CellWrapError,
   wrapCellSource,
   type BindingKind,

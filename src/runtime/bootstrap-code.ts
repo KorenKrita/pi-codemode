@@ -103,6 +103,60 @@ export const PRELUDE_SOURCE = `
   let currentRaw = Object.freeze(Object.create(null));
   let lastResult = undefined;
 
+  const nativeStringify = JSON.stringify;
+  const nativeDefProp = Object.defineProperty;
+  const nativeGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const nativeObjectKeys = Object.keys;
+  const nativeGetPrototypeOf = Object.getPrototypeOf;
+  const nativeHasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  const nativeArrayIsArray = Array.isArray;
+  const nativeIsView = ArrayBuffer.isView;
+  const nativeMapSize = nativeGetOwnPropDesc(Map.prototype, "size")?.get;
+  const nativeSetSize = nativeGetOwnPropDesc(Set.prototype, "size")?.get;
+  const nativeAbByteLength = nativeGetOwnPropDesc(ArrayBuffer.prototype, "byteLength")?.get;
+  const nativeTaProto = nativeGetPrototypeOf(Uint8Array.prototype);
+  const nativeTaByteLength = nativeTaProto ? nativeGetOwnPropDesc(nativeTaProto, "byteLength")?.get : undefined;
+  const nativeDvByteLength = nativeGetOwnPropDesc(DataView.prototype, "byteLength")?.get;
+
+  // Cell-generation guard for Promise reactions so cancelled cells cannot mutate live state later.
+  let activeCellGen = 0;
+  let activeCellRunning = false;
+  const nativePromiseThen = Promise.prototype.then;
+  const nativeReflectApply = Reflect.apply;
+  Promise.prototype.then = function (onFulfilled, onRejected) {
+    const gen = activeCellGen;
+    const guard = (fn) =>
+      typeof fn === "function"
+        ? function (...a) {
+            if (!activeCellRunning || activeCellGen !== gen) return undefined;
+            return nativeReflectApply(fn, this, a);
+          }
+        : fn;
+    return nativePromiseThen.call(this, guard(onFulfilled), guard(onRejected));
+  };
+  defineLocked(globalThis, "__cm_begin_cell", () => {
+    activeCellGen += 1;
+    activeCellRunning = true;
+    return activeCellGen;
+  }, false);
+  defineLocked(globalThis, "__cm_end_cell", () => {
+    activeCellRunning = false;
+  }, false);
+
+  const safeCtorName = (val, fallback) => {
+    try {
+      const proto = nativeGetPrototypeOf(val);
+      if (!proto) return fallback;
+      const ctorDesc = nativeGetOwnPropDesc(proto, "constructor");
+      const ctor = ctorDesc && "value" in ctorDesc ? ctorDesc.value : undefined;
+      if (typeof ctor === "function") {
+        const nameDesc = nativeGetOwnPropDesc(ctor, "name");
+        if (nameDesc && typeof nameDesc.value === "string" && nameDesc.value) return nameDesc.value;
+      }
+    } catch {}
+    return fallback;
+  };
+
   const describeSafe = (val) => {
     if (val === null) return { typeSummary: "null", sizeSummary: "-" };
     const t = typeof val;
@@ -111,34 +165,57 @@ export const PRELUDE_SOURCE = `
       return { typeSummary: t, sizeSummary: "-" };
     }
     if (t === "function") return { typeSummary: "function", sizeSummary: "-" };
-    if (Array.isArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
-    if (ArrayBuffer.isView(val)) return { typeSummary: val.constructor?.name || "TypedArray", sizeSummary: val.byteLength + " B" };
-    if (val instanceof ArrayBuffer) return { typeSummary: "ArrayBuffer", sizeSummary: val.byteLength + " B" };
-    if (val instanceof Map) return { typeSummary: "Map", sizeSummary: val.size + " entries" };
-    if (val instanceof Set) return { typeSummary: "Set", sizeSummary: val.size + " items" };
+    if (nativeArrayIsArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
+    if (nativeIsView(val)) {
+      let bl = 0;
+      try {
+        bl = val instanceof DataView
+          ? (nativeDvByteLength ? nativeDvByteLength.call(val) : 0)
+          : (nativeTaByteLength ? nativeTaByteLength.call(val) : 0);
+      } catch {}
+      return { typeSummary: safeCtorName(val, "TypedArray"), sizeSummary: bl + " B" };
+    }
+    if (val instanceof ArrayBuffer) {
+      let bl = 0;
+      try { bl = nativeAbByteLength ? nativeAbByteLength.call(val) : 0; } catch {}
+      return { typeSummary: "ArrayBuffer", sizeSummary: bl + " B" };
+    }
+    if (val instanceof Map) {
+      let sz = 0;
+      try { sz = nativeMapSize ? nativeMapSize.call(val) : 0; } catch {}
+      return { typeSummary: "Map", sizeSummary: sz + " entries" };
+    }
+    if (val instanceof Set) {
+      let sz = 0;
+      try { sz = nativeSetSize ? nativeSetSize.call(val) : 0; } catch {}
+      return { typeSummary: "Set", sizeSummary: sz + " items" };
+    }
     if (val instanceof RegExp) return { typeSummary: "RegExp", sizeSummary: "-" };
     if (val instanceof Date) return { typeSummary: "Date", sizeSummary: "-" };
     // Never invoke getters: inspect own keys only.
-    const keys = Object.keys(val);
-    const ctorName = Object.getPrototypeOf(val)?.constructor?.name || "Object";
-    return { typeSummary: ctorName, sizeSummary: keys.length + " keys" };
+    const keys = nativeObjectKeys(val);
+    return { typeSummary: safeCtorName(val, "Object"), sizeSummary: keys.length + " keys" };
   };
 
-  const nativeStringify = JSON.stringify;
-  const nativeDefProp = Object.defineProperty;
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
+  defineLocked(globalThis, "__cm_has", (k) => nativeHasOwn(meta, k), false);
   defineLocked(globalThis, "__cm_set", (k, v, kind) => { ns[k] = v; meta[k] = kind; }, false);
   defineLocked(globalThis, "__cm_delete", (k) => {
-    const existed = Object.prototype.hasOwnProperty.call(meta, k);
+    const existed = nativeHasOwn(meta, k);
     delete ns[k];
     delete meta[k];
     return existed;
   }, false);
   defineLocked(globalThis, "__cm_meta_json", () => nativeStringify(meta), false);
   defineLocked(globalThis, "__cm_vars_json", () => {
-    const list = Object.keys(meta).sort().map((name) => {
+    const list = nativeObjectKeys(meta).sort().map((name) => {
       const info = describeSafe(ns[name]);
-      return { name, kind: meta[name], ...info };
+      const rec = Object.create(null);
+      rec.name = name;
+      rec.kind = meta[name];
+      rec.typeSummary = info.typeSummary;
+      rec.sizeSummary = info.sizeSummary;
+      return rec;
     });
     nativeDefProp(list, "toJSON", { value: undefined, enumerable: false, configurable: true });
     return nativeStringify(list);

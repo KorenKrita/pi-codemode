@@ -1,7 +1,26 @@
-import { namespaceName, scriptToolName, type CatalogNamespaceLookup, type LoadoutToolInfo } from "./loadout.ts";
+import {
+  namespaceName,
+  scriptToolName,
+  type CatalogNamespace,
+  type CatalogNamespaceLookup,
+  type LoadoutToolInfo,
+} from "./loadout.ts";
 
 function serverName(namespace: string): string {
   return namespace.replace(/^mcp__/, "");
+}
+
+/**
+ * Infers an implicit MCP namespace (`mcp__<server>`) from standard `mcp__<server>__<method>`
+ * tool names when the host catalog's `getNamespace` lookup omits namespace metadata.
+ */
+export function inferMcpNamespace(toolName: string, info: CatalogNamespace | undefined): CatalogNamespace | undefined {
+  if (namespaceName(info)) return info;
+  if (!toolName.startsWith("mcp__")) return undefined;
+  const sep = toolName.indexOf("__", 5);
+  if (sep <= 5 || sep + 2 >= toolName.length) return undefined;
+  const server = toolName.slice(5, sep);
+  return { name: `mcp__${server}`, aliases: [server] };
 }
 
 export class McpAmbiguousServerError extends Error {
@@ -37,7 +56,7 @@ export function resolveMcpServerTools(
   const allByNamespace = new Map<string, { tools: LoadoutToolInfo[]; description?: string; instructions?: string }>();
   const matchedNamespaces = new Set<string>();
   for (const tool of callableTools) {
-    const info = getNamespace(tool.name);
+    const info = inferMcpNamespace(tool.name, getNamespace(tool.name));
     const namespace = namespaceName(info);
     if (!namespace) continue;
     let group = allByNamespace.get(namespace);

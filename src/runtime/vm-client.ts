@@ -183,9 +183,54 @@ export class VmClient {
       ...(options.rawBlocks ?? {}),
     };
 
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        error: "Cell execution cancelled",
+        errorKind: "cancelled",
+        publishedBindings: [],
+        discardedBindings: [],
+        outputs: [],
+        lintWarnings: [],
+        memoryStats: {
+          allocatedBytes: 0,
+          linearMemoryBytes: 0,
+          peakAllocatedBytes: 0,
+          postGcAllocatedBytes: 0,
+          bloatDetected: false,
+          exceedsHardCap: false,
+        },
+        vmDisposed: false,
+        exitedEarly: false,
+        sealed: false,
+      };
+    }
+
     // 2. Fetch existing bindings meta & wrap cell
     const meta = (await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>;
     const wrapped = wrapCellSource(stripped.jsSource, meta);
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        error: "Cell execution cancelled",
+        errorKind: "cancelled",
+        publishedBindings: [],
+        discardedBindings: wrapped.declaredBindings.map((b) => b.name),
+        outputs: [],
+        lintWarnings: wrapped.lintWarnings,
+        memoryStats: {
+          allocatedBytes: 0,
+          linearMemoryBytes: 0,
+          peakAllocatedBytes: 0,
+          postGcAllocatedBytes: 0,
+          bloatDetected: false,
+          exceedsHardCap: false,
+        },
+        vmDisposed: false,
+        exitedEarly: false,
+        sealed: false,
+      };
+    }
     this.currentKeepCallShadows = wrapped.keepCallShadows;
     const cpuBudgetMs = options.cpuBudgetMs ?? this.defaultCpuBudgetMs;
     const wallTimeoutMs = options.wallTimeoutMs ?? parsedOpts.options.timeout_ms ?? this.defaultWallTimeoutMs;
@@ -194,11 +239,7 @@ export class VmClient {
       this.cancelCurrentCell();
     };
     if (options.signal) {
-      if (options.signal.aborted) {
-        this.cancelCurrentCell();
-      } else {
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
+      options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
@@ -234,6 +275,11 @@ export class VmClient {
       if (options.signal) options.signal.removeEventListener("abort", onAbort);
       this.currentKeepCallShadows = { byName: {}, fallback: { any: [], nested: [] } };
     }
+  }
+
+  async setAllTools(tools: unknown[]): Promise<void> {
+    if (!this.child || !this.initInfo) return;
+    await this.sendRequest({ type: "set_all_tools", toolsJson: JSON.stringify(tools) });
   }
 
   cancelCurrentCell(): void {

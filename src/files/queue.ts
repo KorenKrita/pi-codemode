@@ -37,9 +37,55 @@ async function probeDirectory(dir: string): Promise<boolean> {
   return process.platform !== "darwin" && process.platform !== "win32";
 }
 
+function foldCaseInsensitive(key: string): string {
+  return key.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
+}
+
+/**
+ * Resolve `inputPath` (optionally relative to `baseDir`) while preserving POSIX
+ * `symlink/..` semantics: any `..` segment following an existing directory symlink
+ * resolves against the symlink's real target rather than lexically cancelling the link name.
+ */
+export async function resolvePathSymlinkSafe(inputPath: string, baseDir?: string): Promise<string> {
+  const isWin = process.platform === "win32";
+  const isAbsInput = isWin ? /^[A-Za-z]:[\\/]|^\\\\/.test(inputPath) : inputPath.startsWith("/");
+  const combined =
+    baseDir && !isAbsInput
+      ? `${baseDir.replace(isWin ? /[\\/]+$/ : /\/+$/, "")}${isWin ? "\\" : "/"}${inputPath}`
+      : inputPath;
+
+  const rawParts = isWin ? combined.split(/[\\/]/) : combined.split("/");
+  if (!rawParts.includes("..")) {
+    return resolve(combined);
+  }
+
+  if (isWin) {
+    return resolve(combined);
+  }
+
+  const isAbs = combined.startsWith("/");
+  const parts = rawParts.filter((p) => p.length > 0 && p !== ".");
+  let current = isAbs ? "/" : resolve(process.cwd());
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part === "..") {
+      try {
+        current = await realpath(current);
+      } catch {
+        // Parent doesn't exist on disk yet; fall back to lexical dirname.
+      }
+      current = dirname(current);
+    } else {
+      current = current === "/" ? `/${part}` : `${current}/${part}`;
+    }
+  }
+  return current;
+}
+
 export async function resolveCanonicalQueueKey(filePath: string): Promise<string> {
   const missing: string[] = [];
-  let cursor = resolve(filePath);
+  let cursor = await resolvePathSymlinkSafe(filePath);
   for (;;) {
     let canonical: string;
     try {
@@ -59,7 +105,7 @@ export async function resolveCanonicalQueueKey(filePath: string): Promise<string
     }
     const key = join(canonical, ...missing.reverse());
     // Fold existing names too, so a queued key doesn't change when the file appears.
-    return await sensitive ? key : key.toLowerCase().normalize("NFC");
+    return await sensitive ? key : foldCaseInsensitive(key);
   }
 }
 

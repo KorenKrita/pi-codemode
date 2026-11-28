@@ -87,6 +87,10 @@ export function isCallableExposure(exposure: string | undefined): boolean {
   return exposure !== "hidden" && exposure !== "model-only" && exposure !== "deferred";
 }
 
+export function isDiscoverableExposure(exposure: string | undefined): boolean {
+  return exposure !== "hidden" && exposure !== "model-only";
+}
+
 function firstSentence(description = ""): string {
   const compact = description.trim().replace(/\s+/g, " ");
   const end = compact.search(/[.!?](?=\s|$)/);
@@ -100,8 +104,14 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     ...(opts.branchHistoricalToolNames ?? []),
   ]);
   hidden.delete("codemode");
+  const liveNames = new Set([
+    ...loadout.registered.map(({ name }) => name),
+    ...loadout.callable.map(({ name }) => name),
+  ]);
   for (const flag of Object.keys(FALLBACK_TOOLS) as Array<keyof FallbackConfig>) {
-    if (opts.fallback?.[flag]) hidden.delete(FALLBACK_TOOLS[flag]);
+    if (opts.fallback?.[flag] && liveNames.has(FALLBACK_TOOLS[flag])) {
+      hidden.delete(FALLBACK_TOOLS[flag]);
+    }
   }
 
   const declared = new Set(loadout.declared.map(({ name }) => name));

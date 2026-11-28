@@ -1,14 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readdir, readFile, unlink } from "node:fs/promises";
+import { access, constants as fsConstants, readdir, readFile, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   KeyStoreUnavailableError,
   createSystemKeyStore,
+  ensurePrivateDir,
   openEncryptedGzip,
   sealEncryptedGzip,
   writePrivateFileAtomic,
   type KeyStore,
 } from "../crypto/index.ts";
+import { resolvePathSymlinkSafe } from "./queue.ts";
 import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
 
 const MAX_ENTRIES = 100;
@@ -109,6 +111,46 @@ export class UndoStore {
     }
   }
 
+  async assertCanRecordAsync(preBytes: Buffer | Uint8Array | null): Promise<void> {
+    this.assertCanRecord(preBytes);
+    if (this.disk) {
+      await ensurePrivateDir(this.disk.directory);
+      await access(this.disk.directory, fsConstants.W_OK);
+      if (!this.key) {
+        await this.run(() => undefined);
+      }
+    }
+  }
+
+  async isTokenChainCurrent(opts: {
+    undoEntryIds: readonly string[];
+    filePath: string;
+    branchId: string;
+    branchAncestorIds?: ReadonlySet<string>;
+    branchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
+  }): Promise<boolean> {
+    const filePath = await resolvePathSymlinkSafe(opts.filePath);
+    return this.run(() => {
+      const ids = opts.undoEntryIds;
+      if (ids.length === 0) return false;
+      for (const id of ids) {
+        if (!this.entries.has(id)) return false;
+      }
+      const chain = [...this.entries.values()]
+        .filter(({ meta }) => {
+          const branchOk = opts.branchFilter
+            ? opts.branchFilter(meta)
+            : opts.branchAncestorIds
+              ? opts.branchAncestorIds.has(meta.branchId)
+              : meta.branchId === opts.branchId;
+          return branchOk && meta.filePath === filePath;
+        })
+        .slice(-ids.length);
+      if (chain.length !== ids.length) return false;
+      return chain.every((entry, idx) => entry.meta.id === ids[idx]);
+    });
+  }
+
   recordMutation(mutation: UndoMutation): Promise<UndoEntry> {
     const byteLength = mutation.preBytes?.byteLength ?? 0;
     if (byteLength > MAX_BYTES) return Promise.reject(new Error("Undo preimage exceeds the 50 MiB quota"));
@@ -159,7 +201,7 @@ export class UndoStore {
       .map(({ meta }) => meta.id)));
   }
 
-  prepareUndo(opts: {
+  async prepareUndo(opts: {
     sessionId: string;
     branchId: string;
     branchAncestorIds?: ReadonlySet<string>;
@@ -169,7 +211,7 @@ export class UndoStore {
     currentHash: string;
   }): Promise<string> {
     const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash } = opts;
-    const filePath = resolve(opts.filePath);
+    const filePath = await resolvePathSymlinkSafe(opts.filePath);
     if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(new Error("Undo steps must be a positive integer"));
     return this.run(async () => {
       const chain = [...this.entries.values()]
@@ -244,7 +286,14 @@ export class UndoStore {
       throw err;
     });
     const metadata: DiskMetadata[] = [];
-    for (const name of files) if (DISK_ENTRY.test(name)) metadata.push((await this.readEntry(name.slice(0, -5), key)).meta);
+    for (const name of files) {
+      if (!DISK_ENTRY.test(name)) continue;
+      try {
+        metadata.push((await this.readEntry(name.slice(0, -5), key)).meta);
+      } catch {
+        // Isolate corrupted/tampered/wrong-key .undo files so unrelated history stays usable.
+      }
+    }
     metadata.sort((a, b) => a.sequence - b.sequence);
     for (const meta of metadata) {
       this.entries.set(meta.id, { meta });
@@ -260,7 +309,11 @@ export class UndoStore {
     for (const id of ids) {
       const entry = this.entries.get(id);
       if (!entry) continue;
-      if (this.disk) await unlink(this.diskPath(id));
+      if (this.disk) {
+        await unlink(this.diskPath(id)).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== "ENOENT") throw err;
+        });
+      }
       this.entries.delete(id);
       this.totalBytes -= entry.meta.byteLength;
     }

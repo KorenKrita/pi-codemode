@@ -329,7 +329,7 @@ function clearPendingCellHandles(cell: ActiveCell): void {
 
 function safeDeletePublish(targetVm: QuickJSType): void {
   try {
-    targetVm.evalCode("delete globalThis.__cellPublish;").dispose();
+    targetVm.evalCode("globalThis.__cm_end_cell(); delete globalThis.__cellPublish;").dispose();
   } catch {
     // Best effort if VM is OOM/disposed.
   }
@@ -538,6 +538,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
 
         // Inject raw blocks for this cell.
         vm.evalCode(`globalThis.__cm_set_raw(${JSON.stringify(JSON.stringify(cmd.rawBlocks))});`).dispose();
+        vm.evalCode("globalThis.__cm_begin_cell();").dispose();
 
         const cell: ActiveCell = {
           reqId: cmd.reqId,
@@ -705,6 +706,11 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           .evalCode(`globalThis.__cm_delete(${JSON.stringify(cmd.name)})`)
           .consume((h) => h.toBoolean());
         respond(cmd.reqId, true, { deleted });
+        return;
+      }
+      case "set_all_tools": {
+        cachedAllToolsJson = cmd.toolsJson || "[]";
+        respond(cmd.reqId, true, { ok: true });
         return;
       }
 

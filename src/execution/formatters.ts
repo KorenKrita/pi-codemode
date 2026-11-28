@@ -3,84 +3,149 @@
  * the codemode cell (SPEC §4.3). Pure functions with zero Pi/runtime coupling.
  */
 
+const MAX_PREVIEW_KEY_CHARS = 80;
+const MAX_PREVIEW_TOTAL_CHARS = 16_000;
+const MAX_TABLE_COLUMNS = 20;
+const MAX_TABLE_ROWS = 500;
+const MAX_TABLE_CELL_CHARS = 500;
+const MAX_TABLE_TOTAL_CHARS = 32_000;
+const MAX_DIFF_LINES = 400;
+const MAX_DIFF_TOTAL_CHARS = 32_000;
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function capTotalChars(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const omitted = text.length - limit;
+  return `${text.slice(0, Math.max(0, limit - 32))}… (${omitted} chars truncated)`;
+}
+
 export interface PreviewOptions {
   maxDepth?: number;
   maxItems?: number;
   maxStringChars?: number;
+  maxTotalChars?: number;
 }
 
 export function formatPreview(value: unknown, opts: PreviewOptions = {}): string {
-  const maxDepth = opts.maxDepth ?? 3;
-  const maxItems = opts.maxItems ?? 20;
-  const maxStr = opts.maxStringChars ?? 200;
+  const maxDepth = clampInt(opts.maxDepth, 3, 0, 12);
+  const maxItems = clampInt(opts.maxItems, 20, 0, 200);
+  const maxStr = clampInt(opts.maxStringChars, 200, 1, 4000);
+  const maxTotal = clampInt(opts.maxTotalChars, MAX_PREVIEW_TOTAL_CHARS, 64, 64_000);
 
   const seen = new WeakSet<object>();
+  let budgetRemaining = maxTotal;
+
+  const consume = (chunk: string): string => {
+    budgetRemaining -= chunk.length;
+    return chunk;
+  };
+
+  const renderKey = (k: string): string =>
+    k.length <= MAX_PREVIEW_KEY_CHARS ? k : `${k.slice(0, MAX_PREVIEW_KEY_CHARS - 1)}…`;
 
   const render = (v: unknown, depth: number): string => {
-    if (v === null) return "null";
-    if (v === undefined) return "undefined";
+    if (budgetRemaining <= 0) return "…";
+    if (v === null) return consume("null");
+    if (v === undefined) return consume("undefined");
     if (typeof v === "string") {
-      if (v.length <= maxStr) return JSON.stringify(v);
-      return `${JSON.stringify(v.slice(0, maxStr))}… (${v.length} chars)`;
+      if (v.length <= maxStr) return consume(JSON.stringify(v));
+      return consume(`${JSON.stringify(v.slice(0, maxStr))}… (${v.length} chars)`);
     }
     if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") {
-      return String(v);
+      return consume(String(v));
     }
     if (typeof v === "object") {
-      if (seen.has(v)) return "[Circular]";
+      if (seen.has(v)) return consume("[Circular]");
       seen.add(v);
       if (Array.isArray(v)) {
-        if (depth >= maxDepth) return `Array(${v.length})`;
-        const shown = v.slice(0, maxItems).map((item) => render(item, depth + 1));
+        if (depth >= maxDepth) return consume(`Array(${v.length})`);
+        const shown: string[] = [];
+        const limit = Math.min(v.length, maxItems);
+        for (let i = 0; i < limit; i++) {
+          if (budgetRemaining <= 0) {
+            shown.push(`… +${v.length - i} more`);
+            return `[${shown.join(", ")}]`;
+          }
+          shown.push(render(v[i], depth + 1));
+        }
         if (v.length > maxItems) shown.push(`… +${v.length - maxItems} more`);
         return `[${shown.join(", ")}]`;
       }
       const keys = Object.keys(v);
-      if (depth >= maxDepth) return `Object(${keys.length} keys)`;
-      const shown = keys.slice(0, maxItems).map((k) => {
+      if (depth >= maxDepth) return consume(`Object(${keys.length} keys)`);
+      const shown: string[] = [];
+      const limit = Math.min(keys.length, maxItems);
+      for (let i = 0; i < limit; i++) {
+        if (budgetRemaining <= 0) {
+          shown.push(`… +${keys.length - i} keys`);
+          return `{ ${shown.join(", ")} }`;
+        }
+        const k = keys[i]!;
         const val = (v as Record<string, unknown>)[k];
-        return `${k}: ${render(val, depth + 1)}`;
-      });
+        shown.push(`${consume(renderKey(k))}: ${render(val, depth + 1)}`);
+      }
       if (keys.length > maxItems) shown.push(`… +${keys.length - maxItems} keys`);
       return `{ ${shown.join(", ")} }`;
     }
-    return String(v);
+    return consume(String(v));
   };
 
-  return render(value, 0);
+  return capTotalChars(render(value, 0), maxTotal);
 }
 
 export interface TableOptions {
   columns?: string[];
   maxRows?: number;
   maxCellChars?: number;
+  maxColumns?: number;
+  maxTotalChars?: number;
 }
 
 export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   if (!Array.isArray(rows) || rows.length === 0) {
     return "(empty table)";
   }
-  const maxRows = opts.maxRows ?? 50;
-  const maxCell = opts.maxCellChars ?? 60;
+  const maxRows = clampInt(opts.maxRows, 50, 1, MAX_TABLE_ROWS);
+  const maxCell = clampInt(opts.maxCellChars, 60, 4, MAX_TABLE_CELL_CHARS);
+  const maxCols = clampInt(opts.maxColumns, MAX_TABLE_COLUMNS, 1, 100);
+  const maxTotal = clampInt(opts.maxTotalChars, MAX_TABLE_TOTAL_CHARS, 128, 128_000);
   const sliced = rows.slice(0, maxRows);
 
-  const cols =
+  const allCols =
     opts.columns ??
     Array.from(
       new Set(
         sliced.flatMap((r) => (r && typeof r === "object" && !Array.isArray(r) ? Object.keys(r) : ["value"])),
       ),
     );
-  if (cols.length === 0) return "(empty table)";
+  if (allCols.length === 0) return "(empty table)";
+  const omittedCols = Math.max(0, allCols.length - maxCols);
+  const cols = allCols.slice(0, maxCols);
 
   const cellText = (v: unknown): string => {
-    const raw = v === undefined || v === null ? "" : typeof v === "string" ? v : JSON.stringify(v);
+    let raw: string;
+    if (v === undefined || v === null) {
+      raw = "";
+    } else if (typeof v === "string") {
+      raw = v;
+    } else {
+      try {
+        raw = JSON.stringify(v) ?? String(v);
+      } catch {
+        raw = String(v);
+      }
+    }
     const single = raw.replace(/\r?\n/g, " ");
     return single.length > maxCell ? `${single.slice(0, maxCell - 1)}…` : single;
   };
 
+  const headers = cols.map((c) => cellText(c));
   const matrix: string[][] = [
-    cols,
+    headers,
     ...sliced.map((row) =>
       cols.map((c) => {
         if (row && typeof row === "object" && !Array.isArray(row)) {
@@ -96,16 +161,21 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   const sep = `| ${widths.map((w) => "-".repeat(w)).join(" | ")} |`;
 
   const lines = [fmtRow(matrix[0]!), sep, ...matrix.slice(1).map(fmtRow)];
+  if (omittedCols > 0) {
+    lines.push(`… (${omittedCols} more columns omitted)`);
+  }
   if (rows.length > maxRows) {
     lines.push(`… (${rows.length - maxRows} more rows omitted)`);
   }
-  return lines.join("\n");
+  return capTotalChars(lines.join("\n"), maxTotal);
 }
 
 export interface DiffOptions {
   context?: number;
   labelA?: string;
   labelB?: string;
+  maxLines?: number;
+  maxTotalChars?: number;
 }
 
 /**
@@ -116,7 +186,9 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   const linesB = b.split(/\r?\n/);
   const labelA = opts.labelA ?? "a";
   const labelB = opts.labelB ?? "b";
-  const ctx = opts.context ?? 3;
+  const ctx = clampInt(opts.context, 3, 0, 50);
+  const maxLines = clampInt(opts.maxLines, MAX_DIFF_LINES, 10, 4000);
+  const maxTotal = clampInt(opts.maxTotalChars, MAX_DIFF_TOTAL_CHARS, 128, 128_000);
 
   // Compute LCS table for moderate inputs; fall back to linear prefix/suffix diff on huge texts.
   const maxDpCells = 400_000;
@@ -189,13 +261,21 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
 
   const out: string[] = [`--- ${labelA}`, `+++ ${labelB}`];
   let prevIncluded = -1;
+  let truncatedLines = 0;
   for (let i = 0; i < ops.length; i++) {
     if (!changedIndices.has(i)) continue;
+    if (out.length >= maxLines) {
+      truncatedLines++;
+      continue;
+    }
     if (prevIncluded !== -1 && i > prevIncluded + 1) {
       out.push("@@ ... @@");
     }
     out.push(`${ops[i]!.type}${ops[i]!.text}`);
     prevIncluded = i;
   }
-  return out.join("\n");
+  if (truncatedLines > 0) {
+    out.push(`… (${truncatedLines} more diff lines omitted)`);
+  }
+  return capTotalChars(out.join("\n"), maxTotal);
 }

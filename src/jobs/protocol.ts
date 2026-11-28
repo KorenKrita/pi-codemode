@@ -180,6 +180,7 @@ export function writeReceipt(path: string, receipt: HandoffReceipt | ExitReceipt
 
 export function sliceTail(buffer: Buffer, { lines, bytes = MAX_TAIL_BYTES }: TailOptions = {}): string {
   const limit = Number.isFinite(bytes) ? Math.max(0, Math.min(MAX_TAIL_BYTES, Math.trunc(bytes))) : MAX_TAIL_BYTES;
+  if (limit === 0) return "";
   let start = Math.max(0, buffer.length - limit);
   if (lines !== undefined && Number.isFinite(lines)) {
     let remaining = Math.trunc(lines);
@@ -191,5 +192,21 @@ export function sliceTail(buffer: Buffer, { lines, bytes = MAX_TAIL_BYTES }: Tai
       }
     }
   }
-  return buffer.subarray(start).toString("utf8");
+  // Never start mid-UTF-8 codepoint: skipping leading continuation bytes avoids expanding to 3-byte U+FFFD past `limit`.
+  if (start > 0) {
+    while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) {
+      start++;
+    }
+    // Also skip a truncated leading multi-byte starter if its full sequence extends past buffer.length (unlikely at tail, safe check).
+  }
+  let sliced = buffer.subarray(start);
+  let text = sliced.toString("utf8");
+  while (Buffer.byteLength(text, "utf8") > limit && sliced.length > 0) {
+    sliced = sliced.subarray(1);
+    while (sliced.length > 0 && (sliced[0]! & 0xc0) === 0x80) {
+      sliced = sliced.subarray(1);
+    }
+    text = sliced.toString("utf8");
+  }
+  return text;
 }

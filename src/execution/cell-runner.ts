@@ -23,6 +23,7 @@ import {
   computeContentHash,
   modify,
   readLocalFileWithHash,
+  resolvePathSymlinkSafe,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
@@ -36,6 +37,7 @@ import {
 import {
   EffectLedger,
   classifyImmediateToolError,
+  redactLedgerDetail,
   type EffectLedgerEntry,
   type ToolValidationHooks,
 } from "./ledger.ts";
@@ -82,6 +84,7 @@ export interface CellRunnerDeps {
   branchAncestorIds?: ReadonlySet<string>;
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string) => void;
+  registerActiveJobLaunchListener?: (cb: ((jobId: string) => void) | null) => void;
   cwd: string;
   vm: VmClient;
   undoStore: UndoStore;
@@ -182,6 +185,14 @@ export class CellRunner {
       }
     };
 
+    const cloneArgsForValidation = (value: unknown): unknown => {
+      try {
+        return structuredClone(value);
+      } catch {
+        return value;
+      }
+    };
+
     const runNestedTool = async (
       toolName: string,
       op: string,
@@ -191,6 +202,7 @@ export class CellRunner {
       checkAdmission(toolName, op);
       const effectId = ledger.start({ toolName, op });
       const effectiveSignal = overrideSignal ?? signal;
+      const validationArgsSnapshot = cloneArgsForValidation(args);
       let outcome: NestedToolOutcome;
       try {
         outcome = await this.deps.nestedTools.executeTool(toolName, args, effectiveSignal);
@@ -217,7 +229,7 @@ export class CellRunner {
         }
         ledger.finish(effectId, {
           status: okStatus,
-          detail: outcome.text.slice(0, 120),
+          detail: redactLedgerDetail(outcome.text, 120),
           jobId,
         });
         return outcome;
@@ -227,7 +239,7 @@ export class CellRunner {
       // whenever the tool body never executed (immediate error).
       if (outcome.immediate) {
         const hooks = this.deps.nestedTools.getValidationHooks(toolName);
-        const cls = classifyImmediateToolError(args, hooks, Boolean(effectiveSignal?.aborted));
+        const cls = classifyImmediateToolError(validationArgsSnapshot, hooks, Boolean(effectiveSignal?.aborted));
         ledger.finish(effectId, {
           status: cls.status,
           detail: cls.reason ?? outcome.text,
@@ -246,11 +258,11 @@ export class CellRunner {
       const errDetails = outcome.details;
       const errJobId = typeof errSc?.jobId === "string" ? errSc.jobId : typeof errDetails?.jobId === "string" ? errDetails.jobId : undefined;
       const wasKilled =
-        Boolean(effectiveSignal?.aborted) ||
         errSc?.status === "killed" ||
         errSc?.status === "timed_out" ||
         Boolean(errDetails?.killedBy) ||
-        /^Command failed \(job=[^,\n]+, exit_code=[^,\n]+, status=(?:killed|timed_out)\b/.test(outcome.text);
+        /^Command failed \(job=[^,\n]+, exit_code=[^,\n]+, status=(?:killed|timed_out)\b/.test(outcome.text) ||
+        (Boolean(effectiveSignal?.aborted) && /\b(?:abort(?:ed)?|cancel(?:led)?|killed|timed?\s*out)\b/i.test(outcome.text));
       ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
         detail: outcome.text,
@@ -356,7 +368,8 @@ export class CellRunner {
               );
             }
           }
-          // Generic tools.<terminal> calls MUST still latch sibling codemode calls in the same assistant turn.
+          // Generic tools.<terminal> calls MUST route through the full terminal-control lifecycle
+          // (admission close + batch latch + abandon in-flight + cell seal + post-seal execution).
           const terminalKind: TerminalControlKind | null =
             toolName === "ask_user_question"
               ? "ask"
@@ -365,8 +378,18 @@ export class CellRunner {
                 : toolName === "new_context"
                   ? "new_context"
                   : null;
-          if (terminalKind && assistantEntryId) {
-            this.deps.batchLatch.latch(assistantEntryId, terminalKind, toolCallId);
+          if (terminalKind) {
+            if (terminalKind === "ask") {
+              const qArg =
+                toolArgs && typeof toolArgs === "object" && "questions" in toolArgs
+                  ? (toolArgs as { questions: unknown }).questions
+                  : toolArgs;
+              return triggerTerminalControl("ask", [qArg]);
+            }
+            if (terminalKind === "advisor") {
+              return triggerTerminalControl("advisor", []);
+            }
+            return triggerTerminalControl("new_context", [toolArgs]);
           }
           const outcome = await runNestedTool(toolName, "tool", toolArgs);
           return outcome.structuredContent ?? outcome.text;
@@ -403,7 +426,12 @@ export class CellRunner {
           const tool = exactOnly ? resolved.$call(methodName) : resolved.resolveMethod(methodName);
           // resolved above with exactOnly handling
           if (!tool) {
-            throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}"`);
+            const available = resolved.$tools();
+            const hint =
+              available.length > 0
+                ? ` Available methods: ${available.slice(0, 30).join(", ")}${available.length > 30 ? ` (+${available.length - 30} more)` : ""}`
+                : "";
+            throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${hint}`);
           }
           const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs);
           return outcome.structuredContent ?? outcome.text;
@@ -435,7 +463,7 @@ export class CellRunner {
               `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
             );
           }
-          const abs = resolvePath(filePath);
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const pre = await readLocalFileWithHash(abs);
           const expectedHash = opts.expectedHash ?? pre.hash;
           const outcome = await runNestedTool("write", "write", {
@@ -458,12 +486,12 @@ export class CellRunner {
             op === "edit_batch"
               ? (args[1] as Array<[string, string]>)
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
-          const abs = resolvePath(filePath);
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const pre = await readLocalFileWithHash(abs);
           if (!pre.exists || pre.bytes === null) {
             throw new Error(`Cannot edit "${filePath}": file does not exist`);
           }
-          const original = new TextDecoder("utf-8", { fatal: true }).decode(pre.bytes);
+          const original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes);
           const nextContent = applyEdits(original, edits);
           const outcome = await runNestedTool("edit", "edit", {
             path: filePath,
@@ -481,7 +509,7 @@ export class CellRunner {
               `Refusing modify("${filePath}"): active write tool is not pi-codemode's override.`,
             );
           }
-          const abs = resolvePath(filePath);
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const pre = await readLocalFileWithHash(abs);
           if (!pre.exists || pre.bytes === null) {
             throw new Error(`Cannot modify "${filePath}": file does not exist`);
@@ -525,7 +553,7 @@ export class CellRunner {
               `Refusing undo("${filePath}"): active write tool is not pi-codemode's override.`,
             );
           }
-          const abs = resolvePath(filePath);
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const cur = await readLocalFileWithHash(abs);
           const undoToken = await this.deps.undoStore.prepareUndo({
             sessionId: this.deps.sessionId,
@@ -553,7 +581,7 @@ export class CellRunner {
         }
 
         case "undo_list": {
-          const filePath = args[0] ? resolvePath(String(args[0])) : undefined;
+          const filePath = args[0] ? await resolvePathSymlinkSafe(String(args[0]), this.deps.cwd) : undefined;
           return this.deps.undoStore.list(
             this.deps.branchId,
             filePath,
@@ -578,7 +606,7 @@ export class CellRunner {
           });
           const sc = outcome.structuredContent ?? {};
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
-          if (jobId) launchedJobIds.push(jobId);
+          if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
 
           const status = sc.status as string | undefined;
           if (status === "running" || status === "detached") {
@@ -609,19 +637,27 @@ export class CellRunner {
 
         case "jobs": {
           const ids = this.deps.jobManager.scanReceipts();
-          return Promise.all(ids.map((id) => this.deps.jobManager.status(id, this.deps.branchId)));
+          return Promise.all(
+            ids.map((id) => this.deps.jobManager.status(id, this.deps.branchId, this.deps.branchAncestorIds)),
+          );
         }
 
         case "job": {
           const jobId = String(args[0] ?? "");
-          return this.deps.jobManager.status(jobId, this.deps.branchId);
+          return this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds);
         }
 
         case "job_wait_for": {
           checkAdmission("job_wait_for", "job_wait_for");
           const jobId = String(args[0] ?? "");
           const ms = args[1] == null ? defaultWaitForMs : Math.max(0, Number(args[1]));
-          const waitRes = await this.deps.jobManager.waitFor(jobId, ms, signal, this.deps.branchId);
+          const waitRes = await this.deps.jobManager.waitFor(
+            jobId,
+            ms,
+            signal,
+            this.deps.branchId,
+            this.deps.branchAncestorIds,
+          );
           if (waitRes.outcome !== "finished") {
             this.deps.onJobWatchForWakeup?.(jobId);
           } else if (waitRes.status === "killed") {
@@ -634,8 +670,12 @@ export class CellRunner {
         case "job_tail": {
           checkAdmission("job_tail", "job_tail");
           const jobId = String(args[0] ?? "");
-          const opts = (args[1] as { bytes?: number } | undefined) ?? {};
-          return this.deps.jobManager.tail(jobId, { ...opts, branchId: this.deps.branchId });
+          const opts = (args[1] as { bytes?: number; lines?: number } | undefined) ?? {};
+          return this.deps.jobManager.tail(jobId, {
+            ...opts,
+            branchId: this.deps.branchId,
+            branchAncestorIds: this.deps.branchAncestorIds,
+          });
         }
 
         case "job_kill": {
@@ -643,7 +683,7 @@ export class CellRunner {
           const jobId = String(args[0] ?? "");
           const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId });
           try {
-            const res = await this.deps.jobManager.kill(jobId, this.deps.branchId);
+            const res = await this.deps.jobManager.kill(jobId, this.deps.branchId, this.deps.branchAncestorIds);
             ledger.finish(eff, { status: "killed", jobId, detail: `killed job ${jobId}` });
             return res;
           } catch (err) {
@@ -658,7 +698,7 @@ export class CellRunner {
 
         case "job_status": {
           const jobId = String(args[0] ?? "");
-          return this.deps.jobManager.status(jobId, this.deps.branchId);
+          return this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds);
         }
 
         case "job_adopt": {
@@ -671,14 +711,21 @@ export class CellRunner {
         // ---- Search & Data Plane Helpers ----
         case "grep":
         case "find":
-        case "ffind":
         case "notes":
         case "history": {
           const outcome = await runNestedTool(op, op, args[0] ?? {});
           return outcome.structuredContent ?? outcome.text;
         }
 
+        case "ffind": {
+          const snap = liveCatalog();
+          const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
+          const outcome = await runNestedTool(target, "ffind", args[0] ?? {});
+          return outcome.structuredContent ?? outcome.text;
+        }
+
         case "image": {
+          checkAdmission("image", "image");
           const item = args[0];
           if (typeof item === "string" && item.startsWith("data:")) {
             const m = /^data:([^;]+);base64,(.+)$/.exec(item);
@@ -706,6 +753,7 @@ export class CellRunner {
           );
 
         case "store": {
+          checkAdmission("store", "store");
           const key = String(args[0] ?? "");
           this.deps.sessionKvStore.set(key, args[1]);
           return { stored: key };
@@ -723,14 +771,14 @@ export class CellRunner {
           const existingNames = new Set(this.deps.getActiveKeepHelpers().keys());
           const shadows = this.deps.vm.getCurrentKeepCallShadows();
           const bucket = shadows.byName[name] ?? shadows.fallback;
-          // Builtin shadows: any enclosing declaration not in existingNames;
-          // Helper shadows: any nested block/function declaration shadowing an existing helper!
+          // Any local or top-level declaration in this cell (other than the helper's own name)
+          // shadows builtins or previously kept helpers of the same name!
           const shadowedNames = new Set<string>();
           for (const n of bucket.any) {
-            if (!existingNames.has(n)) shadowedNames.add(n);
+            if (n !== name) shadowedNames.add(n);
           }
           for (const n of bucket.nested) {
-            shadowedNames.add(n);
+            if (n !== name) shadowedNames.add(n);
           }
           const validation = validateKeepHelper(name, fnSource, existingNames, shadowedNames);
           if (!validation.ok) {
@@ -750,6 +798,7 @@ export class CellRunner {
         }
 
         case "recycle": {
+          checkAdmission("recycle", "recycle");
           recycleRequested = true;
           return { scheduled: true, note: "VM will be recycled after this cell completes." };
         }
@@ -782,10 +831,23 @@ export class CellRunner {
       }
     });
 
+    this.deps.registerActiveJobLaunchListener?.((jobId) => {
+      if (!launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
+    });
+
+    const initialAllTools = searchTools("", liveCatalog()).map((t) => ({
+      name: t.name,
+      scriptName: t.scriptName,
+      description: t.description,
+      ...(t.namespace ? { namespace: t.namespace } : {}),
+    }));
+
     let cellExec: CellExecResult;
     try {
+      await this.deps.vm.setAllTools(initialAllTools);
       cellExec = await this.deps.vm.runCell({ source, signal });
     } finally {
+      this.deps.registerActiveJobLaunchListener?.(null);
       cancelAllTimers();
       if (signal) signal.removeEventListener("abort", onAbort);
     }

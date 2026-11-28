@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import * as acorn from "acorn";
+import { stripPostludeRawBlocks } from "./raw-blocks.ts";
 import { isReservedHostName } from "./reserved.ts";
 
 export type BindingKind = "const" | "let" | "var" | "function" | "class";
@@ -281,10 +283,11 @@ export function wrapCellSource(
   }
 
   const declaredBindings = Array.from(declaredMap.values());
-  const keepByName = new Map<string, { any: Set<string>; nested: Set<string> }>();
+  const keepByName = new Map<string, { any: Set<string>; nested: Set<string>; indirect: boolean }>();
   const keepFallbackAny = new Set<string>();
   const keepFallbackNested = new Set<string>();
   const topScopeDecls = new Set<string>(declaredMap.keys());
+  const allCellNestedDecls = new Set<string>();
 
   const collectDirectScopeDecls = (stmts: AcornNode[], into: Set<string>): void => {
     for (const s of stmts) {
@@ -311,13 +314,18 @@ export function wrapCellSource(
     const any = new Set<string>(topScopeDecls);
     for (const n of nested) any.add(n);
 
-    const firstArg = (callNode.arguments as AcornNode[] | undefined)?.[0];
+    const callArgs = (callNode.arguments as AcornNode[] | undefined) ?? [];
+    const firstArg = callArgs[0];
+    const secondArg = callArgs[1];
+    const isDirectFnLiteral =
+      secondArg && (secondArg.type === "FunctionExpression" || secondArg.type === "ArrowFunctionExpression");
     if (firstArg && firstArg.type === "Literal" && typeof firstArg.value === "string") {
       let bucket = keepByName.get(firstArg.value);
       if (!bucket) {
-        bucket = { any: new Set<string>(), nested: new Set<string>() };
+        bucket = { any: new Set<string>(), nested: new Set<string>(), indirect: false };
         keepByName.set(firstArg.value, bucket);
       }
+      if (!isDirectFnLiteral) bucket.indirect = true;
       for (const n of any) bucket.any.add(n);
       for (const n of nested) bucket.nested.add(n);
     } else {
@@ -377,7 +385,10 @@ export function wrapCellSource(
       }
     }
 
-    if (pushed) nestedStack.push(pushed);
+    if (pushed) {
+      for (const n of pushed) allCellNestedDecls.add(n);
+      nestedStack.push(pushed);
+    }
     try {
       for (const [k, v] of Object.entries(node)) {
         if (k === "loc" || k === "start" || k === "end") continue;
@@ -395,16 +406,20 @@ export function wrapCellSource(
   };
   for (const stmt of userStmts) walkForKeepScopes(stmt, []);
 
+  const allNestedSorted = Array.from(allCellNestedDecls).sort();
   const keepCallShadows = {
     byName: Object.fromEntries(
       Array.from(keepByName.entries()).map(([k, v]) => [
         k,
-        { any: Array.from(v.any).sort(), nested: Array.from(v.nested).sort() },
+        {
+          any: Array.from(v.indirect ? new Set([...v.any, ...allCellNestedDecls]) : v.any).sort(),
+          nested: Array.from(v.indirect ? new Set([...v.nested, ...allCellNestedDecls]) : v.nested).sort(),
+        },
       ]),
     ),
     fallback: {
-      any: Array.from(keepFallbackAny).sort(),
-      nested: Array.from(keepFallbackNested).sort(),
+      any: Array.from(new Set([...keepFallbackAny, ...topScopeDecls, ...allCellNestedDecls])).sort(),
+      nested: Array.from(new Set([...keepFallbackNested, ...allNestedSorted])).sort(),
     },
   };
   const skipImport = new Set(declaredMap.keys());
@@ -470,7 +485,7 @@ export function wrapCellSource(
 
   const writeBackStmts = importedEntries
     .filter(([, kind]) => kind !== "const")
-    .map(([name, kind]) => `__cm_set(${JSON.stringify(name)}, ${name}, ${JSON.stringify(kind)});`);
+    .map(([name, kind]) => `if (!__cm_has || __cm_has(${JSON.stringify(name)})) __cm_set(${JSON.stringify(name)}, ${name}, ${JSON.stringify(kind)});`);
 
   const publishNewStmts = declaredBindings.map(
     (d) => `try { __cm_set(${JSON.stringify(d.name)}, ${d.name}, ${JSON.stringify(d.kind)}); __cm_pub.push(${JSON.stringify(d.name)}); } catch {}`,
@@ -478,13 +493,13 @@ export function wrapCellSource(
 
   const publishBody = `const __cm_pub = []; ${[...writeBackStmts, ...publishNewStmts].join(" ")} return __cm_pub;`;
   const headerParts = [
-    '((__cm_g, __cm_def, __cm_get, __cm_set) => (async () => { "use strict";',
+    '((__cm_g, __cm_def, __cm_get, __cm_set, __cm_has) => (async () => { "use strict";',
     ...importStmts,
     `__cm_def(__cm_g, "__cellPublish", { value: () => { ${publishBody} }, configurable: true, writable: true, enumerable: false });`,
   ];
   const singleLineHeader = headerParts.join(" ");
 
-  const wrappedSource = `${singleLineHeader}\n${bodySource}\n;})())(globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set)`;
+  const wrappedSource = `${singleLineHeader}\n${bodySource}\n;})())(globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has)`;
 
   return {
     wrappedSource,
@@ -496,3 +511,8 @@ export function wrapCellSource(
     keepCallShadows,
   };
 }
+
+export const CELL_WRAPPER_HASH = createHash("sha256")
+  .update(wrapCellSource.toString())
+  .update(stripPostludeRawBlocks.toString())
+  .digest("hex");

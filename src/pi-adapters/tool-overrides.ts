@@ -13,6 +13,7 @@ import {
   WriteIfError,
   applyEdits,
   readLocalFileWithHash,
+  resolvePathSymlinkSafe,
   writeIfLocal,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
@@ -21,15 +22,17 @@ import type { CodemodeConfig } from "./config.ts";
 export interface OverrideRuntimeRefs {
   getSessionId: () => string;
   getBranchId: () => string;
+  getBranchAncestorIds?: () => ReadonlySet<string>;
+  createUndoBranchFilter?: () => (meta: { branchId: string; toolCallId?: string }) => boolean;
   getActiveOuterCallId?: () => string | null;
   getUndoStore: () => UndoStore;
   getJobManager: () => JobManager;
+  onJobLaunched?: (jobId: string) => void;
   fileQueue: FileMutationQueue;
   config: CodemodeConfig;
   /** Identifies tool definitions registered by this pi-codemode instance. */
   ownToolMarker: symbol;
 }
-
 const READ_PARAMS = Type.Object({
   path: Type.String({ description: "File path to read" }),
   offset: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -54,6 +57,15 @@ const EDIT_PARAMS = Type.Object({
   content: Type.Optional(Type.String({ description: "Precomputed replacement content" })),
   oldText: Type.Optional(Type.String({ description: "Exact unique text to replace" })),
   newText: Type.Optional(Type.String({ description: "Replacement text" })),
+  edits: Type.Optional(
+    Type.Array(
+      Type.Object({
+        oldText: Type.String({ description: "Exact unique text to replace" }),
+        newText: Type.String({ description: "Replacement text" }),
+      }),
+      { description: "Pi-native batch edits array" },
+    ),
+  ),
   expectedHash: Type.Optional(Type.String({ description: "Expected preimage SHA-256 hash" })),
 });
 
@@ -61,12 +73,12 @@ const BASH_PARAMS = Type.Object({
   command: Type.String({ description: "Shell command to execute" }),
   cwd: Type.Optional(Type.String({ description: "Working directory" })),
   mode: Type.Optional(Type.String({ description: "'job' for unified job execution" })),
+  timeout: Type.Optional(Type.Number({ minimum: 0.001, description: "Pi-native timeout in seconds" })),
   timeoutMs: Type.Optional(Type.Number({ minimum: 1 })),
   waitForMs: Type.Optional(Type.Number({ minimum: 0 })),
   survive: Type.Optional(Type.Boolean()),
   nothrow: Type.Optional(Type.Boolean()),
 });
-
 /**
  * Registers pi-codemode's owned overrides for `read`, `write`, `edit`, and sole
  * job-mode `bash` so nested calls retain native T3 tool names, permission gates,
@@ -77,7 +89,18 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
   ownSourceTag: string;
 } {
   const ownSourceTag = `pi-codemode:${refs.ownToolMarker.description ?? "override"}`;
-
+  const tagParams = <T extends object>(schema: T): T => {
+    const clone = Object.assign(Object.create(Object.getPrototypeOf(schema)), schema);
+    Object.defineProperty(clone, refs.ownToolMarker, {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return clone;
+  };
+  const writeParams = tagParams(WRITE_PARAMS);
+  const editParams = tagParams(EDIT_PARAMS);
   // 1. Raw `read` override with outputSchema + readOnlyHint (fail-closed in CellRunner)
   pi.registerTool({
     name: "read",
@@ -86,7 +109,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     parameters: READ_PARAMS,
     annotations: { readOnlyHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const absPath = resolve(ctx.cwd, params.path);
+      const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
       const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
       if (imageMime) {
         const bytes = await readFile(absPath);
@@ -103,7 +126,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       if (!info.exists || info.bytes === null) {
         throw new Error(`File not found: ${params.path}`);
       }
-      const rawText = new TextDecoder("utf-8", { fatal: true }).decode(info.bytes);
+      const rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(info.bytes);
       const lines = rawText.split(/\r?\n/);
       let content = rawText;
       if (params.offset !== undefined || params.limit !== undefined) {
@@ -129,7 +152,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     name: "write",
     label: "Write",
     description: "Write a file conditionally with expectedHash or consume a host-only undoToken.",
-    parameters: WRITE_PARAMS,
+    parameters: writeParams,
     async execute(
       _toolCallId: string,
       params: { path: string; content?: string; undoToken?: string; expectedHash?: string },
@@ -137,7 +160,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       _onUpdate: unknown,
       ctx: { cwd: string },
     ) {
-      const absPath = resolve(ctx.cwd, params.path);
+      const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
       const sessionId = refs.getSessionId();
       const branchId = refs.getBranchId();
       const undoStore = refs.getUndoStore();
@@ -169,8 +192,22 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             expectedHash,
             queue: refs.fileQueue,
             parentQueueAdapter: withFileMutationQueue,
+            beforeCommit: async () => {
+              const chainCurrent = await undoStore.isTokenChainCurrent({
+                undoEntryIds: target.undoEntryIds,
+                filePath: absPath,
+                branchId,
+                branchAncestorIds: refs.getBranchAncestorIds?.(),
+                branchFilter: refs.createUndoBranchFilter?.(),
+              });
+              if (!chainCurrent) {
+                throw new WriteIfError("HASH_MISMATCH", "Undo token chain invalidated by concurrent mutation");
+              }
+            },
+            afterCommit: async () => {
+              await undoStore.commitUndo(target.undoEntryIds);
+            },
           });
-          await undoStore.commitUndo(target.undoEntryIds);
           const action = target.targetBytes === null ? "deleted" : "restored";
           return {
             content: [{ type: "text" as const, text: `Undo ${action} ${params.path} (hash=${res.postHash})` }],
@@ -189,8 +226,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
 
       const preInfo = await readLocalFileWithHash(absPath);
-      // Pre-mutation undo quota check (SPEC §5.4): refuse oversize preimage BEFORE mutating disk!
-      undoStore.assertCanRecord(preInfo.bytes);
+      // Pre-mutation undo quota & storage readiness check (SPEC §5.4): refuse BEFORE mutating disk!
+      await undoStore.assertCanRecordAsync(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = Buffer.from(params.content, "utf8");
       const res = await writeIfLocal({
@@ -199,16 +236,19 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        beforeCommit: (preBytes) => undoStore.assertCanRecord(preBytes),
-      });
-
-      await undoStore.recordMutation({
-        branchId,
-        toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
-        filePath: absPath,
-        preHash: res.preHash,
-        postHash: res.postHash,
-        preBytes: res.preBytes,
+        beforeCommit: async (preBytes) => {
+          await undoStore.assertCanRecordAsync(preBytes);
+        },
+        afterCommit: async (commitRes) => {
+          await undoStore.recordMutation({
+            branchId,
+            toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
+            filePath: absPath,
+            preHash: commitRes.preHash,
+            postHash: commitRes.postHash,
+            preBytes: commitRes.preBytes,
+          });
+        },
       });
 
       return {
@@ -236,15 +276,22 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     name: "edit",
     label: "Edit",
     description: "Edit a file conditionally with expectedHash.",
-    parameters: EDIT_PARAMS,
+    parameters: editParams,
     async execute(
       _toolCallId: string,
-      params: { path: string; content?: string; oldText?: string; newText?: string; expectedHash?: string },
+      params: {
+        path: string;
+        content?: string;
+        oldText?: string;
+        newText?: string;
+        edits?: Array<{ oldText: string; newText: string }>;
+        expectedHash?: string;
+      },
       _signal: AbortSignal | undefined,
       _onUpdate: unknown,
       ctx: { cwd: string },
     ) {
-      const absPath = resolve(ctx.cwd, params.path);
+      const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
       const branchId = refs.getBranchId();
       const undoStore = refs.getUndoStore();
 
@@ -256,15 +303,19 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       let nextContent: string;
       if (typeof params.content === "string") {
         nextContent = params.content;
+      } else if (Array.isArray(params.edits) && params.edits.length > 0) {
+        const original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(preInfo.bytes);
+        const tuples: Array<[string, string]> = params.edits.map((e) => [e.oldText, e.newText]);
+        nextContent = applyEdits(original, tuples);
       } else if (typeof params.oldText === "string" && typeof params.newText === "string") {
-        const original = new TextDecoder("utf-8", { fatal: true }).decode(preInfo.bytes);
+        const original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(preInfo.bytes);
         nextContent = applyEdits(original, [[params.oldText, params.newText]]);
       } else {
-        throw new Error(`edit("${params.path}") requires either content or oldText + newText`);
+        throw new Error(`edit("${params.path}") requires content, edits[], or oldText + newText`);
       }
 
-      // Pre-mutation undo quota check (SPEC §5.4): refuse oversize preimage BEFORE mutating disk!
-      undoStore.assertCanRecord(preInfo.bytes);
+      // Pre-mutation undo quota & storage readiness check (SPEC §5.4): refuse BEFORE mutating disk!
+      await undoStore.assertCanRecordAsync(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = Buffer.from(nextContent, "utf8");
       const res = await writeIfLocal({
@@ -273,16 +324,19 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        beforeCommit: (preBytes) => undoStore.assertCanRecord(preBytes),
-      });
-
-      await undoStore.recordMutation({
-        branchId,
-        toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
-        filePath: absPath,
-        preHash: res.preHash,
-        postHash: res.postHash,
-        preBytes: res.preBytes,
+        beforeCommit: async (preBytes) => {
+          await undoStore.assertCanRecordAsync(preBytes);
+        },
+        afterCommit: async (commitRes) => {
+          await undoStore.recordMutation({
+            branchId,
+            toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
+            filePath: absPath,
+            preHash: commitRes.preHash,
+            postHash: commitRes.postHash,
+            preBytes: commitRes.preBytes,
+          });
+        },
       });
 
       return {
@@ -311,15 +365,18 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const branchId = refs.getBranchId();
       const waitForMs = params.waitForMs ?? DEFAULT_WAIT_FOR_MS;
 
+      const killAfterMs =
+        params.timeoutMs ?? (params.timeout !== undefined ? Math.max(1, Math.round(params.timeout * 1000)) : undefined);
       const handle = await jobManager.launch({
         command: params.command,
         cwd: params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd,
         branchId,
-        killAfterMs: params.timeoutMs,
+        killAfterMs,
         waitForMs,
         survive: Boolean(params.survive),
         allowUnsafeLinuxSurvive: refs.config.allowUnsafeLinuxSurvive,
         signal,
+        onJobLaunched: refs.onJobLaunched,
       });
 
       const initial = handle.initial;
@@ -389,12 +446,19 @@ export function checkOwnFileOverrideActive(
   pi: ExtensionAPI,
   toolName: "write" | "edit",
   extensionPathHint?: string,
+  ownToolMarker?: symbol,
 ): boolean {
   const all = pi.getAllTools?.() ?? [];
   const tool = all.find((t) => t.name === toolName);
   if (!tool) return false;
+  if (ownToolMarker) {
+    const params = tool.parameters as Record<symbol, unknown> | undefined;
+    if (params && params[ownToolMarker] === true) return true;
+    if (extensionPathHint) return tool.sourceInfo?.path === extensionPathHint;
+    return false;
+  }
   if (!extensionPathHint) {
-    // When running in unit harnesses with synthetic sourceInfo, check extension source != builtin.
+    // Legacy callers without ownToolMarker or extensionPathHint
     return tool.sourceInfo?.source !== "builtin";
   }
   return tool.sourceInfo?.path === extensionPathHint;

@@ -108,6 +108,7 @@ export type WorkerCommand =
   | { type: "get_meta"; reqId: string }
   | { type: "get_vars"; reqId: string }
   | { type: "forget_var"; reqId: string; name: string }
+  | { type: "set_all_tools"; reqId: string; toolsJson: string }
   | { type: "export_snapshot"; reqId: string }
   | { type: "restore_snapshot"; reqId: string; snapshotBase64: string; memoryLimitBytes?: number }
   | { type: "cancel_wakeup" }

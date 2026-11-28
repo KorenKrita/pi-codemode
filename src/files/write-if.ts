@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { FileMutationQueue } from "./queue.ts";
+import { FileMutationQueue, resolvePathSymlinkSafe } from "./queue.ts";
 
 export const ABSENT_PREIMAGE = "absent";
 
@@ -38,10 +38,11 @@ export async function writeIfLocal(opts: {
   expectedHash: string;
   queue?: FileMutationQueue;
   parentQueueAdapter?: <T>(path: string, fn: () => Promise<T>) => Promise<T>;
-  beforeCommit?: (preBytes: Buffer | null) => void;
+  beforeCommit?: (preBytes: Buffer | null) => void | Promise<void>;
+  afterCommit?: (result: { preHash: string; postHash: string; preBytes: Buffer | null }) => void | Promise<void>;
 }): Promise<{ preHash: string; postHash: string; preBytes: Buffer | null }> {
-  const { expectedHash, queue = defaultQueue, parentQueueAdapter, beforeCommit } = opts;
-  const filePath = resolve(opts.filePath);
+  const { expectedHash, queue = defaultQueue, parentQueueAdapter, beforeCommit, afterCommit } = opts;
+  const filePath = await resolvePathSymlinkSafe(opts.filePath);
   const bytes = opts.bytes === null ? null : Buffer.from(opts.bytes);
   const mismatch = (currentHash: string) => new WriteIfError(
     "HASH_MISMATCH", `Expected ${expectedHash}, found ${currentHash} for ${filePath}`,
@@ -87,10 +88,12 @@ export async function writeIfLocal(opts: {
       await verifyReferent();
       const pre = creating ? { bytes: null, hash: ABSENT_PREIMAGE } : await readLocalFileWithHash(target);
       if (pre.hash !== expectedHash) throw mismatch(pre.hash);
-      if (beforeCommit) beforeCommit(pre.bytes);
+      if (beforeCommit) await beforeCommit(pre.bytes);
       if (bytes === null) {
         await unlink(target);
-        return { preHash: pre.hash, postHash: ABSENT_PREIMAGE, preBytes: pre.bytes };
+        const result = { preHash: pre.hash, postHash: ABSENT_PREIMAGE, preBytes: pre.bytes };
+        if (afterCommit) await afterCommit(result);
+        return result;
       }
 
       const dir = dirname(target);
@@ -124,7 +127,9 @@ export async function writeIfLocal(opts: {
           if (err.code !== "ENOENT") throw err;
         });
       }
-      return { preHash: pre.hash, postHash: computeContentHash(bytes), preBytes: pre.bytes };
+      const result = { preHash: pre.hash, postHash: computeContentHash(bytes), preBytes: pre.bytes };
+      if (afterCommit) await afterCommit(result);
+      return result;
     };
     return existingPath !== undefined && parentQueueAdapter
       ? parentQueueAdapter(existingPath, mutate)

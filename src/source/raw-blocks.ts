@@ -145,8 +145,25 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
   const templateExprBraceDepths: number[] = [];
   // Track whether each open '(' belongs to an if/while/for/with condition header.
   const parenControlStack: boolean[] = [];
+  // Track whether each open '{' is an object literal expression (true) vs block statement (false).
+  const braceExprStack: boolean[] = [];
   let lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_kw" | "control_paren" = "none";
   let lastToken = "";
+
+  const isObjectLiteralStart = (): boolean => {
+    if (lastTokenKind === "none" || lastTokenKind === "control_paren") return false;
+    if (lastTokenKind === "keyword") {
+      // `else {` and `do {` open blocks; `return {`, `throw {`, `await {`, `in {`, etc. open object literals.
+      return lastToken !== "else" && lastToken !== "do";
+    }
+    if (lastTokenKind === "value") {
+      // `try {`, `finally {`, `function f() {`, `class C {` are blocks; `x {` is not an expression.
+      return false;
+    }
+    if (lastTokenKind === "control_kw") return false;
+    // Punctuation: `;`, `{`, `}` precede statements; `(`, `[`, `,`, `:`, `=`, `=>`, `?`, operators precede expressions.
+    return lastToken !== ";" && lastToken !== "{" && lastToken !== "}";
+  };
 
   while (i < len) {
     const ch = source[i]!;
@@ -216,10 +233,18 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
         continue;
       }
 
+      if (ch === "=" && next === ">") {
+        lastTokenKind = "punct";
+        lastToken = "=>";
+        i += 2;
+        continue;
+      }
+
       if (ch === "{") {
         if (templateExprBraceDepths.length > 0) {
           templateExprBraceDepths[templateExprBraceDepths.length - 1]! += 1;
         }
+        braceExprStack.push(isObjectLiteralStart());
         lastTokenKind = "punct";
         lastToken = "{";
         i++;
@@ -236,7 +261,8 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
           }
           templateExprBraceDepths[templateExprBraceDepths.length - 1] = top - 1;
         }
-        lastTokenKind = "punct";
+        const wasObjectExpr = braceExprStack.pop() ?? false;
+        lastTokenKind = wasObjectExpr ? "value" : "punct";
         lastToken = "}";
         i++;
         continue;

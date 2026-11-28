@@ -36,18 +36,22 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
   return function piCodemodeExtension(pi: ExtensionAPI): { controller: SessionController } {
     const rawSettings = opts.settings ?? readAgentSettingsSync();
     const config = resolveCodemodeConfig(rawSettings);
+    const ownToolMarker = Symbol("pi-codemode-override");
     const controller = new SessionController(pi, config, {
       extensionPathHint: opts.extensionPathHint,
+      ownToolMarker,
     });
-    const ownToolMarker = Symbol("pi-codemode-override");
 
     // 1. Register owned overrides (read, write, edit, sole job-mode bash)
     registerToolOverrides(pi, {
       getSessionId: () => controller.getSessionId(),
       getBranchId: () => controller.getBranchId(),
+      getBranchAncestorIds: () => controller.getBranchAncestorIds(),
+      createUndoBranchFilter: () => controller.createUndoBranchFilter(controller.getActiveOuterCallId() ?? undefined),
       getActiveOuterCallId: () => controller.getActiveOuterCallId(),
       getUndoStore: () => controller.getUndoStore(),
       getJobManager: () => controller.getJobManager(),
+      onJobLaunched: (jobId) => controller.notifyJobLaunched(jobId),
       fileQueue: controller.fileQueue,
       config,
       ownToolMarker,
@@ -145,10 +149,11 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       await controller.shutdown();
     });
 
-    pi.on("session_before_tree", async () => {
+    pi.on("session_before_tree", async (event) => {
       const inv = await controller.getVarsInventoryLine();
       if (!inv) return undefined;
-      return { customInstructions: inv };
+      const existing = (event as { preparation?: { customInstructions?: string } })?.preparation?.customInstructions;
+      return { customInstructions: existing ? `${existing}\n\n${inv}` : inv };
     });
 
     // Expose live vars() inventory to pi-note-context during context rollover (SPEC §3.4)
@@ -169,18 +174,43 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     pi.registerCommand("codemode", {
       description: "Manage pi-codemode runtime, snapshots, undo history, and personal helper library",
       async handler(args: string, ctx: ExtensionContext) {
-        const sub = args.trim().split(/\s+/)[0] ?? "status";
+        const trimmed = args.trim();
+        const sub = trimmed ? trimmed.split(/\s+/)[0]! : "status";
         if (sub === "purge") {
+          if (ctx.hasUI && typeof ctx.ui?.confirm === "function") {
+            const ok = await ctx.ui.confirm(
+              "Purge all pi-codemode encrypted snapshots?",
+              "This permanently removes all saved Track B snapshots across sessions.",
+            );
+            if (!ok) {
+              ctx.ui.notify("Cancelled pi-codemode snapshot purge.", "info");
+              return;
+            }
+          }
           await controller.snapshotStore.purgeAll();
           ctx.ui.notify("Purged all pi-codemode encrypted snapshots.", "info");
           return;
         }
         if (sub === "undo-purge") {
+          if (ctx.hasUI && typeof ctx.ui?.confirm === "function") {
+            const ok = await ctx.ui.confirm(
+              "Purge pi-codemode undo history?",
+              "This permanently clears tracked file undo history for this session.",
+            );
+            if (!ok) {
+              ctx.ui.notify("Cancelled pi-codemode undo history purge.", "info");
+              return;
+            }
+          }
           await controller.getUndoStore().purge();
           ctx.ui.notify("Purged pi-codemode undo history.", "info");
           return;
         }
         if (sub === "recycle") {
+          if (controller.getActiveOuterCallId()) {
+            ctx.ui.notify("Cannot recycle VM while a codemode cell is currently running.", "warning");
+            return;
+          }
           await controller.recycleVm(ctx);
           ctx.ui.notify("Recycled pi-codemode VM (Track A helpers preserved).", "info");
           return;
@@ -194,10 +224,17 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
           ctx.ui.notify(msg, "info");
           return;
         }
-        const inv = (await controller.getVarsInventoryLine()) ?? "VM not started (lazy).";
+        if (sub === "status") {
+          const inv = (await controller.getVarsInventoryLine()) ?? "VM not started (lazy).";
+          ctx.ui.notify(
+            `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | ${inv}`,
+            "info",
+          );
+          return;
+        }
         ctx.ui.notify(
-          `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | ${inv}`,
-          "info",
+          `Unknown /codemode subcommand "${sub}". Usage: /codemode [status | library | recycle | purge | undo-purge]`,
+          "warning",
         );
       },
     });

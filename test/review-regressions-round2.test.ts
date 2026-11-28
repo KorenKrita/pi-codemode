@@ -1,0 +1,630 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildCodemodeLoadout,
+  describeNamespace,
+  describeTool,
+  help,
+  resolveMcpServerTools,
+  searchTools,
+} from "../src/catalog/index.ts";
+import { PersonalLibraryStore } from "../src/continuity/index.ts";
+import type { KeyStore } from "../src/crypto/index.ts";
+import {
+  AssistantBatchLatch,
+  CellRunner,
+  formatPreview,
+  formatTable,
+  formatUnifiedDiff,
+  redactLedgerDetail,
+} from "../src/execution/index.ts";
+import {
+  UndoStore,
+  computeContentHash,
+  modify,
+  resolvePathSymlinkSafe,
+} from "../src/files/index.ts";
+import { createPiCodemodeExtension } from "../src/index.ts";
+import { JobManager } from "../src/jobs/index.ts";
+import { sliceTail } from "../src/jobs/protocol.ts";
+import { checkOwnFileOverrideActive } from "../src/pi-adapters/tool-overrides.ts";
+import { resolvePackageFile } from "../src/resolve-package-file.ts";
+import { VmClient } from "../src/runtime/index.ts";
+import { CELL_WRAPPER_HASH, stripPostludeRawBlocks } from "../src/source/index.ts";
+
+describe("Full-project review & live-test regressions (Round 2)", () => {
+  test("Block 1: raw-blocks object-literal division vs regex, CELL_WRAPPER_HASH, pre-aborted cell, forget() persistence, vars() safety, Promise.then cell-gen guard, indirect keep() shadow, library quarantine", async () => {
+    // B1-A1: division inside object literal must not be misread as regex literal
+    const parsed = stripPostludeRawBlocks([
+      "const obj = { ratio: a / b, tpl: `=== raw:FAKE ===` };",
+      "=== raw:REAL ===",
+      "hello\\nworld",
+      "=== end:REAL ===",
+    ].join("\n"));
+    expect(parsed.rawBlocks.REAL).toBe("hello\\nworld");
+    expect(parsed.jsSource).toContain("ratio: a / b");
+
+    // B1-A12: CELL_WRAPPER_HASH exported
+    expect(CELL_WRAPPER_HASH.length).toBe(64);
+
+    // B1-A10: invalid library manifest is quarantined without breaking valid sibling helper
+    const libDir = mkdtempSync(join(tmpdir(), "cm-lib-quarantine-"));
+    try {
+      const store = new PersonalLibraryStore(libDir);
+      await store.save("goodHelper", "function goodHelper(x) { return x + 1; }");
+      const manifestPath = join(libDir, "manifest.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { helpers: Record<string, unknown> };
+      manifest.helpers.badHelper = { file: "badHelper.js", sha256: "not-a-valid-hash", updatedAt: "now" };
+      writeFileSync(manifestPath, JSON.stringify(manifest), "utf8");
+      const loaded = await store.loadForVm();
+      expect(loaded.helpers.map((h) => h.name)).toEqual(["goodHelper"]);
+      expect(loaded.quarantined.map((q) => q.name)).toContain("badHelper");
+    } finally {
+      rmSync(libDir, { recursive: true, force: true });
+    }
+
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    try {
+      // B1-INC1: pre-aborted signal rejects before executing cell body
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const abortedRes = await vm.runCell({ source: "const shouldNotRun = 123;", signal: preAborted.signal });
+      expect(abortedRes.ok).toBe(false);
+      expect(abortedRes.errorKind).toBe("cancelled");
+      expect((await vm.getVars()).map((v) => v.name)).not.toContain("shouldNotRun");
+
+      // B1-INC2 / Live #4: forget() deletes let binding and does NOT resurrect it in subsequent cells
+      const c1 = await vm.runCell({ source: "let ephemeral = 42; return ephemeral;" });
+      expect(c1.ok).toBe(true);
+      expect(c1.value).toBe(42);
+      const c2 = await vm.runCell({ source: "const removed = forget('ephemeral'); return removed;" });
+      expect(c2.ok).toBe(true);
+      expect(c2.value).toBe(true);
+      const c3 = await vm.runCell({ source: "return typeof ephemeral;" });
+      expect(c3.ok).toBe(true);
+      expect(c3.value).toBe("undefined");
+      expect((await vm.getVars()).map((v) => v.name)).not.toContain("ephemeral");
+
+      // B1-A8: vars() must not invoke Object.prototype getters or crash on null-prototype objects
+      const c4a = await vm.runCell({
+        source: "const nullProto = Object.create(null); nullProto.a = 1;",
+      });
+      expect(c4a.ok).toBe(true);
+      const c4b = await vm.runCell({
+        source: [
+          "let getterFired = false;",
+          "Object.defineProperty(Object.prototype, '__cm_evil_getter', { get() { getterFired = true; return 1; }, configurable: true });",
+          "const list = vars();",
+          "delete Object.prototype.__cm_evil_getter;",
+          "return { getterFired, hasNullProto: list.some(v => v.name === 'nullProto') };",
+        ].join("\n"),
+      });
+      expect(c4b.ok).toBe(true);
+      expect(c4b.value).toEqual({ getterFired: false, hasNullProto: true });
+      // B1-A5: Promise.prototype.then reaction registered in a previous cell does not leak into next cell
+      const c5 = await vm.runCell({
+        source: [
+          "let leaked = false;",
+          "let resolveLeak;",
+          "const p = new Promise(r => { resolveLeak = r; });",
+          "p.then(() => { leaked = true; });",
+          "return 'armed';",
+        ].join("\n"),
+      });
+      expect(c5.ok).toBe(true);
+      const c6 = await vm.runCell({
+        source: "resolveLeak(); await Promise.resolve(); await Promise.resolve(); return leaked;",
+      });
+      expect(c6.ok).toBe(true);
+      expect(c6.value).toBe(false);
+
+      // Round-2 B1: Promise.prototype.then guard must support callable Proxies like `raw`
+      const c7 = await vm.runCell({
+        source: [
+          "const out = await Promise.all([Promise.resolve('NOTE').then(raw)]);",
+          "return out;",
+          "=== raw:NOTE ===",
+          "hello",
+          "=== end:NOTE ===",
+        ].join("\n"),
+      });
+      expect(c7.ok).toBe(true);
+      expect(c7.value).toEqual(["hello"]);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("Block 2: resolvePathSymlinkSafe POSIX symlink/.., modify CR+LF/trailing-blank/O(N) fallback, undo corruption isolation, UTF-8 sliceTail, JobManager ancestor ownership & terminal kill/adopt, resolvePackageFile", async () => {
+    // B2-B2: POSIX symlink/.. preserves symlink directory parent
+    const tmpRoot = mkdtempSync(join(tmpdir(), "cm-b2-"));
+    try {
+      const targetDir = join(tmpRoot, "real-sub", "nested");
+      mkdirSync(targetDir, { recursive: true });
+      const linkPath = join(tmpRoot, "link-nested");
+      symlinkSync(targetDir, linkPath);
+      const sibling = join(tmpRoot, "real-sub", "sibling.txt");
+      writeFileSync(sibling, "ok", "utf8");
+      const resolved = await resolvePathSymlinkSafe("link-nested/../sibling.txt", tmpRoot);
+      expect(resolved.endsWith("/real-sub/sibling.txt")).toBe(true);
+      expect(readFileSync(resolved, "utf8")).toBe("ok");
+
+      // B2-B4: untouched line keeps original EOL on CR+LF boundary edit
+      const mixed = Buffer.from("one\rtwo\nthree\n", "utf8");
+      const mod1 = modify(mixed, (lf) => lf.replace("two", "TWO"));
+      expect(mod1.toString("utf8")).toBe("one\rTWO\nthree\n");
+
+      // B2-B5: adding a trailing blank line is preserved (while single-line no-EOF-newline contract stays intact)
+      const noTrail = Buffer.from("a\nb", "utf8");
+      const mod2 = modify(noTrail, (lf) => `${lf}\n\n`);
+      expect(mod2.toString("utf8")).toBe("a\nb\n\n");
+      // B2-B6: large 2000-line completely-changed file finishes quickly via O(N) fallback
+      const bigA = Buffer.from(Array.from({ length: 2000 }, (_, i) => `old-${i}`).join("\n"), "utf8");
+      const bigB = Array.from({ length: 2000 }, (_, i) => `new-${i}`).join("\n");
+      const t0 = performance.now();
+      const modBig = modify(bigA, () => bigB);
+      expect(performance.now() - t0).toBeLessThan(1000);
+      expect(modBig.toString("utf8")).toBe(bigB);
+
+      // Round-2 B3: large >800 edit-distance diff preserves untouched middle mixed CRLF/LF & BOM via patience anchors
+      const mixedBigLines: string[] = [];
+      for (let i = 0; i < 3000; i++) {
+        mixedBigLines.push(`row${i}${i % 2 === 0 ? "\r\n" : "\n"}`);
+      }
+      const mixedBigBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(mixedBigLines.join(""), "utf8")]);
+      const modMixedBig = modify(mixedBigBuf, (lf) => {
+        const arr = lf.split("\n");
+        for (let i = 0; i < 900; i++) arr[i] = `changed${i}`;
+        arr.splice(900, 0, "inserted-line");
+        arr[2500] = "far-changed";
+        return `${arr.join("\n")}\n`;
+      });
+      const modMixedStr = modMixedBig.subarray(3).toString("utf8");
+      expect(modMixedBig[0]).toBe(0xef);
+      expect(modMixedStr).toContain("row920\r\nrow921\nrow922\r\n");
+      expect(modMixedStr.endsWith("\n\n") || modMixedStr.endsWith("\r\n\r\n")).toBe(true);
+
+      // Round-2 INC1: POSIX filename with literal `..` and `\` is NOT rewritten as directory separator
+      if (process.platform !== "win32") {
+        const subDir = join(tmpRoot, "version..1");
+        mkdirSync(subDir, { recursive: true });
+        const nestedPath = join(subDir, "notes.txt");
+        const literalPath = join(tmpRoot, "version..1\\notes.txt");
+        writeFileSync(nestedPath, "nested", "utf8");
+        writeFileSync(literalPath, "literal", "utf8");
+        const resolvedLit = await resolvePathSymlinkSafe("version..1\\notes.txt", tmpRoot);
+        expect(resolvedLit).toBe(literalPath);
+        expect(readFileSync(resolvedLit, "utf8")).toBe("literal");
+      }
+      // B2-B9: UndoStore isolates corrupted .undo entry so valid sibling entries reload
+      const undoDir = join(tmpRoot, "undo");
+      const rawKey = Buffer.alloc(32, 0x42);
+      const ks: KeyStore = { available: true, backendName: "test", getOrCreateKey: async () => rawKey, deleteKey: async () => {} };
+      const u1 = new UndoStore({ storageMode: "encrypted-disk", directory: undoDir, keyStore: ks });
+      const fileA = join(tmpRoot, "a.txt");
+      const v0 = Buffer.from("v0", "utf8");
+      const v1 = Buffer.from("v1", "utf8");
+      const v2 = Buffer.from("v2", "utf8");
+      const entry = await u1.recordMutation({
+        branchId: "b1",
+        filePath: fileA,
+        preHash: computeContentHash(v0),
+        postHash: computeContentHash(v1),
+        preBytes: v0,
+      });
+      writeFileSync(join(undoDir, "corrupted-entry.undo"), Buffer.from("garbage-bytes"));
+      const u2 = new UndoStore({ storageMode: "encrypted-disk", directory: undoDir, keyStore: ks });
+      const listed = await u2.list("b1", fileA);
+      expect(listed.map((e) => e.id)).toEqual([entry.id]);
+
+      // B2-B7: isTokenChainCurrent returns false after a concurrent newer mutation
+      expect(await u2.isTokenChainCurrent({ undoEntryIds: [entry.id], filePath: fileA, branchId: "b1" })).toBe(true);
+      await u2.recordMutation({
+        branchId: "b1",
+        filePath: fileA,
+        preHash: computeContentHash(v1),
+        postHash: computeContentHash(v2),
+        preBytes: v1,
+      });
+      expect(await u2.isTokenChainCurrent({ undoEntryIds: [entry.id], filePath: fileA, branchId: "b1" })).toBe(false);
+
+      // B2-B11: sliceTail never exceeds byte budget or emits replacement char U+FFFD on multi-byte UTF-8
+      const multi = Buffer.from("你好世界测试数据", "utf8"); // 3 bytes per char = 24 bytes
+      const sliced = sliceTail(multi, { bytes: 7 });
+      expect(Buffer.byteLength(sliced, "utf8")).toBeLessThanOrEqual(7);
+      expect(sliced).not.toContain("\uFFFD");
+      expect(sliced).toBe("数据");
+
+      // Live #2 & B2-B11: JobManager ancestor ownership, commandSummary redaction, terminal kill & adopt
+      const jobRunDir = join(tmpRoot, "jrun");
+      const jobReceiptDir = join(tmpRoot, "jrec");
+      const jm = new JobManager({ runDir: jobRunDir, receiptDir: jobReceiptDir });
+      const job = await jm.launch({
+        command: "echo done-ok; echo TOKEN=sk-secretvalue1234567890 > /dev/null",
+        cwd: tmpRoot,
+        branchId: "leaf-1",
+        waitForMs: 3000,
+      });
+      expect(job.initial.outcome).toBe("finished");
+      const ancestors = new Set(["root", "leaf-1", "leaf-2"]);
+      // Descendant branch leaf-2 with leaf-1 in ancestors can inspect & tail
+      const ownStatus = await jm.status(job.jobId, "leaf-2", ancestors);
+      expect(ownStatus.commandSummary).toContain("[REDACTED]");
+      expect(ownStatus.commandSummary).not.toContain("sk-secretvalue1234567890");
+      expect(await jm.tail(job.jobId, { branchId: "leaf-2", branchAncestorIds: ancestors })).toContain("done-ok");
+      // Cross-branch caller without ownership still sees neutral summary
+      const foreignStatus = await jm.status(job.jobId);
+      expect(foreignStatus.commandSummary).toBe("Shell command");
+      // Terminal kill returns existing receipt cleanly
+      const killedReceipt = await jm.kill(job.jobId, "leaf-2", ancestors);
+      expect(killedReceipt.exitCode).toBe(0);
+      // Terminal adopt updates exit.json ownership
+      const adoption = await jm.adopt(job.jobId, "branch-B", "takeover");
+      expect(adoption.toBranchId).toBe("branch-B");
+      expect(await jm.tail(job.jobId, { branchId: "branch-B" })).toContain("done-ok");
+
+      // B2-B12 / B4-B2: resolvePackageFile verifies package.json identity & throws instead of returning /$bunfs/
+      const fakeRoot = join(tmpRoot, "wrong-pkg");
+      mkdirSync(join(fakeRoot, "src/runtime"), { recursive: true });
+      writeFileSync(join(fakeRoot, "package.json"), JSON.stringify({ name: "wrong-package" }));
+      writeFileSync(join(fakeRoot, "src/runtime/vm-host.ts"), "// wrong");
+      const fakeAgentDir = join(tmpRoot, "agent");
+      mkdirSync(fakeAgentDir, { recursive: true });
+      writeFileSync(join(fakeAgentDir, "settings.json"), JSON.stringify({ packages: [fakeRoot] }));
+      const origAgent = process.env.PI_CODING_AGENT_DIR;
+      const origRoot = process.env.PI_CODEMODE_ROOT;
+      try {
+        process.env.PI_CODING_AGENT_DIR = fakeAgentDir;
+        delete process.env.PI_CODEMODE_ROOT;
+        expect(() =>
+          resolvePackageFile("./vm-host.ts", "file:///$bunfs/root/src/runtime/vm-client.ts", "src/runtime/vm-host.ts"),
+        ).toThrow(/Unable to locate on-disk/);
+      } finally {
+        if (origAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = origAgent;
+        if (origRoot === undefined) delete process.env.PI_CODEMODE_ROOT;
+        else process.env.PI_CODEMODE_ROOT = origRoot;
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("Block 3: deferred discovery & implicit mcp__ namespace, fallback hidden guard, formatter caps, ledger escaped-quote redaction, ALL_TOOLS + ffind fallback + admission guards", async () => {
+    // B3-A8: fallback flag does not un-hide a historical tool absent from registered/callable
+    const built = buildCodemodeLoadout(
+      {
+        declared: [{ name: "codemode" }],
+        callable: [{ name: "mcp__t3_code__list_threads", description: "List threads." }],
+        registered: [{ name: "codemode" }],
+        getExposure: (n) => (n === "mcp__t3_code__list_threads" ? "deferred" : "direct"),
+        getNamespace: () => undefined,
+        getPromptGuidelines: () => [],
+      },
+      {
+        fallback: { topLevelAsk: true },
+        branchHistoricalToolNames: ["ask_user_question"],
+      },
+    );
+    expect(built.hiddenDeclarations).toContain("ask_user_question");
+    expect(built.indexedExternalTools).toEqual([]); // deferred stays excluded from top-level prompt summary
+
+    // Live #1: deferred MCP tools & implicit mcp__<server>__<method> namespace ARE discoverable in help/searchTools/mcp-resolver
+    const snapshot = {
+      callable: [
+        { name: "mcp__t3_code__list_threads", description: "List T3 threads." },
+        { name: "mcp__t3_code__send_message", description: "Send T3 message." },
+      ],
+      getExposure: () => "deferred",
+      getNamespace: () => undefined,
+    };
+    expect(searchTools("threads", snapshot).map((t) => t.name)).toEqual(["mcp__t3_code__list_threads"]);
+    expect(describeTool("mcp__t3_code__list_threads", snapshot)).toContain("list_threads");
+    expect(describeNamespace("t3_code", snapshot)).toContain("MCP namespace: mcp__t3_code");
+    expect(help(undefined, snapshot)).toContain("MCP namespaces: mcp__t3_code");
+    const resolvedNs = resolveMcpServerTools("t3_code", snapshot.callable, () => undefined);
+    expect(resolvedNs?.$tools()).toEqual(["list_threads", "send_message"]);
+
+    // B3-A12: formatter hard bounds
+    const hugeKey = "k".repeat(500);
+    const prevStr = formatPreview({ [hugeKey]: "v".repeat(5000) }, { maxTotalChars: 300 });
+    expect(prevStr.length).toBeLessThanOrEqual(320);
+    const wideRows = [Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`col_${i}`, "x".repeat(100)]))];
+    const tbl = formatTable(wideRows, { maxColumns: 5, maxCellChars: 10 });
+    expect(tbl).toContain("35 more columns omitted");
+    const diffOut = formatUnifiedDiff(
+      Array.from({ length: 100 }, (_, i) => `a${i}`).join("\n"),
+      Array.from({ length: 100 }, (_, i) => `b${i}`).join("\n"),
+      { maxLines: 20 },
+    );
+    expect(diffOut).toContain("more diff lines omitted");
+
+    // B3-A4: escaped quotes inside JSON secret + redact before slice
+    const redacted = redactLedgerDetail(`${"x".repeat(110)} "password": "abc\\"def_secret_tail"`, 120);
+    expect(redacted).not.toContain("def_secret_tail");
+    expect(redacted).not.toContain("abc");
+
+    // Live #1, Live #3, B3-A5, B1-A9 (indirect keep shadow): real CellRunner verification
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-b3-runner-"));
+    try {
+      const executed: Array<{ name: string; args: unknown }> = [];
+      const runner = new CellRunner({
+        sessionId: "s-b3",
+        branchId: "b-1",
+        cwd: tmpDir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") }),
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "find", description: "Find files" },
+            { name: "mcp__t3_code__list_threads", description: "List threads" },
+          ],
+          getExposure: (n) => (n.startsWith("mcp__") ? "deferred" : "direct"),
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, args) => {
+            executed.push({ name, args });
+            return { isError: false, text: "ok", structuredContent: { matched: name } };
+          },
+        },
+        onTerminalControl: async (req) => ({ text: `term:${req.kind}` }),
+      });
+
+      // ALL_TOOLS populated + ffind falls back to find + mcp("t3_code") works
+      const r1 = await runner.run({
+        toolCallId: "tc-1",
+        assistantEntryId: "a-1",
+        source: [
+          "const names = ALL_TOOLS.map(t => t.name);",
+          "const fRes = await ffind({ pattern: '*.ts' });",
+          "const t3Tools = await mcp('t3_code').$tools();",
+          "return { names, fRes, t3Tools };",
+        ].join("\n"),
+      });
+      expect(r1.ok).toBe(true);
+      expect(r1.cellExec?.value).toEqual({
+        names: ["find", "mcp__t3_code__list_threads"],
+        fRes: { matched: "find" },
+        t3Tools: ["list_threads"],
+      });
+
+      // B1-A9: indirect keep("f", capturedFn) rejects locally shadowed builtin
+      const r2 = await runner.run({
+        toolCallId: "tc-2",
+        assistantEntryId: "a-2",
+        source: [
+          "const Math = { PI: 7 };",
+          "const f = () => Math.PI;",
+          "await keep('f', f);",
+        ].join("\n"),
+      });
+      expect(r2.ok).toBe(false);
+      expect(r2.text).toContain("shadowed");
+    } finally {
+      await vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Block 4: ownToolMarker override check, Pi-native edit edits[] + BOM preservation, bash timeout seconds, same-cell keep.save, new_context vars sync, ask error normalization, wakeup filtering, session_before_tree append, /codemode command guards", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-b4-"));
+    try {
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, Array<(...args: any[]) => any>>();
+      const commands = new Map<string, any>();
+      const sentMessages: any[] = [];
+      const appendedEntries: any[] = [];
+
+      const piMock: any = {
+        registerTool: (def: any) => tools.set(def.name, def),
+        registerCommand: (name: string, def: any) => commands.set(name, def),
+        on: (ev: string, fn: any) => {
+          const list = handlers.get(ev) ?? [];
+          list.push(fn);
+          handlers.set(ev, list);
+        },
+        events: { on: () => {} },
+        sendMessage: (msg: any, opts: any) => sentMessages.push({ msg, opts }),
+        appendEntry: (type: string, data: any) => appendedEntries.push({ type, data }),
+        getAllTools: () =>
+          Array.from(tools.values()).map((t) => ({
+            name: t.name,
+            parameters: t.parameters,
+            sourceInfo: { source: "extension", path: "/fake/ext.ts" },
+          })),
+      };
+
+      const ext = createPiCodemodeExtension({
+        settings: {
+          codemode: {
+            baseDir: join(tmpDir, "cm-base"),
+            jobRunDir: join(tmpDir, "cm-jobs"),
+            snapshots: "off",
+            undoStorage: "memory",
+          },
+        },
+      });
+      const { controller } = ext(piMock);
+
+      // B4-B3/A4: foreign non-builtin override without ownToolMarker is rejected
+      const foreignMarker = Symbol("foreign");
+      expect(checkOwnFileOverrideActive(piMock, "write", undefined, foreignMarker)).toBe(false);
+
+      // B4-B4 & B2-INC1: Pi-native edit({ path, edits: [{ oldText, newText }] }) preserves UTF-8 BOM
+      const bomFile = join(tmpDir, "bom.txt");
+      writeFileSync(bomFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("alpha\nbeta\n", "utf8")]));
+      const editTool = tools.get("edit");
+      await editTool.execute(
+        "e-1",
+        {
+          path: "bom.txt",
+          edits: [
+            { oldText: "alpha", newText: "ALPHA" },
+            { oldText: "beta", newText: "BETA" },
+          ],
+        },
+        undefined,
+        undefined,
+        { cwd: tmpDir },
+      );
+      const afterEdit = readFileSync(bomFile);
+      expect(afterEdit[0]).toBe(0xef);
+      expect(afterEdit[1]).toBe(0xbb);
+      expect(afterEdit[2]).toBe(0xbf);
+      expect(afterEdit.subarray(3).toString("utf8")).toBe("ALPHA\nBETA\n");
+
+      // B4-B5: Pi-native bash({ command, timeout }) in seconds
+      const bashTool = tools.get("bash");
+      await expect(
+        bashTool.execute(
+          "b-1",
+          { command: "sleep 5", timeout: 0.15, waitForMs: 2000 },
+          undefined,
+          undefined,
+          { cwd: tmpDir },
+        ),
+      ).rejects.toThrow(/status=killed/);
+
+      // B4-B11: getCachedVarsInventoryLine returns null before VM starts
+      expect(controller.getCachedVarsInventoryLine()).toBeNull();
+
+      // B3-INC1, B4-A9, B4-B10, B4-INC2: codemode execution checks
+      const codemodeTool = tools.get("codemode");
+      let varsSeenDuringNewContext: string | null = "";
+      const makeCtx = (leafId = "leaf-1", extraTools: Record<string, (args: any) => Promise<any>> = {}) => ({
+        cwd: tmpDir,
+        hasUI: true,
+        ui: {
+          confirm: async () => true,
+          notify: () => {},
+        },
+        tools: Array.from(tools.values()),
+        sessionManager: {
+          getSessionId: () => "sess-1",
+          getLeafId: () => leafId,
+          getBranch: () => [
+            { id: "root" },
+            { id: "leaf-1" },
+          ],
+        },
+        executeTool: async (name: string, args: any) => {
+          if (extraTools[name]) return extraTools[name](args);
+          const t = tools.get(name);
+          const result = await t.execute("nested", args, undefined, undefined, { cwd: tmpDir });
+          return { result, isError: false, durationMs: 1 };
+        },
+      });
+
+      // B3-INC1: keep("f", ...) + keep.save("f") in the SAME cell succeeds
+      const keepRes = await codemodeTool.execute(
+        "cm-keep",
+        { code: "await keep('double', x => x * 2); await keep.save('double');" },
+        undefined,
+        undefined,
+        makeCtx(),
+      );
+      expect(keepRes.isError).toBe(false);
+      expect(keepRes.content[0].text).toContain("Saved helper \"double\"");
+
+      // B4-A9: new_context() syncs cachedVarsInventoryLine BEFORE calling ctx.executeTool("new_context")
+      const ncRes = await codemodeTool.execute(
+        "cm-nc",
+        { code: "const freshVar = 999; await tools.new_context({});" },
+        undefined,
+        undefined,
+        makeCtx("leaf-1", {
+          new_context: async () => {
+            varsSeenDuringNewContext = controller.getCachedVarsInventoryLine();
+            return { result: { content: [{ type: "text", text: "rollover ok" }] }, isError: false, durationMs: 1 };
+          },
+        }),
+      );
+      expect(ncRes.isError).toBe(false);
+      expect(varsSeenDuringNewContext).toContain("freshVar");
+
+      // B4-B10: ask() throwing inside ctx.executeTool normalizes to structured not_displayed instead of crashing
+      const askRes = await codemodeTool.execute(
+        "cm-ask",
+        { code: "await ask([{ question: 'Q?', header: 'H', options: [{ label: 'A', description: 'A' }, { label: 'B', description: 'B' }] }]);" },
+        undefined,
+        undefined,
+        makeCtx("leaf-1", {
+          ask_user_question: async () => {
+            throw new Error("T3 dialog transport failed");
+          },
+        }),
+      );
+      expect(askRes.isError).toBe(false);
+      expect(askRes.content[0].text).toContain('"status": "not_displayed"');
+
+      // B4-B6: session_before_tree appends to existing customInstructions instead of overwriting
+      const beforeTreeHandlers = handlers.get("session_before_tree") ?? [];
+      const treeRes = await beforeTreeHandlers[0]!({
+        preparation: { customInstructions: "EXISTING_NOTE" },
+      });
+      expect(treeRes?.customInstructions).toContain("EXISTING_NOTE");
+      expect(treeRes?.customInstructions).toContain("Live codemode VM variables:");
+
+      // B4-INC1 / A8: wakeups filtered by branch/session and cleared on reset/shutdown
+      controller.setNoteContextBusy(true);
+      controller.enqueueJobWakeup({ jobId: "j-other", text: "stale", sessionId: "sess-1", ownerBranchId: "sibling-branch" });
+      controller.enqueueJobWakeup({ jobId: "j-mine", text: "ok", sessionId: "sess-1", ownerBranchId: "leaf-1" });
+      controller.setNoteContextBusy(false);
+      const flushed = controller.flushJobWakeups();
+      expect(flushed).toBe(1);
+      expect(sentMessages.map((m) => m.msg.details.jobId)).toEqual(["j-mine"]);
+
+      // B4-B12: /codemode unknown subcommand prints warning & purge cancellation respects confirm=false
+      const cmd = commands.get("codemode");
+      const notices: Array<{ msg: string; level: string }> = [];
+      await cmd.handler("bogus", {
+        hasUI: true,
+        ui: { notify: (msg: string, level: string) => notices.push({ msg, level }), confirm: async () => false },
+      });
+      expect(notices.some((n) => n.level === "warning" && n.msg.includes("Usage:"))).toBe(true);
+
+      await cmd.handler("purge", {
+        hasUI: true,
+        ui: { notify: (msg: string, level: string) => notices.push({ msg, level }), confirm: async () => false },
+      });
+      expect(notices.some((n) => n.msg.includes("Cancelled"))).toBe(true);
+
+      // Round-2 B4: case-distinct sessionIds (ReviewA vs reviewa) get isolated job receiptDirs even on APFS
+      const makeSessionCtx = (sid: string) => ({
+        cwd: tmpDir,
+        sessionManager: { getSessionId: () => sid, getLeafId: () => "leaf-1", getBranch: () => [{ id: "root" }, { id: "leaf-1" }] },
+      });
+      controller.syncSessionMeta(makeSessionCtx("ReviewA") as any);
+      const jobA = await controller.getJobManager().launch({
+        command: "echo from-A",
+        cwd: tmpDir,
+        branchId: "leaf-1",
+        waitForMs: 2000,
+      });
+      expect(controller.getJobManager().scanReceipts()).toContain(jobA.jobId);
+      controller.syncSessionMeta(makeSessionCtx("reviewa") as any);
+      expect(controller.getJobManager().scanReceipts()).not.toContain(jobA.jobId);
+      await controller.shutdown();
+      expect(controller.getCachedVarsInventoryLine()).toBeNull();
+      // Post-shutdown wakeup enqueue does not sendMessage
+      const countBefore = sentMessages.length;
+      controller.enqueueJobWakeup({ jobId: "j-after-shutdown", text: "nope" });
+      expect(sentMessages.length).toBe(countBefore);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,6 +1,6 @@
 import { HOST_GLOBAL_NAMES } from "../source/index.ts";
-import { isCallableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
-import { resolveMcpServerTools } from "./mcp-resolver.ts";
+import { isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
+import { inferMcpNamespace, resolveMcpServerTools } from "./mcp-resolver.ts";
 import { formatJsonSchemaAsTs } from "./schema-ts.ts";
 
 export interface KeptHelperInfo {
@@ -95,11 +95,11 @@ const SUBHELPERS = {
 const globalDocs: ReadonlyMap<string, GlobalDoc> = new Map(Object.entries({ ...GLOBALS, ...SUBHELPERS }));
 
 function callable(snapshot: CatalogSnapshot): LoadoutToolInfo[] {
-  return snapshot.callable.filter(({ name }) => isCallableExposure(snapshot.getExposure?.(name)));
+  return snapshot.callable.filter(({ name }) => isDiscoverableExposure(snapshot.getExposure?.(name)));
 }
 
 function namespaceOf(name: string, snapshot: CatalogSnapshot): string | undefined {
-  return namespaceName(snapshot.getNamespace?.(name));
+  return namespaceName(inferMcpNamespace(name, snapshot.getNamespace?.(name)));
 }
 
 function resolveNamespace(name: string, snapshot: CatalogSnapshot, tools = callable(snapshot)) {

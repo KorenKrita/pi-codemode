@@ -43,14 +43,14 @@ const SECRET_PATTERNS = [
   /(basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   /(sk-[A-Za-z0-9_-]{12,})/g,
   /(ghp_[A-Za-z0-9]{16,})/g,
-  // Quoted values (e.g. JSON "password": "blue green") must redact the ENTIRE quoted string including spaces.
-  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*")([^"\r\n]{4,})/gi,
-  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*')([^'\r\n]{4,})/gi,
+  // Quoted values (e.g. JSON "password": "blue \"green\"") must redact the ENTIRE quoted string including escapes.
+  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*")((?:[^"\\\r\n]|\\.){4,})/gi,
+  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*')((?:[^'\\\r\n]|\\.){4,})/gi,
   // Unquoted values stop at whitespace or delimiters.
   /((?:api[_-]?key|token|secret|password|passwd|credential|authorization)\s*[:=]\s*)([^\s"',}]{4,})/gi,
 ];
 
-export function redactLedgerDetail(raw: string): string {
+export function redactLedgerDetail(raw: string, maxChars = MAX_DETAIL_CHARS): string {
   let out = raw;
   for (const pat of SECRET_PATTERNS) {
     out = out.replace(pat, (...args) => {
@@ -60,8 +60,8 @@ export function redactLedgerDetail(raw: string): string {
       return "[REDACTED]";
     });
   }
-  if (out.length > MAX_DETAIL_CHARS) {
-    return `${out.slice(0, MAX_DETAIL_CHARS - 3)}...`;
+  if (out.length > maxChars) {
+    return `${out.slice(0, Math.max(0, maxChars - 3))}...`;
   }
   return out;
 }

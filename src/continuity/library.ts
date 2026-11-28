@@ -18,25 +18,43 @@ interface Manifest {
 export class PersonalLibraryStore {
   constructor(readonly baseDir = join(homedir(), ".pi", "agent", "codemode", "library")) {}
 
-  private async manifest(): Promise<Manifest> {
+  private async readManifestPartitioned(): Promise<{
+    helpers: Manifest["helpers"];
+    invalid: Array<{ ok: false; track: "personal"; name: string; error: string }>;
+  }> {
     await ensurePrivateDir(this.baseDir);
     let raw: string;
     try {
       raw = await readFile(join(this.baseDir, "manifest.json"), "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-      return { helpers: Object.create(null) };
+      return { helpers: Object.create(null), invalid: [] };
     }
-    const { helpers } = JSON.parse(raw) as Manifest;
+    const parsed = JSON.parse(raw) as Partial<Manifest>;
+    const rawHelpers = parsed?.helpers && typeof parsed.helpers === "object" ? parsed.helpers : {};
     const entries: Manifest["helpers"] = Object.create(null);
-    for (const [name, entry] of Object.entries(helpers)) {
-      if (!isKeepIdentifier(name) || entry.file !== `${name}.js` ||
-          !/^[a-f0-9]{64}$/.test(entry.sha256) || typeof entry.updatedAt !== "string") {
-        throw new Error(`Invalid personal helper manifest entry: ${name}`);
+    const invalid: Array<{ ok: false; track: "personal"; name: string; error: string }> = [];
+    for (const [name, entry] of Object.entries(rawHelpers)) {
+      if (
+        !isKeepIdentifier(name) ||
+        !entry ||
+        typeof entry !== "object" ||
+        entry.file !== `${name}.js` ||
+        !/^[a-f0-9]{64}$/.test(entry.sha256) ||
+        typeof entry.updatedAt !== "string"
+      ) {
+        invalid.push({ ok: false, track: "personal", name, error: `Invalid personal helper manifest entry: ${name}` });
+        continue;
       }
       entries[name] = entry;
     }
-    return { helpers: entries };
+    return { helpers: entries, invalid };
+  }
+
+  private async manifest(): Promise<Manifest> {
+    const { helpers, invalid } = await this.readManifestPartitioned();
+    if (invalid.length > 0) throw new Error(invalid[0]!.error);
+    return { helpers };
   }
 
   private async writeManifest(manifest: Manifest): Promise<void> {
@@ -85,7 +103,10 @@ export class PersonalLibraryStore {
   }
 
   async loadForVm() {
-    const entries = await this.list();
+    const { helpers: manifestHelpers, invalid } = await this.readManifestPartitioned();
+    const entries = Object.keys(manifestHelpers)
+      .sort()
+      .map((name) => ({ name, ...manifestHelpers[name]! }));
     const loaded = await Promise.all(entries.map(async (entry) => {
       const { name, sha256 } = entry;
       try {
@@ -95,7 +116,7 @@ export class PersonalLibraryStore {
       }
     }));
     const helpers = loaded.filter((entry) => entry.ok);
-    const quarantined = loaded.filter((entry) => !entry.ok);
+    const quarantined = [...invalid, ...loaded.filter((entry) => !entry.ok)];
     const hash = createHash("sha256").update(JSON.stringify(helpers.map(({ name, sha256 }) => [name, sha256]))).digest("hex");
     return { helpers, hash, quarantined };
   }
