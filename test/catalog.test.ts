@@ -98,7 +98,7 @@ describe("buildCodemodeLoadout", () => {
     expect(CORE_CODEMODE_DESCRIPTION).toEndWith('help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output") for details.');
     expect(CORE_CODEMODE_DESCRIPTION).toContain("not a third editor");
     expect(CORE_CODEMODE_DESCRIPTION).toContain("write.bytes");
-    expect(CORE_CODEMODE_DESCRIPTION).toContain("do not declare const text");
+    expect(CORE_CODEMODE_DESCRIPTION).toContain("reserved host global names like text, raw");
     expect(CORE_CODEMODE_DESCRIPTION).not.toMatch(/\bmodels\b/);
 
     const names = (t3IndexPrefixes?: string[]) => buildCodemodeLoadout(loadout, {

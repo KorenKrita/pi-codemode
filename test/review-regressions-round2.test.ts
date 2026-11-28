@@ -2254,6 +2254,16 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(advHit?.backendCall).toBeUndefined();
       const narrowTbl = formatTable([{ item: "a", detail: "x".repeat(85) }]);
       expect(narrowTbl).toContain("x".repeat(85));
+      // V23: find/find.paths({ path }) defaults missing pattern to "", top-level preview string allows 800 chars, describeNamespace limited header shows all 3 counts
+      const v23Find = await runner.run({
+        toolCallId: "tc-v23-find",
+        assistantEntryId: "a-v23-find",
+        source: "const p = await find.paths({ path: 'src/**/*.ts' }); return { len: p.length, topPrev: (await preview('k'.repeat(500))).length };",
+      });
+      expect(v23Find.ok).toBe(true);
+      expect((v23Find.cellExec?.value as { len: number; topPrev: number }).len).toBe(2);
+      expect((v23Find.cellExec?.value as { len: number; topPrev: number }).topPrev).toBeGreaterThan(450);
+      expect(nsV22).toContain("showing 1 of 2 matching (3 total)");
 
     } finally {
       await vm.dispose();

@@ -61,8 +61,9 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
     if (v === null) return consume("null");
     if (v === undefined) return consume("undefined");
     if (typeof v === "string") {
-      if (v.length <= maxStr) return consume(JSON.stringify(v));
-      return consume(`${JSON.stringify(v.slice(0, maxStr))}… (${v.length} chars)`);
+      const strLimit = depth === 0 && opts.maxStringChars === undefined ? Math.max(maxStr, 800) : maxStr;
+      if (v.length <= strLimit) return consume(JSON.stringify(v));
+      return consume(`${JSON.stringify(v.slice(0, strLimit))}… (${v.length} chars)`);
     }
     if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") {
       return consume(String(v));

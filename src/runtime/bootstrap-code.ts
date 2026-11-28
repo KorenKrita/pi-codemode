@@ -613,8 +613,8 @@ export const PRELUDE_SOURCE = `
           const base = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim().replace(/\\/+$/, "").replace(/\\/\\*\\*$/, "") : "";
           obj.path = base ? base + "/**/" + g : "**/" + g;
           delete obj.glob;
-          if (obj.pattern === undefined) obj.pattern = "";
         }
+        if (obj.pattern === undefined) obj.pattern = "";
         // Rewrite pure glob patterns like "*" or "*.ts" paired with a directory path into exact path globs so fff never falls back to weak fuzzy matching.
         const pat = typeof obj.pattern === "string" ? obj.pattern.trim() : "";
         if ((pat === "*" || /^\\*\\.[A-Za-z0-9._-]+$/.test(pat)) && typeof obj.path === "string" && obj.path.trim()) {
@@ -654,8 +654,8 @@ export const PRELUDE_SOURCE = `
           const base = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim().replace(/\\/+$/, "").replace(/\\/\\*\\*$/, "") : "";
           obj.path = base ? base + "/**/" + g : "**/" + g;
           delete obj.glob;
-          if (obj.pattern === undefined) obj.pattern = "";
         }
+        if (obj.pattern === undefined) obj.pattern = "";
         const pat = typeof obj.pattern === "string" ? obj.pattern.trim() : "";
         if ((pat === "*" || /^\\*\\.[A-Za-z0-9._-]+$/.test(pat)) && typeof obj.path === "string" && obj.path.trim()) {
           const p = obj.path.trim().replace(/\\/+$/, "");

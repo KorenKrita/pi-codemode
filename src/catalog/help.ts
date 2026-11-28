@@ -68,7 +68,7 @@ const TOPICS = {
     "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (`outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
-    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; wrap temporary large values in `{ ... }` block scope so top-level const/let do not persist across cells), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
+    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while declarations inside `{ ... }` block scope do not), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
     "- await ask(questions): prompts the user and returns structured { status, dialogId, response } as the cell result",
     "- await advisor(): forwards cell outputs + effect ledger to advisor and returns its reply as the cell result",
@@ -599,9 +599,13 @@ function namespaceDoc(
   const omittedCount = Math.max(0, totalMatched - shownMethods.length);
   const short = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_");
   const countLabel =
-    totalMatched === allMethodNames.length
-      ? `${allMethodNames.length} tools`
-      : `${totalMatched} of ${allMethodNames.length} tools matching filter`;
+    omittedCount > 0
+      ? totalMatched === allMethodNames.length
+        ? `showing ${shownMethods.length} of ${allMethodNames.length} tools`
+        : `showing ${shownMethods.length} of ${totalMatched} matching (${allMethodNames.length} total)`
+      : totalMatched === allMethodNames.length
+        ? `${allMethodNames.length} tools`
+        : `${totalMatched} of ${allMethodNames.length} tools matching filter`;
 
   if (opts?.namesOnly) {
     const header = `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (namesOnly; call via mcp("${short}").<method>(args))`;
