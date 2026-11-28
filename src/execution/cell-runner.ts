@@ -692,32 +692,14 @@ export class CellRunner {
             if (typeof opts?.status === "string" && opts.status) return s.status === opts.status;
             return true;
           });
-          return filtered.map((s) => {
-            const compactReceipt =
-              s.receipt && typeof s.receipt === "object"
-                ? (() => {
-                    const {
-                      jobId: _j,
-                      commandSummary: _c,
-                      elapsedMs: _e,
-                      branchId: _b,
-                      ownerBranchId: _ob,
-                      ...rest
-                    } = s.receipt as unknown as Record<string, unknown>;
-                    return rest;
-                  })()
-                : undefined;
-            return {
-              ...s,
-              state: s.status,
-              ...(compactReceipt ? { receipt: compactReceipt } : {}),
-            };
-          });
+          return filtered.map((s) => compactJobSnapshot(s));
         }
 
         case "job": {
           const jobId = String(args[0] ?? "");
-          return this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds);
+          return compactJobSnapshot(
+            await this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds),
+          );
         }
 
         case "job_wait_for": {
@@ -757,8 +739,18 @@ export class CellRunner {
           const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId });
           try {
             const res = await this.deps.jobManager.kill(jobId, this.deps.branchId, this.deps.branchAncestorIds);
-            ledger.finish(eff, { status: "killed", jobId, detail: `killed job ${jobId}` });
-            return { killed: true, ...res };
+            const actuallyKilled = Boolean(res.killedBy) || Boolean(res.signal);
+            const alreadyExited = !actuallyKilled && res.exitCode !== null && res.exitCode !== undefined;
+            ledger.finish(eff, {
+              status: actuallyKilled ? "killed" : "ok",
+              jobId,
+              detail: actuallyKilled ? `killed job ${jobId}` : `job ${jobId} already exited (code ${res.exitCode})`,
+            });
+            return {
+              ...res,
+              killed: actuallyKilled,
+              ...(actuallyKilled ? {} : { alreadyExited }),
+            };
           } catch (err) {
             ledger.finish(eff, {
               status: "failed",
@@ -771,7 +763,9 @@ export class CellRunner {
 
         case "job_status": {
           const jobId = String(args[0] ?? "");
-          return this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds);
+          return compactJobSnapshot(
+            await this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds),
+          );
         }
 
         case "job_adopt": {
@@ -1103,4 +1097,26 @@ function formatCellOutputs(outputs: CellOutputEvent[]): string {
     parts.push(`<console_output>\n${consoles.join("\n")}\n</console_output>`);
   }
   return parts.join("\n");
+}
+
+function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(s: T): T & { state?: string } {
+  const compactReceipt =
+    s.receipt && typeof s.receipt === "object"
+      ? (() => {
+          const {
+            jobId: _j,
+            commandSummary: _c,
+            elapsedMs: _e,
+            branchId: _b,
+            ownerBranchId: _ob,
+            ...rest
+          } = s.receipt as Record<string, unknown>;
+          return rest;
+        })()
+      : undefined;
+  return {
+    ...s,
+    ...(typeof s.status === "string" ? { state: s.status } : {}),
+    ...(compactReceipt ? { receipt: compactReceipt } : {}),
+  };
 }

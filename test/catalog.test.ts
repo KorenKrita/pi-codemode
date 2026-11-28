@@ -262,7 +262,7 @@ declare const tools: {
     expect(tool).toBe(`${formatJsonSchemaAsTs("session_search", "Search the transcript.", schema)}\n\nGuidelines:\n  Report provenance.\nAlways.`);
     expect(tool).toBe(describeTool("session-search", snapshot));
     expect(help("reference-docs", snapshot)).toBe(describeNamespace("mcp__reference_docs", snapshot));
-    expect(help("reference-docs", snapshot)).toContain("get_document:");
+    expect(help("reference-docs", snapshot)).toContain("get_document({})");
     expect(help("reference-docs.get-document", snapshot)).toContain("mcp__reference_docs__get_document(args: Record<string, never>)");
     expect(help("tool_search", snapshot)).toStartWith("No help");
     expect(describeTool("mcp__reference_docs__delete_secret", snapshot)).toStartWith("No callable tool");

@@ -1517,6 +1517,32 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         leanKeys: ["call", "params"],
         nsHasCallHint: true,
       });
+
+      // 10. Round 5 V7 final polish: kill() on already-exited job reports killed: false + alreadyExited: true,
+      // status() compacts nested receipt like jobs(), zero-arg describeNamespace consistency, reserved identifier hint
+      const v7Check = await runner.run({
+        toolCallId: "tc-v7-1",
+        assistantEntryId: "a-v7-1",
+        source: [
+          "const exited = await $('echo done-fast').nothrow();",
+          "const st = await exited.status();",
+          "const killExited = await exited.kill();",
+          "return {",
+          "  statusReceiptHasDupJobId: st.receipt ? ('jobId' in st.receipt) : false,",
+          "  killExitedFlag: killExited.killed,",
+          "  killAlreadyExited: killExited.alreadyExited,",
+          "  killReceiptHasDupJobId: killExited.receipt ? ('jobId' in killExited.receipt) : false,",
+          "};",
+        ].join("\n"),
+      });
+      expect(v7Check.cellExec?.error).toBeUndefined();
+      expect(v7Check.ok).toBe(true);
+      expect(v7Check.cellExec?.value).toEqual({
+        statusReceiptHasDupJobId: false,
+        killExitedFlag: false,
+        killAlreadyExited: true,
+        killReceiptHasDupJobId: false,
+      });
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

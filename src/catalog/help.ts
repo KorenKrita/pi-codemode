@@ -386,7 +386,7 @@ function namespaceDoc(
       const summary = compactFirstSentence(tool.description);
       return params
         ? `- ${method}({ ${params} })${summary ? `: ${summary}` : ""}`
-        : `- ${method}: ({})${summary ? ` — ${summary}` : ""}`;
+        : `- ${method}({})${summary ? `: ${summary}` : ""}`;
     });
     const noteParts = [resolution.description, resolution.instructions]
       .filter((s): s is string => Boolean(s && s.trim()))

@@ -63,7 +63,7 @@ function renderObject(
       (commentMode === "all" || (commentMode === "opaque" && isOpaqueField(field)));
     return [
       ...(showComment
-        ? [`${indent}/** ${commentMode === "opaque" ? compactComment(description, 110) : comment(description)} */`]
+        ? [`${indent}/** ${commentMode === "opaque" ? compactComment(description, 180) : comment(description)} */`]
         : []),
       `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];

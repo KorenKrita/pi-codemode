@@ -243,7 +243,7 @@ export function wrapCellSource(
     const column = ident.loc ? ident.loc.start.column + 1 : 1;
     if (isReservedHostName(name)) {
       throw new CellWrapError(
-        `Cannot declare reserved host identifier "${name}" at line ${line}:${column}`,
+        `Cannot declare reserved host identifier "${name}" at line ${line}:${column} ("${name}" is a built-in codemode global; choose another variable name)`,
         line,
         column,
       );
