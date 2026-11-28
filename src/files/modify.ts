@@ -44,7 +44,7 @@ function myers(before: Line[], after: Line[]): Step[] {
 
   const midBefore = before.slice(prefix, before.length - suffix);
   const midAfter = after.slice(prefix, after.length - suffix);
-  const midSteps = myersCore(midBefore, midAfter);
+  const midSteps = myersCore(midBefore, midAfter) ?? patienceFallback(midBefore, midAfter);
 
   const steps: Step[] = [];
   for (let i = 0; i < prefix; i++) steps.push("keep");
@@ -53,9 +53,10 @@ function myers(before: Line[], after: Line[]): Step[] {
   return steps;
 }
 
-function myersCore(before: Line[], after: Line[]): Step[] {
+function myersCore(before: Line[], after: Line[]): Step[] | undefined {
   if (before.length === 0) return Array(after.length).fill("insert") as Step[];
   if (after.length === 0) return Array(before.length).fill("delete") as Step[];
+  if (Math.abs(before.length - after.length) > MAX_MYERS_D) return undefined;
 
   const trace: Map<number, number>[] = [];
   let frontier = new Map([[1, 0]]);
@@ -98,9 +99,45 @@ function myersCore(before: Line[], after: Line[]): Step[] {
     }
     frontier = next;
   }
-  // Fallback for large diffs exceeding MAX_MYERS_D: match unique lines via O(N log N) patience
-  // anchors first so untouched middle sections keep their exact original EOLs with O(N) memory.
-  return patienceFallback(before, after);
+  return undefined;
+}
+
+// Lines absent on the other side cannot be keeps. Remove them from the Myers search
+// so that large replacement hunks do not exhaust the budget before matching repeated lines.
+function matchSharedLines(before: Line[], after: Line[], bStart: number, bEnd: number, aStart: number, aEnd: number): Step[] | undefined {
+  const beforeTexts = new Set<string>();
+  for (let i = bStart; i < bEnd; i++) beforeTexts.add(before[i]!.text);
+  const sharedTexts = new Set<string>();
+  const sharedA: Line[] = [];
+  for (let j = aStart; j < aEnd; j++) {
+    const line = after[j]!;
+    if (beforeTexts.has(line.text)) {
+      sharedTexts.add(line.text);
+      sharedA.push(line);
+    }
+  }
+  if (sharedA.length === 0) return undefined;
+  if (sharedA.length === aEnd - aStart && sharedTexts.size === beforeTexts.size) return undefined;
+  const sharedB: Line[] = [];
+  for (let i = bStart; i < bEnd; i++) if (sharedTexts.has(before[i]!.text)) sharedB.push(before[i]!);
+  const sharedSteps = myersCore(sharedB, sharedA);
+  if (!sharedSteps) return undefined;
+
+  const steps: Step[] = [];
+  let b = 0;
+  let a = 0;
+  for (const step of sharedSteps) {
+    if (step === "keep") {
+      while (before[bStart++] !== sharedB[b]) steps.push("delete");
+      while (after[aStart++] !== sharedA[a]) steps.push("insert");
+      steps.push("keep");
+    }
+    if (step !== "insert") b++;
+    if (step !== "delete") a++;
+  }
+  for (let i = bStart; i < bEnd; i++) steps.push("delete");
+  for (let j = aStart; j < aEnd; j++) steps.push("insert");
+  return steps;
 }
 
 function patienceFallback(before: Line[], after: Line[]): Step[] {
@@ -123,13 +160,6 @@ function patienceFallback(before: Line[], after: Line[]): Step[] {
     if (beforeCounts.get(t) === 1 && afterCounts.get(t) === 1) {
       pairs.push({ bi: beforePos.get(t)!, aj: j });
     }
-  }
-
-  if (pairs.length === 0) {
-    const fallback: Step[] = [];
-    for (let i = 0; i < before.length; i++) fallback.push("delete");
-    for (let j = 0; j < after.length; j++) fallback.push("insert");
-    return fallback;
   }
 
   // Patience LIS on `bi` (O(K log K))
@@ -158,37 +188,30 @@ function patienceFallback(before: Line[], after: Line[]): Step[] {
   let prevB = 0;
   let prevA = 0;
   const diffGap = (bStart: number, bEnd: number, aStart: number, aEnd: number) => {
-    const gapB = before.slice(bStart, bEnd);
-    const gapA = after.slice(aStart, aEnd);
-    if (gapB.length === 0) {
-      for (let k = 0; k < gapA.length; k++) steps.push("insert");
-      return;
+    while (bStart < bEnd && aStart < aEnd && before[bStart]!.text === after[aStart]!.text) {
+      steps.push("keep");
+      bStart++;
+      aStart++;
     }
-    if (gapA.length === 0) {
-      for (let k = 0; k < gapB.length; k++) steps.push("delete");
-      return;
+    let suffix = 0;
+    while (bStart < bEnd && aStart < aEnd && before[bEnd - 1]!.text === after[aEnd - 1]!.text) {
+      suffix++;
+      bEnd--;
+      aEnd--;
     }
-    // Strip common prefix/suffix inside the gap, then run Myers if bounded, else linear replace.
-    let pre = 0;
-    const minL = Math.min(gapB.length, gapA.length);
-    while (pre < minL && gapB[pre]!.text === gapA[pre]!.text) pre++;
-    let suf = 0;
-    while (
-      suf < minL - pre &&
-      gapB[gapB.length - 1 - suf]!.text === gapA[gapA.length - 1 - suf]!.text
-    ) {
-      suf++;
+    if (bStart < bEnd && aStart < aEnd) {
+      const matches = bEnd - bStart + aEnd - aStart <= MAX_MYERS_D
+        ? myersCore(before.slice(bStart, bEnd), after.slice(aStart, aEnd))
+        : matchSharedLines(before, after, bStart, bEnd, aStart, aEnd);
+      if (matches) {
+        for (const step of matches) steps.push(step);
+        bStart = bEnd;
+        aStart = aEnd;
+      }
     }
-    for (let k = 0; k < pre; k++) steps.push("keep");
-    const subB = gapB.slice(pre, gapB.length - suf);
-    const subA = gapA.slice(pre, gapA.length - suf);
-    if (subB.length + subA.length <= MAX_MYERS_D) {
-      for (const s of myersCore(subB, subA)) steps.push(s);
-    } else {
-      for (let k = 0; k < subB.length; k++) steps.push("delete");
-      for (let k = 0; k < subA.length; k++) steps.push("insert");
-    }
-    for (let k = 0; k < suf; k++) steps.push("keep");
+    for (let i = bStart; i < bEnd; i++) steps.push("delete");
+    for (let j = aStart; j < aEnd; j++) steps.push("insert");
+    for (let k = 0; k < suffix; k++) steps.push("keep");
   };
 
   for (const anchor of anchors) {

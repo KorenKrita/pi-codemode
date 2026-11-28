@@ -218,6 +218,36 @@ describe("line-preserving modify", () => {
     }
   });
 
+  test("preserves stationary repeated block EOLs inside large replacement hunks", () => {
+    const eols = ["\r\n", "\r", "\n"];
+    for (const anchored of [false, true]) for (const [left, right] of [[409, 411], [411, 410], [414, 406]] as const) {
+      for (const block of [Array.from({ length: 6 }, () => "dup"), ["x", "y", "x", "y", "x", "y"]]) {
+        const beforePrefix = anchored ? "old-head\nanchor-start\n" : "";
+        const afterPrefix = anchored ? "new-head\nanchor-start\n" : "";
+        const formatted = block.map((line, i) => line + eols[i % eols.length]!).join("");
+        const input = b(`\ufeff${beforePrefix}${"old-left\n".repeat(410)}${formatted}${"old-right\n".repeat(410)}`);
+        const next = `${afterPrefix}${"new-left\n".repeat(left)}${block.join("\n")}\n${"new-right\n".repeat(right)}`;
+        const output = modify(input, () => next);
+        expect(output.subarray(3).toString().replace(/\r\n|\r/g, "\n")).toBe(next);
+        expect(output).toEqual(b(`\ufeff${afterPrefix}${"new-left\n".repeat(left)}${formatted}${"new-right\n".repeat(right)}`));
+        expect(modify(input, (s) => s)).toEqual(input);
+      }
+    }
+  });
+
+  test("matches large repeated blocks on both sides of an internal replacement", () => {
+    const left = "x\r\ny\rx\ny\r\nx\ry\n".repeat(200);
+    const right = "z\rw\nz\r\nw\rz\nw\r\n".repeat(200);
+    const input = b(`${"old\n".repeat(410)}${left}old-mid\r${right}${"old\n".repeat(409)}end`);
+    const expected = `${"new\n".repeat(411)}${left}new-mid\r${right}${"new\n".repeat(409)}stop`;
+    const normalize = (s: string) => s.replace(/\r\n|\r/g, "\n");
+    const next = normalize(expected);
+    const output = modify(input, () => next);
+    expect(normalize(output.toString())).toBe(next);
+    expect(output).toEqual(b(expected));
+    expect(modify(input, (s) => s)).toEqual(input);
+  });
+
   test("uses deterministic Myers anchors around repetitions and distant hunks", () => {
     const input = b("A\r\ndup\rdup\nB\r\ndup\rC\r\n");
     const next = () => "A\ndup\nB\ndup\nnew\nC\n";
