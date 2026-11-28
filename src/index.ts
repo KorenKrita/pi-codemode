@@ -104,28 +104,19 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     });
 
     // 3. Lifecycle hooks
-    pi.on("tool_execution_start", (event, ctx) => {
-      controller.markToolExecutionStarted(event.parentToolCallId, event.toolName);
+    pi.on("tool_execution_end", (event, ctx) => {
       if (!event.parentToolCallId) {
-        controller.handleTopLevelTerminalStart(event.toolName, event.toolCallId, ctx);
+        controller.handleTopLevelTerminalEnd(event.toolName, event.toolCallId, event.durationMs, ctx);
       }
-    });
-
-    pi.on("tool_call", (event, ctx) => {
-      if (!event.parentToolCallId) {
-        controller.handleTopLevelTerminalStart(event.toolName, event.toolCallId, ctx);
-      }
-      return undefined;
     });
 
     pi.on("turn_end", async (event, ctx) => {
-      await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx);
+      await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx, event.messageEntryId);
     });
 
     pi.on("agent_settled", () => {
-      controller.flushJobWakeups();
+      controller.handleAgentSettled();
     });
-
     // Listen to pi-note-context idleTidy busy/idle signals (SPEC §1.5 & §6.4)
     pi.events?.on?.("pi-note-context:busy", () => {
       controller.setNoteContextBusy(true);
