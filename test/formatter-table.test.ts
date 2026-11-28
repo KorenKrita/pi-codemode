@@ -1,0 +1,38 @@
+import { describe, expect, test } from "bun:test";
+import { formatTable } from "../src/execution/formatters.ts";
+
+describe("Markdown table output", () => {
+  test("escapes literal pipes in discovered headers and string, JSON, and primitive cells", () => {
+    expect(formatTable([{ "a|b": "c|d", json: { value: "e|f" } }, "g|h"])
+      .split("\n").map((line) => line.split(/(?<!\\)\|/).slice(1, -1).map((cell) => cell.trim()))).toEqual([
+      ["a\\|b", "json", "value"],
+      ["----", "----------------", "-----"],
+      ["c\\|d", '{"value":"e\\|f"}', ""],
+      ["", "", "g\\|h"],
+    ]);
+  });
+
+  test("preserves runs of backslashes immediately before pipes", () => {
+    const header = "a\\|b";
+    const cell = "c\\\\|d";
+    const lines = formatTable([{ [header]: cell }], { columns: [header] }).split("\n");
+    expect(lines[0]).toBe("| a" + "\\".repeat(3) + "|b   |");
+    expect(lines[2]).toBe("| c" + "\\".repeat(5) + "|d |");
+  });
+
+  test("applies cell truncation before escaping and retains row and column limits", () => {
+    const output = formatTable([{ "a|b|cd": "x|y|zz", ignored: true }, { ignored: false }], {
+      columns: ["a|b|cd", "ignored"], maxCellChars: 5, maxColumns: 1, maxRows: 1,
+    });
+    expect(output.split("\n")).toEqual([
+      "| a\\|b\\|… |",
+      "| ------- |",
+      "| x\\|y\\|… |",
+      "… (1 more columns omitted)",
+      "… (1 more rows omitted)",
+    ]);
+    const bounded = formatTable(["|".repeat(200)], { maxCellChars: 200, maxTotalChars: 128 });
+    expect(bounded).toContain("chars truncated");
+    expect(bounded.length).toBeLessThanOrEqual(128);
+  });
+});

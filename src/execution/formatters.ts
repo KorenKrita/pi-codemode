@@ -152,7 +152,8 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
       }
     }
     const single = raw.replace(/\r?\n/g, " ");
-    return single.length > maxCell ? `${single.slice(0, maxCell - 1)}…` : single;
+    const clipped = single.length > maxCell ? `${single.slice(0, maxCell - 1)}…` : single;
+    return clipped.replace(/(\\*)\|/g, (_, slashes: string) => `${slashes}${slashes}\\|`);
   };
 
   const headers = cols.map((c) => cellText(c));
