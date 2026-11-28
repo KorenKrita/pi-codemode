@@ -66,4 +66,17 @@ describe("Markdown table output", () => {
     expect(bounded).toContain("chars truncated");
     expect(bounded.length).toBeLessThanOrEqual(128);
   });
+
+  test("aligns CJK and ASCII columns by monospace display width", () => {
+    const output = formatTable([
+      { id: 1, name: "中文测试", status: "ok" },
+      { id: 2, name: "English", status: "ok" },
+    ]);
+    expect(output.split("\n")).toEqual([
+      "| id  | name     | status |",
+      "| --- | -------- | ------ |",
+      "| 1   | 中文测试 | ok     |",
+      "| 2   | English  | ok     |",
+    ]);
+  });
 });

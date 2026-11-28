@@ -243,6 +243,52 @@ function escapeTablePipes(text: string): string {
   return out + plain(text.slice(offset));
 }
 
+function isZeroWidthCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff
+  );
+}
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function displayWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (isZeroWidthCodePoint(cp)) continue;
+    width += isWideCodePoint(cp) ? 2 : 1;
+  }
+  return width;
+}
+
+function padDisplayEnd(text: string, targetWidth: number): string {
+  const pad = targetWidth - displayWidth(text);
+  return pad > 0 ? `${text}${" ".repeat(pad)}` : text;
+}
+
 export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   if (!Array.isArray(rows) || rows.length === 0) {
     return "(empty table)";
@@ -296,8 +342,8 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
     ),
   ];
 
-  const widths = cols.map((_, ci) => Math.max(...matrix.map((r) => r[ci]!.length), 3));
-  const fmtRow = (r: string[]) => `| ${r.map((cell, ci) => cell.padEnd(widths[ci]!)).join(" | ")} |`;
+  const widths = cols.map((_, ci) => Math.max(...matrix.map((r) => displayWidth(r[ci]!)), 3));
+  const fmtRow = (r: string[]) => `| ${r.map((cell, ci) => padDisplayEnd(cell, widths[ci]!)).join(" | ")} |`;
   const sep = `| ${widths.map((w) => "-".repeat(w)).join(" | ")} |`;
 
   const lines = [fmtRow(matrix[0]!), sep, ...matrix.slice(1).map(fmtRow)];
