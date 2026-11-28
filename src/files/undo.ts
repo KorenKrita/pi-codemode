@@ -16,6 +16,7 @@ import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
 const MAX_ENTRIES = 100;
 const MAX_BYTES = 50 * 1024 * 1024;
 const DISK_ENTRY = /^[0-9a-f-]{36}\.undo$/;
+const DISK_HISTORY_FILE = /^[0-9a-f-]{36}\.undo(?:\.pending)?$/;
 
 export interface UndoMutation {
   branchId: string;
@@ -215,9 +216,37 @@ export class UndoStore {
   }
 
   purge(branchId?: string): Promise<void> {
-    return this.run(() => this.removeEntries([...this.entries.values()]
-      .filter(({ meta }) => branchId === undefined || meta.branchId === branchId)
-      .map(({ meta }) => meta.id)));
+    if (!this.disk || branchId !== undefined) {
+      return this.run(async () => {
+        await this.removeEntries([...this.entries.values()]
+          .filter(({ meta }) => branchId === undefined || meta.branchId === branchId)
+          .map(({ meta }) => meta.id));
+        if (this.disk) {
+          const files = await this.readDiskDirectory(this.disk.directory);
+          if (files.some((name) => DISK_HISTORY_FILE.test(name) && !this.entries.has(name.slice(0, -5)))) {
+            throw new Error("Encrypted undo purge incomplete; some records have unknown branch ownership");
+          }
+        }
+      });
+    }
+    const { directory } = this.disk;
+    return this.run(async () => {
+      this.vault.revokeEntries(new Set(this.entries.keys()));
+      let incomplete = false;
+      const files = await this.readDiskDirectory(directory);
+      const records = new Set(files.filter((name) => DISK_HISTORY_FILE.test(name)));
+      // Records may have been skipped during load, and clearing them doesn't require decrypting them.
+      for (const id of this.entries.keys()) records.add(`${id}.undo`);
+      for (const name of records) {
+        try {
+          await this.unlinkDiskFile(join(directory, name));
+          if (DISK_ENTRY.test(name)) this.forgetEntry(name.slice(0, -5));
+        } catch {
+          incomplete = true;
+        }
+      }
+      if (incomplete) throw new Error("Encrypted undo purge incomplete; some records could not be removed");
+    }, false);
   }
 
   async prepareUndo(opts: {
@@ -269,9 +298,9 @@ export class UndoStore {
     return this.run(() => this.removeEntries(ids));
   }
 
-  private run<T>(fn: () => T | Promise<T>): Promise<T> {
+  private run<T>(fn: () => T | Promise<T>, loadDisk = true): Promise<T> {
     const next = this.tail.then(async () => {
-      if (this.disk && !this.key) await this.loadDiskEntries(this.disk);
+      if (loadDisk && this.disk && !this.key) await this.loadDiskEntries(this.disk);
       return fn();
     });
     this.tail = next.then(() => {}, () => {});
@@ -297,13 +326,17 @@ export class UndoStore {
     return { meta, preBytes: meta.preHash === ABSENT_PREIMAGE ? null : bytes };
   }
 
-  private async loadDiskEntries({ directory, keyStore }: NonNullable<UndoStore["disk"]>): Promise<void> {
-    const key = await keyStore.getOrCreateKey();
-    if (key.length !== 32) throw new KeyStoreUnavailableError("Invalid key for encrypted undo", process.platform);
-    const files = await readdir(directory).catch((err: NodeJS.ErrnoException) => {
+  private readDiskDirectory(directory: string): Promise<string[]> {
+    return readdir(directory).catch((err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT") return [];
       throw err;
     });
+  }
+
+  private async loadDiskEntries({ directory, keyStore }: NonNullable<UndoStore["disk"]>): Promise<void> {
+    const key = await keyStore.getOrCreateKey();
+    if (key.length !== 32) throw new KeyStoreUnavailableError("Invalid key for encrypted undo", process.platform);
+    const files = await this.readDiskDirectory(directory);
     const metadata: DiskMetadata[] = [];
     for (const name of files) {
       if (!DISK_ENTRY.test(name)) continue;
@@ -322,19 +355,26 @@ export class UndoStore {
     this.key = key;
   }
 
+  private unlinkDiskFile(filePath: string): Promise<void> {
+    return unlink(filePath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+    });
+  }
+
+  private forgetEntry(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    this.entries.delete(id);
+    this.totalBytes -= entry.meta.byteLength;
+  }
+
   private async removeEntries(ids: readonly string[]): Promise<void> {
     // Revoke before awaiting disk I/O, so a pending purge can't race token consumption.
     this.vault.revokeEntries(new Set(ids));
     for (const id of ids) {
-      const entry = this.entries.get(id);
-      if (!entry) continue;
-      if (this.disk) {
-        await unlink(this.diskPath(id)).catch((err: NodeJS.ErrnoException) => {
-          if (err.code !== "ENOENT") throw err;
-        });
-      }
-      this.entries.delete(id);
-      this.totalBytes -= entry.meta.byteLength;
+      if (!this.entries.has(id)) continue;
+      if (this.disk) await this.unlinkDiskFile(this.diskPath(id));
+      this.forgetEntry(id);
     }
   }
 }
