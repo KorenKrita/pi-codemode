@@ -217,18 +217,22 @@ export class CellRunner {
       else if (typeof det?.exitCode === "number" || det?.exitCode === null) props.exitCode = det.exitCode;
       if (typeof sc?.status === "string") props.status = sc.status;
       else if (typeof det?.status === "string") props.status = det.status;
-      if (typeof det?.killedBy === "string") props.killedBy = det.killedBy;
+      if (typeof sc?.killedBy === "string") props.killedBy = sc.killedBy;
+      else if (typeof det?.killedBy === "string") props.killedBy = det.killedBy;
+      if (typeof sc?.signal === "string") props.signal = sc.signal;
+      else if (typeof det?.signal === "string") props.signal = det.signal;
       if (typeof det?.code === "string") props.code = det.code;
       if (typeof sc?.code === "string") props.code = sc.code;
       const txt = outcome.text;
-      const cmdMatch = /^Command failed \(job=([^,\n)]+), exit_code=([^,\n)]+)(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?\)(?::\n([\s\S]*))?$/.exec(txt);
+      const cmdMatch = /^Command failed \(job=([^,\n)]+), exit_code=([^,\n)]+)(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?(?:, signal=([^,\n)]+))?\)(?::\n([\s\S]*))?$/.exec(txt);
       if (cmdMatch) {
         props.jobId = cmdMatch[1];
-        props.exitCode = cmdMatch[2] === "signal" ? null : Number(cmdMatch[2]);
+        props.exitCode = /^-?\d+$/.test(cmdMatch[2]!) ? Number(cmdMatch[2]) : null;
         if (cmdMatch[3]) props.status = cmdMatch[3];
         if (cmdMatch[4]) props.killedBy = cmdMatch[4];
-        props.output = cmdMatch[5] ?? "";
-        props.code = props.killedBy === "timeout" ? "ETIMEDOUT" : props.status === "killed" ? "EKILLED" : "EXIT_NONZERO";
+        if (cmdMatch[5]) props.signal = cmdMatch[5];
+        props.output = cmdMatch[6] ?? "";
+        props.code = props.killedBy === "timeout" ? "ETIMEDOUT" : (props.status === "killed" || props.signal ? "EKILLED" : "EXIT_NONZERO");
       } else if (!props.code) {
         if (/\bHASH_MISMATCH\b/.test(txt) || /^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
         else if (/\bALREADY_EXISTS\b|File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
@@ -681,8 +685,9 @@ export class CellRunner {
         case "edit_batch": {
           const filePath = String(args[0] ?? "");
           if (!this.deps.nestedTools.isOwnFileOverrideActive("edit")) {
-            throw new Error(
-              `Refusing conditional edit("${filePath}"): active edit tool is not pi-codemode's override.`,
+            throw Object.assign(
+              new Error(`Refusing conditional edit("${filePath}"): active edit tool is not pi-codemode's override.`),
+              { code: "BACKEND_UNSUPPORTED", toolName: "edit" },
             );
           }
           const edits: Array<[string, string]> =
@@ -694,7 +699,15 @@ export class CellRunner {
           if (!pre.exists || pre.bytes === null) {
             throw Object.assign(new Error(`Cannot edit "${filePath}": file does not exist`), { code: "ENOENT", toolName: "edit" });
           }
-          const original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes);
+          let original: string;
+          try {
+            original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes);
+          } catch (err) {
+            throw Object.assign(
+              new Error(`Cannot edit "${filePath}": file is not valid UTF-8`),
+              { code: "INVALID_ENCODING", toolName: "edit", cause: err },
+            );
+          }
           const nextContent = applyEdits(original, edits);
           const outcome = await runNestedTool("edit", "edit", {
             path: filePath,
@@ -711,8 +724,9 @@ export class CellRunner {
           checkAdmission("modify", "modify_prepare");
           const filePath = String(args[0] ?? "");
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
-            throw new Error(
-              `Refusing modify("${filePath}"): active write tool is not pi-codemode's override.`,
+            throw Object.assign(
+              new Error(`Refusing modify("${filePath}"): active write tool is not pi-codemode's override.`),
+              { code: "BACKEND_UNSUPPORTED", toolName: "modify" },
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
@@ -722,10 +736,17 @@ export class CellRunner {
           }
           // Extract strict UTF-8 LF view without altering original bytes.
           let lfView = "";
-          modify(pre.bytes, (lf) => {
-            lfView = lf;
-            return lf;
-          });
+          try {
+            modify(pre.bytes, (lf) => {
+              lfView = lf;
+              return lf;
+            });
+          } catch (err) {
+            if (err && typeof err === "object" && !("toolName" in err)) {
+              Object.assign(err, { toolName: "modify" });
+            }
+            throw err;
+          }
           const prepareId = randomUUID();
           preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash });
           return { prepareId, lfText: lfView };
@@ -738,9 +759,17 @@ export class CellRunner {
           const prep = preparedModifies.get(prepareId);
           preparedModifies.delete(prepareId);
           if (!prep) {
-            throw new Error(`Invalid or expired modify prepareId for "${filePath}"`);
+            throw Object.assign(new Error(`Invalid or expired modify prepareId for "${filePath}"`), { code: "ESTALE", toolName: "modify" });
           }
-          const nextBytes = modify(prep.preBytes, () => nextLf);
+          let nextBytes: Buffer;
+          try {
+            nextBytes = modify(prep.preBytes, () => nextLf);
+          } catch (err) {
+            if (err && typeof err === "object" && !("toolName" in err)) {
+              Object.assign(err, { toolName: "modify" });
+            }
+            throw err;
+          }
           const nextText = nextBytes.toString("utf8");
           const outcome = await runNestedTool("write", "modify", {
             path: filePath,
@@ -790,8 +819,9 @@ export class CellRunner {
           const filePath = String(args[0] ?? "");
           const steps = Number(args[1] ?? 1);
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
-            throw new Error(
-              `Refusing undo("${filePath}"): active write tool is not pi-codemode's override.`,
+            throw Object.assign(
+              new Error(`Refusing undo("${filePath}"): active write tool is not pi-codemode's override.`),
+              { code: "BACKEND_UNSUPPORTED", toolName: "undo" },
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);

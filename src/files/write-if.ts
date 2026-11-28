@@ -168,7 +168,7 @@ export function applyEdits(original: string, edits: Array<[string, string]>): st
         hasCrlf && !oldStr.includes("\r\n") && original.replace(/\r\n/g, "\n").includes(oldStr)
           ? " (hint: file contains CRLF \\r\\n line endings; match using \\r\\n or use modify() for LF-normalized editing)"
           : "";
-      throw new Error(`Edit ${i + 1}: no match in original text${lfHint}`);
+      throw Object.assign(new Error(`Edit ${i + 1}: no match in original text${lfHint}`), { code: "EDIT_NO_MATCH", toolName: "edit" });
     }
     if (original.indexOf(oldStr, start + 1) !== -1) {
       let count = 0;
@@ -186,14 +186,14 @@ export function applyEdits(original: string, edits: Array<[string, string]>): st
         pos += Math.max(1, oldStr.length);
       }
       const suffix = count > lines.length ? ", ..." : "";
-      throw new Error(`Edit ${i + 1}: match is not unique (found ${count} matches at lines ${lines.join(", ")}${suffix})`);
+      throw Object.assign(new Error(`Edit ${i + 1}: match is not unique (found ${count} matches at lines ${lines.join(", ")}${suffix})`), { code: "EDIT_NOT_UNIQUE", toolName: "edit" });
     }
     return { start, end: start + oldStr.length, replacement };
   }).sort((a, b) => a.start - b.start);
   let cursor = 0;
   const chunks: string[] = [];
   for (const { start, end, replacement } of matches) {
-    if (start < cursor) throw new Error("Edits have overlapping match intervals in original text");
+    if (start < cursor) throw Object.assign(new Error("Edits have overlapping match intervals in original text"), { code: "EDIT_OVERLAP", toolName: "edit" });
     chunks.push(original.slice(cursor, start), replacement);
     cursor = end;
   }

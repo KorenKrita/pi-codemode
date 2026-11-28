@@ -294,7 +294,7 @@ export class UndoStore {
   }): Promise<string> {
     const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash } = opts;
     const filePath = await resolvePathSymlinkSafe(opts.filePath);
-    if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(new Error("Undo steps must be a positive integer"));
+    if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(Object.assign(new Error("Undo steps must be a positive integer"), { code: "EINVAL", toolName: "undo" }));
     return this.run(async () => {
       const chain = [...this.entries.values()]
         .filter(({ meta }) => {
@@ -306,11 +306,11 @@ export class UndoStore {
           return branchOk && meta.filePath === filePath;
         })
         .slice(-steps);
-      if (chain.length !== steps) throw new Error("Not enough undo history for this branch and file");
+      if (chain.length !== steps) throw Object.assign(new Error("Not enough undo history for this branch and file"), { code: "UNDO_NO_HISTORY", toolName: "undo" });
       let expected = currentHash;
       for (let i = chain.length - 1; i >= 0; i--) {
         const { meta } = chain[i]!;
-        if (meta.postHash !== expected) throw new Error("Undo hash chain mismatch; the file changed outside this history");
+        if (meta.postHash !== expected) throw Object.assign(new Error("Undo hash chain mismatch; the file changed outside this history"), { code: "HASH_MISMATCH", toolName: "undo" });
         expected = meta.preHash;
       }
       const target = chain[0]!;

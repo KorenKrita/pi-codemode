@@ -728,7 +728,10 @@ export const PRELUDE_SOURCE = `
     const prep = await callHost("modify_prepare", [p]);
     const nextLf = await fn(prep.lfText);
     if (typeof nextLf !== "string") {
-      throw new TypeError("modify(path, fn) transform function must return a string");
+      const err = new TypeError("modify(path, fn) transform function must return a string");
+      err.code = "INVALID_RETURN";
+      err.toolName = "modify";
+      throw err;
     }
     return callHost("modify_commit", [p, prep.prepareId, nextLf]);
   };

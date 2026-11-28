@@ -261,4 +261,94 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves structured error fields for bash timeout/signal and edit/modify/undo failures", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-exec-errs-"));
+    const vm = new VmClient();
+    const undoStore = new UndoStore();
+    const jobManager = new JobManager();
+    const batchLatch = new AssistantBatchLatch();
+    try {
+      const target = join(dir, "sample.txt");
+      await writeFile(target, "dup\ndup\n");
+      const nestedTools: NestedToolExecutor = {
+        executeTool: async (name) => {
+          if (name === "bash") {
+            return {
+              isError: true,
+              text: "Command failed (job=abc12345, exit_code=unknown, status=killed, killedBy=timeout, signal=SIGTERM):\npartial out",
+            };
+          }
+          return { isError: false, text: "ok" };
+        },
+        getToolSchema: () => undefined,
+      getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        isOwnFileOverrideActive: () => true,
+      };
+      const runner = new CellRunner({
+        sessionId: "sess-errs",
+        branchId: "br-errs",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch,
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools,
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-errs-1",
+        assistantEntryId: "asst-errs-1",
+        source: `
+          const catchErr = async (fn) => {
+            try { await fn(); return null; }
+            catch (e) {
+              return {
+                code: e.code,
+                toolName: e.toolName,
+                jobId: e.jobId,
+                exitCode: e.exitCode,
+                status: e.status,
+                killedBy: e.killedBy,
+                signal: e.signal,
+                output: e.output,
+              };
+            }
+          };
+          return {
+            timeout: await catchErr(() => $("sleep 5").timeout(100)),
+            editNoMatch: await catchErr(() => edit(${JSON.stringify(target)}, "nope", "x")),
+            editNotUnique: await catchErr(() => edit(${JSON.stringify(target)}, "dup", "x")),
+            modifyBadRet: await catchErr(() => modify(${JSON.stringify(target)}, () => 123)),
+            undoNoHistory: await catchErr(() => undo(${JSON.stringify(target)})),
+          };
+        `,
+      });
+      expect(res.ok).toBe(true);
+      const parsed = JSON.parse(res.text) as Record<string, Record<string, unknown>>;
+      expect(parsed.timeout).toEqual({
+        code: "ETIMEDOUT",
+        toolName: "bash",
+        jobId: "abc12345",
+        exitCode: null,
+        status: "killed",
+        killedBy: "timeout",
+        signal: "SIGTERM",
+        output: "partial out",
+      });
+      expect(parsed.editNoMatch).toMatchObject({ code: "EDIT_NO_MATCH", toolName: "edit" });
+      expect(parsed.editNotUnique).toMatchObject({ code: "EDIT_NOT_UNIQUE", toolName: "edit" });
+      expect(parsed.modifyBadRet).toMatchObject({ code: "INVALID_RETURN", toolName: "modify" });
+      expect(parsed.undoNoHistory).toMatchObject({ code: "UNDO_NO_HISTORY", toolName: "undo" });
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
