@@ -115,6 +115,7 @@ export class SessionController {
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
   private suppressedWakeupJobs = new Set<string>();
+  private quietJobIds = new Set<string>();
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
   private disposed = false;
@@ -252,7 +253,13 @@ export class SessionController {
     return set;
   }
 
+  markJobQuiet(jobId: string): void {
+    this.quietJobIds.add(jobId);
+  }
+
   watchJobForWakeup(jobId: string, opts?: { quiet?: boolean }): void {
+    const isQuiet = Boolean(opts?.quiet) || this.quietJobIds.has(jobId);
+    if (isQuiet) this.quietJobIds.add(jobId);
     if (
       this.disposed ||
       this.watchedWakeupJobs.has(jobId) ||
@@ -285,11 +292,11 @@ export class SessionController {
           if (combined.signal.aborted || this.disposed) return;
           if (res.outcome === "finished") {
             const exitCode = res.receipt?.exitCode;
-            const rawCmd = !opts?.quiet && typeof res.receipt?.commandSummary === "string"
+            const rawCmd = !isQuiet && typeof res.receipt?.commandSummary === "string"
               ? res.receipt.commandSummary.replace(/\s+/g, " ").trim()
               : "";
             const cmdTag = rawCmd ? ` [${rawCmd.length > 48 ? `${rawCmd.slice(0, 47)}…` : rawCmd}]` : "";
-            const rawSummary = opts?.quiet
+            const rawSummary = isQuiet
               ? `Background job ${jobId} finished (status=${res.status}${
                   exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
                 }) (quiet).`
@@ -409,6 +416,7 @@ export class SessionController {
       this.watchedWakeupJobs.clear();
       this.watchedWakeupAborts.clear();
       this.suppressedWakeupJobs.clear();
+      this.quietJobIds.clear();
       this.sessionWakeupAbort.abort();
       this.sessionWakeupAbort = new AbortController();
     }
@@ -663,6 +671,7 @@ export class SessionController {
       branchAncestorIds: this.getBranchAncestorIds(),
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId, opts) => this.watchJobForWakeup(jobId, opts),
+      onJobMarkQuiet: (jobId) => this.markJobQuiet(jobId),
       onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
       registerActiveJobLaunchListener: (cb) => {
         this.activeJobLaunchListener = cb;
@@ -1032,6 +1041,7 @@ export class SessionController {
     this.watchedWakeupJobs.clear();
     this.watchedWakeupAborts.clear();
     this.suppressedWakeupJobs.clear();
+    this.quietJobIds.clear();
     this.pendingWakeups.length = 0;
     if (this.vm) {
       await this.vm.dispose();

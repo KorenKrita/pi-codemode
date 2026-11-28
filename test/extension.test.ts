@@ -2375,6 +2375,78 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rR13Dual.ok).toBe(false);
       expect(rR13Dual.text).toContain("(cell line 2:");
       expect(rR13Dual.text).toContain("in kept helper r10AsyncBoom line");
+
+      // 18. Review round-1 regressions (B8, B9/A11, B10, B12, INC1)
+      const validBmp = Buffer.from(
+        "424d3a0000000000000036000000280000000100000001000000010018000000000004000000130b0000130b000000000000000000000000ff00",
+        "hex",
+      );
+      await writeFile(join(dir, "normal.bmp"), validBmp);
+
+      const rRev1 = await controller.executeCodemodeCall(
+        "rev1-fixes",
+        `
+          const out = {};
+          // B8: truncated & outputBytes preserved on EXIT_NONZERO and TRUNCATED_OUTPUT
+          try { await $("python3 -c 'import sys; sys.stdout.write(\\"a\\"*70000); sys.exit(3)'"); }
+          catch (e) { out.b8Nonzero = { code: e.code, toolName: e.toolName, truncated: e.truncated, outputBytes: e.outputBytes }; }
+          try { await $("python3 -c 'import sys; sys.stdout.write(\\"a\\"*70000)'").json(); }
+          catch (e) { out.b8Json = { code: e.code, toolName: e.toolName, truncated: e.truncated, outputBytes: e.outputBytes }; }
+
+          // A11: pending quiet job blanks .output
+          const qPend = await $("printf SECRET_PEND; sleep 0.12; echo DONE_Q").quiet().waitFor(30);
+          out.a11 = { state: qPend.state, output: qPend.output };
+
+          // B9: quiet job launched via waitFor(0), then observed pending via handle.waitFor(2) keeps quiet wakeup
+          const qLate = await $("printf FIRST_Q; sleep 0.12; echo END_Q").quiet().waitFor(0);
+          await qLate.waitFor(2);
+          out.b9JobId = qLate.jobId;
+
+          // B12: store(k, obj) invokes object getters only once
+          let reads = 0;
+          await store("rev1_getter", { get reading() { return ++reads; } });
+          out.b12 = { reads, stored: await load("rev1_getter") };
+
+          // INC1: read() valid RGB BMP succeeds and attaches image
+          const bmpRead = await read("normal.bmp");
+          out.inc1 = { attached: bmpRead.attached, mimeType: bmpRead.images?.[0]?.mimeType };
+
+          // B10 setup: kept helper whose error message itself contains "kept helper "
+          await keep("rev1Checker", function() { throw new Error("kept helper failed"); });
+          return out;
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rRev1.ok, rRev1.text).toBe(true);
+      const rev1Parsed = JSON.parse(rRev1.text);
+      expect(rev1Parsed.b8Nonzero).toEqual({ code: "EXIT_NONZERO", toolName: "bash", truncated: true, outputBytes: 70000 });
+      expect(rev1Parsed.b8Json).toEqual({ code: "TRUNCATED_OUTPUT", toolName: "bash", truncated: true, outputBytes: 70000 });
+      expect(rev1Parsed.a11.output).toBe("");
+      expect(rev1Parsed.b12).toEqual({ reads: 1, stored: { reading: 1 } });
+      expect(rev1Parsed.inc1.attached).toBe(true);
+
+      // B9 wakeup verification: late waitFor on quiet job delivers redacted (quiet) wakeup without command or output
+      await new Promise((r) => setTimeout(r, 260));
+      await mock.emitEvent("agent_end", {}, ctx);
+      const b9Wakeup = mock.sentMessages.find((m) => String(m.msg?.content ?? "").includes(rev1Parsed.b9JobId));
+      expect(b9Wakeup).toBeDefined();
+      const b9Text = String(b9Wakeup!.msg.content);
+      expect(b9Text).toContain("(quiet)");
+      expect(b9Text).not.toContain("FIRST_Q");
+      expect(b9Text).not.toContain("END_Q");
+      expect(b9Text).not.toContain("printf");
+
+      // B10: user message containing "kept helper " still gets full dual location attribution
+      const rRev1B10 = await controller.executeCodemodeCall(
+        "rev1-b10",
+        `const a = 1;\nrev1Checker();`,
+        undefined,
+        ctx,
+      );
+      expect(rRev1B10.ok).toBe(false);
+      expect(rRev1B10.text).toContain("Error: kept helper failed (cell line 2:");
+      expect(rRev1B10.text).toContain("in kept helper rev1Checker line 1:");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

@@ -215,6 +215,32 @@ export function validateImageStructure(mime: string, data: Buffer): boolean {
     }
     return false;
   }
+  if (mime === "image/bmp") {
+    if (data.length < 26 || data[0] !== 0x42 || data[1] !== 0x4d) return false;
+    const declaredFileSize = data.readUInt32LE(2);
+    const pixelDataOffset = data.readUInt32LE(10);
+    const dibHeaderSize = data.readUInt32LE(14);
+    if (declaredFileSize !== 0 && (declaredFileSize < 26 || declaredFileSize > data.length)) return false;
+    if (pixelDataOffset < 14 + dibHeaderSize || pixelDataOffset >= data.length) return false;
+    let width: number;
+    let height: number;
+    let planes: number;
+    let bpp: number;
+    if (dibHeaderSize === 12) {
+      width = data.readUInt16LE(18);
+      height = data.readUInt16LE(20);
+      planes = data.readUInt16LE(22);
+      bpp = data.readUInt16LE(24);
+    } else if (dibHeaderSize >= 40 && dibHeaderSize <= 124 && data.length >= 30) {
+      width = data.readInt32LE(18);
+      height = Math.abs(data.readInt32LE(22));
+      planes = data.readUInt16LE(26);
+      bpp = data.readUInt16LE(28);
+    } else {
+      return false;
+    }
+    return width > 0 && height > 0 && planes === 1 && [1, 4, 8, 16, 24, 32].includes(bpp);
+  }
   return false;
 }
 

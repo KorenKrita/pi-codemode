@@ -105,6 +105,7 @@ export interface CellRunnerDeps {
   branchAncestorIds?: ReadonlySet<string>;
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string, opts?: { quiet?: boolean }) => void;
+  onJobMarkQuiet?: (jobId: string) => void;
   onJobCancelWakeup?: (jobId: string) => void;
   registerActiveJobLaunchListener?: (cb: ((jobId: string) => void) | null) => void;
   cwd: string;
@@ -245,6 +246,10 @@ export class CellRunner {
       else if (typeof det?.killedBy === "string") props.killedBy = det.killedBy;
       if (typeof sc?.signal === "string") props.signal = sc.signal;
       else if (typeof det?.signal === "string") props.signal = det.signal;
+      if (typeof sc?.truncated === "boolean") props.truncated = sc.truncated;
+      else if (typeof det?.truncated === "boolean") props.truncated = det.truncated;
+      if (typeof sc?.outputBytes === "number") props.outputBytes = sc.outputBytes;
+      else if (typeof det?.outputBytes === "number") props.outputBytes = det.outputBytes;
       if (typeof det?.code === "string") props.code = det.code;
       if (typeof sc?.code === "string") props.code = sc.code;
       const txt = outcome.text;
@@ -440,7 +445,23 @@ export class CellRunner {
         detail: errText,
         jobId: errJobId,
       });
-      throw makeStructuredOutcomeError(toolName, outcome, errText);
+      const structuredErr = makeStructuredOutcomeError(toolName, outcome, errText);
+      if (toolName === "bash") {
+        const rec = structuredErr as unknown as Record<string, unknown>;
+        const failedJobId = typeof rec.jobId === "string" ? rec.jobId : errJobId;
+        if (failedJobId && (rec.truncated === undefined || rec.outputBytes === undefined)) {
+          const snap = await this.deps.jobManager
+            .status(failedJobId, this.deps.branchId, this.deps.branchAncestorIds)
+            .catch(() => null);
+          if (snap?.receipt) {
+            if (rec.truncated === undefined) rec.truncated = Boolean(snap.receipt.truncated);
+            if (rec.outputBytes === undefined && typeof snap.receipt.outputBytes === "number") {
+              rec.outputBytes = snap.receipt.outputBytes;
+            }
+          }
+        }
+      }
+      throw structuredErr;
     };
 
     const readSearchText = async (path: string): Promise<string> => {
@@ -1357,6 +1378,10 @@ export class CellRunner {
           const sc = outcome.structuredContent ?? {};
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
           if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
+          if (cfg.quiet && jobId) {
+            this.deps.onJobMarkQuiet?.(jobId);
+          }
+          const safeSc = cfg.quiet && sc && typeof sc === "object" ? { ...sc, output: "" } : sc;
 
           const status = sc.status as string | undefined;
           const pending = status === "running" || status === "detached";
@@ -1364,13 +1389,13 @@ export class CellRunner {
             if (!jobId) throw new Error("background() requires a job handle from the active bash tool");
             if (cfg.backgroundWake && pending) this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
             else this.deps.onJobCancelWakeup?.(jobId);
-            return sc;
+            return safeSc;
           }
           const wrapShell = (kind: "job" | "value", value: unknown) => (cfg.envelope ? { kind, value } : value);
           if (pending) {
             if (explicitWaitFor && waitForMs === 0) {
               // Explicit .waitFor(0) returns job handle WITHOUT sealing the cell (SPEC §6.2.2)
-              return wrapShell("job", sc);
+              return wrapShell("job", safeSc);
             }
             if (jobId) {
               this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
@@ -1383,7 +1408,7 @@ export class CellRunner {
               await this.deps.vm.sealCurrentCell("wait_for_seal");
               return new Promise<never>(() => {});
             }
-            return wrapShell("job", sc);
+            return wrapShell("job", safeSc);
           }
 
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;

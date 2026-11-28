@@ -2245,29 +2245,20 @@ export const PRELUDE_SOURCE = `
         throw err;
       }
       const keyStr = k;
-      // Reject Map/Set explicitly instead of silently persisting {}.
-      const seenForStore = new Set();
-      const checkMapSet = (node) => {
-        if (!node || typeof node !== "object") return;
-        if (nativeSetHas.call(seenForStore, node)) return;
-        if (node instanceof Map || node instanceof Set) {
-          const kind = node instanceof Map ? "Map" : "Set";
-          const err = new Error("store(" + nativeStringify(keyStr) + "): " + kind + " does not serialize to JSON — convert via [...set] or Object.fromEntries(map) first");
-          err.code = "UNSERIALIZABLE"; err.toolName = "store";
-          throw err;
-        }
-        nativeSetAdd.call(seenForStore, node);
-        if (nativeArrayIsArray(node)) {
-          for (let i = 0; i < node.length; i++) checkMapSet(node[i]);
-        } else {
-          for (const mk of nativeObjectKeys(node)) checkMapSet(node[mk]);
-        }
-      };
-      checkMapSet(v);
+      // Reject Map/Set explicitly in a single JSON.stringify pass so object getters run only once.
       let serialized;
       try {
-        serialized = nativeStringify(v);
+        serialized = nativeStringify(v, (_k, val) => {
+          if (val instanceof Map || val instanceof Set) {
+            const kind = val instanceof Map ? "Map" : "Set";
+            const err = new Error("store(" + nativeStringify(keyStr) + "): " + kind + " does not serialize to JSON — convert via [...set] or Object.fromEntries(map) first");
+            err.code = "UNSERIALIZABLE"; err.toolName = "store";
+            throw err;
+          }
+          return val;
+        });
       } catch (e) {
+        if (e && typeof e === "object" && e.code === "UNSERIALIZABLE" && e.toolName === "store") throw e;
         const err = new Error("store(" + nativeStringify(keyStr) + "): value must be JSON-serializable (" + safeErrMsg(e) + ")");
         err.code = "UNSERIALIZABLE"; err.toolName = "store";
         throw err;
