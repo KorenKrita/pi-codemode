@@ -1739,6 +1739,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         assistantEntryId: "a-v14-1",
         source: [
           "await grep({ pattern: 'e.g.', literal: true, ignoreCase: true });",
+          "await grep({ pattern: 'FORMATUNIFIEDDIFF', literal: true, ignoreCase: true });",
           "const d5 = await diff('a\\nb\\nc\\nd\\ne\\n', 'a\\nB\\nc\\nd\\nE\\n', { context: 1 });",
           "const dEof = await diff('a', 'a\\n');",
           "const ffindDoc = await describeTool('ffind');",
@@ -1750,9 +1751,9 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "return {",
           "  diff5Lines: d5.includes('@@ -1,5 +1,5 @@') && !d5.includes('@@ -1,6 +1,6 @@'),",
           "  diffEofNotice: dEof.includes('No newline at end of file'),",
-          "  ffindResolved: ffindDoc.includes('Global ffind(args) aliases find(args)') && ffindDoc.includes('pattern?: string'),",
+          "  ffindResolved: ffindDoc.includes('Global ffind(args) aliases find(args)') && ffindDoc.includes('ffind(args:') && ffindDoc.includes('pattern?: string'),",
           "  ffindSchemaName: ffindSchema?.name,",
-          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('/bin/sh') && jobsHelp.includes(\"'pending'\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
+          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('/bin/sh') && jobsHelp.includes(\"'pending', jobId, state,\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
           "};",
         ].join("\n"),
       });
@@ -1767,6 +1768,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       });
       expect(seenGrepArgs).toEqual([
         { pattern: "e.g.", regex: false, caseSensitive: false },
+        { pattern: "formatunifieddiff", regex: false, caseSensitive: false },
       ]);
 
       // Loadout firstSentence must not truncate at `e.g.` inside session_read description

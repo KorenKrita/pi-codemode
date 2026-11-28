@@ -63,7 +63,7 @@ const TOPICS = {
     "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
     "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
-    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, status, state?, ... }> (non-killing observation — returns outcome: 'pending' if still running after ms); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
+    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, ... }> (non-killing observation — returns outcome: 'pending' if still running after ms); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
     "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; already-bound names in the current cell remain lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
@@ -352,15 +352,20 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
   const aliasPrefix = ffindFallback
     ? `// NOTE: Global ffind(args) aliases find(args) when no separate ffind tool is registered (see help("files")).\n`
     : "";
+  const renderedName = ffindFallback ? "ffind" : scriptToolName(tool.name);
   if (opts?.signatureOnly || opts?.argsOnly) {
-    const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema, {
+    const body = formatJsonSchemaAsTs(renderedName, tool.description ?? "", tool.parameters, tool.outputSchema, {
       signatureOnly: opts.signatureOnly,
       argsOnly: opts.argsOnly,
     });
     const hint = preferredCallHint(tool, snapshot);
     return `${aliasPrefix}${hint ? `${hint}\n${body}` : body}`;
   }
-  return `${aliasPrefix}${toolDoc(tool, snapshot)}`;
+  if (ffindFallback) {
+    const body = formatJsonSchemaAsTs(renderedName, tool.description ?? "", tool.parameters, tool.outputSchema);
+    return `${aliasPrefix}${withGuidelines(body, snapshot.getPromptGuidelines?.(tool.name))}`;
+  }
+  return toolDoc(tool, snapshot);
 }
 
 function unwrapMcpOutputSchemaForInfo(schema: unknown): unknown {

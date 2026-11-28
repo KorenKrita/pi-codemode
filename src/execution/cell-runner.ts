@@ -824,7 +824,13 @@ export class CellRunner {
               delete raw.regex;
             }
             if ("ignoreCase" in raw && !("ignoreCase" in props) && "caseSensitive" in props && !("caseSensitive" in raw)) {
-              raw.caseSensitive = !Boolean(raw.ignoreCase);
+              const ignoreCase = Boolean(raw.ignoreCase);
+              raw.caseSensitive = !ignoreCase;
+              // opensec-pi-fff treats caseSensitive: false as smart-case (uppercase letters force
+              // case-sensitive matching), so lowercase literal patterns to honor ignoreCase: true.
+              if (ignoreCase && raw.regex === false && typeof raw.pattern === "string") {
+                raw.pattern = raw.pattern.toLowerCase();
+              }
               delete raw.ignoreCase;
             } else if ("caseSensitive" in raw && !("caseSensitive" in props) && "ignoreCase" in props && !("ignoreCase" in raw)) {
               raw.ignoreCase = !Boolean(raw.caseSensitive);
