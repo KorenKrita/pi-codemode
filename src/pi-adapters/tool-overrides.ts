@@ -33,6 +33,7 @@ export interface OverrideRuntimeRefs {
   getUndoStore: () => UndoStore;
   getJobManager: () => JobManager;
   onJobLaunched?: (jobId: string) => void;
+  hasFindTool?: () => boolean;
   fileQueue: FileMutationQueue;
   config: CodemodeConfig;
   /** Identifies tool definitions registered by this pi-codemode instance. */
@@ -136,7 +137,10 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw err;
       });
       if (st?.isDirectory()) {
-        throw makeCodedError(`Cannot read "${params.path}": path is a directory (use find() or find.paths() to list files)`, { code: "EISDIR", toolName: "read" });
+        const listHint = refs.hasFindTool && !refs.hasFindTool()
+          ? "use $ with fd or ls to list files"
+          : "use find() or find.paths() to list files";
+        throw makeCodedError(`Cannot read "${params.path}": path is a directory (${listHint})`, { code: "EISDIR", toolName: "read" });
       }
 
       const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
@@ -328,7 +332,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        aroundCommit: (commitRes, commit) => undoStore.recordMutationAround({
+        aroundCommit: (commitRes, commit) => commitRes.preHash === commitRes.postHash ? commit() : undoStore.recordMutationAround({
           branchId,
           toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
           filePath: absPath,
@@ -410,7 +414,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        aroundCommit: (commitRes, commit) => undoStore.recordMutationAround({
+        aroundCommit: (commitRes, commit) => commitRes.preHash === commitRes.postHash ? commit() : undoStore.recordMutationAround({
           branchId,
           toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
           filePath: absPath,

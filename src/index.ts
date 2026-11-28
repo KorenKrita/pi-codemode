@@ -52,6 +52,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       getUndoStore: () => controller.getUndoStore(),
       getJobManager: () => controller.getJobManager(),
       onJobLaunched: (jobId) => controller.notifyJobLaunched(jobId),
+      hasFindTool: () => controller.hasCallableTool("find"),
       fileQueue: controller.fileQueue,
       config,
       ownToolMarker,

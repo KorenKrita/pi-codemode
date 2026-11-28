@@ -197,6 +197,10 @@ export class SessionController {
     return this.jobManager;
   }
 
+  hasCallableTool(name: string): boolean {
+    return this.lastLoadout ? this.lastLoadout.callable.some((t) => t.name === name) : true;
+  }
+
   getActiveOuterCallId(): string | null {
     return this.activeCodemodeCallId;
   }

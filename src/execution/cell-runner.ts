@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { inflateSync } from "node:zlib";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { existsSync, lstatSync } from "node:fs";
@@ -907,7 +908,18 @@ export class CellRunner {
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const pre = await readLocalFileWithHash(abs);
+          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
+          try {
+            pre = await readLocalFileWithHash(abs);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
+              throw Object.assign(new Error(`Cannot write "${filePath}": path is a directory`), {
+                code: "EISDIR",
+                toolName: "write",
+              });
+            }
+            throw err;
+          }
           const expectedHash = opts.expectedHash ?? pre.hash;
           const outcome = await runNestedTool("write", "write", {
             path: filePath,
@@ -949,7 +961,18 @@ export class CellRunner {
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const pre = await readLocalFileWithHash(abs);
+          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
+          try {
+            pre = await readLocalFileWithHash(abs);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
+              throw Object.assign(new Error(`Cannot write "${filePath}": path is a directory`), {
+                code: "EISDIR",
+                toolName: "write",
+              });
+            }
+            throw err;
+          }
           const expectedHash = opts.expectedHash ?? pre.hash;
           const outcome = await runNestedTool("write", "write_bytes", {
             path: filePath,
@@ -1160,7 +1183,7 @@ export class CellRunner {
                 new Error(
                   `Cannot undo "${filePath}": file was moved to Trash via trash() (trash is not tracked in undo history; restore from Trash first)`,
                 ),
-                { code: "HASH_MISMATCH", toolName: "undo" },
+                { code: "UNDO_TRASHED", toolName: "undo" },
               );
             }
             throw err;
@@ -1700,8 +1723,8 @@ export class CellRunner {
               ) return false;
               let off = 8;
               let seenIhdr = false;
-              let seenIdat = false;
               let seenIend = false;
+              const idatChunks: Buffer[] = [];
               while (off + 12 <= data.length) {
                 const len = data.readUInt32BE(off);
                 const type = data.subarray(off + 4, off + 8).toString("ascii");
@@ -1713,7 +1736,7 @@ export class CellRunner {
                   if (w === 0 || h === 0) return false;
                   seenIhdr = true;
                 } else if (type === "IDAT") {
-                  if (len > 0) seenIdat = true;
+                  if (len > 0) idatChunks.push(data.subarray(off + 8, off + 8 + len));
                 } else if (type === "IEND") {
                   if (len !== 0) return false;
                   seenIend = true;
@@ -1722,7 +1745,13 @@ export class CellRunner {
                 }
                 off += 12 + len;
               }
-              return seenIhdr && seenIdat && seenIend;
+              if (!seenIhdr || !seenIend || idatChunks.length === 0) return false;
+              try {
+                const raw = inflateSync(Buffer.concat(idatChunks));
+                return raw.length > 0;
+              } catch {
+                return false;
+              }
             }
             if (mime === "image/jpeg") {
               if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return false;
@@ -1768,15 +1797,65 @@ export class CellRunner {
               return false;
             }
             if (mime === "image/gif") {
-              if (data.length < 14) return false;
+              if (data.length < 26) return false;
               const hdr = data.subarray(0, 6).toString("ascii");
               if (hdr !== "GIF87a" && hdr !== "GIF89a") return false;
               const w = data.readUInt16LE(6);
               const h = data.readUInt16LE(8);
               if (w === 0 || h === 0) return false;
-              let end = data.length - 1;
-              while (end > 12 && data[end] === 0x00) end--;
-              return data[end] === 0x3b;
+              const packed = data[10]!;
+              let off = 13;
+              if (packed & 0x80) {
+                off += 3 * (1 << ((packed & 0x07) + 1));
+                if (off >= data.length) return false;
+              }
+              let seenImage = false;
+              while (off < data.length) {
+                const intro = data[off++]!;
+                if (intro === 0x3b) {
+                  return seenImage;
+                }
+                if (intro === 0x21) {
+                  if (off >= data.length) return false;
+                  off++; // extension label
+                  while (off < data.length) {
+                    const subLen = data[off++]!;
+                    if (subLen === 0) break;
+                    if (off + subLen > data.length) return false;
+                    off += subLen;
+                  }
+                  continue;
+                }
+                if (intro === 0x2c) {
+                  if (off + 9 > data.length) return false;
+                  const imgW = data.readUInt16LE(off + 4);
+                  const imgH = data.readUInt16LE(off + 6);
+                  const imgPacked = data[off + 8]!;
+                  if (imgW === 0 || imgH === 0) return false;
+                  off += 9;
+                  if (imgPacked & 0x80) {
+                    off += 3 * (1 << ((imgPacked & 0x07) + 1));
+                    if (off >= data.length) return false;
+                  }
+                  if (off >= data.length) return false;
+                  const minCodeSize = data[off++]!;
+                  if (minCodeSize < 2 || minCodeSize > 8) return false;
+                  let lzwSubBlocks = 0;
+                  let closed = false;
+                  while (off < data.length) {
+                    const subLen = data[off++]!;
+                    if (subLen === 0) { closed = true; break; }
+                    if (off + subLen > data.length) return false;
+                    off += subLen;
+                    lzwSubBlocks++;
+                  }
+                  if (!closed || lzwSubBlocks === 0) return false;
+                  seenImage = true;
+                  continue;
+                }
+                return false;
+              }
+              return false;
             }
             if (mime === "image/webp") {
               if (
@@ -1788,8 +1867,22 @@ export class CellRunner {
               if (riffSize < 12 || 8 + riffSize > data.length) return false;
               const chunkType = data.subarray(12, 16).toString("ascii");
               const chunkSize = data.readUInt32LE(16);
-              if (!["VP8 ", "VP8L", "VP8X"].includes(chunkType)) return false;
-              return chunkSize > 0 && 20 + chunkSize <= 8 + riffSize;
+              if (chunkSize === 0 || 20 + chunkSize > 8 + riffSize) return false;
+              if (chunkType === "VP8 ") {
+                if (chunkSize < 10) return false;
+                if ((data[20]! & 0x01) !== 0) return false; // must be keyframe
+                if (data[23] !== 0x9d || data[24] !== 0x01 || data[25] !== 0x2a) return false;
+                const w = data.readUInt16LE(26) & 0x3fff;
+                const h = data.readUInt16LE(28) & 0x3fff;
+                return w > 0 && h > 0;
+              }
+              if (chunkType === "VP8L") {
+                return chunkSize >= 5 && data[20] === 0x2f;
+              }
+              if (chunkType === "VP8X") {
+                return chunkSize >= 10;
+              }
+              return false;
             }
             return false;
           };

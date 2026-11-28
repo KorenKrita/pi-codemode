@@ -589,7 +589,29 @@ export const PRELUDE_SOURCE = `
       });
       const methods = {
         waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
-        tail: (opts) => callHost("job_tail", [id, opts]),
+        tail: (opts) => {
+          if (opts !== undefined) {
+            if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+              const e = new TypeError("handle.tail(opts?) requires an object ({ bytes?, lines? })");
+              e.code = "INVALID_OPTION"; e.toolName = "bash";
+              throw e;
+            }
+            for (const k of nativeObjectKeys(opts)) {
+              if (k !== "bytes" && k !== "lines") {
+                const e = new TypeError('handle.tail(opts): unknown option "' + k + '" (allowed: bytes, lines)');
+                e.code = "INVALID_OPTION"; e.toolName = "bash";
+                throw e;
+              }
+              const v = opts[k];
+              if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) {
+                const e = new TypeError("handle.tail(opts): " + k + " must be a non-negative finite number");
+                e.code = "INVALID_OPTION"; e.toolName = "bash";
+                throw e;
+              }
+            }
+          }
+          return callHost("job_tail", [id, opts]);
+        },
         kill: () => callHost("job_kill", [id]),
         status: () => callHost("job_status", [id]).then(attachJobMethods),
         adopt: (reason) => callHost("job_adopt", [id, reason]),
@@ -632,9 +654,30 @@ export const PRELUDE_SOURCE = `
         );
     const nextBuilder = (nextOpts) => makeShellBuilder(command, nextOpts, cellGen === activeCellGen ? callStack : "", cellGen === activeCellGen ? cellGen : activeCellGen);
     const builder = {
-      cwd(dir) { return nextBuilder({ ...cfg, cwd: dir }); },
-      timeout(ms) { return nextBuilder({ ...cfg, timeoutMs: ms }); },
-      waitFor(ms) { return nextBuilder({ ...cfg, waitForMs: ms }); },
+      cwd(dir) {
+        if (typeof dir !== "string" || !dir.trim()) {
+          const e = new TypeError(".cwd(dir) requires a non-empty directory path string");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        return nextBuilder({ ...cfg, cwd: dir });
+      },
+      timeout(ms) {
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1) {
+          const e = new TypeError(".timeout(ms) requires a finite number >= 1");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        return nextBuilder({ ...cfg, timeoutMs: Math.trunc(ms) });
+      },
+      waitFor(ms) {
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+          const e = new TypeError(".waitFor(ms) requires a finite number >= 0");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        return nextBuilder({ ...cfg, waitForMs: Math.trunc(ms) });
+      },
       background(options) {
         const wake = options?.wake;
         if (typeof wake !== "boolean") {
@@ -1037,8 +1080,11 @@ export const PRELUDE_SOURCE = `
     }
     return callHost("read", [p, opts]);
   };
-  readFn.json = async (path) => {
+  readFn.json = async (path, ...extra) => {
     const p = requirePathArg("read.json(path)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("read.json", "read.json(path) takes only a path argument (no options)");
+    }
     const rawText = await callHost("read", [p, { attach: false }]);
     if (typeof rawText !== "string") {
       const e = new SyntaxError("Cannot parse non-text file as JSON: " + p);
@@ -1058,16 +1104,19 @@ export const PRELUDE_SOURCE = `
     }
   };
   const READ_LINES_ALLOWED_KEYS = new Set(["offset", "limit", "lineNumbers", "attach", "includeData"]);
-  readFn.lines = async (path, optsOrStart, endLine) => {
+  readFn.lines = async (path, optsOrStart, endLine, ...extra) => {
     const p = requirePathArg("read.lines(path, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("read.lines", "read.lines() takes at most 3 arguments: (path, startLine?, endLine?) or (path, { offset?, limit?, lineNumbers? })");
+    }
     let readOpts = { attach: false };
     let emptyRange = false;
     if (optsOrStart !== undefined) {
       if (typeof optsOrStart === "number") {
-        if (!Number.isFinite(optsOrStart)) {
-          throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): startLine must be a finite number");
+        if (!Number.isFinite(optsOrStart) || Math.trunc(optsOrStart) < 1) {
+          throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): startLine must be an integer >= 1");
         }
-        const offset = Math.max(1, Math.trunc(optsOrStart));
+        const offset = Math.trunc(optsOrStart);
         if (endLine !== undefined) {
           if (typeof endLine !== "number" || !Number.isFinite(endLine)) {
             throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): endLine must be a finite number");
@@ -1083,6 +1132,9 @@ export const PRELUDE_SOURCE = `
           readOpts = { offset, attach: false };
         }
       } else if (optsOrStart && typeof optsOrStart === "object" && !Array.isArray(optsOrStart)) {
+        if (endLine !== undefined) {
+          throw invalidOptionError("read.lines", "read.lines(path, { offset?, limit?, lineNumbers? }) takes only 2 arguments");
+        }
         for (const k of nativeObjectKeys(optsOrStart)) {
           if (!READ_LINES_ALLOWED_KEYS.has(k)) {
             throw invalidOptionError(
@@ -1091,9 +1143,15 @@ export const PRELUDE_SOURCE = `
             );
           }
         }
+        if (optsOrStart.offset !== undefined && (typeof optsOrStart.offset !== "number" || !Number.isFinite(optsOrStart.offset) || Math.trunc(optsOrStart.offset) < 1)) {
+          throw invalidOptionError("read.lines", "read.lines(path, opts): offset must be a finite integer >= 1");
+        }
+        if (optsOrStart.limit !== undefined && (typeof optsOrStart.limit !== "number" || !Number.isFinite(optsOrStart.limit) || Math.trunc(optsOrStart.limit) < 1)) {
+          throw invalidOptionError("read.lines", "read.lines(path, opts): limit must be a finite integer >= 1");
+        }
         readOpts = { ...optsOrStart, attach: false };
       } else {
-        throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?) or read.lines(path, { offset?, limit? })");
+        throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?) or read.lines(path, { offset?, limit?, lineNumbers? })");
       }
     }
     let content;
@@ -1229,10 +1287,16 @@ export const PRELUDE_SOURCE = `
     return callHost("write_bytes", [p, b64, opts]);
   };
 
-  const editFn = (path, oldOrBatch, newStr) => {
+  const editFn = (path, oldOrBatch, newStr, ...extra) => {
     const p = requirePathArg("edit(path, oldStr, newStr)", path);
     if (Array.isArray(oldOrBatch)) {
+      if (newStr !== undefined || (extra.length > 0 && extra.some((a) => a !== undefined))) {
+        throw invalidOptionError("edit", "edit(path, [[old, new], ...]) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
+      }
       return callHost("edit_batch", [p, oldOrBatch]);
+    }
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("edit", "edit(path, oldStr, newStr) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
     }
     if (typeof oldOrBatch !== "string" || typeof newStr !== "string") {
       throw invalidOptionError("edit", "edit(path, oldStr, newStr) requires string oldStr & newStr, or an array of [oldStr, newStr] pairs");
@@ -1240,8 +1304,11 @@ export const PRELUDE_SOURCE = `
     return callHost("edit", [p, oldOrBatch, newStr]);
   };
 
-  const modifyFn = async (path, fn) => {
+  const modifyFn = async (path, fn, ...extra) => {
     const p = requirePathArg("modify(path, fn)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("modify", "modify(path, fn) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
+    }
     if (typeof fn !== "function") {
       throw invalidOptionError("modify", "modify(path, fn) requires a transform function");
     }
@@ -1256,13 +1323,27 @@ export const PRELUDE_SOURCE = `
     return callHost("modify_commit", [p, prep.prepareId, nextLf]);
   };
 
-  const undoFn = (path, steps = 1) => {
+  const undoFn = (path, steps = 1, ...extra) => {
     if (typeof path !== "string" || !path.trim()) {
       throw invalidOptionError("undo", "undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.");
     }
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("undo", "undo(path, steps = 1) takes at most 2 arguments");
+    }
+    if (typeof steps !== "number" || !Number.isInteger(steps) || steps < 1) {
+      throw invalidOptionError("undo", "undo(path, steps = 1): steps must be a positive integer >= 1");
+    }
     return callHost("undo", [path, steps]);
   };
-  undoFn.list = (path) => callHost("undo_list", [path]);
+  undoFn.list = (path, ...extra) => {
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("undo.list", "undo.list(path?) takes at most 1 argument");
+    }
+    if (path !== undefined && (typeof path !== "string" || !path.trim())) {
+      throw invalidOptionError("undo.list", "undo.list(path?) requires a non-empty path string when provided");
+    }
+    return callHost("undo_list", [path]);
+  };
   const trashFn = (path, opts) => {
     if (typeof path !== "string" || !path.trim()) {
       throw invalidOptionError("trash", "trash(path) requires a non-empty file or directory path string");
@@ -1478,8 +1559,24 @@ export const PRELUDE_SOURCE = `
     advisor: (...args) => callHost("advisor", args),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
-    jobs: (opts) =>
-      callHost("jobs", opts === undefined ? [] : [opts]).then((list) =>
+    jobs: (opts) => {
+      if (opts !== undefined) {
+        if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+          throw invalidOptionError("jobs", "jobs(opts?) requires an object ({ running?, status? })");
+        }
+        for (const k of nativeObjectKeys(opts)) {
+          if (k !== "running" && k !== "status") {
+            throw invalidOptionError("jobs", 'jobs(opts): unknown option "' + k + '" (allowed: running, status)');
+          }
+        }
+        if (opts.running !== undefined && typeof opts.running !== "boolean") {
+          throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
+        }
+        if (opts.status !== undefined && typeof opts.status !== "string") {
+          throw invalidOptionError("jobs", "jobs(opts): status must be a string");
+        }
+      }
+      return callHost("jobs", opts === undefined ? [] : [opts]).then((list) =>
         Array.isArray(list)
           ? list.map((item) => {
               if (!item || typeof item !== "object") return item;
@@ -1492,7 +1589,8 @@ export const PRELUDE_SOURCE = `
               return item;
             })
           : list,
-      ),
+      );
+    },
     job: (id) => {
       const jid = typeof id === "string" ? id.trim() : "";
       if (!jid) {
@@ -1584,11 +1682,21 @@ export const PRELUDE_SOURCE = `
       }
       return callHost("store_json", [keyStr, serialized]);
     }, {
-      delete: (k) => callHost("store_delete", [k]),
+      delete: (k) => {
+        if (typeof k !== "string" || !k) {
+          throw invalidOptionError("store.delete", "store.delete(key) requires a non-empty string key");
+        }
+        return callHost("store_delete", [k]);
+      },
       keys: () => callHost("store_keys", []),
       clear: () => callHost("store_clear", []),
     }),
-    load: (k) => callHost("load", [k]),
+    load: (k) => {
+      if (typeof k !== "string" || !k) {
+        throw invalidOptionError("load", "load(key) requires a non-empty string key");
+      }
+      return callHost("load", [k]);
+    },
     models: Object.freeze({
       classify: (args) => callHost("models_classify", [args]),
       generateImages: (args) => callHost("models_generate_images", [args]),

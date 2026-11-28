@@ -1409,6 +1409,65 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedMisc.trashOptCode).toBe("INVALID_OPTION");
       expect(parsedMisc.keepMethodMsg).toContain("Method shorthand");
       expect(parsedMisc.hasOptionsTopic).toBe(true);
+
+      // 7. Round-3 regressions: fake header-only GIF rejected, load/store.delete string keys,
+      //    shell builder .cwd/.timeout/.waitFor/tail/jobs validation, edit/modify/read.json/undo extra-arg checks,
+      //    no-op edit does not burn an undo step, write(dir) clean EISDIR
+      const rR3 = await controller.executeCodemodeCall(
+        "df3-all",
+        `
+          const codes = {};
+          const capture = async (k, fn) => { try { await fn(); codes[k] = "OK"; } catch (e) { codes[k] = e.code || e.name; } };
+          await capture("fakeGif", () => image({ mimeType: "image/gif", data: btoa("GIF89a\\x01\\x00\\x01\\x00\\x00\\x00\\x00;") }));
+          await store("42", 58);
+          await capture("loadNum", () => load(42));
+          await capture("delNum", () => store.delete(42));
+          const still42 = await load("42");
+          await capture("cwdNum", () => $("pwd").cwd(123));
+          await capture("timeoutNaN", () => $("echo hi").timeout(NaN));
+          await capture("timeoutZero", () => $("echo hi").timeout(0));
+          await capture("waitNeg", () => $("echo hi").waitFor(-1));
+          await capture("jobsBad", () => jobs({ running: "yes" }));
+          await write("r3.txt", "v1");
+          await write("r3.txt", "v2");
+          await edit("r3.txt", "v2", "v2"); // no-op edit must not record undo entry
+          await modify("r3.txt", (s) => s); // no-op modify must not record undo entry
+          await undo("r3.txt");
+          const afterUndo = await read("r3.txt");
+          await capture("editExtra", () => edit("r3.txt", "v1", "v3", { expectedHash: "0".repeat(64) }));
+          await capture("modifyExtra", () => modify("r3.txt", (s) => s, { expectedHash: "x" }));
+          await capture("readJsonExtra", () => read.json("r3.txt", { x: 1 }));
+          await capture("readLinesZero", () => read.lines("r3.txt", 0, 2));
+          await capture("undoStrSteps", () => undo("r3.txt", "1"));
+          await capture("writeDir", () => write(".", "x"));
+          await trash("r3.txt");
+          await capture("undoTrashed", () => undo("r3.txt"));
+          return { codes, still42, afterUndo };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR3.ok, rR3.text).toBe(true);
+      const parsedR3 = JSON.parse(rR3.text.split("\n\n")[0]!);
+      expect(parsedR3.still42).toBe(58);
+      expect(parsedR3.afterUndo).toBe("v1");
+      expect(parsedR3.codes).toEqual({
+        fakeGif: "INVALID_IMAGE",
+        loadNum: "INVALID_OPTION",
+        delNum: "INVALID_OPTION",
+        cwdNum: "INVALID_OPTION",
+        timeoutNaN: "INVALID_OPTION",
+        timeoutZero: "INVALID_OPTION",
+        waitNeg: "INVALID_OPTION",
+        jobsBad: "INVALID_OPTION",
+        editExtra: "INVALID_OPTION",
+        modifyExtra: "INVALID_OPTION",
+        readJsonExtra: "INVALID_OPTION",
+        readLinesZero: "INVALID_OPTION",
+        undoStrSteps: "INVALID_OPTION",
+        writeDir: "EISDIR",
+        undoTrashed: "UNDO_TRASHED",
+      });
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
