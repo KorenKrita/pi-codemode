@@ -2447,6 +2447,43 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rRev1B10.ok).toBe(false);
       expect(rRev1B10.text).toContain("Error: kept helper failed (cell line 2:");
       expect(rRev1B10.text).toContain("in kept helper rev1Checker line 1:");
+
+      // 19. Review round-2 regressions: BMP shortPayloadByHeader & non-standard DIB 50 rejected structurally,
+      //     and mid-message "(cell line 99) failed" still gets real location coordinates
+      const shortBmp = Buffer.from(validBmp);
+      shortBmp.writeUInt32LE(55, 2); // declares 55 bytes while 1x1 24bpp needs offset 54 + 4 = 58
+      await writeFile(join(dir, "short-hdr.bmp"), shortBmp);
+      const dib50Bmp = Buffer.alloc(68, 0);
+      validBmp.copy(dib50Bmp, 0, 0, 54);
+      dib50Bmp.writeUInt32LE(68, 2);
+      dib50Bmp.writeUInt32LE(64, 10);
+      dib50Bmp.writeUInt32LE(50, 14); // invalid non-standard DIB header size
+      await writeFile(join(dir, "dib50.bmp"), dib50Bmp);
+
+      const rRev2Bmp = await controller.executeCodemodeCall(
+        "rev2-bmp",
+        `
+          const out = {};
+          for (const f of ["short-hdr.bmp", "dib50.bmp"]) {
+            try { await read(f); out[f] = "attached"; }
+            catch (e) { out[f] = e.code; }
+          }
+          return out;
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rRev2Bmp.ok, rRev2Bmp.text).toBe(true);
+      expect(JSON.parse(rRev2Bmp.text)).toEqual({ "short-hdr.bmp": "INVALID_IMAGE", "dib50.bmp": "INVALID_IMAGE" });
+
+      const rRev2Loc = await controller.executeCodemodeCall(
+        "rev2-loc",
+        `const a = 1;\nthrow new Error("got (cell line 99) failed");`,
+        undefined,
+        ctx,
+      );
+      expect(rRev2Loc.ok).toBe(false);
+      expect(rRev2Loc.text).toContain("Error: got (cell line 99) failed (cell line 2:");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

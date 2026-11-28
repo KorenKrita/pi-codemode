@@ -450,9 +450,17 @@ export class CellRunner {
         const rec = structuredErr as unknown as Record<string, unknown>;
         const failedJobId = typeof rec.jobId === "string" ? rec.jobId : errJobId;
         if (failedJobId && (rec.truncated === undefined || rec.outputBytes === undefined)) {
-          const snap = await this.deps.jobManager
-            .status(failedJobId, this.deps.branchId, this.deps.branchAncestorIds)
-            .catch(() => null);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const snap = await Promise.race([
+            this.deps.jobManager
+              .status(failedJobId, this.deps.branchId, this.deps.branchAncestorIds)
+              .catch(() => null),
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => resolve(null), 50);
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
           if (snap?.receipt) {
             if (rec.truncated === undefined) rec.truncated = Boolean(snap.receipt.truncated);
             if (rec.outputBytes === undefined && typeof snap.receipt.outputBytes === "number") {

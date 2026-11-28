@@ -388,7 +388,7 @@ function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle,
       )
       .consume((h) => h.toString());
     const loc = extractCellLocation(stack, wrappedSource);
-    if (loc && !/\(cell line \d+/.test(base) && !/\(kept helper [^\s)]+ line \d+/.test(base)) {
+    if (loc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(base)) {
       return `${base} (${loc})`;
     }
   } catch {
@@ -775,7 +775,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           safeDeletePublish(vm);
           const rawMsg = err instanceof Error ? err.message : String(err);
           const syncLoc = err instanceof Error ? extractCellLocation(err.stack, cmd.wrappedSource) : null;
-          const msg = syncLoc && !/\(cell line \d+/.test(rawMsg) && !/\(kept helper [^\s)]+ line \d+/.test(rawMsg) ? `${rawMsg} (${syncLoc})` : rawMsg;
+          const msg = syncLoc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(rawMsg) ? `${rawMsg} (${syncLoc})` : rawMsg;
           const reason = Atomics.load(ctrl, CTRL_INTERRUPT_REASON_SLOT);
           let errorKind: "oom" | "cancelled" | "cpu_budget" | "runtime" = "runtime";
           if (reason === INTERRUPT_CANCELLED || Atomics.load(ctrl, CTRL_CANCEL_SLOT) !== 0) {
