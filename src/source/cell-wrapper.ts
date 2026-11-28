@@ -227,7 +227,12 @@ export function wrapCellSource(
     const syntaxErr = err as Error & { loc?: { line: number; column: number } };
     const line = syntaxErr.loc ? Math.max(1, syntaxErr.loc.line - 1) : 1;
     const column = syntaxErr.loc ? syntaxErr.loc.column + 1 : 1;
-    throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${syntaxErr.message}`, line, column);
+    const locSuffix = syntaxErr.loc ? ` (${syntaxErr.loc.line}:${syntaxErr.loc.column})` : "";
+    const cleanMessage =
+      locSuffix && syntaxErr.message.endsWith(locSuffix)
+        ? syntaxErr.message.slice(0, -locSuffix.length)
+        : syntaxErr.message;
+    throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column);
   }
 
   const exprStmt = (program.body as AcornNode[])[0]!;

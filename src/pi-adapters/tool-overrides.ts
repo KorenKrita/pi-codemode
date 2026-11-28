@@ -500,6 +500,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             jobId: handle.jobId,
             exitCode,
             status: initial.status,
+            state: initial.status,
             output: safeOutput,
             ...(killedBy ? { killedBy } : {}),
             ...(initial.receipt?.signal ? { signal: initial.receipt.signal } : {}),

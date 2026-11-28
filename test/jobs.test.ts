@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -321,4 +321,22 @@ test("survive preflight fails closed on Windows and systemd or unreadable Linux"
     expect(checkSurviveSupport({ platform: "linux", cgroupContent, allowUnsafeLinuxSurvive: true })).toEqual({ supported: true });
   }
   expect(checkSurviveSupport({ platform: "linux", cgroupContent: "0::/docker/example" })).toEqual({ supported: true });
+});
+
+test("launch rejects nonexistent and non-directory cwd with ENOENT/ENOTDIR and requireJob attaches JOB_NOT_FOUND", async () => {
+  const missingDir = join(runDir, "does-not-exist-cwd");
+  await expect(
+    jobs.launch({ command: "pwd", cwd: missingDir, branchId: "A", waitForMs: 2000 }),
+  ).rejects.toMatchObject({ code: "ENOENT", toolName: "bash", message: expect.stringContaining(missingDir) });
+
+  const notADir = join(runDir, "plain-file.txt");
+  writeFileSync(notADir, "hello");
+  await expect(
+    jobs.launch({ command: "pwd", cwd: notADir, branchId: "A", waitForMs: 2000 }),
+  ).rejects.toMatchObject({ code: "ENOTDIR", toolName: "bash", message: expect.stringContaining(notADir) });
+
+  await expect(jobs.status("no-such-job-id", "A")).rejects.toMatchObject({
+    code: "JOB_NOT_FOUND",
+    toolName: "job",
+  });
 });

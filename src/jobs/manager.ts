@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -213,7 +213,7 @@ export class JobManager {
 
   private requireJob(jobId: string): Entry {
     const entry = this.lookup(jobId);
-    if (!entry) throw new Error(`Unknown job: ${jobId}`);
+    if (!entry) throw Object.assign(new Error(`Unknown job: ${jobId}`), { code: "JOB_NOT_FOUND", toolName: "job" });
     return entry;
   }
 
@@ -302,6 +302,25 @@ export class JobManager {
     if (opts.survive) {
       const support = checkSurviveSupport({ platform: process.platform, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive });
       if (!support.supported) throw new Error(support.reason);
+    }
+    try {
+      const cwdStat = statSync(opts.cwd);
+      if (!cwdStat.isDirectory()) {
+        throw Object.assign(new Error(`Working directory is not a directory: ${opts.cwd}`), { code: "ENOTDIR", toolName: "bash" });
+      }
+    } catch (error) {
+      const errObj = error as NodeJS.ErrnoException & { toolName?: string };
+      if (errObj?.toolName === "bash") throw error;
+      if (errObj?.code === "ENOENT") {
+        throw Object.assign(new Error(`Working directory not found: ${opts.cwd}`), { code: "ENOENT", toolName: "bash" });
+      }
+      if (errObj?.code === "ENOTDIR") {
+        throw Object.assign(new Error(`Working directory is not a directory: ${opts.cwd}`), { code: "ENOTDIR", toolName: "bash" });
+      }
+      throw Object.assign(
+        new Error(`Cannot access working directory "${opts.cwd}": ${errObj?.message ?? String(error)}`),
+        { code: errObj?.code ?? "EACCES", toolName: "bash" },
+      );
     }
     const jobId = randomBytes(4).toString("hex");
     const receiptDir = join(this.receiptDir, jobId);

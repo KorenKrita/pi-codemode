@@ -41,13 +41,13 @@ const TOPICS = {
   files: [
     "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF while offset/limit slices and lineNumbers: true normalize CRLF to LF; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
     "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
-    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (omitting both literal and regex uses backend auto-detect/smart-case — pass literal: true or regex: true explicitly when exact semantics matter; structured matches preserve verbatim leading indentation; raw omitted unless includeRaw: true; FFF exact-file searches use rg on PATH or in Pi's bin directory and require a complete read; repeat the same query with its cursor. For FFF directory searches, limit is a page target: the last file can add extra matches. Follow cursor until absent, not matches.length.)",
+    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (omitting both literal and regex uses backend auto-detect/smart-case — pass literal: true or regex: true explicitly when exact semantics matter; structured matches contain only matched lines with verbatim leading indentation while context lines appear in plain output or with includeRaw: true; raw omitted unless includeRaw: true; FFF exact-file searches use rg on PATH or in Pi's bin directory and require a complete read; repeat the same query with its cursor. For FFF directory searches, limit is a page target: the last file can add extra matches. Follow cursor until absent, not matches.length.)",
     "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching; paths inside cwd are relative, external FFF paths are absolute; repeat the original path with each cursor); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
@@ -119,7 +119,7 @@ const GLOBALS = {
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: PreviewOptions): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
-  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; whole-file text preserves BOM & CRLF while offset/limit slices and lineNumbers: true normalize CRLF to LF; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
+  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; whole-file text preserves BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
   recycle: ["recycle()", "Rebuild the VM to reclaim its memory."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
@@ -178,6 +178,9 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
       ? sName.slice(nsScript.length + 2)
       : sName;
     return `// Call via mcp("${shortNs}").${shortMethod}(args) (or tools.${sName}(args))`;
+  }
+  if (sName === "ask_user_question") {
+    return "// Call directly as ask(questions) (or tools.ask_user_question({ questions }))";
   }
   if (DIRECT_GLOBAL_TOOLS.has(sName)) {
     return `// Call directly as ${sName}(args) (or tools.${sName}(args))`;
@@ -268,6 +271,9 @@ function resolveToolCallExpr(toolName: string, ns: string | undefined): { call: 
   }
   if (Object.hasOwn(WRAPPED_GLOBAL_CALLS, toolName)) {
     return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
+  }
+  if (sName === "ask_user_question") {
+    return { call: "ask", backendCall: "tools.ask_user_question" };
   }
   if (DIRECT_GLOBAL_TOOLS.has(sName)) {
     if (sName === "advisor" || sName === "new_context") {

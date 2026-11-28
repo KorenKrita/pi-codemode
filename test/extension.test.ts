@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition, ToolLoadout } from "@earendil-works/pi-coding-agent";
@@ -385,7 +385,15 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
   for (const scenario of ["getter", "initial failure", "observed status", "tree navigation"]) {
     test(`wake policy: ${scenario}`, async () => {
       const dir = await mkdtemp(join(tmpdir(), "cm-wake-"));
-      const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+      const toggleShell = join(dir, "toggle-shell.sh");
+      if (scenario === "initial failure") {
+        await writeFile(toggleShell, "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        await chmod(toggleShell, 0o600);
+      }
+      const settings = {
+        ...(scenario === "initial failure" ? { shellPath: toggleShell } : {}),
+        codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+      };
       const mock = createMockPi(dir, settings);
       const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
       let seq = 0;
@@ -400,8 +408,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           const reads = await run(`let count = 0; const jobHandle = await $('echo running').background({get wake(){count++; return count === 1 ? false : true}}); return count;`);
           expect(reads).toBe(1);
         } else if (scenario === "initial failure") {
-          const state = await run(`const broken = await $('echo unused').cwd('absent').nothrow().background({wake:true}); return broken.state;`);
+          const state = await run(`const broken = await $('echo unused').nothrow().background({wake:true}); return broken.state;`);
           expect(state).toBe("killed");
+          await chmod(toggleShell, 0o755);
         } else if (scenario === "observed status") {
           const id = await run(`const doneJob = await $('sleep 0.12; echo done').background({wake:true}); return doneJob.jobId;`) as string;
           await controller.getJobManager().waitFor(id, 3000, undefined, controller.getBranchId(), controller.getBranchAncestorIds());

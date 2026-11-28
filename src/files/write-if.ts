@@ -153,14 +153,14 @@ export async function writeIfLocal(opts: {
 
 export function applyEdits(original: string, edits: Array<[string, string]>): string {
   if (!Array.isArray(edits)) {
-    throw new TypeError("edits must be an array of [oldStr, newStr] tuples");
+    throw Object.assign(new TypeError("edits must be an array of [oldStr, newStr] tuples"), { code: "INVALID_OPTION", toolName: "edit" });
   }
   const matches = edits.map((tuple, i) => {
     if (!Array.isArray(tuple) || tuple.length !== 2 || typeof tuple[0] !== "string" || typeof tuple[1] !== "string") {
-      throw new TypeError(`Edit ${i + 1}: expected a [string, string] tuple`);
+      throw Object.assign(new TypeError(`Edit ${i + 1}: expected a [string, string] tuple`), { code: "INVALID_OPTION", toolName: "edit" });
     }
     const [oldStr, replacement] = tuple;
-    if (oldStr === "") throw new Error(`Edit ${i + 1}: empty match is not allowed`);
+    if (oldStr === "") throw Object.assign(new Error(`Edit ${i + 1}: empty match is not allowed`), { code: "EDIT_EMPTY_MATCH", toolName: "edit" });
     const start = original.indexOf(oldStr);
     if (start === -1) {
       const hasCrlf = original.includes("\r\n");

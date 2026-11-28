@@ -104,6 +104,14 @@ export const PRELUDE_SOURCE = `
   let lastResult = undefined;
 
   const nativeStringify = JSON.stringify;
+  const safeErrMsg = (e) => {
+    try {
+      if (e && typeof e === "object" && typeof e.message === "string" && e.message) return e.message;
+      return String(e);
+    } catch {
+      return "unserializable error";
+    }
+  };
   const nativeDefProp = Object.defineProperty;
   const nativeGetOwnPropDesc = Object.getOwnPropertyDescriptor;
   const nativeObjectKeys = Object.keys;
@@ -510,7 +518,9 @@ export const PRELUDE_SOURCE = `
   const MCP_RESERVED = new Set(["then", "toJSON", "constructor", "valueOf", "toString", "inspect"]);
   const mcpFn = (serverName) => {
     if (typeof serverName !== "string" || !serverName.trim()) {
-      throw new TypeError("mcp(name) requires a non-empty server name string");
+      const e = new TypeError("mcp(name) requires a non-empty server name string");
+      e.code = "INVALID_OPTION"; e.toolName = "mcp";
+      throw e;
     }
     return new Proxy(Object.create(null), {
       get(_t, prop) {
@@ -1011,25 +1021,48 @@ export const PRELUDE_SOURCE = `
       for (let i = 0; i < data.length; i++) {
         const v = data[i];
         if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 255) {
-          throw new TypeError("write.bytes(path, data, opts?) array elements must be integers in 0..255 (invalid element at index " + i + ")");
+          const e = new TypeError("write.bytes(path, data, opts?) array elements must be integers in 0..255 (invalid element at index " + i + ")");
+          e.code = "INVALID_OPTION"; e.toolName = "write.bytes";
+          throw e;
         }
         out[i] = v;
       }
       return out;
     }
-    throw new TypeError("write.bytes(path, data, opts?) requires a Uint8Array, ArrayBuffer, TypedArray, or number[] of bytes (0..255)");
+    const e = new TypeError("write.bytes(path, data, opts?) requires a Uint8Array, ArrayBuffer, TypedArray, or number[] of bytes (0..255)");
+    e.code = "INVALID_OPTION"; e.toolName = "write.bytes";
+    throw e;
+  };
+  const invalidOptionError = (toolName, msg) => {
+    const e = new TypeError(msg);
+    e.code = "INVALID_OPTION";
+    e.toolName = toolName;
+    return e;
   };
   const writeFn = (path, content, opts) => {
     const p = requirePathArg("write(path, content, opts?)", path);
     if (typeof content !== "string") {
-      throw new TypeError("write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
+      throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
     }
     return callHost("write", [p, content, opts]);
   };
-  writeFn.json = (path, val, opts) => {
+  writeFn.json = async (path, val, opts) => {
     const p = requirePathArg("write.json(path, val, opts?)", path);
     const indent = opts?.indent ?? 2;
-    return callHost("write", [p, JSON.stringify(val, null, indent) + "\\n", opts]);
+    let serialized;
+    try {
+      serialized = nativeStringify(val, null, indent);
+    } catch (e) {
+      const err = new Error("write.json(" + nativeStringify(p) + "): value is not JSON-serializable (" + safeErrMsg(e) + ")");
+      err.code = "INVALID_JSON"; err.toolName = "write.json";
+      throw err;
+    }
+    if (serialized === undefined) {
+      const err = new Error("write.json(" + nativeStringify(p) + "): value serialized to undefined");
+      err.code = "INVALID_JSON"; err.toolName = "write.json";
+      throw err;
+    }
+    return callHost("write", [p, serialized + "\\n", opts]);
   };
   writeFn.bytes = (path, data, opts) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
@@ -1039,7 +1072,7 @@ export const PRELUDE_SOURCE = `
   writeFn.base64 = (path, b64, opts) => {
     const p = requirePathArg("write.base64(path, base64, opts?)", path);
     if (typeof b64 !== "string") {
-      throw new TypeError("write.base64(path, base64, opts?) requires a base64 string");
+      throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) requires a base64 string");
     }
     return callHost("write_bytes", [p, b64, opts]);
   };
@@ -1050,7 +1083,7 @@ export const PRELUDE_SOURCE = `
       return callHost("edit_batch", [p, oldOrBatch]);
     }
     if (typeof oldOrBatch !== "string" || typeof newStr !== "string") {
-      throw new TypeError("edit(path, oldStr, newStr) requires string oldStr & newStr, or an array of [oldStr, newStr] pairs");
+      throw invalidOptionError("edit", "edit(path, oldStr, newStr) requires string oldStr & newStr, or an array of [oldStr, newStr] pairs");
     }
     return callHost("edit", [p, oldOrBatch, newStr]);
   };
@@ -1058,7 +1091,7 @@ export const PRELUDE_SOURCE = `
   const modifyFn = async (path, fn) => {
     const p = requirePathArg("modify(path, fn)", path);
     if (typeof fn !== "function") {
-      throw new TypeError("modify(path, fn) requires a transform function");
+      throw invalidOptionError("modify", "modify(path, fn) requires a transform function");
     }
     const prep = await callHost("modify_prepare", [p]);
     const nextLf = await fn(prep.lfText);
@@ -1073,27 +1106,24 @@ export const PRELUDE_SOURCE = `
 
   const undoFn = (path, steps = 1) => {
     if (typeof path !== "string" || !path.trim()) {
-      throw new TypeError("undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.");
+      throw invalidOptionError("undo", "undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.");
     }
     return callHost("undo", [path, steps]);
   };
   undoFn.list = (path) => callHost("undo_list", [path]);
   const trashFn = (path, opts) => {
     if (typeof path !== "string" || !path.trim()) {
-      const e = new TypeError("trash(path) requires a non-empty file or directory path string");
-      e.code = "INVALID_OPTION";
-      e.toolName = "trash";
-      throw e;
+      throw invalidOptionError("trash", "trash(path) requires a non-empty file or directory path string");
     }
     return callHost("trash", [path, opts]);
   };
 
   const keepFn = (name, fn) => {
     if (typeof name !== "string" || !name.trim()) {
-      throw new TypeError("keep(name, fn) requires a helper name string");
+      throw invalidOptionError("keep", "keep(name, fn) requires a helper name string");
     }
     if (typeof fn !== "function") {
-      throw new TypeError("keep(name, fn) requires a pure function, arrow function, or async function");
+      throw invalidOptionError("keep", "keep(name, fn) requires a pure function, arrow function, or async function");
     }
     const fnSource = Function.prototype.toString.call(fn);
     return callHost("keep", [name, fnSource]).then((res) => {
@@ -1331,7 +1361,23 @@ export const PRELUDE_SOURCE = `
     },
     undo: undoFn,
     trash: trashFn,
-    store: Object.assign((k, v) => callHost("store", [k, v]), {
+    store: Object.assign(async (k, v) => {
+      const keyStr = String(k ?? "");
+      let serialized;
+      try {
+        serialized = nativeStringify(v);
+      } catch (e) {
+        const err = new Error("store(" + nativeStringify(keyStr) + "): value must be JSON-serializable (" + safeErrMsg(e) + ")");
+        err.code = "UNSERIALIZABLE"; err.toolName = "store";
+        throw err;
+      }
+      if (serialized === undefined) {
+        const err = new Error("store(" + nativeStringify(keyStr) + "): value must be JSON-serializable (serialized to undefined)");
+        err.code = "UNSERIALIZABLE"; err.toolName = "store";
+        throw err;
+      }
+      return callHost("store_json", [keyStr, serialized]);
+    }, {
       delete: (k) => callHost("store_delete", [k]),
       keys: () => callHost("store_keys", []),
       clear: () => callHost("store_clear", []),

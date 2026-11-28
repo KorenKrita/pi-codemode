@@ -240,7 +240,7 @@ export function formatJsonSchemaAsTs(
   const argCommentMode = argsOnly ? "all" : signatureOnly ? "compact" : "all";
   let ret: string;
   if (argsOnly) {
-    ret = "unknown /* omitted; argsOnly */";
+    ret = outputSchema === undefined ? "unknown" : "unknown /* omitted; argsOnly */";
   } else if (outputSchema === undefined) {
     ret = toolName.startsWith("mcp__") ? "unknown /* unwrapped MCP object or string */" : "unknown";
   } else {

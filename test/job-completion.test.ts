@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -85,8 +85,11 @@ posix("a silent timeout preserves its kill reason and does not fabricate a succe
 });
 
 posix("a failed spawn never invents a code or signal", async () => {
+  const badShell = join(runDir, "non-exec-shell");
+  writeFileSync(badShell, "");
+  chmodSync(badShell, 0o600);
   const job = await jobs.launch({
-    command: "exit 0", cwd: join(runDir, "absent"), branchId: "A", waitForMs: 2000,
+    command: "exit 0", cwd: runDir, shellPath: badShell, branchId: "A", waitForMs: 2000,
   });
   expect(job.initial).toMatchObject({
     outcome: "finished", status: "killed", receipt: { exitCode: null, signal: null, killedBy: "supervisor_error" }, tail: "",

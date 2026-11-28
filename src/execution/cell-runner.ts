@@ -217,6 +217,7 @@ export class CellRunner {
       else if (typeof det?.exitCode === "number" || det?.exitCode === null) props.exitCode = det.exitCode;
       if (typeof sc?.status === "string") props.status = sc.status;
       else if (typeof det?.status === "string") props.status = det.status;
+      if (typeof props.status === "string") props.state = props.status;
       if (typeof sc?.killedBy === "string") props.killedBy = sc.killedBy;
       else if (typeof det?.killedBy === "string") props.killedBy = det.killedBy;
       if (typeof sc?.signal === "string") props.signal = sc.signal;
@@ -228,21 +229,38 @@ export class CellRunner {
       if (cmdMatch) {
         props.jobId = cmdMatch[1];
         props.exitCode = /^-?\d+$/.test(cmdMatch[2]!) ? Number(cmdMatch[2]) : null;
-        if (cmdMatch[3]) props.status = cmdMatch[3];
+        if (cmdMatch[3]) {
+          props.status = cmdMatch[3];
+          props.state = cmdMatch[3];
+        }
         if (cmdMatch[4]) props.killedBy = cmdMatch[4];
         if (cmdMatch[5]) props.signal = cmdMatch[5];
         props.output = cmdMatch[6] ?? "";
         props.code = props.killedBy === "timeout" ? "ETIMEDOUT" : (props.status === "killed" || props.signal ? "EKILLED" : "EXIT_NONZERO");
       } else if (!props.code) {
-        if (/\bHASH_MISMATCH\b/.test(txt) || /^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
-        else if (/\bALREADY_EXISTS\b|File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
-        else if (/\bINVALID_ENCODING\b|as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
+        // Check anchored errno and message prefixes first so paths containing unrelated
+        // phrases or code tokens (e.g. "ENOTDIR.txt", "invalid base64.ENOENT") cannot hijack errors.
+        const errnoPrefix = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EINVAL):/.exec(txt);
+        if (errnoPrefix) props.code = errnoPrefix[1];
+        else if (/^Working directory not found:|^File not found:/.test(txt)) props.code = "ENOENT";
+        else if (/^Working directory is not a directory:/.test(txt)) props.code = "ENOTDIR";
+        else if (/^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
+        else if (/^File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
+        else if (/as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
         else if (/images\.blockImages:\s*true/.test(txt)) props.code = "IMAGE_BLOCKED";
         else if (/exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
-        else if (/path is a directory|\bEISDIR\b/.test(txt)) props.code = "EISDIR";
-        else if (/^File not found:|file does not exist|\bENOENT\b/.test(txt)) props.code = "ENOENT";
-        else if (/invalid base64|\bEINVAL\b/.test(txt)) props.code = "EINVAL";
-        else if (/\bEACCES\b|permission denied/i.test(txt)) props.code = "EACCES";
+        else if (/path is a directory/.test(txt)) props.code = "EISDIR";
+        else if (/file does not exist/.test(txt)) props.code = "ENOENT";
+        else if (/invalid base64/.test(txt)) props.code = "EINVAL";
+        else if (/permission denied/i.test(txt)) props.code = "EACCES";
+        else if (/\bHASH_MISMATCH\b/.test(txt)) props.code = "HASH_MISMATCH";
+        else if (/\bALREADY_EXISTS\b/.test(txt)) props.code = "ALREADY_EXISTS";
+        else if (/\bINVALID_ENCODING\b/.test(txt)) props.code = "INVALID_ENCODING";
+        else if (/\bENOTDIR\b/.test(txt)) props.code = "ENOTDIR";
+        else if (/\bEISDIR\b/.test(txt)) props.code = "EISDIR";
+        else if (/\bENOENT\b/.test(txt)) props.code = "ENOENT";
+        else if (/\bEINVAL\b/.test(txt)) props.code = "EINVAL";
+        else if (/\bEACCES\b/.test(txt)) props.code = "EACCES";
       }
       Object.assign(err, props);
       return err;
@@ -265,7 +283,7 @@ export class CellRunner {
         : args;
       const validationArgsSnapshot = cloneArgsForValidation(normalizedArgs);
       let outcome: NestedToolOutcome;
-      const readOnlyFailAdvice = READ_ONLY_LEDGER_TOOLS.has(toolName) ? "safe_retry" : undefined;
+      const readOnlyFailAdvice = isReadOnlyLedgerToolCall(toolName, normalizedArgs) ? "safe_retry" : undefined;
       try {
         outcome = await this.deps.nestedTools.executeTool(toolName, normalizedArgs, effectiveSignal);
       } catch (err) {
@@ -512,7 +530,10 @@ export class CellRunner {
             (n) => snap.getNamespace?.(n),
           );
           if (!resolved) {
-            throw new Error(`MCP server "${serverName}" not found in live callable catalog`);
+            throw Object.assign(
+              new Error(`MCP server "${serverName}" not found in live callable catalog`),
+              { code: "MCP_NOT_FOUND", toolName: "mcp" },
+            );
           }
           return resolved.$tools();
         }
@@ -530,7 +551,10 @@ export class CellRunner {
             (n) => snap.getNamespace?.(n),
           );
           if (!resolved) {
-            throw new Error(`MCP server "${serverName}" not found in live callable catalog`);
+            throw Object.assign(
+              new Error(`MCP server "${serverName}" not found in live callable catalog`),
+              { code: "MCP_NOT_FOUND", toolName: "mcp" },
+            );
           }
           const tool = exactOnly ? resolved.$call(methodName) : resolved.resolveMethod(methodName);
           // resolved above with exactOnly handling
@@ -540,7 +564,10 @@ export class CellRunner {
               available.length > 0
                 ? ` Available methods: ${available.slice(0, 30).join(", ")}${available.length > 30 ? ` (+${available.length - 30} more)` : ""}`
                 : "";
-            throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${hint}`);
+            throw Object.assign(
+              new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${hint}`),
+              { code: "MCP_TOOL_NOT_FOUND", toolName: "mcp" },
+            );
           }
           const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs, undefined, extraOpts);
           return unwrapToolOutcome(outcome);
@@ -941,7 +968,17 @@ export class CellRunner {
 
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
           if (cfg.mode === "text") return stdout.replace(/\r?\n$/, "");
-          if (cfg.mode === "json") return JSON.parse(stdout);
+          if (cfg.mode === "json") {
+            try {
+              return JSON.parse(stdout);
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              throw Object.assign(
+                new Error(`bash .json(): invalid JSON output: ${detail}`),
+                { code: "INVALID_JSON", toolName: "bash", output: stdout },
+              );
+            }
+          }
           if (cfg.mode === "lines") {
             const trimmed = stdout.replace(/\r?\n$/, "");
             return trimmed === "" ? [] : trimmed.split(/\r?\n/);
@@ -1364,6 +1401,24 @@ export class CellRunner {
           ledger.finish(eff, { status: "ok", detail: `set key ${key}` });
           return { stored: key };
         }
+        case "store_json": {
+          checkAdmission("store", "store");
+          const key = String(args[0] ?? "");
+          const rawJson = String(args[1] ?? "");
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch (err) {
+            throw Object.assign(
+              new Error(`store(${JSON.stringify(key)}): value must be JSON-serializable (${err instanceof Error ? err.message : String(err)})`),
+              { code: "UNSERIALIZABLE", toolName: "store" },
+            );
+          }
+          const eff = ledger.start({ toolName: "store", op: "store" });
+          this.deps.sessionKvStore.set(key, parsed);
+          ledger.finish(eff, { status: "ok", detail: `set key ${key}` });
+          return { stored: key };
+        }
         case "load": {
           const key = String(args[0] ?? "");
           return this.deps.sessionKvStore.get(key);
@@ -1691,7 +1746,30 @@ function safeJsonStringify(value: unknown): string {
   }
 }
 
-const READ_ONLY_LEDGER_TOOLS = new Set(["read", "read.hex", "grep", "find", "ffind"]);
+const READ_ONLY_LEDGER_TOOLS = new Set([
+  "read",
+  "read.hex",
+  "grep",
+  "find",
+  "ffind",
+  "history",
+  "session_search",
+  "session_read",
+  "session_query",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+]);
+
+function isReadOnlyLedgerToolCall(toolName: string, args: unknown): boolean {
+  if (READ_ONLY_LEDGER_TOOLS.has(toolName)) return true;
+  if (toolName === "notes") {
+    if (args == null || typeof args !== "object") return true;
+    const rec = args as Record<string, unknown>;
+    return rec.sections === undefined && rec.replaceAll === undefined && rec.reviewed === undefined;
+  }
+  return false;
+}
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 
 function boundGuestText(text: string, maxOutputTokens?: number): string {

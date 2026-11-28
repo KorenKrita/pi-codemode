@@ -447,4 +447,31 @@ declare const tools: {
     const localBlocksDoc = describeTool("doc_blocks", snap);
     expect(localBlocksDoc).toContain("unwrapped MCP object or string");
   });
+
+  test("maps ask_user_question to global ask, keeps argsOnly concise without outputSchema, and clarifies read BOM & grep context docs", () => {
+    const snap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "ask_user_question",
+          description: "Ask the user clarifying questions.",
+          parameters: { type: "object", properties: { questions: { type: "array" } }, required: ["questions"] },
+        },
+        {
+          name: "notes",
+          description: "Read or update notes.",
+          parameters: { type: "object", properties: { reviewed: { type: "boolean", description: "Attest current revision." } } },
+        },
+      ],
+    };
+    const found = searchTools("ask_user_question", snap);
+    expect(found[0]).toMatchObject({ call: "ask", backendCall: "tools.ask_user_question" });
+    expect(describeTool("ask_user_question", snap)).toContain("Call directly as ask(questions)");
+
+    const notesArgsOnly = describeTool("notes", snap, { argsOnly: true });
+    expect(notesArgsOnly).toContain("): Promise<unknown>;");
+    expect(notesArgsOnly).not.toContain("omitted; argsOnly");
+
+    expect(help("files", snap)).toContain("strips leading UTF-8 BOM on line 1");
+    expect(help("files", snap)).toContain("context lines appear in plain output");
+  });
 });

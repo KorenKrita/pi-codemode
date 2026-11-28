@@ -433,3 +433,14 @@ describe("undo", () => {
     expect(await readdir(directory)).toEqual([]);
   }));
 });
+
+describe("applyEdits structured error codes", () => {
+  test("attaches EDIT_EMPTY_MATCH / INVALID_OPTION and toolName edit", () => {
+    expect(() => applyEdits("hello", [["", "x"]])).toThrow(
+      expect.objectContaining({ code: "EDIT_EMPTY_MATCH", toolName: "edit" }),
+    );
+    expect(() => applyEdits("hello", "bad" as unknown as Array<[string, string]>)).toThrow(
+      expect.objectContaining({ code: "INVALID_OPTION", toolName: "edit" }),
+    );
+  });
+});

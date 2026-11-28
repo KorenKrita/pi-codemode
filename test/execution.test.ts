@@ -655,4 +655,175 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("ux audit: structured error codes (bash.json, mcp, store, write.json, job, cwd), err.state parity, and read-only ledger retry advice", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-ux-audit-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    try {
+      const runner = new CellRunner({
+        sessionId: "sess-ux",
+        branchId: "branch-ux",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          async executeTool(name, args) {
+            const p = (args ?? {}) as Record<string, unknown>;
+            if (name === "bash") {
+              if (p.command === "echo not_json") {
+                return { isError: false, text: "not_json\n", structuredContent: { jobId: "j1", status: "exited", exitCode: 0, output: "not_json\n" } };
+              }
+              if (p.command === "sleep 5") {
+                return {
+                  isError: true,
+                  text: "Command failed (job=j2, exit_code=unknown, status=killed, killedBy=timeout, signal=SIGTERM)",
+                };
+              }
+              if (typeof p.cwd === "string" && (p.cwd.includes("missing-cwd") || p.cwd.endsWith("/ENOTDIR"))) {
+                return { isError: true, text: `Working directory not found: ${p.cwd}` };
+              }
+              if (typeof p.cwd === "string" && (p.cwd.includes("not-a-dir") || p.cwd.includes("HASH_MISMATCH"))) {
+                return { isError: true, text: `Working directory is not a directory: ${p.cwd}` };
+              }
+            }
+            if (name === "read" && typeof p.path === "string" && p.path.includes("ENOTDIR.txt")) {
+              return { isError: true, text: `File not found: ${p.path}` };
+            }
+            if (name === "read" && typeof p.path === "string" && p.path.includes("invalid base64")) {
+              return { isError: true, text: `ENOTDIR: not a directory, stat '${p.path}'` };
+            }
+            if (name === "history") {
+              return { isError: true, text: "history: pass exactly one of query, id, or list:true." };
+            }
+            if (name === "notes") {
+              return { isError: true, text: "notes failed" };
+            }
+            return { text: "ok", isError: false };
+          },
+        },
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-ux-1",
+        assistantEntryId: "asst-ux-1",
+        source: `
+          const cap = async (fn) => {
+            try { await fn(); return { ok: true }; }
+            catch (e) { return { ok: false, code: e.code, toolName: e.toolName, state: e.state, status: e.status, message: e.message }; }
+          };
+          const circ = {}; circ.self = circ;
+          await store("pre", "KEEP_ME");
+          let toJsonCalls = 0;
+          await store("once", { toJSON() { return ++toJsonCalls; } });
+          // Round 2 B6: Array.prototype.toJSON must fire exactly once during store()
+          let arrToJsonCalls = 0;
+          const prevArrToJson = Array.prototype.toJSON;
+          Array.prototype.toJSON = function() { arrToJsonCalls++; return this.slice(1); };
+          let arrHookLoaded;
+          try {
+            await store("arrHook", [0, 1, 2]);
+            arrHookLoaded = await load("arrHook");
+          } finally {
+            if (prevArrToJson === undefined) delete Array.prototype.toJSON;
+            else Array.prototype.toJSON = prevArrToJson;
+          }
+          // Round 2 B5/INC1: store() and write.json() reject Promises (do not throw synchronously past .catch())
+          const storeDotCatch = await store("pre", undefined).catch((e) => e.code + ":" + e.toolName);
+          const writeJsonDotCatch = await write.json("x.json", 123n).catch((e) => e.code + ":" + e.toolName);
+          // Round 2 B3/B7: hostile thrown object with throwing toString() still preserves structured code/toolName
+          const hostileErrObj = { toJSON() { throw { toString() { throw new Error("toPrimitive"); } }; } };
+          const storeHostile = await store("pre", hostileErrObj).catch((e) => ({ code: e.code, toolName: e.toolName }));
+          const writeJsonHostile = await write.json("x.json", hostileErrObj).catch((e) => ({ code: e.code, toolName: e.toolName }));
+          return {
+            badBashJson: await cap(() => $("echo not_json").json()),
+            killedState: await cap(() => $("sleep 5")),
+            badCwdMissing: await cap(() => $("pwd").cwd("/tmp/missing-cwd")),
+            badCwdMissingNamedEnotdir: await cap(() => $("pwd").cwd("/tmp/ENOTDIR")),
+            badCwdFile: await cap(() => $("pwd").cwd("/tmp/not-a-dir")),
+            badCwdFileNamedHashMismatch: await cap(() => $("pwd").cwd("/tmp/HASH_MISMATCH/sub")),
+            readMissingNamedEnotdir: await cap(() => read("ENOTDIR.txt")),
+            readStatEnotdirPhrasePath: await cap(() => read("ordinary-file/invalid base64.ENOENT")),
+            badEditArgType: await cap(() => edit("t.txt", 1, "x")),
+            badWriteArgType: await cap(() => write("t.txt", 123)),
+            badModifyArgType: await cap(() => modify("t.txt", "not-fn")),
+            badJob: await cap(() => job("no-such-job").status()),
+            badMcpNs: await cap(() => mcp("no_such_ns").$tools()),
+            badMcpEmpty: await cap(() => mcp("")),
+            badStoreBigInt: await cap(() => store("pre", 123n)),
+            badStoreCirc: await cap(() => store("pre", circ)),
+            badStoreUndef: await cap(() => store("pre", undefined)),
+            badStoreFn: await cap(() => store("pre", () => 1)),
+            badStoreToJsonUndef: await cap(() => store("pre", { toJSON() { return undefined; } })),
+            storeDotCatch,
+            writeJsonDotCatch,
+            storeHostile,
+            writeJsonHostile,
+            preStillIntact: await load("pre"),
+            toJsonCalls,
+            onceLoaded: await load("once"),
+            arrToJsonCalls,
+            arrHookLoaded,
+            badWriteJson: await cap(() => write.json("x.json", 123n)),
+            histErr: await cap(() => history({ limit: 2 })),
+            notesReadErr: await cap(() => notes()),
+            notesWriteErr: await cap(() => notes({ sections: { Task: "x" } })),
+          };
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      const val = JSON.parse(res.text) as Record<string, unknown>;
+      expect(val.badBashJson).toMatchObject({ ok: false, code: "INVALID_JSON", toolName: "bash" });
+      expect(val.killedState).toMatchObject({ ok: false, code: "ETIMEDOUT", toolName: "bash", status: "killed", state: "killed" });
+      expect(val.badCwdMissing).toMatchObject({ ok: false, code: "ENOENT", toolName: "bash" });
+      expect(val.badCwdMissingNamedEnotdir).toMatchObject({ ok: false, code: "ENOENT", toolName: "bash" });
+      expect(val.badCwdFile).toMatchObject({ ok: false, code: "ENOTDIR", toolName: "bash" });
+      expect(val.badCwdFileNamedHashMismatch).toMatchObject({ ok: false, code: "ENOTDIR", toolName: "bash" });
+      expect(val.readMissingNamedEnotdir).toMatchObject({ ok: false, code: "ENOENT", toolName: "read" });
+      expect(val.readStatEnotdirPhrasePath).toMatchObject({ ok: false, code: "ENOTDIR", toolName: "read" });
+      expect(val.badEditArgType).toMatchObject({ ok: false, code: "INVALID_OPTION", toolName: "edit" });
+      expect(val.badWriteArgType).toMatchObject({ ok: false, code: "INVALID_OPTION", toolName: "write" });
+      expect(val.badModifyArgType).toMatchObject({ ok: false, code: "INVALID_OPTION", toolName: "modify" });
+      expect(val.badJob).toMatchObject({ ok: false, code: "JOB_NOT_FOUND", toolName: "job" });
+      expect(val.badMcpNs).toMatchObject({ ok: false, code: "MCP_NOT_FOUND", toolName: "mcp" });
+      expect(val.badMcpEmpty).toMatchObject({ ok: false, code: "INVALID_OPTION", toolName: "mcp" });
+      expect(val.badStoreBigInt).toMatchObject({ ok: false, code: "UNSERIALIZABLE", toolName: "store" });
+      expect(val.badStoreCirc).toMatchObject({ ok: false, code: "UNSERIALIZABLE", toolName: "store" });
+      expect(val.badStoreUndef).toMatchObject({ ok: false, code: "UNSERIALIZABLE", toolName: "store" });
+      expect(val.badStoreFn).toMatchObject({ ok: false, code: "UNSERIALIZABLE", toolName: "store" });
+      expect(val.badStoreToJsonUndef).toMatchObject({ ok: false, code: "UNSERIALIZABLE", toolName: "store" });
+      expect(val.storeDotCatch).toBe("UNSERIALIZABLE:store");
+      expect(val.writeJsonDotCatch).toBe("INVALID_JSON:write.json");
+      expect(val.storeHostile).toEqual({ code: "UNSERIALIZABLE", toolName: "store" });
+      expect(val.writeJsonHostile).toEqual({ code: "INVALID_JSON", toolName: "write.json" });
+      expect(val.preStillIntact).toBe("KEEP_ME");
+      expect(val.toJsonCalls).toBe(1);
+      expect(val.onceLoaded).toBe(1);
+      expect(val.arrToJsonCalls).toBe(1);
+      expect(val.arrHookLoaded).toEqual([1, 2]);
+      expect(val.badWriteJson).toMatchObject({ ok: false, code: "INVALID_JSON", toolName: "write.json" });
+
+      // Effect ledger retryAdvice: history & read-only notes() -> safe_retry, mutating notes({ sections }) -> verify_before_retry
+      const histEntry = res.ledger.find((e) => e.toolName === "history");
+      const notesEntries = res.ledger.filter((e) => e.toolName === "notes");
+      expect(histEntry?.retryAdvice).toBe("safe_retry");
+      expect(notesEntries[0]?.retryAdvice).toBe("safe_retry");
+      expect(notesEntries[1]?.retryAdvice).toBe("verify_before_retry");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -342,3 +342,14 @@ describe("DP1 src/source: reachesTools static analysis", () => {
     expect(extractReachesTools("const o = { ALL_TOOLS: 1 }; return o.ALL_TOOLS;")).toEqual([]);
   });
 });
+
+describe("DP1 src/source: SyntaxError location formatting", () => {
+  test("strips Acorn's trailing wrapped (line:col) suffix without mutating earlier regex text", () => {
+    expect(() => wrapCellSource("const x = [1, 2, 3;\nreturn x;")).toThrow(
+      /^SyntaxError at line 1:19: Unexpected token$/,
+    );
+    expect(() => wrapCellSource("/x (2:1){3,2}/")).toThrow(
+      /^SyntaxError at line 1:2: Invalid regular expression: \/x \(2:1\)\{3,2\}\/: numbers out of order in \{\} quantifier$/,
+    );
+  });
+});
