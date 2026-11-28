@@ -1614,6 +1614,36 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         statusReceiptNoDupSignal: true,
       });
 
+      // 13. Round 8 V11 polish: describeTool("read") hints codemode global, $.raw().text() throws helpful TypeError,
+      // ambiguous edit reports match count & line numbers, searchTools({ compact: true }) alias
+      const v11Check = await runner.run({
+        toolCallId: "tc-v11-1",
+        assistantEntryId: "a-v11-1",
+        source: [
+          "const readDoc = await describeTool('read');",
+          "const compactHits = await searchTools('project_read', { matchNameOnly: true, compact: true });",
+          "let rawErr = '';",
+          "try { $.raw('echo hi').text(); } catch (e) { rawErr = String(e.message || e); }",
+          "await write('v11-dup.txt', 'dup\\nmid\\ndup\\n');",
+          "let dupErr = '';",
+          "try { await edit('v11-dup.txt', 'dup', 'X'); } catch (e) { dupErr = String(e.message || e); }",
+          "return {",
+          "  readDocWarnsGlobal: readDoc.includes('prefer global read(') && readDoc.includes('help(\"files\")'),",
+          "  compactKeys: compactHits[0] ? Object.keys(compactHits[0]).sort() : [],",
+          "  rawErrHelpful: rawErr.includes('interpolation token'),",
+          "  dupErrHasLines: dupErr.includes('found 2 matches at lines 1, 3'),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v11Check.cellExec?.error).toBeUndefined();
+      expect(v11Check.ok).toBe(true);
+      expect(v11Check.cellExec?.value).toEqual({
+        readDocWarnsGlobal: true,
+        compactKeys: ["call", "params"],
+        rawErrHelpful: true,
+        dupErrHasLines: true,
+      });
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

@@ -420,6 +420,12 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         status: initial.status,
         exitCode,
         exit_code: exitCode,
+        ...(wasKilled || initial.receipt?.signal || initial.receipt?.killedBy
+          ? {
+              signal: initial.receipt?.signal ?? null,
+              killedBy: initial.receipt?.killedBy ?? null,
+            }
+          : {}),
         output,
       };
       return {

@@ -23,6 +23,7 @@ export interface SearchToolsOptions {
   nameOnly?: boolean;
   matchNameOnly?: boolean;
   namesOnly?: boolean;
+  compact?: boolean;
 }
 
 export interface ToolSearchResult {
@@ -59,10 +60,10 @@ const TOPICS = {
     "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, output }> (with non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
-    "- $(cmd).text(): Promise<string>; $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
-    "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy, ... } }>>",
+    "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
+    "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
-    "- handle.waitFor(ms?): Promise<JobWaitResult>; handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ killed, signal, killedBy }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<JobSnapshot>",
+    "- handle.waitFor(ms?): Promise<JobWaitResult>; handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
     "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (removes all VM bindings & branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
@@ -116,7 +117,7 @@ const GLOBALS = {
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
   read: ["read(path: string, opts?: ReadOptions)", "Read text or an image. See also read.json(path) and read.lines(path, opts?)."],
   recycle: ["recycle()", "Rebuild the VM to reclaim its memory."],
-  searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly` omits descriptions."],
+  searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
   store: ["store(key: string, val: unknown)", "Write a value to session storage, not encrypted snapshots."],
   table: ["table(rows: unknown[], opts?: TableOptions): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
@@ -173,6 +174,11 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
   }
   if (DIRECT_GLOBAL_TOOLS.has(sName)) {
     return `// Call directly as ${sName}(args) (or tools.${sName}(args))`;
+  }
+  if (SHADOWED_BUILTIN_TOOLS.has(tool.name)) {
+    const g = GLOBALS[tool.name as keyof typeof GLOBALS];
+    const topic = tool.name === "bash" || tool.name === "powershell" ? "jobs" : "files";
+    return `// NOTE: In codemode, prefer global ${g ? g[0] : tool.name} (see help("${topic}")); below is the underlying wrapped Pi tool:`;
   }
   return undefined;
 }
@@ -264,10 +270,11 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
 
     const shortNs = ns ? ns.replace(/^mcp__/, "").replace(/-/g, "_") : undefined;
     const callExpr = shortNs ? `mcp("${shortNs}").${shortMethod}` : `tools.${sName}`;
-    const params = compact || opts.namesOnly ? summarizeParamsInline(tool.parameters) : undefined;
+    const lean = Boolean(opts.namesOnly || opts.compact);
+    const params = compact || lean ? summarizeParamsInline(tool.parameters) : undefined;
     ranked.push({
       rank,
-      result: opts.namesOnly
+      result: lean
         ? {
             call: callExpr,
             ...(params ? { params } : {}),

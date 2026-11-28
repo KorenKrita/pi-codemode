@@ -187,7 +187,7 @@ export function formatJsonSchemaAsTs(
   const argsOnly = Boolean(opts?.argsOnly);
   const signatureOnly = Boolean(opts?.signatureOnly) || argsOnly;
   const doc = signatureOnly ? "" : comment(description);
-  const argCommentMode = argsOnly ? "compact" : signatureOnly ? "opaque" : "all";
+  const argCommentMode = argsOnly ? "all" : signatureOnly ? "opaque" : "all";
   let ret: string;
   if (argsOnly) {
     ret = "unknown /* omitted; argsOnly */";

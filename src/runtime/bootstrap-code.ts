@@ -406,7 +406,18 @@ export const PRELUDE_SOURCE = `
     }
     return makeShellBuilder(String(first), rest[0] || {});
   };
-  dollarFn.raw = (val) => Object.freeze({ __cm_raw_shell: true, value: String(val) });
+  dollarFn.raw = (val) => {
+    const marker = { __cm_raw_shell: true, value: String(val) };
+    const misuse = () => {
+      throw new TypeError(
+        '$.raw(val) returns an interpolation token for tagged $ templates — pass it inside a tagged $ template or use $("...").text(), not $.raw("...").text()',
+      );
+    };
+    for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "cwd", "survive", "then"]) {
+      nativeDefProp(marker, m, { value: misuse, enumerable: false, configurable: false });
+    }
+    return Object.freeze(marker);
+  };
 
   const requirePathArg = (fnName, path) => {
     if (typeof path !== "string" || !path.trim()) {

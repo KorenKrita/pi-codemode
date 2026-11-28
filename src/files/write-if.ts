@@ -156,7 +156,24 @@ export function applyEdits(original: string, edits: Array<[string, string]>): st
           : "";
       throw new Error(`Edit ${i + 1}: no match in original text${lfHint}`);
     }
-    if (original.indexOf(oldStr, start + 1) !== -1) throw new Error(`Edit ${i + 1}: match is not unique`);
+    if (original.indexOf(oldStr, start + 1) !== -1) {
+      let count = 0;
+      let pos = 0;
+      const lines: number[] = [];
+      while ((pos = original.indexOf(oldStr, pos)) !== -1) {
+        count += 1;
+        if (lines.length < 5) {
+          let lineNo = 1;
+          for (let k = 0; k < pos; k += 1) {
+            if (original.charCodeAt(k) === 10) lineNo += 1;
+          }
+          lines.push(lineNo);
+        }
+        pos += Math.max(1, oldStr.length);
+      }
+      const suffix = count > lines.length ? ", ..." : "";
+      throw new Error(`Edit ${i + 1}: match is not unique (found ${count} matches at lines ${lines.join(", ")}${suffix})`);
+    }
     return { start, end: start + oldStr.length, replacement };
   }).sort((a, b) => a.start - b.start);
   let cursor = 0;
