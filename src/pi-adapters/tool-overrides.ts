@@ -20,6 +20,7 @@ import {
   writeIfLocal,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
+import { readTextRange } from "../files/read-range.ts";
 import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
 
@@ -187,6 +188,14 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         };
       }
 
+      if (st?.isFile() && st.size >= 64 * 1024 && (params.offset !== undefined || params.limit !== undefined)) {
+        const page = await readTextRange(absPath, params.offset ?? 1, params.limit);
+        return {
+          content: [{ type: "text", text: page.content }],
+          structuredContent: page,
+          details: { path: params.path, hash: page.hash, lineCount: page.lineCount },
+        };
+      }
       const info = await readLocalFileWithHash(absPath);
       if (!info.exists || info.bytes === null) {
         throw makeCodedError(`File not found: ${params.path}`, { code: "ENOENT", toolName: "read" });
