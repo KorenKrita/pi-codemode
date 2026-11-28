@@ -35,6 +35,7 @@ import {
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
+import { CellWrapError } from "../source/index.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
 import { concreteSearchFile, exactGrepCursorError, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation, validateRustRegex } from "./search-scope.ts";
@@ -207,7 +208,13 @@ export class CellRunner {
       }
     };
 
-    const makeStructuredOutcomeError = (toolName: string, outcome: NestedToolOutcome, message: string): Error => {
+    const WRAPPED_BUILTIN_HELP_NAMES = new Set(["read", "write", "edit", "grep", "find", "ffind"]);
+    const makeStructuredOutcomeError = (
+      toolName: string,
+      outcome: NestedToolOutcome,
+      message: string,
+      fallbackCode?: string,
+    ): Error => {
       const err = new Error(message);
       const props: Record<string, unknown> = { toolName };
       const sc = outcome.structuredContent;
@@ -226,10 +233,10 @@ export class CellRunner {
       if (typeof det?.code === "string") props.code = det.code;
       if (typeof sc?.code === "string") props.code = sc.code;
       const txt = outcome.text;
-      const cmdMatch = /^Command failed \(job=([^,\n)]+), exit_code=([^,\n)]+)(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?(?:, signal=([^,\n)]+))?\)(?::\n([\s\S]*))?$/.exec(txt);
+      const cmdMatch = /^Command failed \(job=([^,\n)]+)(?:, exit_code=([^,\n)]+))?(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?(?:, signal=([^,\n)]+))?\)(?::\n([\s\S]*))?$/.exec(txt);
       if (cmdMatch) {
         props.jobId = cmdMatch[1];
-        props.exitCode = /^-?\d+$/.test(cmdMatch[2]!) ? Number(cmdMatch[2]) : null;
+        props.exitCode = cmdMatch[2] && /^-?\d+$/.test(cmdMatch[2]) ? Number(cmdMatch[2]) : null;
         if (cmdMatch[3]) {
           props.status = cmdMatch[3];
           props.state = cmdMatch[3];
@@ -265,6 +272,7 @@ export class CellRunner {
         else if (/\bENOENT\b/.test(txt)) props.code = "ENOENT";
         else if (/\bEINVAL\b/.test(txt)) props.code = "EINVAL";
         else if (/\bEACCES\b/.test(txt)) props.code = "EACCES";
+        else if (fallbackCode) props.code = fallbackCode;
       }
       Object.assign(err, props);
       return err;
@@ -333,14 +341,36 @@ export class CellRunner {
           retryAdvice: cls.status === "failed" ? readOnlyFailAdvice : undefined,
           detail: cls.reason ?? outcome.text,
         });
+        const immediateCode =
+          cls.status === "blocked"
+            ? "EACCES"
+            : cls.status === "killed"
+              ? "ABORTED"
+              : !hooks.exists
+                ? "TOOL_NOT_FOUND"
+                : "INVALID_ARGUMENTS";
         if (cls.status === "failed") {
+          if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
+            const wrappedSig = help(toolName, liveCatalog());
+            throw makeStructuredOutcomeError(
+              toolName,
+              outcome,
+              `${outcome.text}\n\nExpected signature:\n${wrappedSig}`,
+              immediateCode,
+            );
+          }
           const schema = this.deps.nestedTools.getToolSchema(toolName);
           if (schema) {
             const decl = formatJsonSchemaAsTs(toolName, schema.description, schema.parameters, schema.outputSchema);
-            throw makeStructuredOutcomeError(toolName, outcome, `${outcome.text}\n\nExpected signature:\n${decl}`);
+            throw makeStructuredOutcomeError(
+              toolName,
+              outcome,
+              `${outcome.text}\n\nExpected signature:\n${decl}`,
+              immediateCode,
+            );
           }
         }
-        throw makeStructuredOutcomeError(toolName, outcome, outcome.text);
+        throw makeStructuredOutcomeError(toolName, outcome, outcome.text, immediateCode);
       }
 
       const errSc = outcome.structuredContent;
@@ -350,7 +380,7 @@ export class CellRunner {
         errSc?.status === "killed" ||
         errSc?.status === "timed_out" ||
         Boolean(errDetails?.killedBy) ||
-        /^Command failed \(job=[^,\n]+, exit_code=[^,\n]+, status=(?:killed|timed_out)\b/.test(outcome.text) ||
+        /^Command failed \(job=[^,\n)]+(?:, exit_code=[^,\n)]+)?, status=(?:killed|timed_out)\b/.test(outcome.text) ||
         (Boolean(effectiveSignal?.aborted) && /\b(?:abort(?:ed)?|cancel(?:led)?|killed|timed?\s*out)\b/i.test(outcome.text));
       ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
@@ -1624,6 +1654,40 @@ export class CellRunner {
       }
     });
 
+    const formatSourceSnippet = (lineNum: number, colNum?: number, showCaret = false): string => {
+      const srcLines = source.split(/\r?\n/);
+      if (lineNum < 1 || lineNum > srcLines.length) return "";
+      const startIdx = Math.max(0, lineNum - 2);
+      const endIdx = Math.min(srcLines.length - 1, lineNum);
+      const width = String(endIdx + 1).length;
+      const snippetLines: string[] = [];
+      for (let idx = startIdx; idx <= endIdx; idx++) {
+        const num = idx + 1;
+        const rawLineText = redactLedgerDetail(srcLines[idx] ?? "", 4096);
+        let clipped = rawLineText;
+        let clipStart = 0;
+        let hasLeadingEllipsis = false;
+        if (rawLineText.length > 200) {
+          if (num === lineNum && colNum && colNum > 100) {
+            clipStart = Math.max(0, colNum - 100);
+            const end = Math.min(rawLineText.length, clipStart + 196);
+            hasLeadingEllipsis = clipStart > 0;
+            clipped = `${hasLeadingEllipsis ? "…" : ""}${sliceCodePointsAtOffsets(rawLineText, clipStart, end)}${end < rawLineText.length ? "…" : ""}`;
+          } else {
+            clipped = `${sliceCodePointsAtOffsets(rawLineText, 0, 199)}…`;
+          }
+        }
+        const prefix = `${num === lineNum ? ">" : " "} ${String(num).padStart(width)} | `;
+        snippetLines.push(`${prefix}${clipped}`);
+        if (showCaret && num === lineNum && colNum && colNum >= 1) {
+          const offsetInLine = Math.max(0, colNum - 1 - clipStart) + (hasLeadingEllipsis ? 1 : 0);
+          const caretOffset = Math.min(clipped.length, offsetInLine);
+          snippetLines.push(`${" ".repeat(prefix.length + caretOffset)}^`);
+        }
+      }
+      return `\n${snippetLines.join("\n")}`;
+    };
+
     let cellExec: CellExecResult;
     try {
       await this.deps.vm.setAllTools(initialAllTools);
@@ -1632,6 +1696,14 @@ export class CellRunner {
         signal,
         protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
       });
+    } catch (err) {
+      if (err instanceof CellWrapError) {
+        const snippet = formatSourceSnippet(err.line, err.column, true);
+        if (snippet && !err.message.includes("\n")) {
+          throw new CellWrapError(`${err.message}${snippet}`, err.line, err.column);
+        }
+      }
+      throw err;
     } finally {
       this.deps.vm.setForgetListener(undefined);
       this.deps.registerActiveJobLaunchListener?.(null);
@@ -1712,34 +1784,9 @@ export class CellRunner {
     } else {
       const errMsg = cellExec.error ?? "unknown error";
       const lineMatch = /\(cell line (\d+)(?::(\d+))?\)/.exec(errMsg);
-      let sourceSnippet = "";
-      if (lineMatch) {
-        const lineNum = Number(lineMatch[1]);
-        const colNum = lineMatch[2] ? Number(lineMatch[2]) : undefined;
-        const srcLines = source.split(/\r?\n/);
-        if (lineNum >= 1 && lineNum <= srcLines.length) {
-          const startIdx = Math.max(0, lineNum - 2);
-          const endIdx = Math.min(srcLines.length - 1, lineNum);
-          const width = String(endIdx + 1).length;
-          const snippetLines: string[] = [];
-          for (let idx = startIdx; idx <= endIdx; idx++) {
-            const num = idx + 1;
-            const rawLineText = redactLedgerDetail(srcLines[idx] ?? "", 4096);
-            let clipped = rawLineText;
-            if (rawLineText.length > 200) {
-              if (num === lineNum && colNum && colNum > 100) {
-                const start = Math.max(0, colNum - 100);
-                const end = Math.min(rawLineText.length, start + 196);
-                clipped = `${start > 0 ? "…" : ""}${sliceCodePointsAtOffsets(rawLineText, start, end)}${end < rawLineText.length ? "…" : ""}`;
-              } else {
-                clipped = `${sliceCodePointsAtOffsets(rawLineText, 0, 199)}…`;
-              }
-            }
-            snippetLines.push(`${num === lineNum ? ">" : " "} ${String(num).padStart(width)} | ${clipped}`);
-          }
-          sourceSnippet = `\n${snippetLines.join("\n")}`;
-        }
-      }
+      const sourceSnippet = lineMatch
+        ? formatSourceSnippet(Number(lineMatch[1]), lineMatch[2] ? Number(lineMatch[2]) : undefined)
+        : "";
       const discarded =
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`

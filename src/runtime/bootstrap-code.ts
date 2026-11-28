@@ -593,6 +593,21 @@ export const PRELUDE_SOURCE = `
       if (exitCode !== undefined) {
         nativeDefProp(val, "exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
       }
+      for (const badMethod of ["text", "lines", "json"]) {
+        nativeDefProp(val, badMethod, {
+          value: () => {
+            const e = new TypeError(
+              "Cannot call ." + badMethod + "() on an already-resolved job object; read .output instead, or chain ." + badMethod + "() before awaiting (e.g. await $(cmd)." + badMethod + "())",
+            );
+            e.code = "INVALID_OPERATION";
+            e.toolName = "bash";
+            throw e;
+          },
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
       return val;
     };
     const activeStack = () => (cellGen === activeCellGen ? callStack : (new Error().stack || ""));
@@ -1294,7 +1309,22 @@ export const PRELUDE_SOURCE = `
       );
     })(),
     preview: (val, opts) => Promise.resolve().then(() => formatPreviewVm(val, opts)),
-    table: (rows, opts) => callHost("table", [rows, opts]),
+    table: (rows, opts) => {
+      if (!nativeArrayIsArray(rows)) {
+        throw invalidOptionError("table", "table(rows, opts?) requires an array of rows");
+      }
+      // Preserve own keys whose value is undefined across the JSON host bridge (JSON.stringify omits undefined values).
+      const normalizedRows = rows.map((row) => {
+        if (!row || typeof row !== "object" || nativeArrayIsArray(row)) return row;
+        const out = {};
+        for (const k of nativeObjectKeys(row)) {
+          const v = row[k];
+          out[k] = v === undefined ? null : v;
+        }
+        return out;
+      });
+      return callHost("table", [normalizedRows, opts]);
+    },
     diff: (a, b, opts) => callHost("diff", [a, b, opts]),
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
     forget: Object.assign(
@@ -1380,6 +1410,21 @@ export const PRELUDE_SOURCE = `
         }
         if (exitCode !== undefined) {
           nativeDefProp(val, "exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
+        }
+        for (const badMethod of ["text", "lines", "json"]) {
+          nativeDefProp(val, badMethod, {
+            value: () => {
+              const e = new TypeError(
+                "Cannot call ." + badMethod + "() on a job snapshot object; read .output or call .tail() instead",
+              );
+              e.code = "INVALID_OPERATION";
+              e.toolName = "bash";
+              throw e;
+            },
+            enumerable: false,
+            writable: true,
+            configurable: true,
+          });
         }
         return val;
       };

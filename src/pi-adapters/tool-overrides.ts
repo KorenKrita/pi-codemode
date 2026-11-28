@@ -494,9 +494,10 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const statusInfo = wasKilled
           ? `, status=${initial.status}${killedBy ? `, killedBy=${killedBy}` : ""}`
           : "";
+        const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : "";
         const safeOutput = output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
         throw makeCodedError(
-          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "unknown"}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${safeOutput ? `:\n${safeOutput}` : ""}`,
+          `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${safeOutput ? `:\n${safeOutput}` : ""}`,
           {
             code: wasKilled ? (killedBy === "timeout" ? "ETIMEDOUT" : "EKILLED") : "EXIT_NONZERO",
             toolName: "bash",

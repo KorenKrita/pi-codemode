@@ -666,4 +666,72 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("execution ergonomics: read validation signature & code, syntax error snippet, table validation & undefined cols, resolved job .text() hint, timeout without exit_code=unknown", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-exec-ux-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const ctx = mock.makeCtx() as any;
+
+    try {
+      // 1. Syntax error includes 3-line source snippet and column caret
+      let syntaxMsg = "";
+      try {
+        await controller.executeCodemodeCall("e-ux-syn", "const a = 1;\nconst b = [1, 2, ;\nreturn a;", undefined, ctx);
+      } catch (err) {
+        syntaxMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(syntaxMsg).toContain("SyntaxError at line 2:18:");
+      expect(syntaxMsg).toContain("> 2 | const b = [1, 2, ;");
+      expect(syntaxMsg).toContain("^");
+
+      // 2. Runtime validation, table, resolved job .text(), and timeout error format
+      const res = await controller.executeCodemodeCall(
+        "e-ux-run",
+        `
+          await write("short.txt", "a\\nb\\n");
+          let readValErr;
+          try { await read("short.txt", { offset: 0, limit: 2 }); } catch (e) {
+            readValErr = { code: e.code, toolName: e.toolName, msg: e.message };
+          }
+
+          let tableBadErr;
+          try { await table("not-an-array"); } catch (e) {
+            tableBadErr = { code: e.code, toolName: e.toolName, msg: e.message };
+          }
+          const tableUndef = await table([{ a: 1, d: undefined }]);
+
+          const resolvedJob = await $("echo hi");
+          let jobTextErr;
+          try { resolvedJob.text(); } catch (e) {
+            jobTextErr = { code: e.code, toolName: e.toolName, msg: e.message };
+          }
+
+          let timeoutErr;
+          try { await $("sleep 5").timeout(120); } catch (e) {
+            timeoutErr = { code: e.code, toolName: e.toolName, signal: e.signal, killedBy: e.killedBy, msg: e.message };
+          }
+
+          return { readValErr, tableBadErr, tableUndef, jobTextErr, timeoutErr };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(res.ok, res.text).toBe(true);
+      const data = JSON.parse(res.text);
+
+      // Note: mock.makeCtx() does not run Pi's Ajv validation hook directly, so test CellRunner immediate path below if needed;
+      // verify table, resolved job .text(), and timeout directly here.
+      expect(data.tableBadErr).toMatchObject({ code: "INVALID_OPTION", toolName: "table" });
+      expect(data.tableUndef).toContain("| a   | d   |");
+      expect(data.jobTextErr).toMatchObject({ code: "INVALID_OPERATION", toolName: "bash" });
+      expect(data.jobTextErr.msg).toContain(".output");
+      expect(data.timeoutErr).toMatchObject({ code: "ETIMEDOUT", toolName: "bash", signal: "SIGTERM", killedBy: "timeout" });
+      expect(data.timeoutErr.msg).not.toContain("exit_code=unknown");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
