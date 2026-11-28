@@ -25,6 +25,8 @@ function sourceStat(path: string) {
   });
 }
 
+class PersonalLibraryIndexError extends Error {}
+
 export class PersonalLibraryStore {
   constructor(readonly baseDir = join(homedir(), ".pi", "agent", "codemode", "library")) {}
 
@@ -32,16 +34,27 @@ export class PersonalLibraryStore {
     helpers: Manifest["helpers"];
     invalid: Array<{ ok: false; track: "personal"; name: string; error: string }>;
   }> {
-    await ensurePrivateDir(this.baseDir);
+    const path = join(this.baseDir, "manifest.json");
     let raw: string;
     try {
-      raw = await readFile(join(this.baseDir, "manifest.json"), "utf8");
+      raw = await readFile(path, "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-      return { helpers: Object.create(null), invalid: [] };
+      if ((err as NodeJS.ErrnoException).code === "ENOENT" &&
+          await sourceStat(path).then((entry) => !entry, () => false)) {
+        return { helpers: Object.create(null), invalid: [] };
+      }
+      throw new PersonalLibraryIndexError("Cannot read the personal library manifest");
     }
-    const parsed = JSON.parse(raw) as Partial<Manifest>;
-    const rawHelpers = parsed?.helpers && typeof parsed.helpers === "object" ? parsed.helpers : {};
+    let parsed: Partial<Manifest> | null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new PersonalLibraryIndexError("Invalid JSON in the personal library manifest");
+    }
+    const rawHelpers = parsed?.helpers;
+    if (!rawHelpers || typeof rawHelpers !== "object" || Array.isArray(rawHelpers)) {
+      throw new PersonalLibraryIndexError("Invalid personal library manifest: expected a helpers object");
+    }
     const entries: Manifest["helpers"] = Object.create(null);
     const invalid: Array<{ ok: false; track: "personal"; name: string; error: string }> = [];
     for (const [name, entry] of Object.entries(rawHelpers)) {
@@ -160,7 +173,14 @@ export class PersonalLibraryStore {
   }
 
   async loadForVm() {
-    const { helpers: manifestHelpers, invalid } = await this.readManifestPartitioned();
+    let index: Awaited<ReturnType<PersonalLibraryStore["readManifestPartitioned"]>>;
+    try {
+      index = await this.readManifestPartitioned();
+    } catch (err) {
+      if (!(err instanceof PersonalLibraryIndexError)) throw err;
+      return { helpers: [], quarantined: [{ track: "personal", scope: "index", name: undefined, error: err.message }] } as const;
+    }
+    const { helpers: manifestHelpers, invalid } = index;
     const entries = Object.keys(manifestHelpers)
       .sort()
       .map((name) => ({ name, ...manifestHelpers[name]! }));
@@ -180,7 +200,7 @@ export class PersonalLibraryStore {
 
   async computeManifestHash(): Promise<string> {
     const loaded = await this.loadForVm();
-    if (loaded.quarantined.length > 0) throw new Error(loaded.quarantined[0]!.error);
+    if (loaded.hash === undefined || loaded.quarantined.length > 0) throw new Error(loaded.quarantined[0]!.error);
     return loaded.hash;
   }
 }

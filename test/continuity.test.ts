@@ -314,6 +314,69 @@ describe("Track B", () => {
     } finally { await Promise.all(vms.map((vm) => vm.dispose())); }
   }), 20_000);
 
+  test("quarantines an unreadable personal index without blocking cells or trusting checkpoints", async () => withTemp(async (root) => {
+    const personalLibrary = new PersonalLibraryStore(join(root, "library"));
+    const store = new SnapshotStore({ baseDir: join(root, "snap"), keyStore });
+    const coordinator = new ContinuityCoordinator({ snapshots: "on", snapshotStore: store, personalLibrary });
+    const startup = { sessionId: "session", rewriterHash: "rewriter", trustContext: "trusted",
+      keepEntries: [set("branchHelper", "() => 42")] };
+    const vms: VmClient[] = [];
+    const createVm = () => {
+      const vm = new VmClient();
+      vms.push(vm);
+      return vm;
+    };
+    try {
+      const clean = await coordinator.initialize({ ...startup, branchEntries: [], createVm });
+      const cell = await clean.vm.runCell({ source: "const past = 'snapshot-only'; past" });
+      expect(cell).toMatchObject({ ok: true });
+      const checkpoint = await coordinator.prepareCheckpoint({ vm: clean.vm, sessionId: startup.sessionId, context: clean.context,
+        cellCallId: "A", invocationNonce: "intact", memoryStats: cell.memoryStats, vars: await clean.vm.getVars(),
+        bridgeSealed: true, guestQuiescent: true });
+      if (checkpoint.kind !== "staged") throw new Error(JSON.stringify(checkpoint));
+      expect(await coordinator.commitCheckpoint(checkpoint, "result-A")).toMatchObject({ kind: "committed" });
+      const branchEntries = [assistant("A"), result("A")];
+      expect(await store.findExactRestorableCheckpoint(expected(branchEntries, checkpoint.metadata))).toMatchObject({ ok: true });
+      await personalLibrary.save("intactSource", "() => 5");
+      const manifestPath = join(personalLibrary.baseDir, "manifest.json");
+      const corrupt = '{"helpers":{"fixture-only-marker":';
+      await writeFile(manifestPath, corrupt);
+      for (const snapshots of ["on", "off"] as const) {
+        const current = snapshots === "on" ? coordinator : new ContinuityCoordinator({ snapshots, personalLibrary });
+        const fresh = await current.initialize({ ...startup, branchEntries, createVm });
+        expect(fresh).toMatchObject({ kind: "fresh", reason: snapshots === "on" ? "personal_library_integrity_failed" : "snapshots_off",
+          quarantined: [{ track: "personal", scope: "index" }] });
+        expect(fresh.banner).toContain("personal library index");
+        expect(fresh.banner).not.toContain("fixture-only-marker");
+        if (snapshots === "on") expect(fresh.banner).toContain("lost variables: unknown");
+        const live = await fresh.vm.runCell({ source: "[branchHelper(), typeof past, typeof personal.intactSource]" });
+        expect(live).toMatchObject({ ok: true, value: [42, "undefined", "undefined"] });
+        if (snapshots === "on") {
+          expect(await current.prepareCheckpoint({ vm: fresh.vm, sessionId: startup.sessionId, context: fresh.context,
+            cellCallId: "B", invocationNonce: "bad-index", memoryStats: live.memoryStats, vars: await fresh.vm.getVars(),
+            bridgeSealed: true, guestQuiescent: true })).toMatchObject({ kind: "gap", reason: "personal_library_integrity_failed" });
+        }
+      }
+      await expect(personalLibrary.save("newHelper", "() => 0")).rejects.toThrow("personal library manifest");
+      expect(await readFile(manifestPath, "utf8")).toBe(corrupt);
+      expect(await readFile(join(personalLibrary.baseDir, "intactSource.js"), "utf8")).toBe("() => 5");
+      expect((await readdir(personalLibrary.baseDir)).sort()).toEqual(["intactSource.js", "manifest.json"]);
+      expect(await store.findExactRestorableCheckpoint(expected(branchEntries, checkpoint.metadata))).toMatchObject({ ok: true });
+    } finally { await Promise.all(vms.map((vm) => vm.dispose())); }
+  }), 20_000);
+
+  test("does not treat a malformed manifest shape as an empty index", async () => withTemp(async (root) => {
+    const personalLibrary = new PersonalLibraryStore(root);
+    const manifestPath = join(root, "manifest.json");
+    for (const raw of ["null", "{}", '{"helpers":[]}']) {
+      await writeFile(manifestPath, raw);
+      expect(await personalLibrary.loadForVm()).toMatchObject({ helpers: [], quarantined: [{ track: "personal", scope: "index" }] });
+      await expect(personalLibrary.save("newHelper", "() => 0")).rejects.toThrow("personal library manifest");
+      expect(await readFile(manifestPath, "utf8")).toBe(raw);
+      expect(await readdir(root)).toEqual(["manifest.json"]);
+    }
+  }));
+
   test("reports quarantined helper names and tracks without exposing raw errors", async () => withTemp(async (root) => {
     const personalLibrary = new PersonalLibraryStore(root);
     await personalLibrary.save("goodPersonal", "() => 2");

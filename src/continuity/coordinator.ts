@@ -10,6 +10,9 @@ import {
   type SnapshotMode, type SnapshotStore,
 } from "./snapshot-store.ts";
 
+type ContinuityQuarantine = QuarantinedHelper | { track: "personal"; scope: "index"; name?: undefined; error: string };
+const personalLibraryIntegrityFailed = "personal_library_integrity_failed";
+
 export interface CellQuiescence {
   bridgeSealed: boolean;
   guestQuiescent: boolean;
@@ -51,7 +54,7 @@ interface InitializedVm {
 
 export type ContinuityInitResult = InitializedVm & (
   | { kind: "restored"; branchEntryId: string; checkpoint: ReusableCheckpoint }
-  | { kind: "fresh"; reason: string; quarantined: QuarantinedHelper[]; lostVarNames: string[] }
+  | { kind: "fresh"; reason: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[] }
 );
 
 export interface PrepareCheckpointOptions extends CellQuiescence {
@@ -114,12 +117,18 @@ export class ContinuityCoordinator {
     try {
       let info = await vm.ensureStarted();
       const context: SnapshotContext = { fingerprints: info.fingerprints, rewriterHash, trustContext,
-        branchHelpersHash: computeBranchHelpersHash(branch), personalLibHash: personal.hash };
+        branchHelpersHash: computeBranchHelpersHash(branch),
+        // An unknown index must never look like a verified empty library.
+        personalLibHash: personal.hash ?? personalLibraryIntegrityFailed };
       let reason = "snapshots_off";
       let lostVarNames: string[] = [];
+      let unknownLoss = false;
       if (this.snapshotMode === "on") {
         if (!this.store) reason = "snapshot_store_unavailable";
-        else if (personal.quarantined.length > 0) reason = "personal_library_integrity_failed";
+        else if (personal.quarantined.length > 0) {
+          reason = personalLibraryIntegrityFailed;
+          unknownLoss = true;
+        }
         else {
           const checkpoint = await this.store.findExactRestorableCheckpoint({
             branchEntries: options.branchEntries, sessionId,
@@ -149,10 +158,12 @@ export class ContinuityCoordinator {
         }
       }
       const installed = await installTrackAIntoVm(vm, branch, personal.helpers);
-      const quarantined = [...personal.quarantined, ...installed.quarantined];
-      const skipped = quarantined.map(({ track, name }) => `${track} helper ${JSON.stringify(name)}`);
+      const quarantined: ContinuityQuarantine[] = [...personal.quarantined, ...installed.quarantined];
+      const skipped = quarantined.map((item) => "scope" in item
+        ? "personal library index (all personal helpers unavailable)"
+        : `${item.track} helper ${JSON.stringify(item.name)}`);
       return { kind: "fresh", vm, info, context, reason, lostVarNames, quarantined,
-        banner: `fresh VM (${reason}); lost variables: ${listVars(lostVarNames)}.` +
+        banner: `fresh VM (${reason}); lost variables: ${unknownLoss ? "unknown" : listVars(lostVarNames)}.` +
           (skipped.length ? ` Quarantined: ${skipped.join(", ")}.` : "") };
     } catch (err) {
       await vm.dispose();
@@ -165,6 +176,7 @@ export class ContinuityCoordinator {
     if (this.snapshotMode === "off") return { kind: "off" };
     const { vm, sessionId, cellCallId, invocationNonce, memoryStats, vars, context, previousCheckpoint } = options;
     if (!this.store) return gap(cellCallId, vars, "snapshot_store_unavailable");
+    if (context.personalLibHash === personalLibraryIntegrityFailed) return gap(cellCallId, vars, personalLibraryIntegrityFailed);
     const oversized = bloatReason(memoryStats);
     if (oversized) return gap(cellCallId, vars, oversized, " Use recycle() to reclaim memory.");
     if (!options.bridgeSealed || !options.guestQuiescent) return gap(cellCallId, vars, "not_quiescent");
