@@ -210,6 +210,17 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
       activeCell.outputs.push(evt);
       post({ type: "output", event: evt });
     }
+    if (kind === "forget") {
+      try {
+        const parsed = JSON.parse(payloadJson) as { name?: string };
+        if (typeof parsed.name === "string" && parsed.name) {
+          post({ type: "forget_notice", name: parsed.name });
+        }
+      } catch {
+        // Ignore malformed forget payload.
+      }
+      return targetVm.undefined;
+    }
     return targetVm.undefined;
   };
 

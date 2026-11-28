@@ -338,9 +338,11 @@ export const PRELUDE_SOURCE = `
             : val.receipt && val.receipt.exitCode !== undefined
               ? val.receipt.exitCode
               : undefined;
-      return Object.assign(val, {
+      delete val.exit_code;
+      delete val.stdout;
+      Object.assign(val, {
         ...(state !== undefined ? { state } : {}),
-        ...(output !== undefined ? { output, stdout: output } : {}),
+        ...(output !== undefined ? { output } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
         tail: (opts) => callHost("job_tail", [id, opts]),
@@ -348,6 +350,13 @@ export const PRELUDE_SOURCE = `
         status: () => callHost("job_status", [id]).then(attachJobMethods),
         adopt: (reason) => callHost("job_adopt", [id, reason]),
       });
+      if (output !== undefined) {
+        nativeDefProp(val, "stdout", { get: () => val.output, enumerable: false, configurable: true });
+      }
+      if (exitCode !== undefined) {
+        nativeDefProp(val, "exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
+      }
+      return val;
     };
     const run = () => callHost("shell", [cfg]).then(attachJobMethods);
     const builder = {
@@ -408,6 +417,7 @@ export const PRELUDE_SOURCE = `
     const trimmed = content.replace(/\\r?\\n$/, "");
     return trimmed === "" ? [] : trimmed.split(/\\r?\\n/);
   };
+  readFn.hex = (path, opts) => callHost("read_hex", [requirePathArg("read.hex(path, opts?)", path), opts]);
 
   const writeFn = (path, content, opts) => {
     const p = requirePathArg("write(path, content, opts?)", path);
@@ -515,33 +525,78 @@ export const PRELUDE_SOURCE = `
           : first;
       return callHost("grep", [normalized]);
     },
-    find: (first, second) => {
-      const normalized =
-        typeof first === "string"
-          ? typeof second === "string"
-            ? { pattern: first, path: second }
-            : second && typeof second === "object"
-              ? { ...second, pattern: first }
-              : { pattern: first }
-          : first;
-      return callHost("find", [normalized]);
-    },
-    ffind: (first, second) => {
-      const normalized =
-        typeof first === "string"
-          ? typeof second === "string"
-            ? { pattern: first, path: second }
-            : second && typeof second === "object"
-              ? { ...second, pattern: first }
-              : { pattern: first }
-          : first;
-      return callHost("ffind", [normalized]);
-    },
+    find: Object.assign(
+      (first, second) => {
+        const normalized =
+          typeof first === "string"
+            ? typeof second === "string"
+              ? { pattern: first, path: second }
+              : second && typeof second === "object"
+                ? { ...second, pattern: first }
+                : { pattern: first }
+            : first;
+        return callHost("find", [normalized]);
+      },
+      {
+        paths: async (first, second) => {
+          const normalized =
+            typeof first === "string"
+              ? typeof second === "string"
+                ? { pattern: first, path: second }
+                : second && typeof second === "object"
+                  ? { ...second, pattern: first }
+                  : { pattern: first }
+              : first;
+          const rawOut = String(await callHost("find", [normalized]));
+          return rawOut
+            .split(/\\r?\\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        },
+      },
+    ),
+    ffind: Object.assign(
+      (first, second) => {
+        const normalized =
+          typeof first === "string"
+            ? typeof second === "string"
+              ? { pattern: first, path: second }
+              : second && typeof second === "object"
+                ? { ...second, pattern: first }
+                : { pattern: first }
+            : first;
+        return callHost("ffind", [normalized]);
+      },
+      {
+        paths: async (first, second) => {
+          const normalized =
+            typeof first === "string"
+              ? typeof second === "string"
+                ? { pattern: first, path: second }
+                : second && typeof second === "object"
+                  ? { ...second, pattern: first }
+                  : { pattern: first }
+              : first;
+          const rawOut = String(await callHost("ffind", [normalized]));
+          return rawOut
+            .split(/\\r?\\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        },
+      },
+    ),
     preview: (val, opts) => callHost("preview", [val, opts]),
     table: (rows, opts) => callHost("table", [rows, opts]),
     diff: (a, b, opts) => callHost("diff", [a, b, opts]),
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
-    forget: (name) => globalThis.__cm_delete(name),
+    forget: (name) => {
+      const key = String(name ?? "");
+      const existed = globalThis.__cm_delete(key);
+      if (key) {
+        emitSync("forget", { name: key });
+      }
+      return existed;
+    },
     recycle: () => callHost("recycle", []),
     ask: (questions) => callHost("ask", [questions]),
     advisor: () => callHost("advisor", []),
@@ -565,9 +620,11 @@ export const PRELUDE_SOURCE = `
               : val.receipt && val.receipt.exitCode !== undefined
                 ? val.receipt.exitCode
                 : undefined;
-        return Object.assign(val, {
+        delete val.exit_code;
+        delete val.stdout;
+        Object.assign(val, {
           ...(state !== undefined ? { state } : {}),
-          ...(output !== undefined ? { output, stdout: output } : {}),
+          ...(output !== undefined ? { output } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
           waitFor: (ms) => callHost("job_wait_for", [val.jobId, ms]).then(attach),
           tail: (opts) => callHost("job_tail", [val.jobId, opts]),
@@ -575,6 +632,13 @@ export const PRELUDE_SOURCE = `
           status: () => callHost("job_status", [val.jobId]).then(attach),
           adopt: (reason) => callHost("job_adopt", [val.jobId, reason]),
         });
+        if (output !== undefined) {
+          nativeDefProp(val, "stdout", { get: () => val.output, enumerable: false, configurable: true });
+        }
+        if (exitCode !== undefined) {
+          nativeDefProp(val, "exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
+        }
+        return val;
       };
       const p = callHost("job", [jid]).then(attach);
       return Object.assign(p, {
@@ -598,7 +662,7 @@ export const PRELUDE_SOURCE = `
     sleep: (ms) => callHost("sleep", [ms]),
     exit: () => { throw EXIT_SENTINEL; },
     searchTools: (query, opts) => callHost("searchTools", [query, opts]),
-    describeTool: Object.assign((name) => callHost("describeTool", [name]), {
+    describeTool: Object.assign((name, opts) => callHost("describeTool", opts === undefined ? [name] : [name, opts]), {
       schema: (name) => callHost("describeToolSchema", [name]),
     }),
     describeNamespace: (name, opts) => callHost("describeNamespace", opts === undefined ? (name === undefined ? [] : [name]) : [name, opts]),

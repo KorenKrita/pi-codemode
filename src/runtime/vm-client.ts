@@ -74,6 +74,7 @@ export class VmClient {
   private readonly stderrLogPath?: string;
   private bridge: HostBridgeHandler;
   private onOutput?: (event: CellOutputEvent) => void;
+  private onForget?: (name: string) => void;
 
   private child: ChildProcess | null = null;
   private initInfo: VmInitInfo | null = null;
@@ -112,6 +113,10 @@ export class VmClient {
 
   setOutputListener(listener: ((event: CellOutputEvent) => void) | undefined): void {
     this.onOutput = listener;
+  }
+
+  setForgetListener(listener: ((name: string) => void) | undefined): void {
+    this.onForget = listener;
   }
 
   get isRunning(): boolean {
@@ -388,6 +393,11 @@ export class VmClient {
 
     if (msg.type === "output") {
       this.onOutput?.(msg.event);
+      return;
+    }
+
+    if (msg.type === "forget_notice") {
+      this.onForget?.(msg.name);
       return;
     }
 

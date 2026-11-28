@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   describeNamespace,
@@ -449,8 +450,9 @@ export class CellRunner {
         // ---- File Primitives ----
         case "read": {
           const filePath = String(args[0] ?? "");
-          const opts = (args[1] as Record<string, unknown> | undefined) ?? {};
-          const outcome = await runNestedTool("read", "read", { path: filePath, ...opts });
+          const rawOpts = (args[1] as Record<string, unknown> | undefined) ?? {};
+          const { lineNumbers, ...nestedOpts } = rawOpts;
+          const outcome = await runNestedTool("read", "read", { path: filePath, ...nestedOpts });
           if (outcome.images?.length) {
             return { images: outcome.images, text: outcome.text };
           }
@@ -460,7 +462,27 @@ export class CellRunner {
               `Fail-closed read("${filePath}"): structuredContent.content was stripped or missing; refusing to parse decorated text.`,
             );
           }
-          return outcome.structuredContent.content;
+          const rawText = outcome.structuredContent.content;
+          if (!lineNumbers) return rawText;
+          const startLine = typeof nestedOpts.offset === "number" && nestedOpts.offset >= 1 ? Math.trunc(nestedOpts.offset) : 1;
+          const hasTrailingNl = /\r?\n$/.test(rawText);
+          const body = rawText.replace(/\r?\n$/, "");
+          if (body === "") return "";
+          const numbered = body
+            .split(/\r?\n/)
+            .map((line, i) => `${startLine + i}: ${line}`)
+            .join("\n");
+          return hasTrailingNl ? `${numbered}\n` : numbered;
+        }
+
+        case "read_hex": {
+          const filePath = String(args[0] ?? "");
+          const opts = (args[1] as { offsetBytes?: number; maxBytes?: number } | undefined) ?? {};
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
+          const buf = await readFile(abs);
+          const start = typeof opts.offsetBytes === "number" && opts.offsetBytes > 0 ? Math.trunc(opts.offsetBytes) : 0;
+          const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? Math.min(Math.trunc(opts.maxBytes), 1024 * 1024) : 65536;
+          return buf.subarray(start, start + maxBytes).toString("hex");
         }
 
         case "write": {
@@ -649,9 +671,10 @@ export class CellRunner {
 
         case "jobs": {
           const ids = this.deps.jobManager.scanReceipts();
-          return Promise.all(
+          const snaps = await Promise.all(
             ids.map((id) => this.deps.jobManager.status(id, this.deps.branchId, this.deps.branchAncestorIds)),
           );
+          return snaps.map((s) => ({ ...s, state: s.status }));
         }
 
         case "job": {
@@ -823,11 +846,15 @@ export class CellRunner {
             String(args[0] ?? ""),
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
-              ? (args[1] as { namespace?: string; limit?: number })
+              ? (args[1] as { namespace?: string; limit?: number; full?: boolean })
               : undefined,
           );
         case "describeTool":
-          return describeTool(String(args[0] ?? ""), liveCatalog());
+          return describeTool(
+            String(args[0] ?? ""),
+            liveCatalog(),
+            args[1] != null && typeof args[1] === "object" ? (args[1] as { signatureOnly?: boolean }) : undefined,
+          );
         case "describeToolSchema":
           return describeToolSchema(String(args[0] ?? ""), liveCatalog());
         case "describeNamespace":
@@ -860,11 +887,24 @@ export class CellRunner {
       ...(t.namespace ? { namespace: t.namespace } : {}),
     }));
 
+    this.deps.vm.setForgetListener((name) => {
+      const existing = this.deps.getActiveKeepHelpers().get(name);
+      if (existing) {
+        this.deps.appendKeepEntry({
+          type: "keep_delete",
+          name,
+          revision: existing.revision + 1,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    });
+
     let cellExec: CellExecResult;
     try {
       await this.deps.vm.setAllTools(initialAllTools);
       cellExec = await this.deps.vm.runCell({ source, signal });
     } finally {
+      this.deps.vm.setForgetListener(undefined);
       this.deps.registerActiveJobLaunchListener?.(null);
       cancelAllTimers();
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -967,17 +1007,29 @@ export class CellRunner {
 function unwrapToolOutcome(outcome: NestedToolOutcome): unknown {
   const sc = outcome.structuredContent;
   if (sc !== undefined) {
-    // Avoid duplicating full payloads when an MCP adapter wraps `{ content, structuredContent, isError }`.
     if (
       sc &&
       typeof sc === "object" &&
+      !Array.isArray(sc) &&
       Array.isArray((sc as { content?: unknown }).content) &&
-      "structuredContent" in sc &&
-      (sc as { structuredContent?: unknown }).structuredContent !== undefined &&
-      (sc as { structuredContent?: unknown }).structuredContent !== null &&
       !(sc as { isError?: unknown }).isError
     ) {
-      return (sc as { structuredContent: unknown }).structuredContent;
+      const rec = sc as { content: Array<Record<string, unknown>>; structuredContent?: unknown };
+      if (rec.structuredContent !== undefined && rec.structuredContent !== null) {
+        return rec.structuredContent;
+      }
+      // Pure text-only MCP envelope `{ content: [{ type: "text", text }], isError? }`:
+      // unwrap directly to the joined text string so callers never write `.content[0].text`.
+      const extraKeys = Object.keys(rec).filter(
+        (k) => k !== "content" && k !== "isError" && k !== "_meta" && k !== "structuredContent",
+      );
+      if (
+        extraKeys.length === 0 &&
+        rec.content.length > 0 &&
+        rec.content.every((item) => item && typeof item === "object" && item.type === "text" && typeof item.text === "string")
+      ) {
+        return rec.content.map((item) => item.text as string).join("\n");
+      }
     }
     return sc;
   }

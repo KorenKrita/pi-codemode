@@ -622,6 +622,8 @@ export class SessionController {
             sha256: entry.sha256,
             revision: entry.revision,
           });
+        } else if (entry.type === "keep_delete") {
+          activeKeepMap.delete(entry.name);
         }
         if (this.activeContextHash.context) {
           this.activeContextHash.context = {

@@ -19,44 +19,53 @@ export interface CatalogSnapshot extends Pick<PrepareLoadoutInput, "callable">,
 export interface SearchToolsOptions {
   namespace?: string;
   limit?: number;
+  full?: boolean;
 }
 
 export interface ToolSearchResult {
   name: string;
   scriptName: string;
   description: string;
+  params?: string;
   namespace?: string;
 }
 
 const TOPICS = {
   files: [
-    "Read with read(path), read.json(path), or read.lines(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content. Use a postlude raw block for literal text. Use grep or find to locate content, and undo or undo.list for tracked edits.",
+    "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number }): Promise<string>",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string> (1-based offset, raw text unless lineNumbers: true)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
+    "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
     "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes }>",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes }>",
     "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string>",
-    "- find(pattern, pathOrOpts?) | find({ pattern, path?, exclude?, limit? }): Promise<string>",
+    "- find(pattern, pathOrOpts?) | find({ pattern, path?, exclude?, limit? }): Promise<string>; find.paths(pattern, pathOrOpts?): Promise<string[]>",
     "- undo(path, steps = 1): Promise<{ undone, path, restoredHash, deleted, detail }>; undo.list(path?): Promise<UndoEntry[]>",
+    "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
+    '  await write("/tmp/demo.txt", raw("BODY"));',
+    "  === raw:BODY ===",
+    "  literal `code` ${TEMPLATE} C:\\Users\\demo",
+    "  === end:BODY ===",
   ].join("\n"),
   jobs: [
-    "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. Use jobs() or job(id) to inspect jobs.",
+    "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, exit_code, output, stdout, waitFor, tail, kill, status, adopt }>",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, output, waitFor, tail, kill, status, adopt }> (.stdout and .exit_code are also readable as non-enumerable aliases)",
     "- $(cmd).text(): Promise<string>; $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
-    "- jobs(): Promise<JobSnapshot[]>; job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
-    "- handle.status(): Promise<{ jobId, commandSummary, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy } }>",
+    "- jobs(): Promise<Array<{ jobId, commandSummary, status, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy } }>>",
+    "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
+    "- handle.waitFor(ms?): Promise<JobWaitResult>; handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ killed, signal, killedBy }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<JobSnapshot>",
   ].join("\n"),
   state: [
-    "Use vars(), forget(name), and recycle() for VM state. keep(name, fn) retains a pure helper on this branch; keep.save(name) requests approval to promote it to the personal library. store(key, val) and load(key) use session storage, not encrypted snapshots.",
+    "Use vars(), forget(name), and recycle() for VM state. forget(name) removes both VM bindings and branch-kept helpers. keep(name, fn) retains a pure helper on this branch (immediately callable in the same cell); keep.save(name) requests approval to promote it to the personal library. store(key, val) and load(key) use session storage, not encrypted snapshots.",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run):",
     "- await ask(questions): returns structured { status, dialogId, response }",
     "- await advisor(): forwards cell outputs + effect ledger to advisor",
     "- await new_context(opts?): schedules context rollover and appends live vars when accepted",
   ].join("\n"),
-  mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. MCP tools return unwrapped structuredContent directly (e.g. res.projects, not res.structuredContent.projects). Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
+  mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
 } as const;
 
 type GlobalDoc = [signature: string, usage: string];
@@ -112,6 +121,8 @@ const SUBHELPERS = {
   "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
   "read.lines": ["read.lines(path: string, opts?: ReadOptions)", "Read text and split it into lines."],
+  "read.hex": ["read.hex(path: string, opts?: { offsetBytes?: number; maxBytes?: number })", "Read raw bytes as lowercase hex."],
+  "find.paths": ["find.paths(pattern: string | FindArgs, pathOrOpts?)", "Find paths and return a string[] array."],
   "undo.list": ["undo.list(path?: string)", "List tracked edits, optionally for a single path."],
   "write.json": ["write.json(path: string, val: unknown, opts?: WriteOptions)", "Serialize and write JSON."],
 } satisfies Record<string, GlobalDoc>;
@@ -157,25 +168,64 @@ function toolByName(name: string, snapshot: CatalogSnapshot): LoadoutToolInfo | 
   return undefined;
 }
 
+const DEFAULT_SEARCH_LIMIT = 15;
+const COMPACT_HELP_MCP_THRESHOLD = 12;
+
 export function searchTools(query: string, snapshot: CatalogSnapshot, opts: SearchToolsOptions = {}): ToolSearchResult[] {
-  const tokens = scriptToolName(query.trim().toLowerCase()).split(/\s+/).filter(Boolean);
+  const trimmed = query.trim();
+  const tokens = scriptToolName(trimmed.toLowerCase()).split(/\s+/).filter(Boolean);
   const tools = callable(snapshot);
   const namespace = opts.namespace === undefined ? undefined : resolveNamespace(opts.namespace, snapshot, tools)?.namespace;
   if (opts.namespace !== undefined && namespace === undefined) return [];
 
-  const results: ToolSearchResult[] = [];
+  const compact = trimmed.length > 0 && !opts.full;
+  const ranked: Array<{ rank: number; result: ToolSearchResult }> = [];
   const seen = new Set<string>();
-  for (const tool of [...tools].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+  for (const tool of [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     if (seen.has(tool.name)) continue;
     seen.add(tool.name);
     const ns = namespaceOf(tool.name, snapshot);
     if (namespace !== undefined && namespace !== ns) continue;
-    const description = tool.description ?? "";
-    const haystack = scriptToolName(`${tool.name} ${ns ?? ""} ${description}`.toLowerCase());
-    if (!tokens.every((token) => haystack.includes(token))) continue;
-    results.push({ name: tool.name, scriptName: scriptToolName(tool.name), description, ...(ns ? { namespace: ns } : {}) });
+    const rawDesc = tool.description ?? "";
+    const sName = scriptToolName(tool.name);
+    const nameHay = scriptToolName(`${tool.name} ${ns ?? ""}`.toLowerCase());
+    const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${rawDesc}`.toLowerCase());
+    if (!tokens.every((token) => fullHay.includes(token))) continue;
+
+    // Prioritize exact/prefix/name matches ahead of description-only matches.
+    let rank = 3;
+    if (tokens.length > 0) {
+      const qNorm = scriptToolName(trimmed.toLowerCase());
+      const lowerName = sName.toLowerCase();
+      const shortMethod = ns && lowerName.startsWith(`${scriptToolName(ns.toLowerCase())}__`)
+        ? lowerName.slice(scriptToolName(ns.toLowerCase()).length + 2)
+        : lowerName;
+      if (lowerName === qNorm || shortMethod === qNorm) {
+        rank = 0;
+      } else if (lowerName.startsWith(qNorm) || shortMethod.startsWith(qNorm)) {
+        rank = 1;
+      } else if (tokens.every((token) => nameHay.includes(token))) {
+        rank = 2;
+      }
+    }
+
+    const params = compact ? summarizeParamsInline(tool.parameters) : undefined;
+    ranked.push({
+      rank,
+      result: {
+        name: tool.name,
+        scriptName: sName,
+        description: compact ? compactFirstSentence(rawDesc) : rawDesc,
+        ...(params ? { params } : {}),
+        ...(ns ? { namespace: ns } : {}),
+      },
+    });
   }
-  return opts.limit === undefined ? results : results.slice(0, Math.max(0, opts.limit));
+
+  ranked.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.result.name < b.result.name ? -1 : a.result.name > b.result.name ? 1 : 0));
+  const results = ranked.map((r) => r.result);
+  const effectiveLimit = opts.limit !== undefined ? opts.limit : trimmed.length > 0 ? DEFAULT_SEARCH_LIMIT : undefined;
+  return effectiveLimit === undefined ? results : results.slice(0, Math.max(0, effectiveLimit));
 }
 
 export interface ToolSchemaInfo {
@@ -192,11 +242,19 @@ export interface DescribeNamespaceOptions {
   full?: boolean;
 }
 
-const COMPACT_NAMESPACE_THRESHOLD = 12;
+export interface DescribeToolOptions {
+  signatureOnly?: boolean;
+}
 
-export function describeTool(name: string, snapshot: CatalogSnapshot): string {
+export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: DescribeToolOptions): string {
   const tool = toolByName(name, snapshot);
-  return tool ? toolDoc(tool, snapshot) : `No callable tool named ${JSON.stringify(name)}.`;
+  if (!tool) return `No callable tool named ${JSON.stringify(name)}.`;
+  if (opts?.signatureOnly) {
+    return formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema, {
+      signatureOnly: true,
+    });
+  }
+  return toolDoc(tool, snapshot);
 }
 
 function unwrapMcpOutputSchemaForInfo(schema: unknown): unknown {
@@ -244,7 +302,7 @@ function compactFirstSentence(description = ""): string {
   if (!compact) return "";
   const end = compact.search(/[.!?](?=\s|$)/);
   const sentence = end === -1 ? compact : compact.slice(0, end + 1);
-  return sentence.length > 100 ? `${sentence.slice(0, 99).trimEnd()}…` : sentence;
+  return sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
 }
 
 function listLiveNamespacesText(snapshot: CatalogSnapshot): string {
@@ -269,20 +327,22 @@ function namespaceDoc(
   opts?: DescribeNamespaceOptions,
 ): string {
   const methodNames = resolution.$tools();
-  if (!opts?.full && methodNames.length > COMPACT_NAMESPACE_THRESHOLD) {
+  if (!opts?.full) {
     const short = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_");
     const lines = methodNames.map((method) => {
       const tool = resolution.$call(method)!;
       const params = summarizeParamsInline(tool.parameters);
       const summary = compactFirstSentence(tool.description);
-      return `- ${method}({ ${params} })${summary ? `: ${summary}` : ""}`;
+      return params
+        ? `- ${method}({ ${params} })${summary ? `: ${summary}` : ""}`
+        : `- ${method}: ({})${summary ? ` — ${summary}` : ""}`;
     });
     return [
-      `MCP namespace: ${resolution.namespace} (${methodNames.length} tools — compact summary)`,
+      `MCP namespace: ${resolution.namespace} (${methodNames.length} tools — compact summary; required params have no ?)`,
       resolution.description,
       resolution.instructions,
       lines.join("\n"),
-      `Use describeTool("${short}.<method>") or describeTool.schema("${short}.<method>") for full schema, or describeNamespace("${short}", { full: true }).`,
+      `Use describeTool("${short}.<method>", { signatureOnly: true }) or describeTool.schema("${short}.<method>") for exact types, or describeNamespace("${short}", { full: true }).`,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -312,14 +372,19 @@ export function describeNamespace(
 export function help(topic: string | undefined, snapshot: CatalogSnapshot): string {
   if (topic === undefined) {
     const tools = searchTools("", snapshot);
-    const namespaces = [...new Set(tools.flatMap(({ namespace }) => namespace ? [namespace] : []))].sort();
+    const namespaces = [...new Set(tools.flatMap(({ namespace }) => (namespace ? [namespace] : [])))].sort();
+    const mcpTools = tools.filter(({ namespace }) => Boolean(namespace));
     const kept = [...new Set(snapshot.keptHelpers?.map(({ name }) => name))].sort();
+    const mcpToolsLine =
+      mcpTools.length <= COMPACT_HELP_MCP_THRESHOLD
+        ? `MCP tools: ${mcpTools.map(({ scriptName }) => scriptName).join(", ") || "none"}`
+        : `MCP tools: ${mcpTools.length} across ${namespaces.length} namespaces (use describeNamespace("<ns>") or searchTools("<query>"))`;
     return [
-      `Topics: ${Object.keys(TOPICS).join(", ")}`,
+      `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") for signatures & examples)`,
       `Globals: ${[...globalDocs.keys()].sort().join(", ")}`,
       `External tools: ${tools.filter(({ namespace }) => !namespace).map(({ scriptName }) => scriptName).join(", ") || "none"}`,
       `MCP namespaces: ${namespaces.join(", ") || "none"}`,
-      `MCP tools: ${tools.filter(({ namespace }) => namespace).map(({ scriptName }) => scriptName).join(", ") || "none"}`,
+      mcpToolsLine,
       `Kept helpers: ${kept.join(", ") || "none"}`,
     ].join("\n");
   }

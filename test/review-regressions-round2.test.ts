@@ -1046,4 +1046,172 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Round 1 panel polish (V3): forget Track A tombstone, compact discovery, pure-text MCP unwrap, non-enumerable $/job aliases, read lineNumbers/hex, find.paths", async () => {
+    const vm = new VmClient();
+    await vm.ensureStarted();
+    const tmpDir = mkdtempSync(join(tmpdir(), "cm-v3-"));
+    try {
+      const jm = new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") });
+      const activeKeep = new Map<string, { name: string; source: string; sha256: string; revision: number }>();
+      const keepLog: Array<{ type: string; name: string; revision: number }> = [];
+      const bigEnumSchema = {
+        type: "object",
+        required: ["query", "color"],
+        properties: {
+          query: { type: "string", description: "Long parameter docs that should vanish in signatureOnly mode." },
+          color: { enum: ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"] },
+          limit: { type: "integer" },
+        },
+      };
+      const runner = new CellRunner({
+        sessionId: "s-v3",
+        branchId: "b-v3",
+        cwd: tmpDir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: jm,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "find", description: "Find paths." },
+            { name: "mcp__docs__query_docs", description: "Query library documentation. Very long extra explanation paragraph that should be trimmed in compact search.", parameters: bigEnumSchema },
+            { name: "mcp__other__unrelated_tool", description: "This tool mentions query_docs somewhere in its long prose description." },
+          ],
+          getExposure: () => "deferred",
+        }),
+        getActiveKeepHelpers: () => activeKeep,
+        appendKeepEntry: (entry) => {
+          keepLog.push({ type: entry.type, name: entry.name, revision: entry.revision });
+          if (entry.type === "keep_set" && entry.source && entry.sha256) {
+            activeKeep.set(entry.name, { name: entry.name, source: entry.source, sha256: entry.sha256, revision: entry.revision });
+          } else if (entry.type === "keep_delete") {
+            activeKeep.delete(entry.name);
+          }
+        },
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: (name) =>
+            name === "mcp__docs__query_docs" ? { description: "Query library docs.", parameters: bigEnumSchema } : undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, rawArgs) => {
+            const a = (rawArgs ?? {}) as Record<string, unknown>;
+            if (name === "write") {
+              writeFileSync(join(tmpDir, String(a.path)), String(a.content), "utf8");
+              return { isError: false, text: "written", structuredContent: { path: a.path, ok: true } };
+            }
+            if (name === "read") {
+              const full = readFileSync(join(tmpDir, String(a.path)), "utf8");
+              const offset = typeof a.offset === "number" ? a.offset : 1;
+              const limit = typeof a.limit === "number" ? a.limit : undefined;
+              const lines = full.replace(/\r?\n$/, "").split(/\r?\n/);
+              const slice = limit !== undefined ? lines.slice(offset - 1, offset - 1 + limit) : lines.slice(offset - 1);
+              return { isError: false, text: "read", structuredContent: { content: slice.join("\n") + "\n" } };
+            }
+            if (name === "find") {
+              return { isError: false, text: "src/a.ts\nsrc/b.ts\n" };
+            }
+            if (name === "mcp__docs__query_docs") {
+              return {
+                isError: false,
+                text: "raw-fallback",
+                structuredContent: {
+                  content: [{ type: "text", text: "Doc snippet line 1" }, { type: "text", text: "Doc snippet line 2" }],
+                  isError: false,
+                },
+              };
+            }
+            if (name === "bash") {
+              const h = await jm.launch({ command: String(a.command), cwd: tmpDir, branchId: "b-v3", waitForMs: 2000 });
+              const exitCode = h.initial.receipt?.exitCode ?? null;
+              return {
+                isError: false,
+                text: h.initial.tail ?? "",
+                structuredContent: {
+                  jobId: h.jobId,
+                  status: h.initial.status,
+                  exitCode,
+                  exit_code: exitCode,
+                  output: h.initial.tail ?? "",
+                },
+              };
+            }
+            return { isError: false, text: "ok" };
+          },
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-v3-1",
+        assistantEntryId: "a-v3-1",
+        source: [
+          // 1. Track A keep + forget removes from help()
+          "await keep('myHelper', (x) => x * 2);",
+          "const beforeHelp = await help();",
+          "const forgot = forget('myHelper');",
+          "const afterHelp = await help();",
+          // 2. Compact discovery & ranking & signatureOnly & enum collapse
+          "const hits = await searchTools('query_docs');",
+          "const nsDoc = await describeNamespace('docs');",
+          "const sigOnly = await describeTool('mcp__docs__query_docs', { signatureOnly: true });",
+          // 3. Pure-text MCP unwrap
+          "const docText = await mcp('docs').query_docs({ query: 'hi', color: 'c1' });",
+          // 4. Non-enumerable stdout & exit_code aliases + jobs().state
+          "const sh = await $('echo v3-ok');",
+          "const shJsonKeys = Object.keys(JSON.parse(JSON.stringify(sh)));",
+          "const allJobs = await jobs();",
+          // 5. read lineNumbers, read.hex, find.paths
+          "await write('bom.txt', '\\uFEFFalpha\\r\\nbeta\\n');",
+          "const numbered = await read('bom.txt', { offset: 2, lineNumbers: true });",
+          "const hexHead = await read.hex('bom.txt', { maxBytes: 3 });",
+          "const paths = await find.paths('*.ts', 'src');",
+          "return {",
+          "  hadBefore: beforeHelp.includes('Kept helpers: myHelper'),",
+          "  forgot,",
+          "  goneAfter: afterHelp.includes('Kept helpers: none'),",
+          "  firstHit: hits[0]?.scriptName,",
+          "  firstHitCompact: hits[0]?.description?.length < 130 && hits[0]?.params?.includes('query'),",
+          "  nsCompact: nsDoc.includes('compact summary') && nsDoc.includes('- query_docs({'),",
+          "  sigClean: !sigOnly.includes('Long parameter docs') && sigOnly.includes('+4 more enum values'),",
+          "  docText,",
+          "  stdoutReadable: sh.stdout.trim(),",
+          "  exitSnakeReadable: sh.exit_code,",
+          "  noDupStdout: !shJsonKeys.includes('stdout') && !shJsonKeys.includes('exit_code') && shJsonKeys.includes('output'),",
+          "  jobHasState: allJobs.length > 0 && allJobs.every((j) => typeof j.state === 'string'),",
+          "  numbered,",
+          "  hexHead,",
+          "  paths,",
+          "};",
+        ].join("\n"),
+      });
+      expect(res.cellExec?.error).toBeUndefined();
+      expect(res.ok).toBe(true);
+      expect(res.cellExec?.value).toEqual({
+        hadBefore: true,
+        forgot: true,
+        goneAfter: true,
+        firstHit: "mcp__docs__query_docs",
+        firstHitCompact: true,
+        nsCompact: true,
+        sigClean: true,
+        docText: "Doc snippet line 1\nDoc snippet line 2",
+        stdoutReadable: "v3-ok",
+        exitSnakeReadable: 0,
+        noDupStdout: true,
+        jobHasState: true,
+        numbered: "2: beta\n",
+        hexHead: "efbbbf",
+        paths: ["src/a.ts", "src/b.ts"],
+      });
+      expect(keepLog.map((k) => `${k.type}:${k.name}:${k.revision}`)).toEqual([
+        "keep_set:myHelper:1",
+        "keep_delete:myHelper:2",
+      ]);
+    } finally {
+      await vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -118,7 +118,8 @@ export type WorkerCommand =
 export type WorkerEvent =
   | { type: "response"; reqId: string; ok: boolean; payload?: unknown; error?: string }
   | { type: "host_call"; callId: string; op: string; argsJson: string }
-  | { type: "output"; event: CellOutputEvent };
+  | { type: "output"; event: CellOutputEvent }
+  | { type: "forget_notice"; name: string };
 
 // ---- Messages: Parent (VmClient) <-> Child (vm-host.ts) ----
 export type ParentToHostMessage =
