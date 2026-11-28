@@ -72,7 +72,19 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
       process.kill(-child.pid, signal);
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return false;
+      // On macOS, signaling -pid right after detached spawn (before setsid completes)
+      // or during exit teardown can transiently return EPERM; fall back to child.pid.
+      if (code === "EPERM") {
+        try {
+          process.kill(child.pid, signal);
+          return true;
+        } catch (inner) {
+          if ((inner as NodeJS.ErrnoException).code === "ESRCH") return false;
+          throw inner;
+        }
+      }
       throw error;
     }
   }

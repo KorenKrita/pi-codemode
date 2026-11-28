@@ -1644,6 +1644,27 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         dupErrHasLines: true,
       });
 
+      // 14. Round 9 V12 polish: describeTool.schema includes copy-ready call, describeTool("read") expands opts inline,
+      // compactFirstSentence skips "e.g." abbreviations
+      const v12Check = await runner.run({
+        toolCallId: "tc-v12-1",
+        assistantEntryId: "a-v12-1",
+        source: [
+          "const sch = await describeTool.schema('t3_code.t3_project_read');",
+          "const rd = await describeTool('read');",
+          "return {",
+          "  schemaCall: sch?.call,",
+          "  readHasInlineOpts: rd.includes('lineNumbers?: boolean'),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v12Check.cellExec?.error).toBeUndefined();
+      expect(v12Check.ok).toBe(true);
+      expect(v12Check.cellExec?.value).toEqual({
+        schemaCall: 'mcp("t3_code").t3_project_read',
+        readHasInlineOpts: true,
+      });
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

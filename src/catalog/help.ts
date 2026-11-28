@@ -59,7 +59,7 @@ const TOPICS = {
   jobs: [
     "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, output }> (with non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode?, output, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'parent_eof' | 'abort'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
     "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
     "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
@@ -115,7 +115,7 @@ const GLOBALS = {
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: PreviewOptions): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
-  read: ["read(path: string, opts?: ReadOptions)", "Read text or an image. See also read.json(path) and read.lines(path, opts?)."],
+  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string>", "Read text or an image (1-based offset; raw text unless lineNumbers: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
   recycle: ["recycle()", "Rebuild the VM to reclaim its memory."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
@@ -310,6 +310,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
 }
 
 export interface ToolSchemaInfo {
+  call: string;
   name: string;
   scriptName: string;
   description: string;
@@ -355,10 +356,17 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   const tool = toolByName(name, snapshot);
   if (!tool) return null;
   const ns = namespaceOf(tool.name, snapshot);
+  const sName = scriptToolName(tool.name);
+  const nsScript = ns ? scriptToolName(ns) : undefined;
+  const shortNs = ns ? ns.replace(/^mcp__/, "").replace(/-/g, "_") : undefined;
+  const shortMethod =
+    nsScript && sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`) ? sName.slice(nsScript.length + 2) : sName;
+  const callExpr = shortNs ? `mcp("${shortNs}").${shortMethod}` : `tools.${sName}`;
   const guidelines = snapshot.getPromptGuidelines?.(tool.name);
   return {
+    call: callExpr,
     name: tool.name,
-    scriptName: scriptToolName(tool.name),
+    scriptName: sName,
     description: tool.description ?? "",
     ...(ns ? { namespace: ns } : {}),
     ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
@@ -385,7 +393,15 @@ function summarizeParamsInline(parameters: unknown): string {
 function compactFirstSentence(description = ""): string {
   const compact = description.trim().replace(/\s+/g, " ");
   if (!compact) return "";
-  const end = compact.search(/[.!?](?=\s|$)/);
+  let end = -1;
+  const re = /[.!?](?=\s|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(compact)) !== null) {
+    const before = compact.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
+    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
+    end = m.index;
+    break;
+  }
   const sentence = end === -1 ? compact : compact.slice(0, end + 1);
   return sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
 }
