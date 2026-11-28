@@ -66,17 +66,27 @@ export function externalFffScope(path: unknown, cwd: string): ((resultPath: stri
 
 export function fileMatchesSearchFilters(file: string, cwd: string, glob: string | undefined, exclude: unknown): boolean {
   const rel = within(cwd, file) ? relative(cwd, file) : basename(file);
-  const matches = (p: string) => {
+  const matches = (p: string, excluding = false) => {
     const filter = expandHomePath(p.replace(/^\.\//, ""));
-    if (filter.endsWith("/")) return within(resolve(cwd, filter), file);
+    if (filter.endsWith("/")) {
+      const dir = filter.slice(0, -1);
+      // A bare FFF directory exclusion (test/) matches any ancestor named test.
+      if (excluding && dir && !dir.includes("/")) {
+        const parent = within(cwd, file) ? relative(cwd, dirname(file)) : dirname(file);
+        return parent.split(sep).includes(dir);
+      }
+      return within(resolve(cwd, filter), file);
+    }
     if (isAbsolute(filter)) return matchesGlob(file, filter);
     return filter.includes("/") ? matchesGlob(rel, filter) : matchesGlob(basename(file), filter);
   };
   if (glob && (glob.startsWith("!") ? matches(glob.slice(1)) : !matches(glob))) return false;
   const excludes: unknown[] = Array.isArray(exclude) ? exclude : [exclude];
   return !excludes.some((item) => typeof item === "string" &&
-    (matches(item.replace(/^!/, "")) || (item.match(/(?:\{[^}]*\}|[^,\s])+/g) ?? []).some((p) => matches(p.replace(/^!/, "")))));
+    (matches(item.replace(/^!/, ""), true) || (item.match(/(?:\{[^}]*\}|[^,\s])+/g) ?? []).some((p) => matches(p.replace(/^!/, ""), true))));
 }
+
+export const exactGrepCursorError = "Invalid or stale exact-file grep cursor; repeat the search without cursor";
 
 interface ExactGrepOptions {
   pattern: string;
@@ -93,7 +103,7 @@ export async function grepAuthorizedFile(file: string, content: string, opts: Ex
   // opaque FFF index cursor as a line offset into a newly read file.
   const hash = createHash("sha256").update(JSON.stringify([file, pattern, literal, ignoreCase])).update(content).digest("hex");
   const page = typeof cursor === "string" ? /^codemode-file:(\d+):([a-f0-9]{64})$/.exec(cursor) : null;
-  if (cursor !== undefined && (!page || page[2] !== hash)) throw new Error("Invalid or stale exact-file grep cursor; repeat the search without cursor");
+  if (cursor !== undefined && (!page || page[2] !== hash)) throw new Error(exactGrepCursorError);
   const start = page ? Number(page[1]) : 0;
   const lines = content.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
@@ -102,6 +112,9 @@ export async function grepAuthorizedFile(file: string, content: string, opts: Ex
   // rg never opens this path itself, and neither ambient rg config nor shell
   // interpolation can turn a search pattern into process arguments.
   const rgArgs = ["--no-config", "--json", "--line-number", "--color=never", "--max-count", String(limit + 1)];
+  // A resumed slice begins at a real line boundary, not at the start of the
+  // file. Do not allow rg to consume an interior U+FEFF as an encoding BOM.
+  if (start > 0) rgArgs.push("--encoding", "none");
   if (literal) rgArgs.push("--fixed-strings");
   if (ignoreCase) rgArgs.push("--ignore-case");
   let offset = 0;

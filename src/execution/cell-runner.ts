@@ -37,7 +37,7 @@ import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
-import { concreteSearchFile, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation } from "./search-scope.ts";
+import { concreteSearchFile, exactGrepCursorError, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation } from "./search-scope.ts";
 import {
   AssistantBatchLatch,
   BATCH_LATCH_SKIPPED_TEXT,
@@ -1019,13 +1019,6 @@ export class CellRunner {
         // ---- Search & Data Plane Helpers ----
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
-          if (typeof raw.path === "string") {
-            const p = raw.path.trim();
-            const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
-            if (isConcretePath && !existsSync(resolvePath(p))) {
-              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "grep" });
-            }
-          }
           const wantStructured = Boolean(raw.structured);
           const includeRaw = Boolean(raw.includeRaw);
           if ("structured" in raw) delete raw.structured;
@@ -1055,6 +1048,15 @@ export class CellRunner {
               : undefined;
           const isFff = props && "regex" in props && "caseSensitive" in props && !("literal" in props);
           const exactFile = isFff ? concreteSearchFile(raw.path, this.deps.cwd) : undefined;
+          const localCursor = isFff && typeof raw.cursor === "string" && raw.cursor.startsWith("codemode-file:");
+          if (localCursor && (!exactFile || typeof raw.pattern !== "string")) throw new Error(exactGrepCursorError);
+          if (typeof raw.path === "string") {
+            const p = raw.path.trim();
+            const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
+            if (isConcretePath && !existsSync(resolvePath(p))) {
+              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "grep" });
+            }
+          }
           const exactArgs = exactFile ? { ...raw } : undefined;
           let bridgedGlob = false;
           if (props) {
@@ -1097,10 +1099,11 @@ export class CellRunner {
             }
           }
           // Local paging tokens are not meaningful to FFF's index cursor cache.
-          if (exactFile && typeof raw.cursor === "string" && raw.cursor.startsWith("codemode-file:")) delete raw.cursor;
+          if (localCursor) delete raw.cursor;
           const outcome = await runNestedTool("grep", "grep", raw);
           if (exactFile && exactArgs && typeof exactArgs.pattern === "string") {
             if (!fileMatchesSearchFilters(exactFile, this.deps.cwd, requestedGlob, exactArgs.exclude)) {
+              if (localCursor) throw new Error(exactGrepCursorError);
               return wantStructured ? { matches: [], truncated: false, ...(includeRaw ? { raw: "No matches found" } : {}) } : "No matches found";
             }
             const pattern = exactArgs.pattern;
@@ -1120,7 +1123,11 @@ export class CellRunner {
           }
           const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
           const parsed = wantStructured || (bridgedGlob && requestedGlob)
-            ? parseStructuredGrepOutput(outcome.text, { includeRaw, preserveFffHeader: Boolean(external) }) : null;
+            ? parseStructuredGrepOutput(outcome.text, {
+              includeRaw,
+              preserveFffHeader: Boolean(external),
+              fffCwd: isFff && !external ? this.deps.cwd : undefined,
+            }) : null;
           if (parsed && external) {
             for (const match of [...parsed.matches, ...(parsed.suggestions ?? [])]) match.file = external(match.file);
           }
@@ -1157,8 +1164,7 @@ export class CellRunner {
                 const fileLines = lineCache.get(m.file);
                 if (fileLines && m.line >= 1 && m.line <= fileLines.length) {
                   const exactLine = fileLines[m.line - 1]!;
-                  const trimmed = exactLine.trim();
-                  if (trimmed === m.text.trim() || (isFff && trimmed.length > 500 && `${trimmed.slice(0, 500)}...` === m.text)) {
+                  if (exactLine.trim() === m.text.trim() || (isFff && matchesFffGrepPreview(exactLine, m.text))) {
                     m.text = exactLine;
                   }
                 }
@@ -1671,9 +1677,24 @@ function formatFilteredGrepText(
   return out.join("\n");
 }
 
+function matchesFffGrepPreview(line: string, text: string): boolean {
+  const display = (source: string) => {
+    const trimmed = source.trim();
+    return trimmed.length > 500 ? `${trimmed.slice(0, 500)}...` : trimmed;
+  };
+  if (display(line) === text) return true;
+  // The native engine may first cap the raw line at 512 UTF-8 bytes. Its
+  // trimmed preview then need not have the JS formatter's ellipsis at all.
+  const bytes = Buffer.from(line.slice(0, 513), "utf8");
+  if (bytes.length <= 512) return false;
+  let end = 512;
+  while ((bytes[end]! & 0xc0) === 0x80) end--;
+  return display(bytes.toString("utf8", 0, end)) === text;
+}
+
 function parseStructuredGrepOutput(
   raw: string,
-  opts: { includeRaw?: boolean; preserveFffHeader?: boolean } = {},
+  opts: { includeRaw?: boolean; preserveFffHeader?: boolean; fffCwd?: string } = {},
 ): {
   matches: Array<{ file: string; line: number; text: string }>;
   suggestions?: Array<{ file: string; line: number; text: string }>;
@@ -1687,6 +1708,7 @@ function parseStructuredGrepOutput(
   let truncated = false;
   let currentFile = "";
   let inSuggestionSection = false;
+  const fffHitPattern = opts.fffCwd !== undefined || opts.preserveFffHeader ? /^\s+(\d+): ?(.*)$/s : /^\s+(\d+): ?(.*)$/;
 
   const lines = raw.split(/\r?\n/);
   for (let idx = 0; idx < lines.length; idx++) {
@@ -1742,7 +1764,7 @@ function parseStructuredGrepOutput(
     if (/^\s*\d+-│/.test(line)) continue;
 
     // opensec-pi-fff hit: " 12: content" (preserve content indentation after the single delimiter space!)
-    const fffHit = /^\s+(\d+): ?(.*)$/.exec(line);
+    const fffHit = fffHitPattern.exec(line);
     if (fffHit && currentFile) {
       bucket.push({ file: currentFile, line: Number(fffHit[1]), text: fffHit[2]! });
       continue;
@@ -1758,7 +1780,14 @@ function parseStructuredGrepOutput(
 
     // opensec-pi-fff file header: "src/foo.ts" or "src/foo.ts  [often touched file]"
     if (opts.preserveFffHeader || (!line.startsWith(" ") && !line.startsWith("\t"))) {
-      const cleaned = opts.preserveFffHeader ? line : stripFffAnnotation(trimmed);
+      let cleaned = line;
+      if (opts.fffCwd !== undefined) {
+        const unannotated = stripFffAnnotation(line);
+        // Suffixes that look like annotations may be part of the actual name.
+        if (unannotated !== line && !concreteSearchFile(line, opts.fffCwd)) cleaned = unannotated;
+      } else if (!opts.preserveFffHeader) {
+        cleaned = trimmed.replace(/\s+\[(?:VERY )?often touched file\]$/, "");
+      }
       if (cleaned && (opts.preserveFffHeader || !cleaned.includes(": "))) {
         currentFile = cleaned;
       }
