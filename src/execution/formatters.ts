@@ -46,6 +46,15 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
 
   const renderKey = (k: string): string =>
     k.length <= MAX_PREVIEW_KEY_CHARS ? k : `${k.slice(0, MAX_PREVIEW_KEY_CHARS - 1)}…`;
+  const joinPreviewBlock = (open: string, close: string, items: string[], depth: number, spaceInside: boolean): string => {
+    if (items.length === 0) return `${open}${close}`;
+    const inline = spaceInside ? `${open} ${items.join(", ")} ${close}` : `${open}${items.join(", ")}${close}`;
+    const hasMultiline = items.some((s) => s.includes("\n"));
+    if (!hasMultiline && inline.length <= 80) return inline;
+    const pad = "  ".repeat(depth + 1);
+    const closePad = "  ".repeat(depth);
+    return `${open}\n${items.map((it) => `${pad}${it}`).join(",\n")}\n${closePad}${close}`;
+  };
 
   const render = (v: unknown, depth: number): string => {
     if (budgetRemaining <= 0) return "…";
@@ -68,12 +77,12 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
         for (let i = 0; i < limit; i++) {
           if (budgetRemaining <= 0) {
             shown.push(`… +${v.length - i} more`);
-            return `[${shown.join(", ")}]`;
+            return joinPreviewBlock("[", "]", shown, depth, false);
           }
           shown.push(render(v[i], depth + 1));
         }
         if (v.length > maxItems) shown.push(`… +${v.length - maxItems} more`);
-        return `[${shown.join(", ")}]`;
+        return joinPreviewBlock("[", "]", shown, depth, false);
       }
       const keys = Object.keys(v);
       if (depth >= maxDepth) return consume(`Object(${keys.length} keys)`);
@@ -82,14 +91,14 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
       for (let i = 0; i < limit; i++) {
         if (budgetRemaining <= 0) {
           shown.push(`… +${keys.length - i} keys`);
-          return `{ ${shown.join(", ")} }`;
+          return joinPreviewBlock("{", "}", shown, depth, true);
         }
         const k = keys[i]!;
         const val = (v as Record<string, unknown>)[k];
         shown.push(`${consume(renderKey(k))}: ${render(val, depth + 1)}`);
       }
       if (keys.length > maxItems) shown.push(`… +${keys.length - maxItems} keys`);
-      return `{ ${shown.join(", ")} }`;
+      return joinPreviewBlock("{", "}", shown, depth, true);
     }
     return consume(String(v));
   };
@@ -259,20 +268,58 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     return "(no differences)";
   }
 
-  const out: string[] = [`--- ${labelA}`, `+++ ${labelB}`];
-  let prevIncluded = -1;
-  let truncatedLines = 0;
+  // Precompute 1-based line coordinates in A and B for each diff op.
+  const coords: Array<{ lineA: number; lineB: number }> = [];
+  let curA = 1;
+  let curB = 1;
+  for (const op of ops) {
+    coords.push({ lineA: curA, lineB: curB });
+    if (op.type === " ") {
+      curA += 1;
+      curB += 1;
+    } else if (op.type === "-") {
+      curA += 1;
+    } else {
+      curB += 1;
+    }
+  }
+
+  // Group contiguous included indices into standard unified diff hunks.
+  const hunks: Array<{ start: number; end: number }> = [];
   for (let i = 0; i < ops.length; i++) {
     if (!changedIndices.has(i)) continue;
-    if (out.length >= maxLines) {
+    const last = hunks[hunks.length - 1];
+    if (last && i === last.end + 1) {
+      last.end = i;
+    } else {
+      hunks.push({ start: i, end: i });
+    }
+  }
+
+  const out: string[] = [`--- ${labelA}`, `+++ ${labelB}`];
+  let truncatedLines = 0;
+  for (const hunk of hunks) {
+    let countA = 0;
+    let countB = 0;
+    for (let i = hunk.start; i <= hunk.end; i++) {
+      const t = ops[i]!.type;
+      if (t !== "+") countA += 1;
+      if (t !== "-") countB += 1;
+    }
+    const startA = countA === 0 ? Math.max(0, coords[hunk.start]!.lineA - 1) : coords[hunk.start]!.lineA;
+    const startB = countB === 0 ? Math.max(0, coords[hunk.start]!.lineB - 1) : coords[hunk.start]!.lineB;
+    if (out.length < maxLines) {
+      out.push(`@@ -${startA},${countA} +${startB},${countB} @@`);
+    } else {
       truncatedLines++;
-      continue;
     }
-    if (prevIncluded !== -1 && i > prevIncluded + 1) {
-      out.push("@@ ... @@");
+    for (let i = hunk.start; i <= hunk.end; i++) {
+      if (out.length >= maxLines) {
+        truncatedLines++;
+        continue;
+      }
+      out.push(`${ops[i]!.type}${ops[i]!.text}`);
     }
-    out.push(`${ops[i]!.type}${ops[i]!.text}`);
-    prevIncluded = i;
   }
   if (truncatedLines > 0) {
     out.push(`… (${truncatedLines} more diff lines omitted)`);

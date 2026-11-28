@@ -1665,6 +1665,47 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         readHasInlineOpts: true,
       });
 
+      // 15. Round 10 V13 polish: unique bare MCP method lookup in describeTool, Did-you-mean hint,
+      // multiline preview & line-numbered diff hunks, runtime error source snippet, image() ledger tracking
+      const v13Check = await runner.run({
+        toolCallId: "tc-v13-1",
+        assistantEntryId: "a-v13-1",
+        source: [
+          "const bareDoc = await describeTool('t3_project_read', { argsOnly: true });",
+          "const missDoc = await describeTool('project');",
+          "const bigPreview = await preview({ alpha: { x: 1, y: 2, z: 3 }, beta: { a: 'hello', b: 'world' }, gamma: [1, 2, 3, 4, 5] });",
+          "const numberedDiff = await diff('a\\nb\\nc\\n', 'a\\nB\\nc\\n');",
+          "await image('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=');",
+          "return {",
+          "  bareResolved: bareDoc.includes('Call via mcp(\"t3_code\").t3_project_read(args)'),",
+          "  missSuggests: missDoc.includes('Did you mean:') && missDoc.includes('t3_project_read'),",
+          "  previewIsMultiline: bigPreview.includes('\\n'),",
+          "  diffHasLineHunk: /@@ -\\d+,\\d+ \\+\\d+,\\d+ @@/.test(numberedDiff),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v13Check.cellExec?.error).toBeUndefined();
+      expect(v13Check.ok).toBe(true);
+      expect(v13Check.ledger.some((e) => e.toolName === "image" && e.status === "ok")).toBe(true);
+      expect(v13Check.cellExec?.value).toEqual({
+        bareResolved: true,
+        missSuggests: true,
+        previewIsMultiline: true,
+        diffHasLineHunk: true,
+      });
+
+      const v13Err = await runner.run({
+        toolCallId: "tc-v13-2",
+        assistantEntryId: "a-v13-2",
+        source: [
+          "const okVal = 1;",
+          "const boomVal = okVal.nope();",
+          "return boomVal;",
+        ].join("\n"),
+      });
+      expect(v13Err.ok).toBe(false);
+      expect(v13Err.text).toContain("> 2 | const boomVal = okVal.nope();");
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

@@ -39,7 +39,7 @@ const TOPICS = {
   files: [
     "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string> (1-based offset, raw text unless lineNumbers: true)",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string | { text: string; images: Array<{ data: string; mimeType: string }> }> (1-based offset, raw text unless lineNumbers: true; returns { text, images } for image files)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
     "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>; write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
@@ -74,11 +74,11 @@ const TOPICS = {
   ].join("\n"),
   mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
   output: [
-    "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrlOrBlock).",
+    "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }).",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
-    "- await table(rows: object[], opts?): Promise<string>  (e.g. `text(await table(rows))` or `return await table(rows)`)",
-    "- await diff(a: string, b: string, opts?): Promise<string>  (unified diff string)",
-    "- await preview(val, opts?): Promise<string>  (bounded value preview string)",
+    "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (e.g. `text(await table(rows))`)",
+    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number }): Promise<string>  (unified diff with @@ -a,b +c,d @@ hunks)",
+    "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview for nested objects/arrays)",
   ].join("\n"),
 } as const;
 
@@ -115,7 +115,7 @@ const GLOBALS = {
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: PreviewOptions): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
-  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string>", "Read text or an image (1-based offset; raw text unless lineNumbers: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
+  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string | { text, images }>", "Read text or an image (1-based offset; raw text unless lineNumbers: true; returns { text, images } for image files). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
   recycle: ["recycle()", "Rebuild the VM to reclaim its memory."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
@@ -206,6 +206,17 @@ function toolByName(name: string, snapshot: CatalogSnapshot): LoadoutToolInfo | 
 
   const dot = name.indexOf(".");
   if (dot > 0) return resolveNamespace(name.slice(0, dot), snapshot, tools)?.resolveMethod(name.slice(dot + 1));
+
+  // Unique bare MCP method lookup (e.g. describeTool("t3_thread_list") -> mcp__t3_code__t3_thread_list).
+  const target = scriptToolName(name).toLowerCase();
+  const suffixMatches = tools.filter((tool) => {
+    const ns = namespaceOf(tool.name, snapshot);
+    if (!ns) return false;
+    const nsScript = scriptToolName(ns).toLowerCase();
+    const sName = scriptToolName(tool.name).toLowerCase();
+    return sName.startsWith(`${nsScript}__`) && sName.slice(nsScript.length + 2) === target;
+  });
+  if (suffixMatches.length === 1) return suffixMatches[0];
   return undefined;
 }
 
@@ -331,7 +342,11 @@ export interface DescribeToolOptions {
 
 export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: DescribeToolOptions): string {
   const tool = toolByName(name, snapshot);
-  if (!tool) return `No callable tool named ${JSON.stringify(name)}.`;
+  if (!tool) {
+    const suggestions = searchTools(name, snapshot, { namesOnly: true, limit: 5 });
+    const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.map((s) => s.call).join(", ")}?` : "";
+    return `No callable tool named ${JSON.stringify(name)}.${hint}`;
+  }
   if (opts?.signatureOnly || opts?.argsOnly) {
     const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema, {
       signatureOnly: opts.signatureOnly,
@@ -403,7 +418,12 @@ function compactFirstSentence(description = ""): string {
     break;
   }
   const sentence = end === -1 ? compact : compact.slice(0, end + 1);
-  return sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
+  if (sentence.length <= 120) return sentence;
+  let cut = sentence.slice(0, 119);
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace > 60) cut = cut.slice(0, lastSpace);
+  cut = cut.replace(/\s*\((?:e\.g\.|i\.e\.|[^)]*)?$/i, "").replace(/[,:;(\-\s]+$/, "");
+  return `${cut}…`;
 }
 
 function listLiveNamespacesText(snapshot: CatalogSnapshot): string {

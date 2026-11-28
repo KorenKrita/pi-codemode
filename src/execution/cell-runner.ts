@@ -796,7 +796,32 @@ export class CellRunner {
         }
 
         // ---- Search & Data Plane Helpers ----
-        case "grep":
+        case "grep": {
+          const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
+          const schema = this.deps.nestedTools.getToolSchema("grep");
+          const props =
+            schema &&
+            typeof schema === "object" &&
+            "properties" in schema &&
+            schema.properties &&
+            typeof schema.properties === "object"
+              ? (schema.properties as Record<string, unknown>)
+              : undefined;
+          if (props) {
+            // Bridge literal <-> regex transparently so both Pi built-in grep (literal)
+            // and opensec-pi-fff grep (regex) honor the caller's intent.
+            if ("literal" in raw && !("literal" in props) && "regex" in props && !("regex" in raw)) {
+              raw.regex = !Boolean(raw.literal);
+              delete raw.literal;
+            } else if ("regex" in raw && !("regex" in props) && "literal" in props && !("literal" in raw)) {
+              raw.literal = !Boolean(raw.regex);
+              delete raw.regex;
+            }
+          }
+          const outcome = await runNestedTool("grep", "grep", raw);
+          return outcome.structuredContent ?? outcome.text;
+        }
+
         case "find":
         case "notes":
         case "history": {
@@ -814,17 +839,24 @@ export class CellRunner {
         case "image": {
           checkAdmission("image", "image");
           const item = args[0];
+          const eff = ledger.start({ toolName: "image", op: "image" });
           if (typeof item === "string" && item.startsWith("data:")) {
             const m = /^data:([^;]+);base64,(.+)$/.exec(item);
-            if (!m) throw new Error("image() data URL must be base64-encoded");
+            if (!m) {
+              ledger.finish(eff, { status: "failed", detail: "invalid data URL" });
+              throw new Error("image() data URL must be base64-encoded");
+            }
             images.push({ mimeType: m[1]!, data: m[2]! });
+            ledger.finish(eff, { status: "ok", detail: `attached ${m[1]!}` });
             return { attached: true, mimeType: m[1]! };
           }
           if (item && typeof item === "object" && "data" in item && "mimeType" in item) {
             const rec = item as { data: string; mimeType: string };
             images.push({ data: rec.data, mimeType: rec.mimeType });
+            ledger.finish(eff, { status: "ok", detail: `attached ${rec.mimeType}` });
             return { attached: true, mimeType: rec.mimeType };
           }
+          ledger.finish(eff, { status: "failed", detail: "invalid image argument" });
           throw new Error("image() expects a base64 data URL or { data, mimeType } block");
         }
 
@@ -1049,11 +1081,22 @@ export class CellRunner {
         );
       }
     } else {
+      const errMsg = cellExec.error ?? "unknown error";
+      const lineMatch = /\(cell line (\d+)(?::\d+)?\)/.exec(errMsg);
+      let sourceSnippet = "";
+      if (lineMatch) {
+        const lineNum = Number(lineMatch[1]);
+        const srcLines = source.split(/\r?\n/);
+        if (lineNum >= 1 && lineNum <= srcLines.length) {
+          const lineText = srcLines[lineNum - 1] ?? "";
+          sourceSnippet = `\n> ${lineNum} | ${lineText.length > 200 ? `${lineText.slice(0, 199)}…` : lineText}`;
+        }
+      }
       const discarded =
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
-      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${cellExec.error ?? "unknown error"}${discarded}`);
+      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${discarded}`);
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
     }
