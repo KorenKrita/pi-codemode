@@ -27,6 +27,7 @@ function dominantEol(lines: Line[]): Eol {
 
 // Cap the O(D^2) Myers trace; strip equal edges before working on the middle.
 const MAX_MYERS_D = 800;
+const MAX_BLOCK_PASSES = 4;
 
 function diffWithEdges(before: Line[], after: Line[], diffMiddle: (before: Line[], after: Line[]) => Step[]): Step[] {
   let prefix = 0;
@@ -102,16 +103,13 @@ function myersCore(before: Line[], after: Line[]): Step[] | undefined {
   return undefined;
 }
 
-// When even the shared lines exhaust Myers, keep the longest exact block of that
-// reduced sequence. A suffix automaton uses linear space and time instead of
+// A suffix automaton finds an exact block in linear space and time instead of
 // enumerating pairs of repeated lines.
-function matchLongestBlock(before: Line[], after: Line[]): Step[] {
-  if (before.length === 0 || after.length === 0) return myersCore(before, after)!;
-
+function longestBlock(before: Line[], after: Line[], bStart: number, bEnd: number, aStart: number, aEnd: number) {
   type State = { length: number; link: number; end: number; next: Map<string, number> };
   const states: State[] = [{ length: 0, link: -1, end: -1, next: new Map() }];
   let last = 0;
-  for (let i = 0; i < before.length; i++) {
+  for (let i = bStart; i < bEnd; i++) {
     const text = before[i]!.text;
     const current = states.length;
     const node: State = { length: states[last]!.length + 1, link: 0, end: i, next: new Map() };
@@ -142,9 +140,9 @@ function matchLongestBlock(before: Line[], after: Line[]): Step[] {
   let state = 0;
   let length = 0;
   let best = 0;
-  let bEnd = 0;
-  let aEnd = 0;
-  for (let i = 0; i < after.length; i++) {
+  let b = bStart;
+  let a = aStart;
+  for (let i = aStart; i < aEnd; i++) {
     const text = after[i]!.text;
     while (state !== 0 && !states[state]!.next.has(text)) {
       state = states[state]!.link;
@@ -155,17 +153,23 @@ function matchLongestBlock(before: Line[], after: Line[]): Step[] {
     state = next;
     if (++length > best) {
       best = length;
-      bEnd = states[state]!.end + 1;
-      aEnd = i + 1;
+      b = states[state]!.end + 1 - best;
+      a = i + 1 - best;
     }
   }
+  return { b, a, length: best };
+}
 
+// When even the shared lines exhaust Myers, keep the longest exact block of the
+// reduced sequence.
+function matchLongestBlock(before: Line[], after: Line[]): Step[] {
+  const { b, a, length } = longestBlock(before, after, 0, before.length, 0, after.length);
   const steps: Step[] = [];
-  for (let i = 0; i < bEnd - best; i++) steps.push("delete");
-  for (let j = 0; j < aEnd - best; j++) steps.push("insert");
-  for (let k = 0; k < best; k++) steps.push("keep");
-  for (let i = bEnd; i < before.length; i++) steps.push("delete");
-  for (let j = aEnd; j < after.length; j++) steps.push("insert");
+  for (let i = 0; i < b; i++) steps.push("delete");
+  for (let j = 0; j < a; j++) steps.push("insert");
+  for (let k = 0; k < length; k++) steps.push("keep");
+  for (let i = b + length; i < before.length; i++) steps.push("delete");
+  for (let j = a + length; j < after.length; j++) steps.push("insert");
   return steps;
 }
 
@@ -254,7 +258,7 @@ function patienceFallback(before: Line[], after: Line[]): Step[] {
   const steps: Step[] = [];
   let prevB = 0;
   let prevA = 0;
-  const diffGap = (bStart: number, bEnd: number, aStart: number, aEnd: number) => {
+  const diffGap = (bStart: number, bEnd: number, aStart: number, aEnd: number, blockPasses = MAX_BLOCK_PASSES) => {
     while (bStart < bEnd && aStart < aEnd && before[bStart]!.text === after[aStart]!.text) {
       steps.push("keep");
       bStart++;
@@ -267,7 +271,33 @@ function patienceFallback(before: Line[], after: Line[]): Step[] {
       aEnd--;
     }
     if (bStart < bEnd && aStart < aEnd) {
-      const matches = bEnd - bStart + aEnd - aStart <= MAX_MYERS_D
+      const small = bEnd - bStart + aEnd - aStart <= MAX_MYERS_D;
+      if (!small && blockPasses > 0) {
+        // Filtering can turn spaced repeats into a false contiguous block. Keep
+        // actual blocks first, then look for more in both gaps. Bound the number
+        // of passes so skewed splits cannot cause quadratic rescans.
+        const block = longestBlock(before, after, bStart, bEnd, aStart, aEnd);
+        const { length } = block;
+        if (length > 1) {
+          let { b, a } = block;
+          // With equally long runs of repeats, prefer the unchanged position.
+          let run = 0;
+          for (let k = 0; k < Math.min(bEnd - bStart, aEnd - aStart); k++) {
+            run = before[bStart + k]!.text === after[aStart + k]!.text ? run + 1 : 0;
+            if (run === length) {
+              b = bStart + k + 1 - length;
+              a = aStart + k + 1 - length;
+              break;
+            }
+          }
+          diffGap(bStart, b, aStart, a, blockPasses - 1);
+          for (let k = 0; k < length; k++) steps.push("keep");
+          diffGap(b + length, bEnd, a + length, aEnd, blockPasses - 1);
+          for (let k = 0; k < suffix; k++) steps.push("keep");
+          return;
+        }
+      }
+      const matches = small
         ? myersCore(before.slice(bStart, bEnd), after.slice(aStart, aEnd))
         : matchSharedLines(before, after, bStart, bEnd, aStart, aEnd);
       if (matches) {

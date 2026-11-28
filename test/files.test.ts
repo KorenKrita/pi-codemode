@@ -273,6 +273,30 @@ describe("line-preserving modify", () => {
     expect(body.slice(start, end) === middle).toBe(true);
   });
 
+  test.each([
+    ["stationary middle", false, 0, 0],
+    ["middle shifted by insertion", false, 7, 0],
+    ["mirrored suffix", true, 0, 0],
+    ["longer contiguous flank", false, 0, 1600],
+  ] as const)("preserves physical blocks rather than spaced matches (%s)", (_label, mirrored, inserted, keptCount) => {
+    const normalize = (s: string) => s.replace(/\r\n|\r/g, "\n");
+    const middle = "row\r\nvalue\r".repeat(700);
+    const kept = "retained\r\n".repeat(keptCount);
+    const spaced = "row\nold-left\nvalue\nold-value\n".repeat(550);
+    const replaced = "new-left\n".repeat(2200 + inserted);
+    const oldFlank = "old-right\n".repeat(1200);
+    const newFlank = mirrored ? "new-right\nrow\nnew-right\nvalue\n".repeat(300) : "new-right\n".repeat(1200);
+    const before = mirrored ? `${oldFlank}${middle}${spaced}` : `old\n${kept}${spaced}${middle}${oldFlank}`;
+    const expected = mirrored ? `${newFlank}${middle}${replaced}` : `new\n${kept}${replaced}${middle}${newFlank}`;
+    const next = normalize(expected) + "stop";
+    const output = modify(b(`\ufeff${before}end`), (view) => {
+      expect(view).toBe(normalize(before) + "end");
+      return next + "\n";
+    });
+    expect(normalize(output.toString())).toBe(`\ufeff${next}`);
+    expect(output.equals(b(`\ufeff${expected}stop`))).toBe(true);
+  });
+
   test("uses deterministic Myers anchors around repetitions and distant hunks", () => {
     const input = b("A\r\ndup\rdup\nB\r\ndup\rC\r\n");
     const next = () => "A\ndup\nB\ndup\nnew\nC\n";
