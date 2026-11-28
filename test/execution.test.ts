@@ -979,7 +979,14 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
               return {
                 isError: true,
                 immediate: true,
-                text: 'Validation failed for tool "read":\n  - offset: expected >= 1',
+                text: `Validation failed for tool "read":\n  - offset: expected >= 1\n\nReceived arguments:\n${JSON.stringify(args)}`,
+              };
+            }
+            if (name === "bash" && (args as Record<string, unknown>)?.command === "self-sigterm") {
+              return {
+                isError: true,
+                text: "Command failed (job=sig1, status=exited, signal=SIGTERM)",
+                details: { jobId: "sig1", status: "exited", exitCode: null, signal: "SIGTERM" },
               };
             }
             return { isError: false, text: "ok" };
@@ -1001,11 +1008,18 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
 
           let readValErr;
           try {
-            await read("demo.txt", { offset: 0, limit: 2 });
+            await read("ENOENT.txt", { offset: 0, limit: 2 });
           } catch (e) {
             readValErr = { code: e.code, toolName: e.toolName, msg: e.message };
           }
-          return { hRead, hReadJson, hDollarRaw, hModels, hKept, hNum, readValErr };
+
+          let sigErr;
+          try {
+            await $("self-sigterm");
+          } catch (e) {
+            sigErr = { code: e.code, signal: e.signal };
+          }
+          return { hRead, hReadJson, hDollarRaw, hModels, hKept, hNum, readValErr, sigErr };
         `,
       });
       expect(res.ok, res.text).toBe(true);
@@ -1020,6 +1034,8 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       expect(val.readValErr).toMatchObject({ code: "INVALID_ARGUMENTS", toolName: "read" });
       expect(val.readValErr.msg).toContain("read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean");
       expect(val.readValErr.msg).not.toContain("declare const tools:");
+      expect(val.sigErr).toEqual({ code: "EKILLED", signal: "SIGTERM" });
+      expect(res.ledger.find((e) => e.toolName === "bash")?.status).toBe("killed");
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

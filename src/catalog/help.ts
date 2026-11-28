@@ -726,7 +726,7 @@ function namespaceDoc(
   if (omittedCount > 0) {
     methods.push(`… (+${omittedCount} more; raise limit or narrow prefix/filter)`);
   }
-  return [`MCP namespace: ${resolution.namespace}`, resolution.description, resolution.instructions, ...methods]
+  return [`MCP namespace: ${scriptToolName(resolution.namespace)}`, resolution.description, resolution.instructions, ...methods]
     .filter(Boolean)
     .join("\n\n");
 }

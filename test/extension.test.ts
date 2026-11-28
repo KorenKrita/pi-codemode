@@ -775,6 +775,49 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const rCaretLine = rLines[rLines.indexOf(rErrLine) + 1]!;
       expect(rCaretLine.indexOf("^")).toBe(rErrLine.lastIndexOf(";"));
 
+      // R2-B5: error BEFORE secret keeps caret; error inside redacted token whose char collides with "]" omits caret
+      let beforeSecretMsg = "";
+      try {
+        await controller.executeCodemodeCall(
+          "rev2-before-sec",
+          'const z = ; const password = "long-demo-value-for-redaction";',
+          undefined,
+          ctx,
+        );
+      } catch (e) {
+        beforeSecretMsg = e instanceof Error ? e.message : String(e);
+      }
+      const bsLines = beforeSecretMsg.split("\n");
+      const bsErrLine = bsLines.find((l) => l.startsWith("> 1 |"))!;
+      const bsCaretLine = bsLines[bsLines.indexOf(bsErrLine) + 1]!;
+      expect(bsCaretLine.indexOf("^")).toBe(bsErrLine.indexOf(";"));
+
+      let insideRedactMsg = "";
+      try {
+        await controller.executeCodemodeCall(
+          "rev2-inside-sec",
+          "const password = tokens[123456789]]",
+          undefined,
+          ctx,
+        );
+      } catch (e) {
+        insideRedactMsg = e instanceof Error ? e.message : String(e);
+      }
+      expect(insideRedactMsg).toContain("> 1 |");
+      expect(insideRedactMsg).not.toContain("^");
+
+      // R2-INC1: directory named "exceeds 16 MB cell safety limit" still throws EISDIR on reversed read.lines
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(dir, "exceeds 16 MB cell safety limit"));
+      const dirRes = await controller.executeCodemodeCall(
+        "rev2-eisdir",
+        `try { await read.lines("exceeds 16 MB cell safety limit", 5, 2); return "NO_ERR"; } catch (e) { return { code: e.code }; }`,
+        undefined,
+        ctx,
+      );
+      expect(dirRes.ok, dirRes.text).toBe(true);
+      expect(JSON.parse(dirRes.text)).toEqual({ code: "EISDIR" });
+
       // B15 setup: regular binding with same function reference before keep()
       const setupRes = await controller.executeCodemodeCall("rev1-setup", "const original = (x) => x * 8;", undefined, ctx);
       expect(setupRes.ok, setupRes.text).toBe(true);

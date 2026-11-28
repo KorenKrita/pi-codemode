@@ -493,6 +493,10 @@ declare const tools: {
     expect(schema?.namespace).toBe("mcp__t3_code");
     expect(schema?.namespace).toBe(searchHit?.namespace);
 
+    const fullNs = describeNamespace("t3_code", hyphenSnap, { full: true });
+    expect(fullNs).toContain("MCP namespace: mcp__t3_code");
+    expect(fullNs).not.toContain("MCP namespace: mcp__t3-code");
+
     const stateHelp = help("state", hyphenSnap);
     expect(stateHelp).toContain("Sandbox runtime:");
     expect(stateHelp).toContain("await sleep(ms)");

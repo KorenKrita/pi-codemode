@@ -214,6 +214,7 @@ export class CellRunner {
       outcome: NestedToolOutcome,
       message: string,
       fallbackCode?: string,
+      preferFallbackCode = false,
     ): Error => {
       const err = new Error(message);
       const props: Record<string, unknown> = { toolName };
@@ -248,17 +249,22 @@ export class CellRunner {
         if (cmdMatch[5]) props.signal = cmdMatch[5];
         props.output = cmdMatch[6] ?? "";
         props.code = props.killedBy === "timeout" ? "ETIMEDOUT" : (props.status === "killed" || props.signal ? "EKILLED" : "EXIT_NONZERO");
+      } else if (!props.code && preferFallbackCode && fallbackCode) {
+        props.code = fallbackCode;
       } else if (!props.code) {
         // Check anchored errno and message prefixes first so paths containing unrelated
-        // phrases or code tokens (e.g. "ENOTDIR.txt", "invalid base64.ENOENT") cannot hijack errors.
+        // phrases or code tokens (e.g. "ENOTDIR.txt", "exceeds 16 MB cell safety limit") cannot hijack errors.
         const errnoPrefix = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EINVAL):/.exec(txt);
         if (errnoPrefix) props.code = errnoPrefix[1];
         else if (/^Working directory not found:|^File not found:/.test(txt)) props.code = "ENOENT";
         else if (/^Working directory is not a directory:/.test(txt)) props.code = "ENOTDIR";
         else if (/^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
         else if (/^File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
-        else if (/as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
+        else if (/^Cannot read ".*": path is a directory/.test(txt)) props.code = "EISDIR";
+        else if (/^Cannot read ".*" as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
+        else if (/^File ".*" text slice (?:is [^\n]+ \()?exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
         else if (/images\.blockImages:\s*true/.test(txt)) props.code = "IMAGE_BLOCKED";
+        else if (/as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
         else if (/exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
         else if (/path is a directory/.test(txt)) props.code = "EISDIR";
         else if (/file does not exist/.test(txt)) props.code = "ENOENT";
@@ -349,6 +355,7 @@ export class CellRunner {
               : !hooks.exists
                 ? "TOOL_NOT_FOUND"
                 : "INVALID_ARGUMENTS";
+        const preferImmediateCode = cls.status === "failed";
         if (cls.status === "failed") {
           if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
             const wrappedSig = help(toolName, liveCatalog());
@@ -357,6 +364,7 @@ export class CellRunner {
               outcome,
               `${outcome.text}\n\nExpected signature:\n${wrappedSig}`,
               immediateCode,
+              preferImmediateCode,
             );
           }
           const schema = this.deps.nestedTools.getToolSchema(toolName);
@@ -367,10 +375,11 @@ export class CellRunner {
               outcome,
               `${outcome.text}\n\nExpected signature:\n${decl}`,
               immediateCode,
+              preferImmediateCode,
             );
           }
         }
-        throw makeStructuredOutcomeError(toolName, outcome, outcome.text, immediateCode);
+        throw makeStructuredOutcomeError(toolName, outcome, outcome.text, immediateCode, preferImmediateCode);
       }
 
       const errSc = outcome.structuredContent;
@@ -380,7 +389,9 @@ export class CellRunner {
         errSc?.status === "killed" ||
         errSc?.status === "timed_out" ||
         Boolean(errDetails?.killedBy) ||
-        /^Command failed \(job=[^,\n)]+(?:, exit_code=[^,\n)]+)?, status=(?:killed|timed_out)\b/.test(outcome.text) ||
+        Boolean(errSc?.signal) ||
+        Boolean(errDetails?.signal) ||
+        /^Command failed \(job=[^,\n)]+(?:, exit_code=[^,\n)]+)?(?:, status=(?:killed|timed_out)\b|(?:, status=[^,\n)]+)?(?:, killedBy=[^,\n)]+)?, signal=)/.test(outcome.text) ||
         (Boolean(effectiveSignal?.aborted) && /\b(?:abort(?:ed)?|cancel(?:led)?|killed|timed?\s*out)\b/i.test(outcome.text));
       ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
@@ -429,7 +440,7 @@ export class CellRunner {
             continue;
           }
           if (
-            /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)/i.test(trimmed) ||
+            /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)[^\]]*\]$/i.test(trimmed) ||
             /^(?:Showing|Truncated)\s/i.test(trimmed)
           ) {
             if (/more match|truncated|limit reached/i.test(trimmed)) truncated = true;
@@ -1672,8 +1683,15 @@ export class CellRunner {
         const rawLineText = redactLedgerDetail(origLine, 4096);
         let effectiveCol = colNum;
         if (num === lineNum && colNum && colNum >= 1 && rawLineText !== origLine) {
+          const origPrefix = origLine.slice(0, Math.min(origLine.length, colNum - 1));
           const suffix = origLine.slice(Math.min(origLine.length, colNum - 1));
-          if (suffix.length > 0 && rawLineText.endsWith(suffix)) {
+          if (rawLineText.startsWith(origPrefix) && redactLedgerDetail(origPrefix, 4096) === origPrefix) {
+            effectiveCol = colNum;
+          } else if (
+            suffix.length > 0 &&
+            rawLineText.endsWith(suffix) &&
+            redactLedgerDetail(origPrefix, 4096) === rawLineText.slice(0, rawLineText.length - suffix.length)
+          ) {
             effectiveCol = rawLineText.length - suffix.length + 1;
           } else {
             effectiveCol = undefined;

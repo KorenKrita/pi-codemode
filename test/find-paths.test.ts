@@ -208,12 +208,16 @@ test("structured find and find.paths handle Pi builtin limit notices without dro
       const lim = await find("*.ts", { limit: 1, structured: true });
       const showStruct = await find("Showing.txt", { structured: true });
       const showPaths = await find.paths("Showing.txt");
-      return { lim, showStruct, showPaths };
+      const bracketFile = await find("*limit reached*", { structured: true });
+      return { lim, showStruct, showPaths, bracketFile };
     `,
     async (_name, rawArgs) => {
       const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Record<string, unknown>;
       if (args.pattern === "Showing.txt") {
         return { isError: false, text: "Showing.txt" };
+      }
+      if (args.pattern === "*limit reached*") {
+        return { isError: false, text: "[1 results limit reached].md" };
       }
       return {
         isError: false,
@@ -226,5 +230,6 @@ test("structured find and find.paths handle Pi builtin limit notices without dro
     lim: { paths: ["a.ts"], truncated: true },
     showStruct: { paths: ["Showing.txt"], truncated: false },
     showPaths: ["Showing.txt"],
+    bracketFile: { paths: ["[1 results limit reached].md"], truncated: false },
   });
 });
