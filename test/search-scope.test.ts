@@ -209,6 +209,30 @@ test("ordinary FFF grep preserves literal annotation-shaped paths, page order, r
   });
 });
 
+test("colliding FFF headers identify hits by the source line, never just by existence", async () => {
+  await fixture(async (f) => {
+    const file = "real.ts", literal = `${file}  [modified in git]`;
+    await writeFile(join(f.cwd, file), "    first\n\tshared\n");
+    await writeFile(join(f.cwd, literal), "    second\n shared\n");
+    const search = (preview: string, line = 1) => {
+      f.reply = (name) => name === "grep" ? fff(`${literal}\n ${line}: ${preview}`) : undefined;
+      return f.cell(`await grep(${JSON.stringify(preview)}, {structured:true})`);
+    };
+    f.reply = (name) => name === "grep" ? fff(`${literal}\n 1: first\n 1: second`) : undefined;
+    const both = value(await f.cell(`await grep("first|second", { regex: true, structured: true })`));
+    expect(both).toEqual({ matches: [
+      { file, line: 1, text: "    first" },
+      { file: literal, line: 1, text: "    second" },
+    ], truncated: false });
+    expect(f.calls.filter(call => call.name === "read")).toHaveLength(2);
+    for (const [preview, line] of [["shared", 2], ["stale", 1]] as const) {
+      const res = await search(preview, line);
+      expect(res.ok).toBe(false);
+      expect(res.text).toContain("Cannot unambiguously resolve FFF");
+    }
+  });
+});
+
 test("ordinary rg grep leaves glob, cursor and single-line parsing with the backend", async () => {
   await fixture(async (f) => {
     f.backend = "rg";

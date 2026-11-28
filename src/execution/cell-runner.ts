@@ -1117,12 +1117,35 @@ export class CellRunner {
             return wantStructured ? { ...exact, ...(includeRaw ? { raw: exactText } : {}) } : exactText;
           }
           const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
+          const collisions = new Map<string, string>();
           const parsed = wantStructured || (bridgedGlob && requestedGlob)
             ? parseStructuredGrepOutput(outcome.text, {
               includeRaw,
               preserveFffHeader: Boolean(external),
               fffCwd: isFff && !external ? this.deps.cwd : undefined,
+              collisions,
             }) : null;
+          const lineCache = new Map<string, string[] | null>();
+          if (parsed && collisions.size) {
+            // FFF can merge adjacent hits with identical display headers. Resolve
+            // each hit, not the whole group, before applying a filename filter.
+            for (const m of [...parsed.matches, ...(parsed.suggestions ?? [])]) {
+              const other = collisions.get(m.file);
+              if (!other) continue;
+              const candidates = [m.file, other];
+              for (const path of candidates) {
+                if (!lineCache.has(path)) lineCache.set(path, (await readSearchText(resolvePath(path))).split(/\r?\n/));
+              }
+              const verified = candidates.filter(path => {
+                const source = lineCache.get(path)?.[m.line - 1];
+                return source !== undefined && matchesFffGrepPreview(source, m.text);
+              });
+              if (verified.length !== 1) {
+                throw new Error(`Cannot unambiguously resolve FFF hit ${JSON.stringify(m.file)} at line ${m.line}; search the files individually`);
+              }
+              m.file = verified[0]!;
+            }
+          }
           if (parsed && external) {
             for (const match of [...parsed.matches, ...(parsed.suggestions ?? [])]) match.file = external(match.file);
           }
@@ -1142,7 +1165,6 @@ export class CellRunner {
             // Hydrate exact verbatim source lines from disk so leading indentation trimmed by FFF is restored
             // and structured matches can be passed directly into edit().
             if (parsed.matches.length > 0) {
-              const lineCache = new Map<string, string[] | null>();
               for (const m of parsed.matches) {
                 if (!lineCache.has(m.file)) {
                   if (external) {
@@ -1689,7 +1711,7 @@ function matchesFffGrepPreview(line: string, text: string): boolean {
 
 function parseStructuredGrepOutput(
   raw: string,
-  opts: { includeRaw?: boolean; preserveFffHeader?: boolean; fffCwd?: string } = {},
+  opts: { includeRaw?: boolean; preserveFffHeader?: boolean; fffCwd?: string; collisions?: Map<string, string> } = {},
 ): {
   matches: Array<{ file: string; line: number; text: string }>;
   suggestions?: Array<{ file: string; line: number; text: string }>;
@@ -1779,7 +1801,10 @@ function parseStructuredGrepOutput(
       if (opts.fffCwd !== undefined) {
         const unannotated = stripFffAnnotation(line);
         // Suffixes that look like annotations may be part of the actual name.
-        if (unannotated !== line && !concreteSearchFile(line, opts.fffCwd)) cleaned = unannotated;
+        if (unannotated !== line) {
+          if (!concreteSearchFile(line, opts.fffCwd)) cleaned = unannotated;
+          else if (concreteSearchFile(unannotated, opts.fffCwd)) opts.collisions?.set(line, unannotated);
+        }
       } else if (!opts.preserveFffHeader) {
         cleaned = trimmed.replace(/\s+\[(?:VERY )?often touched file\]$/, "");
       }
