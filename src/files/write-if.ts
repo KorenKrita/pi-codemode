@@ -7,7 +7,7 @@ export const ABSENT_PREIMAGE = "absent";
 
 export class WriteIfError extends Error {
   constructor(
-    readonly code: "HASH_MISMATCH" | "ALREADY_EXISTS" | "INVALID_ENCODING" | "BACKEND_UNSUPPORTED",
+    readonly code: "HASH_MISMATCH" | "ALREADY_EXISTS" | "INVALID_ENCODING" | "BACKEND_UNSUPPORTED" | "POST_COMMIT_FAILED",
     message: string,
     options?: ErrorOptions,
   ) {
@@ -31,6 +31,7 @@ export async function readLocalFileWithHash(filePath: string): Promise<{ exists:
 }
 
 const defaultQueue = new FileMutationQueue();
+type WriteResult = { preHash: string; postHash: string; preBytes: Buffer | null };
 
 export async function writeIfLocal(opts: {
   filePath: string;
@@ -39,9 +40,11 @@ export async function writeIfLocal(opts: {
   queue?: FileMutationQueue;
   parentQueueAdapter?: <T>(path: string, fn: () => Promise<T>) => Promise<T>;
   beforeCommit?: (preBytes: Buffer | null) => void | Promise<void>;
-  afterCommit?: (result: { preHash: string; postHash: string; preBytes: Buffer | null }) => void | Promise<void>;
-}): Promise<{ preHash: string; postHash: string; preBytes: Buffer | null }> {
-  const { expectedHash, queue = defaultQueue, parentQueueAdapter, beforeCommit, afterCommit } = opts;
+  afterCommit?: (result: WriteResult) => void | Promise<void>;
+  // Called under the file queue; must call commit exactly once after successful preparation.
+  aroundCommit?: (result: WriteResult, commit: () => Promise<void>) => Promise<void>;
+}): Promise<WriteResult> {
+  const { expectedHash, queue = defaultQueue, parentQueueAdapter, beforeCommit, afterCommit, aroundCommit } = opts;
   const filePath = await resolvePathSymlinkSafe(opts.filePath);
   const bytes = opts.bytes === null ? null : Buffer.from(opts.bytes);
   const mismatch = (currentHash: string) => new WriteIfError(
@@ -89,46 +92,57 @@ export async function writeIfLocal(opts: {
       const pre = creating ? { bytes: null, hash: ABSENT_PREIMAGE } : await readLocalFileWithHash(target);
       if (pre.hash !== expectedHash) throw mismatch(pre.hash);
       if (beforeCommit) await beforeCommit(pre.bytes);
-      if (bytes === null) {
-        await unlink(target);
-        const result = { preHash: pre.hash, postHash: ABSENT_PREIMAGE, preBytes: pre.bytes };
-        if (afterCommit) await afterCommit(result);
-        return result;
-      }
-
-      const dir = dirname(target);
-      if (creating) await mkdir(dir, { recursive: true });
-      const tmp = join(dir, `.codemode-${randomUUID()}.tmp`);
-      const handle = await open(tmp, "wx", creating ? 0o666 : 0o600);
-      try {
-        try {
-          await handle.writeFile(bytes);
-          if (!creating) await handle.chmod((await stat(target)).mode & 0o7777);
-        } finally {
-          await handle.close();
-        }
+      const result = { preHash: pre.hash, postHash: bytes === null ? ABSENT_PREIMAGE : computeContentHash(bytes), preBytes: pre.bytes };
+      let committed = false;
+      let tmp: string | undefined;
+      const publish = async () => {
         if (creating) {
           try {
             // Publish complete contents without ever replacing another directory entry.
-            await link(tmp, target);
+            await link(tmp!, target);
           } catch (err) {
             if ((err as NodeJS.ErrnoException).code === "EEXIST") throw alreadyExists();
             throw err;
           }
         } else {
-          // Catch observed external changes just before rename; this isn't an OS-level CAS.
+          // Catch observed external changes just before publication; this isn't an OS-level CAS.
           await verifyReferent();
           const latest = await readLocalFileWithHash(target);
           if (latest.hash !== expectedHash) throw mismatch(latest.hash);
-          await rename(tmp, target);
+          if (tmp === undefined) await unlink(target);
+          else await rename(tmp, target);
         }
-      } finally {
-        await unlink(tmp).catch((err: NodeJS.ErrnoException) => {
-          if (err.code !== "ENOENT") throw err;
-        });
+        committed = true;
+      };
+      try {
+        try {
+          if (bytes !== null) {
+            const dir = dirname(target);
+            if (creating) await mkdir(dir, { recursive: true });
+            const tempPath = join(dir, `.codemode-${randomUUID()}.tmp`);
+            const handle = await open(tempPath, "wx", creating ? 0o666 : 0o600);
+            tmp = tempPath;
+            try {
+              await handle.writeFile(bytes);
+              if (!creating) await handle.chmod((await stat(target)).mode & 0o7777);
+            } finally {
+              await handle.close();
+            }
+          }
+          if (aroundCommit) await aroundCommit(result, publish);
+          else await publish();
+          if (afterCommit) await afterCommit(result);
+        } finally {
+          if (tmp !== undefined) {
+            await unlink(tmp).catch((err: NodeJS.ErrnoException) => {
+              if (err.code !== "ENOENT") throw err;
+            });
+          }
+        }
+      } catch (err) {
+        if (!committed) throw err;
+        throw new WriteIfError("POST_COMMIT_FAILED", `Disk changed for ${filePath}, but finalization failed; undo history may be incomplete. Inspect the file before retrying.`);
       }
-      const result = { preHash: pre.hash, postHash: computeContentHash(bytes), preBytes: pre.bytes };
-      if (afterCommit) await afterCommit(result);
       return result;
     };
     return existingPath !== undefined && parentQueueAdapter
