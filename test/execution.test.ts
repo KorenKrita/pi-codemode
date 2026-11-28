@@ -394,4 +394,128 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("ledger fidelity, structured error codes, lineNumbers BOM stripping, and default output guardrail", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-exec-g3-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    try {
+      const bomFile = join(dir, "bom.txt");
+      const jsonFile = join(dir, "bad.json");
+      const binFile = join(dir, "bytes.bin");
+      await writeFile(bomFile, "\uFEFFalpha\r\nbeta\r\n");
+      await writeFile(jsonFile, "{broken");
+      await writeFile(binFile, new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+
+      const runner = new CellRunner({
+        sessionId: "sess-g3",
+        branchId: "branch-g3",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: (name) => name === "write",
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          async executeTool(name, args) {
+            const rec = (args ?? {}) as Record<string, unknown>;
+            if (name === "read") {
+              const p = String(rec.path ?? "");
+              try {
+                const content = await readFile(p, "utf8");
+                return { text: content, structuredContent: { content }, isError: false };
+              } catch {
+                return { text: `File not found: ${p}`, details: { code: "ENOENT" }, isError: true };
+              }
+            }
+            if (name === "write") {
+              const p = String(rec.path ?? "");
+              const content = String(rec.content ?? "");
+              await writeFile(p, content, "utf8");
+              return { text: `Wrote ${p}`, structuredContent: { path: p, hash: "h", preHash: "p", bytes: Buffer.byteLength(content) }, isError: false };
+            }
+            return { text: "ok", isError: false };
+          },
+        },
+      });
+
+      // 1. Ledger fidelity: read records path (not body), read.hex tracked, modify shows write[modify], failed read is safe_retry
+      const ledgerRes = await runner.run({
+        toolCallId: "tc-g3-1",
+        assistantEntryId: "asst-g3-1",
+        source: `
+          await read(${JSON.stringify(bomFile)});
+          await read.hex(${JSON.stringify(binFile)});
+          await modify(${JSON.stringify(bomFile)}, (s) => s.replace("beta", "BETA"));
+          try { await read(${JSON.stringify(join(dir, "missing.txt"))}); } catch {}
+          throw new Error("trigger-ledger");
+        `,
+      });
+      expect(ledgerRes.ok).toBe(false);
+      expect(ledgerRes.text).toContain(`read ${bomFile}`);
+      expect(ledgerRes.text).not.toContain("— \uFEFFalpha");
+      expect(ledgerRes.text).toContain("[ok] read.hex");
+      expect(ledgerRes.text).toContain("[ok] write[modify]");
+      expect(ledgerRes.text).toMatch(/\[failed\] read \([^)]*retry=safe_retry\)/);
+
+      // 2. Structured error codes + lineNumbers BOM stripping
+      const errAndBomRes = await runner.run({
+        toolCallId: "tc-g3-2",
+        assistantEntryId: "asst-g3-2",
+        source: `
+          const cap = async (fn) => {
+            try { await fn(); return { ok: true }; }
+            catch (e) { return { ok: false, code: e.code, toolName: e.toolName, message: e.message }; }
+          };
+          const localVal = 1;
+          return {
+            numbered: await read(${JSON.stringify(bomFile)}, { lineNumbers: true }),
+            badJson: await cap(() => read.json(${JSON.stringify(jsonFile)})),
+            quietText: await cap(() => $("echo hi").quiet().text()),
+            impureKeep: await cap(() => keep("badHelper", () => localVal + 1)),
+            badImage: await cap(() => image("not-a-data-url")),
+            emptyTrash: await cap(() => trash("")),
+          };
+        `,
+      });
+      expect(errAndBomRes.ok, errAndBomRes.text).toBe(true);
+      const parsed = JSON.parse(errAndBomRes.text) as Record<string, unknown>;
+      expect(parsed.numbered).toBe("1: alpha\n2: BETA\n");
+      expect(parsed.badJson).toMatchObject({ ok: false, code: "INVALID_JSON", toolName: "read.json" });
+      expect(parsed.quietText).toMatchObject({ ok: false, code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsed.impureKeep).toMatchObject({ ok: false, code: "KEEP_INVALID", toolName: "keep" });
+      expect(parsed.badImage).toMatchObject({ ok: false, code: "INVALID_IMAGE", toolName: "image" });
+      expect(parsed.emptyTrash).toMatchObject({ ok: false, code: "INVALID_OPTION", toolName: "trash" });
+
+      // 3. Default output guardrail truncates huge returns unless max_output_tokens opts in
+      const bigRes = await runner.run({
+        toolCallId: "tc-g3-3",
+        assistantEntryId: "asst-g3-3",
+        source: `return "Z".repeat(60000);`,
+      });
+      expect(bigRes.ok).toBe(true);
+      expect(bigRes.text.length).toBeLessThanOrEqual(48000);
+      expect(bigRes.text).toContain("output truncated at default 48000 chars");
+
+      const optInBig = await runner.run({
+        toolCallId: "tc-g3-4",
+        assistantEntryId: "asst-g3-4",
+        source: `// @options: {"max_output_tokens": 20000}\nreturn "Z".repeat(60000);`,
+      });
+      expect(optInBig.ok).toBe(true);
+      expect(optInBig.text.length).toBe(60000);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

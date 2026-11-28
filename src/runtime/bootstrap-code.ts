@@ -559,26 +559,50 @@ export const PRELUDE_SOURCE = `
       waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }, callStack); },
       background(options) {
         const wake = options?.wake;
-        if (typeof wake !== "boolean") throw new TypeError("background({wake}): wake must be a boolean");
-        if (cfg.waitForMs !== undefined || cfg.mode !== "full") throw new TypeError("background() returns a job handle; use it instead of waitFor(), text(), lines() or json()");
+        if (typeof wake !== "boolean") {
+          const e = new TypeError("background({wake}): wake must be a boolean");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        if (cfg.waitForMs !== undefined || cfg.mode !== "full") {
+          const e = new TypeError("background() returns a job handle; use it instead of waitFor(), text(), lines() or json()");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
         return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }], callStack).then(attachJobMethods);
       },
       nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }, callStack); },
       quiet() {
-        if (cfg.mode !== "full") throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        if (cfg.mode !== "full") {
+          const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
         return makeShellBuilder(command, { ...cfg, quiet: true }, callStack);
       },
       survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }, callStack); },
       text() {
-        if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        if (cfg.quiet) {
+          const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
         return makeShellBuilder(command, { ...cfg, mode: "text" }, callStack);
       },
       json() {
-        if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        if (cfg.quiet) {
+          const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
         return makeShellBuilder(command, { ...cfg, mode: "json" }, callStack);
       },
       lines() {
-        if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        if (cfg.quiet) {
+          const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
         return makeShellBuilder(command, { ...cfg, mode: "lines" }, callStack);
       },
       then(onFulfilled, onRejected) {
@@ -621,7 +645,10 @@ export const PRELUDE_SOURCE = `
 
   const requirePathArg = (fnName, path) => {
     if (typeof path !== "string" || !path.trim()) {
-      throw new TypeError(fnName + " requires a non-empty file path string");
+      const e = new TypeError(fnName + " requires a non-empty file path string");
+      e.code = "INVALID_OPTION";
+      e.toolName = fnName.split("(")[0];
+      throw e;
     }
     return path;
   };
@@ -896,7 +923,18 @@ export const PRELUDE_SOURCE = `
   };
 
   const readFn = (path, opts) => callHost("read", [requirePathArg("read(path, opts?)", path), opts]);
-  readFn.json = async (path) => JSON.parse(await callHost("read", [requirePathArg("read.json(path)", path)]));
+  readFn.json = async (path) => {
+    const rawText = await callHost("read", [requirePathArg("read.json(path)", path)]);
+    try {
+      return JSON.parse(rawText);
+    } catch (e) {
+      if (e && typeof e === "object") {
+        e.code = "INVALID_JSON";
+        e.toolName = "read.json";
+      }
+      throw e;
+    }
+  };
   readFn.lines = async (path, optsOrStart, endLine) => {
     const p = requirePathArg("read.lines(path, opts?)", path);
     let readOpts = optsOrStart;
@@ -1005,11 +1043,14 @@ export const PRELUDE_SOURCE = `
     return callHost("undo", [path, steps]);
   };
   undoFn.list = (path) => callHost("undo_list", [path]);
-  const trashFn = (path) => {
+  const trashFn = (path, opts) => {
     if (typeof path !== "string" || !path.trim()) {
-      throw new TypeError("trash(path) requires a non-empty file or directory path string");
+      const e = new TypeError("trash(path) requires a non-empty file or directory path string");
+      e.code = "INVALID_OPTION";
+      e.toolName = "trash";
+      throw e;
     }
-    return callHost("trash", [path]);
+    return callHost("trash", [path, opts]);
   };
 
   const keepFn = (name, fn) => {

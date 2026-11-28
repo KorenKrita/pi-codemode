@@ -183,7 +183,8 @@ export class EffectLedger {
         const job = e.jobId ? ` job=${e.jobId}` : "";
         const advice = e.retryAdvice !== "none" ? ` retry=${e.retryAdvice}` : "";
         const detail = e.detail ? ` — ${e.detail}` : "";
-        return `[${e.status}] ${e.toolName}${loc} (${e.elapsedMs}ms${job}${advice})${detail}`;
+        const opTag = e.op && e.op !== e.toolName && e.op !== "mcp_call" && e.op !== "tool_call" ? `[${e.op}]` : "";
+        return `[${e.status}] ${e.toolName}${opTag}${loc} (${e.elapsedMs}ms${job}${advice})${detail}`;
       })
       .join("\n");
   }

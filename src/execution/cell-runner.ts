@@ -265,11 +265,16 @@ export class CellRunner {
         : args;
       const validationArgsSnapshot = cloneArgsForValidation(normalizedArgs);
       let outcome: NestedToolOutcome;
+      const readOnlyFailAdvice = READ_ONLY_LEDGER_TOOLS.has(toolName) ? "safe_retry" : undefined;
       try {
         outcome = await this.deps.nestedTools.executeTool(toolName, normalizedArgs, effectiveSignal);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        ledger.finish(effectId, { status: effectiveSignal?.aborted ? "killed" : "failed", detail: msg });
+        ledger.finish(effectId, {
+          status: effectiveSignal?.aborted ? "killed" : "failed",
+          retryAdvice: effectiveSignal?.aborted ? undefined : readOnlyFailAdvice,
+          detail: msg,
+        });
         throw err;
       }
 
@@ -303,6 +308,7 @@ export class CellRunner {
         const cls = classifyImmediateToolError(validationArgsSnapshot, hooks, Boolean(effectiveSignal?.aborted));
         ledger.finish(effectId, {
           status: cls.status,
+          retryAdvice: cls.status === "failed" ? readOnlyFailAdvice : undefined,
           detail: cls.reason ?? outcome.text,
         });
         if (cls.status === "failed") {
@@ -326,6 +332,7 @@ export class CellRunner {
         (Boolean(effectiveSignal?.aborted) && /\b(?:abort(?:ed)?|cancel(?:led)?|killed|timed?\s*out)\b/i.test(outcome.text));
       ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
+        retryAdvice: wasKilled ? undefined : readOnlyFailAdvice,
         detail: outcome.text,
         jobId: errJobId,
       });
@@ -552,9 +559,9 @@ export class CellRunner {
           if (lineNumbers) rangeBits.push("lineNumbers=true");
           if (attach === false) rangeBits.push("attach=false");
           if (shouldIncludeData) rangeBits.push("includeData=true");
-          const ledgerDetailOverride = lineNumbers
+          const ledgerDetailOverride = rangeBits.length > 0
             ? `read ${filePath} (${rangeBits.join(", ")})`
-            : undefined;
+            : `read ${filePath}`;
           const outcome = await runNestedTool(
             "read",
             "read",
@@ -592,8 +599,9 @@ export class CellRunner {
           const rawText = outcome.structuredContent.content;
           if (!lineNumbers) return rawText;
           const startLine = typeof nestedOpts.offset === "number" && nestedOpts.offset >= 1 ? Math.trunc(nestedOpts.offset) : 1;
-          const hasTrailingNl = /\r?\n$/.test(rawText);
-          const body = rawText.replace(/\r?\n$/, "");
+          const normalized = startLine === 1 && rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+          const hasTrailingNl = /\r?\n$/.test(normalized);
+          const body = normalized.replace(/\r?\n$/, "");
           if (body === "") return "";
           const numbered = body
             .split(/\r?\n/)
@@ -603,8 +611,10 @@ export class CellRunner {
         }
 
         case "read_hex": {
+          checkAdmission("read.hex", "read.hex");
           const filePath = String(args[0] ?? "");
           const opts = (args[1] as { offsetBytes?: number; maxBytes?: number } | undefined) ?? {};
+          const eff = ledger.start({ toolName: "read.hex", op: "read.hex" });
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           let buf: Buffer;
           try {
@@ -612,14 +622,18 @@ export class CellRunner {
           } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
             if (code === "ENOENT") {
+              ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail: `File not found: ${filePath}` });
               throw Object.assign(new Error(`File not found: ${filePath}`), { code: "ENOENT", toolName: "read.hex" });
             }
             if (code === "EISDIR") {
+              ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail: `Cannot read "${filePath}": path is a directory` });
               throw Object.assign(
                 new Error(`Cannot read "${filePath}": path is a directory (use find() or find.paths() to list files)`),
                 { code: "EISDIR", toolName: "read.hex" },
               );
             }
+            const detail = err instanceof Error ? err.message : String(err);
+            ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
             if (err && typeof err === "object") {
               Object.assign(err, { toolName: "read.hex" });
             }
@@ -627,7 +641,9 @@ export class CellRunner {
           }
           const start = typeof opts.offsetBytes === "number" && opts.offsetBytes > 0 ? Math.trunc(opts.offsetBytes) : 0;
           const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? Math.min(Math.trunc(opts.maxBytes), 1024 * 1024) : 65536;
-          return buf.subarray(start, start + maxBytes).toString("hex");
+          const slice = buf.subarray(start, start + maxBytes);
+          ledger.finish(eff, { status: "ok", detail: `read.hex ${filePath} (${slice.byteLength} bytes)` });
+          return slice.toString("hex");
         }
 
         case "write": {
@@ -786,7 +802,10 @@ export class CellRunner {
           checkAdmission("trash", "trash");
           const filePath = String(args[0] ?? "").trim();
           if (!filePath) {
-            throw new TypeError("trash(path) requires a non-empty path string");
+            throw Object.assign(new TypeError("trash(path) requires a non-empty path string"), {
+              code: "INVALID_OPTION",
+              toolName: "trash",
+            });
           }
           const abs = resolvePath(filePath);
           const eff = ledger.start({ toolName: "trash", op: "trash" });
@@ -1305,7 +1324,10 @@ export class CellRunner {
             const m = /^data:([^;]+);base64,(.+)$/.exec(item);
             if (!m) {
               ledger.finish(eff, { status: "failed", detail: "invalid data URL" });
-              throw new Error("image() data URL must be base64-encoded");
+              throw Object.assign(new Error("image() data URL must be base64-encoded"), {
+                code: "INVALID_IMAGE",
+                toolName: "image",
+              });
             }
             images.push({ mimeType: m[1]!, data: m[2]! });
             ledger.finish(eff, { status: "ok", detail: `attached ${m[1]!}` });
@@ -1318,7 +1340,10 @@ export class CellRunner {
             return { attached: true, mimeType: rec.mimeType };
           }
           ledger.finish(eff, { status: "failed", detail: "invalid image argument" });
-          throw new Error("image() expects a base64 data URL or { data, mimeType } block");
+          throw Object.assign(new Error("image() expects a base64 data URL or { data, mimeType } block"), {
+            code: "INVALID_IMAGE",
+            toolName: "image",
+          });
         }
 
         case "preview":
@@ -1383,7 +1408,7 @@ export class CellRunner {
           }
           const validation = validateKeepHelper(name, fnSource, existingNames, shadowedNames);
           if (!validation.ok) {
-            throw new Error(validation.error);
+            throw Object.assign(new Error(validation.error), { code: "KEEP_INVALID", toolName: "keep" });
           }
           const prev = this.deps.getActiveKeepHelpers().get(name);
           const nextRev = (prev?.revision ?? 0) + 1;
@@ -1745,13 +1770,19 @@ function safeJsonStringify(value: unknown): string {
   }
 }
 
-function boundGuestText(text: string, maxOutputTokens?: number): string {
-  if (maxOutputTokens === undefined || maxOutputTokens <= 0) return text;
-  const charBudget = Math.max(128, Math.floor(maxOutputTokens * 4));
-  if (text.length <= charBudget) return text;
+const READ_ONLY_LEDGER_TOOLS = new Set(["read", "read.hex", "grep", "find", "ffind"]);
+const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 
-  const notice = `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`;
-  return sliceCodePointsAtOffsets(text, 0, charBudget - notice.length) + notice;
+function boundGuestText(text: string, maxOutputTokens?: number): string {
+  if (maxOutputTokens !== undefined && maxOutputTokens > 0) {
+    const charBudget = Math.max(128, Math.floor(maxOutputTokens * 4));
+    if (text.length <= charBudget) return text;
+    const notice = `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`;
+    return sliceCodePointsAtOffsets(text, 0, Math.max(0, charBudget - notice.length)) + notice;
+  }
+  if (text.length <= DEFAULT_MAX_OUTPUT_CHARS) return text;
+  const notice = `\n… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
+  return sliceCodePointsAtOffsets(text, 0, Math.max(0, DEFAULT_MAX_OUTPUT_CHARS - notice.length)) + notice;
 }
 
 function formatCellOutputs(outputs: CellOutputEvent[]): string {
