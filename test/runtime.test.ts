@@ -676,4 +676,42 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("review round-2: resists Array.prototype[0] accessor setter and RegExp.prototype.test/exec tampering", async () => {
+    const client = new VmClient({
+      bridge: async (op) => {
+        if (op === "read") throw Object.assign(new Error("BOOM"), { code: "ENOENT", toolName: "read" });
+        return "ok";
+      },
+    });
+    try {
+      // B9: Array.prototype['0'] setter must not swallow returned array/Set/Map elements
+      const acc = await client.runCell({
+        source: `
+          const backing = new WeakMap();
+          Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            get() { return backing.get(this); },
+            set(v) { backing.set(this, v); },
+          });
+          return { a: [7], s: new Set(["a"]), m: new Map([["k", 3]]) };
+        `,
+      });
+      expect(acc.ok, acc.error).toBe(true);
+      expect(acc.value).toEqual({ a: [7], s: ["a"], m: [["k", 3]] });
+
+      // B1/B10: tampered RegExp.prototype.test / exec must not drop cell.js stack frame on async error
+      const reTamper = await client.runCell({
+        source: [
+          "RegExp.prototype.test = () => true;",
+          "RegExp.prototype.exec = () => null;",
+          "await read('/nope');",
+        ].join("\n"),
+      });
+      expect(reTamper.ok).toBe(false);
+      expect(reTamper.error).toMatch(/\(cell line 3:\d+\)/);
+    } finally {
+      await client.dispose();
+    }
+  });
 });

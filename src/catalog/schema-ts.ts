@@ -44,7 +44,7 @@ function compactComment(value: string, maxLen = 100): string {
   let m: RegExpExecArray | null;
   while ((m = re.exec(c)) !== null) {
     const before = c.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
-    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
+    if (/(?:^|[\s(—–-])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
     first = c.slice(0, m.index + 1);
     break;
   }
@@ -187,8 +187,25 @@ function render(value: unknown, depth: number, commentMode: "all" | "compact" | 
 
 const MCP_ENVELOPE_KEYS = new Set(["content", "isError", "_meta"]);
 
+function isContentBlockArraySchema(schema: unknown): boolean {
+  const rec = record(schema);
+  if (!rec) return false;
+  const isArrayType =
+    rec.type === "array" ||
+    (Array.isArray(rec.type) && rec.type.includes("array")) ||
+    rec.items !== undefined ||
+    Array.isArray(rec.prefixItems);
+  if (!isArrayType) return false;
+  // Exclude arrays of primitives (e.g. string[]), which runtime unwrapToolOutcome never unwraps.
+  const firstItem = Array.isArray(rec.prefixItems) ? record(rec.prefixItems[0]) : record(rec.items);
+  if (firstItem && typeof firstItem.type === "string" && firstItem.type !== "object") {
+    return false;
+  }
+  return true;
+}
+
 function unwrapMcpOutputSchema(
-  toolName: string,
+  _toolName: string,
   schema: unknown,
 ): { kind: "schema"; value: unknown } | { kind: "unwrapped_envelope" } {
   const rec = record(schema);
@@ -197,10 +214,8 @@ function unwrapMcpOutputSchema(
     if ("structuredContent" in props && props.structuredContent !== undefined) {
       return { kind: "schema", value: props.structuredContent };
     }
-    const contentSchema = record(props.content);
-    const isContentArray = contentSchema?.type === "array" || Boolean(contentSchema?.items);
     const keys = Object.keys(props);
-    if (toolName.startsWith("mcp__") && isContentArray && keys.length > 0 && keys.every((k) => MCP_ENVELOPE_KEYS.has(k))) {
+    if (isContentBlockArraySchema(props.content) && keys.length > 0 && keys.every((k) => MCP_ENVELOPE_KEYS.has(k))) {
       return { kind: "unwrapped_envelope" };
     }
   }

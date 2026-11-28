@@ -395,4 +395,56 @@ declare const tools: {
     expect(sig).toContain("指定搜索语言。");
     expect(sig).not.toContain("省略时使用默认语言。");
   });
+
+  test("review round-2: tuple/block content envelopes unwrap consistently and em-dash e.g. does not truncate prematurely", () => {
+    const snap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "mcp__review__tuple",
+          description: "Tuple content envelope.",
+          parameters: {
+            type: "object",
+            properties: {
+              fmt: { type: "string", description: "Two formats—e.g. JSON or YAML. More details." },
+            },
+          },
+          outputSchema: {
+            type: "object",
+            properties: {
+              content: {
+                type: ["array"],
+                prefixItems: [{ type: "object", properties: { type: { const: "text" }, text: { type: "string" } } }],
+                minItems: 1,
+                items: false,
+              },
+            },
+            required: ["content"],
+          },
+        },
+        {
+          name: "doc_blocks",
+          description: "Local tool returning content blocks.",
+          parameters: { type: "object", properties: {} },
+          outputSchema: {
+            type: "object",
+            properties: {
+              content: {
+                type: "array",
+                items: { type: "object", properties: { type: { type: "string" }, text: { type: "string" } } },
+              },
+            },
+            required: ["content"],
+          },
+        },
+      ],
+      getNamespace: (n) => (n.startsWith("mcp__review__") ? "mcp__review" : undefined),
+    };
+    const tupleDoc = describeTool("review.tuple", snap, { signatureOnly: true });
+    expect(tupleDoc).toContain("unwrapped MCP object or string");
+    expect(tupleDoc).toContain("Two formats—e.g. JSON or YAML.");
+    expect(tupleDoc).not.toContain("More details.");
+
+    const localBlocksDoc = describeTool("doc_blocks", snap);
+    expect(localBlocksDoc).toContain("unwrapped MCP object or string");
+  });
 });

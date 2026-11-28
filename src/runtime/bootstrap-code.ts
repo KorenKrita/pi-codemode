@@ -309,11 +309,16 @@ export const PRELUDE_SOURCE = `
         }
         _setAdd.call(ancestors, v);
         try {
+          const defElem = (target, idx, value) => {
+            nativeDefProp(target, idx, { value, writable: true, enumerable: true, configurable: true });
+          };
           if (_isArray(v)) {
             const arr = [];
             nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
             for (let i = 0; i < v.length; i++) {
-              try { arr[i] = walk(v[i], depth + 1); } catch (e) { arr[i] = "[Thrown: " + (e && e.message ? e.message : String(e)) + "]"; }
+              let itemVal;
+              try { itemVal = walk(v[i], depth + 1); } catch (e) { itemVal = "[Thrown: " + (e && e.message ? e.message : String(e)) + "]"; }
+              defElem(arr, i, itemVal);
             }
             return arr;
           }
@@ -322,7 +327,7 @@ export const PRELUDE_SOURCE = `
             nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
             try {
               let idx = 0;
-              for (const item of _setValues.call(v)) arr[idx++] = walk(item, depth + 1);
+              for (const item of _setValues.call(v)) defElem(arr, idx++, walk(item, depth + 1));
             } catch {
               return "[Set]";
             }
@@ -334,9 +339,11 @@ export const PRELUDE_SOURCE = `
             try {
               let idx = 0;
               for (const pair of _mapEntries.call(v)) {
-                const entry = [walk(pair[0], depth + 1), walk(pair[1], depth + 1)];
+                const entry = [];
                 nativeDefProp(entry, "toJSON", { value: undefined, enumerable: false, configurable: true });
-                arr[idx++] = entry;
+                defElem(entry, 0, walk(pair[0], depth + 1));
+                defElem(entry, 1, walk(pair[1], depth + 1));
+                defElem(arr, idx++, entry);
               }
             } catch {
               return "[Map]";
@@ -382,14 +389,24 @@ export const PRELUDE_SOURCE = `
   }, false);
 
   const nativeStrSplit = String.prototype.split;
-  const nativeRegExpTest = RegExp.prototype.test;
-  const cellFrameRe = /\\bcell\\.js:\\d+/;
+  const nativeStrIndexOf = String.prototype.indexOf;
+  const nativeStrCharCodeAt = String.prototype.charCodeAt;
+  const hasCellFrame = (str) => {
+    if (typeof str !== "string") return false;
+    let pos = nativeStrIndexOf.call(str, "cell.js:");
+    while (pos !== -1) {
+      const nextCode = nativeStrCharCodeAt.call(str, pos + 8);
+      if (nextCode >= 48 && nextCode <= 57) return true;
+      pos = nativeStrIndexOf.call(str, "cell.js:", pos + 8);
+    }
+    return false;
+  };
   const extractCellFrames = (stack) => {
     if (typeof stack !== "string") return "";
     const lines = nativeStrSplit.call(stack, "\\n");
     let out = "";
     for (let i = 0; i < lines.length; i++) {
-      if (nativeRegExpTest.call(cellFrameRe, lines[i])) {
+      if (hasCellFrame(lines[i])) {
         out = out ? out + "\\n" + lines[i] : lines[i];
       }
     }
@@ -398,7 +415,7 @@ export const PRELUDE_SOURCE = `
   const attachCallSiteStack = (err, callStack) => {
     if (!err || typeof err !== "object" || !callStack) return err;
     const existing = typeof err.stack === "string" ? err.stack : "";
-    if (/\\bcell\\.js:\\d+/.test(existing)) return err;
+    if (hasCellFrame(existing)) return err;
     const cellFrames = extractCellFrames(callStack);
     if (!cellFrames) return err;
     const nextStack = existing ? existing + "\\n" + cellFrames : cellFrames;

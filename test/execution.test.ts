@@ -602,4 +602,57 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("review round-2: trash preserves trailing whitespace in paths instead of trimming to a sibling entry", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-exec-r2-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    try {
+      const { symlink, lstat } = await import("node:fs/promises");
+      const pair = join(dir, "pair");
+      const pairSpace = join(dir, "pair ");
+      await symlink(join(dir, "missing-a"), pair);
+      await symlink(join(dir, "missing-b"), pairSpace);
+
+      const runner = new CellRunner({
+        sessionId: "sess-r2",
+        branchId: "branch-r2",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          async executeTool() { return { text: "ok", isError: false }; },
+        },
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-r2-1",
+        assistantEntryId: "asst-r2-1",
+        source: `return await trash(${JSON.stringify(pairSpace)}, { ignoreMissing: true });`,
+      });
+      expect(res.ok, res.text).toBe(true);
+      const val = JSON.parse(res.text) as { trashed: boolean; path: string; existedBefore: boolean };
+      expect(val.trashed).toBe(true);
+      expect(val.existedBefore).toBe(true);
+      expect(val.path).toBe(pairSpace);
+      // Sibling "pair" must still exist; "pair " must be gone
+      expect(await lstat(pair).then(() => true, () => false)).toBe(true);
+      expect(await lstat(pairSpace).then(() => true, () => false)).toBe(false);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -167,3 +167,31 @@ export async function grepAuthorizedFile(file: string, content: string, opts: Ex
   if (next) rendered.push("", `Continue with cursor="${next}"`);
   return { matches, truncated, ...(next ? { cursor: next } : {}), raw: rendered.join("\n") };
 }
+
+/**
+ * Validate a Rust regex pattern using ripgrep (same regex engine as opensec-pi-fff).
+ * Returns null if valid (or if rg is unavailable), or the parse error text if invalid.
+ */
+export async function validateRustRegex(pattern: string, signal?: AbortSignal): Promise<string | null> {
+  // rg wraps patterns in (?:...) internally; append a trailing newline when (?x)
+  // extended mode is active so an end-of-line `#` comment does not swallow `)`.
+  const probe = /\(\?[a-zA-Z-]*x/.test(pattern) && !pattern.endsWith("\n") ? `${pattern}\n` : pattern;
+  const runCheck = (executable: string) => new Promise<string | null>((ok, fail) => {
+    const child = execFile(executable, ["--no-config", "--quiet", "--", probe, "-"], { signal, timeout: 5_000, maxBuffer: 64 * 1024 }, (error, _stdout, stderr) => {
+      if (!error || error.code === 1) ok(null);
+      else if (error.code === "ENOENT") fail(error);
+      else ok(stderr.trim() || error.message);
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end("");
+  });
+  try {
+    return await runCheck("rg");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+    const pi = await import("@earendil-works/pi-coding-agent").catch(() => undefined);
+    const managed = pi && resolve(pi.getAgentDir(), "bin", process.platform === "win32" ? "rg.exe" : "rg");
+    if (!managed || !stat(managed)?.isFile()) return null;
+    return await runCheck(managed).catch(() => null);
+  }
+}

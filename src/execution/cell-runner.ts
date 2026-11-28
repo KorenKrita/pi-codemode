@@ -37,7 +37,7 @@ import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
-import { concreteSearchFile, exactGrepCursorError, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation } from "./search-scope.ts";
+import { concreteSearchFile, exactGrepCursorError, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation, validateRustRegex } from "./search-scope.ts";
 import {
   AssistantBatchLatch,
   BATCH_LATCH_SKIPPED_TEXT,
@@ -800,9 +800,9 @@ export class CellRunner {
 
         case "trash": {
           checkAdmission("trash", "trash");
-          const filePath = String(args[0] ?? "").trim();
+          const filePath = String(args[0] ?? "");
           const opts = (args[1] && typeof args[1] === "object" ? args[1] : undefined) as { ignoreMissing?: boolean } | undefined;
-          if (!filePath) {
+          if (!filePath.trim()) {
             throw Object.assign(new TypeError("trash(path) requires a non-empty path string"), {
               code: "INVALID_OPTION",
               toolName: "trash",
@@ -1133,7 +1133,7 @@ export class CellRunner {
             }
             if (isFff && typeof raw.pattern === "string") {
               if (raw.regex === true && !exactFile) {
-                const syntaxErr = validateRegexSyntax(raw.pattern);
+                const syntaxErr = await validateRustRegex(raw.pattern, signal);
                 if (syntaxErr) {
                   throw Object.assign(
                     new Error(`grep(): invalid regex ${JSON.stringify(raw.pattern)}: ${syntaxErr}`),
@@ -1155,7 +1155,7 @@ export class CellRunner {
                 } else if (!/[.*+?^${}()|[\]\\]/.test(raw.pattern)) {
                   raw.regex = false;
                   raw.pattern = raw.pattern.toLowerCase();
-                } else if (validateRegexSyntax(raw.pattern) !== null) {
+                } else if ((await validateRustRegex(raw.pattern, signal)) !== null) {
                   // Auto mode preserves FFF's literal fallback for non-regex strings like "FOO(".
                   raw.regex = false;
                   raw.pattern = raw.pattern.toLowerCase();
@@ -1666,126 +1666,6 @@ function unwrapToolOutcome(outcome: NestedToolOutcome): unknown {
     return sc;
   }
   return outcome.text;
-}
-
-function validateRegexSyntax(pattern: string): string | null {
-  let parenDepth = 0;
-  let inClass = false;
-  let classStart = false;
-  let sawNegation = false;
-  let prevClassChar: number | null = null;
-  let pendingRange = false;
-  let escaped = false;
-  let expectAtom = true;
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (escaped) {
-      escaped = false;
-      if (inClass) {
-        classStart = false;
-        prevClassChar = null;
-        pendingRange = false;
-      } else {
-        expectAtom = false;
-      }
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (inClass) {
-      if (ch === "[" && pattern[i + 1] === ":") {
-        // Skip POSIX character class like [:alpha:] inside [...]
-        const closePos = pattern.indexOf(":]", i + 2);
-        if (closePos !== -1) {
-          i = closePos + 1;
-          classStart = false;
-          prevClassChar = null;
-          pendingRange = false;
-          continue;
-        }
-      }
-      if (classStart && !sawNegation && ch === "^") {
-        // Negation marker at start of class allows literal ']' immediately after it,
-        // but a second '^' (e.g. [^^]) is a normal character and clears classStart.
-        sawNegation = true;
-        continue;
-      }
-      if (ch === "]" && !classStart) {
-        inClass = false;
-        expectAtom = false;
-        prevClassChar = null;
-        pendingRange = false;
-        continue;
-      }
-      if (ch === "-" && prevClassChar !== null && !pendingRange && pattern[i + 1] !== "]") {
-        pendingRange = true;
-        classStart = false;
-        continue;
-      }
-      const cp = ch.codePointAt(0)!;
-      if (pendingRange) {
-        if (prevClassChar !== null && prevClassChar > cp) {
-          return "invalid character class range";
-        }
-        pendingRange = false;
-        prevClassChar = null;
-      } else {
-        prevClassChar = cp;
-      }
-      classStart = false;
-      continue;
-    }
-    if (ch === "[") {
-      inClass = true;
-      classStart = true;
-      sawNegation = false;
-      prevClassChar = null;
-      pendingRange = false;
-      continue;
-    }
-    if (ch === "(") {
-      parenDepth++;
-      expectAtom = true;
-      // Allow inline flags / group prefixes like (?i), (?:...), (?P<name>...)
-      if (pattern[i + 1] === "?") {
-        i++;
-        while (i + 1 < pattern.length && /[imsxU\-:]/.test(pattern[i + 1]!)) {
-          i++;
-          if (pattern[i] === ":") break;
-        }
-      }
-      continue;
-    }
-    if (ch === ")") {
-      if (parenDepth === 0) return "unmatched closing parenthesis";
-      parenDepth--;
-      expectAtom = false;
-      continue;
-    }
-    if (ch === "|") {
-      expectAtom = true;
-      continue;
-    }
-    if (ch === "{") {
-      const rep = /^\{(\d+),(\d+)\}/.exec(pattern.slice(i));
-      if (rep) {
-        if (expectAtom) return `dangling quantifier '${rep[0]}'`;
-        if (Number(rep[1]) > Number(rep[2])) return "invalid repetition count range";
-        i += rep[0].length - 1;
-        continue;
-      }
-    }
-    if (expectAtom && (ch === "*" || ch === "+" || ch === "?")) {
-      return `dangling quantifier '${ch}'`;
-    }
-    expectAtom = false;
-  }
-  if (escaped) return "trailing backslash";
-  if (inClass) return "unclosed character class";
-  if (parenDepth > 0) return "unclosed group";
-  return null;
 }
 
 function safeJsonStringify(value: unknown): string {

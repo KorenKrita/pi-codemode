@@ -432,3 +432,36 @@ test("review round-1: FFF (?i) prefix preserves (?x) comments & partial groups, 
     }
   });
 });
+
+test("review round-2: Rust regex validation via rg accepts (?x) comments, [a--b], and [😀-😂] while rejecting [\\q]", async () => {
+  await fixture(async (f) => {
+    // B3: (?i)(?x) comment containing [z-a] must pass in both explicit regex and auto+ignoreCase modes
+    await f.cell(`await grep({ pattern: "(?i)(?x)foo # [z-a]", path: ${JSON.stringify(f.cwd)}, regex: true, ignoreCase: true })`);
+    await f.cell(`await grep({ pattern: "(?i)(?x)foo # [z-a]", path: ${JSON.stringify(f.cwd)}, caseSensitive: false })`);
+    // B11: Rust character class set difference [a--b] in auto mode + caseSensitive:false stays regex
+    await f.cell(`await grep({ pattern: "[a--b]", path: ${JSON.stringify(f.cwd)}, caseSensitive: false })`);
+    // INC2: non-BMP emoji range [😀-😂] passes
+    await f.cell(`await grep({ pattern: "[😀-😂]", path: ${JSON.stringify(f.cwd)}, regex: true })`);
+
+    const grepCalls = f.calls.filter((c) => c.name === "grep").map((c) => c.args);
+    expect(grepCalls).toEqual([
+      { path: f.cwd, pattern: "(?i)(?x)foo # [z-a]", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)(?x)foo # [z-a]", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)[a--b]", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "[😀-😂]", regex: true },
+    ]);
+
+    // B12: invalid escape [\q] fails with INVALID_REGEX without invoking FFF backend
+    const callsBefore = f.calls.length;
+    const badEsc = value(await f.cell(`
+      try {
+        await grep({ pattern: "[\\\\q]", path: ${JSON.stringify(f.cwd)}, regex: true });
+        return { threw: false };
+      } catch (e) {
+        return { threw: true, code: e.code, toolName: e.toolName };
+      }
+    `)) as { threw: boolean; code?: string; toolName?: string };
+    expect(badEsc).toEqual({ threw: true, code: "INVALID_REGEX", toolName: "grep" });
+    expect(f.calls.length).toBe(callsBefore);
+  });
+});
