@@ -2210,8 +2210,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       });
       expect(v21Check.ok).toBe(true);
       expect(v21Check.cellExec?.value).toEqual({
-        hexMiss: { code: "ENOENT", toolName: "read" },
-        hexDir: { code: "EISDIR", toolName: "read" },
+        hexMiss: { code: "ENOENT", toolName: "read.hex" },
+        hexDir: { code: "EISDIR", toolName: "read.hex" },
         foundSpaceCmd: true,
       });
       const v21NsCat: CatalogSnapshot = {
@@ -2231,6 +2231,29 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       const codeSearch = searchTools("code", v21NsCat);
       expect(codeSearch[0]?.call).toBe("tools.codex_research");
       expect(codeSearch[0]?.params).toBe("q?");
+      // V22: subject-head prefix (t3_thread_*) outranks list_thread_* in describeNamespace filter,
+      // T3 Code boilerplate in description does not pollute searchTools("code"), and narrow tables get wider cells
+      const v22Cat: CatalogSnapshot = {
+        callable: [
+          { name: "codex_research", description: "Live web & code research." },
+          { name: "advisor", description: "Ask advisor." },
+          { name: "mcp__t3_code__list_thread_issues", description: "List thread issues." },
+          { name: "mcp__t3_code__t3_thread_list", description: "List threads." },
+          { name: "mcp__t3_code__t3_theme_read", description: "Read T3 Code themes." },
+        ],
+        getExposure: () => "codemode",
+      };
+      const nsV22 = describeNamespace("t3_code", v22Cat, { filter: "thread", limit: 1 });
+      expect(nsV22).toContain("t3_thread_list");
+      expect(nsV22).not.toContain("list_thread_issues");
+      const codeV22 = searchTools("code", v22Cat);
+      expect(codeV22[0]?.call).toBe("tools.codex_research");
+      expect(codeV22.some((h) => h.scriptName === "mcp__t3_code__t3_theme_read")).toBe(false);
+      const advHit = searchTools("advisor", v22Cat)[0];
+      expect(advHit?.call).toBe("advisor");
+      expect(advHit?.backendCall).toBeUndefined();
+      const narrowTbl = formatTable([{ item: "a", detail: "x".repeat(85) }]);
+      expect(narrowTbl).toContain("x".repeat(85));
 
     } finally {
       await vm.dispose();

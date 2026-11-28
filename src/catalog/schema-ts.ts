@@ -36,9 +36,13 @@ function isOpaqueField(schema: unknown): boolean {
   return false;
 }
 
-function compactComment(value: string, maxLen = 100): string {
+function compactComment(value: string, maxLen = 200): string {
   const c = comment(value);
-  return c.length > maxLen ? `${c.slice(0, maxLen - 1).trimEnd()}…` : c;
+  if (c.length <= maxLen) return c;
+  let cut = c.slice(0, maxLen - 1);
+  const sp = cut.lastIndexOf(" ");
+  if (sp > Math.floor(maxLen * 0.6)) cut = cut.slice(0, sp);
+  return `${cut.replace(/[,:;(\s-]+$/, "")}…`;
 }
 
 function renderObject(
@@ -71,7 +75,7 @@ function renderObject(
       (commentMode === "all" || commentMode === "compact" || (commentMode === "opaque" && isOpaqueField(field)));
     return [
       ...(showComment
-        ? [`${indent}/** ${commentMode === "compact" ? compactComment(description, 110) : commentMode === "opaque" ? compactComment(description, 180) : comment(description)} */`]
+        ? [`${indent}/** ${commentMode === "compact" ? compactComment(description, 200) : commentMode === "opaque" ? compactComment(description, 200) : comment(description)} */`]
         : []),
       `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];

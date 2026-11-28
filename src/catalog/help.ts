@@ -41,13 +41,13 @@ const TOPICS = {
   files: [
     "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset, raw text unless lineNumbers: true; for image files, attaches natively by default [attach: true] and returns metadata without duplicating base64 unless includeData: true)",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; text files always return raw string unless lineNumbers: true; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
-    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
+    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
-    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (bridges literal<->regex, ignoreCase<->caseSensitive, and strict glob filtering; match file paths are relative to cwd; raw omitted unless includeRaw: true)",
+    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (omitting both literal and regex uses backend auto-detect/smart-case — pass literal: true or regex: true explicitly when exact semantics matter; structured matches preserve verbatim leading indentation; raw omitted unless includeRaw: true)",
     "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (returns paths relative to cwd); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
@@ -68,11 +68,12 @@ const TOPICS = {
     "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (`outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
-    "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; already-bound names in the current cell remain lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
-    "Terminal controls (immediately seal and end the current cell; code after `await` will not run):",
-    "- await ask(questions): returns structured { status, dialogId, response }",
-    "- await advisor(): forwards cell outputs + effect ledger to advisor",
+    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; wrap temporary large values in `{ ... }` block scope so top-level const/let do not persist across cells), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
+    "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
+    "- await ask(questions): prompts the user and returns structured { status, dialogId, response } as the cell result",
+    "- await advisor(): forwards cell outputs + effect ledger to advisor and returns its reply as the cell result",
     "- await new_context(opts?): schedules context rollover and appends live vars when accepted",
+    "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
   ].join("\n"),
   mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. The namespace proxy can be used without await. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Use ns.$tools(), ns.$help(method?), ns.$schema(method), or ns.$call("exactName", args) for reserved names and exact lookup. Call describeNamespace() with no args to list all live namespaces.',
   output: [
@@ -132,7 +133,7 @@ const GLOBALS = {
 
 const SUBHELPERS = {
   "$.raw": ["$.raw(val: unknown)", "Interpolate intentional raw shell text instead of shell-quoting it."],
-  "keep.save": ["keep.save(name: string)", "Ask for approval to save a branch helper in the personal library."],
+  "keep.save": ["keep.save(name: string)", "Terminal control: seals the current cell and asks for approval to save a branch helper in personal.<name>."],
   "models.classify": ["models.classify(args: ClassifyArgs)", "Classify an input."],
   "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
@@ -267,6 +268,9 @@ function resolveToolCallExpr(toolName: string, ns: string | undefined): { call: 
     return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
   }
   if (DIRECT_GLOBAL_TOOLS.has(sName)) {
+    if (sName === "advisor" || sName === "new_context") {
+      return { call: sName };
+    }
     return { call: sName, backendCall: `tools.${sName}` };
   }
   return { call: `tools.${sName}` };
@@ -319,7 +323,11 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     const methodMatchesSub = tokens.every((token) => shortMethodLower.includes(token));
     const nsMatchesExact = Boolean(nsScript && (qNorm === nsScript || qNorm === shortNsLower));
     const nsMatchesSub = Boolean(nsScript && tokens.every((token) => nsScript.includes(token)));
-    const firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
+    let firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
+    if (shortNsLower) {
+      const nsPhraseRe = new RegExp(`\\b${shortNsLower.split("_").map(escapeRegExp).join("[\\s_-]+")}\\b`, "g");
+      firstSentLower = firstSentLower.replace(nsPhraseRe, " ");
+    }
     const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
     if (tokens.length > 0) {
       if (lowerName === qNorm || shortMethodLower === qNorm) {
@@ -566,14 +574,19 @@ function namespaceDoc(
   }
   if (filterNorm) {
     const fNorm = scriptToolName(filterNorm);
+    const nsHead = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_").split("_")[0]?.toLowerCase() ?? "";
     const fBoundary = new RegExp(`(?:^|_)${escapeRegExp(fNorm)}(?:$|_)`);
     const scored = filteredMethods
       .map((m) => {
         const ml = scriptToolName(m.toLowerCase());
-        if (fBoundary.test(ml)) return { m, rank: 0, bias: toolIntentBias(ml) };
-        if (ml.includes(fNorm)) return { m, rank: 1, bias: toolIntentBias(ml) };
+        const subject = nsHead && ml.startsWith(`${nsHead}_`) ? ml.slice(nsHead.length + 1) : ml;
+        if (subject === fNorm || subject.startsWith(`${fNorm}_`) || ml.startsWith(`${fNorm}_`)) {
+          return { m, rank: 0, bias: toolIntentBias(ml) };
+        }
+        if (fBoundary.test(ml)) return { m, rank: 1, bias: toolIntentBias(ml) };
+        if (ml.includes(fNorm)) return { m, rank: 2, bias: toolIntentBias(ml) };
         const desc = (resolution.$call(m)?.description ?? "").toLowerCase();
-        if (desc.includes(filterNorm)) return { m, rank: 2, bias: toolIntentBias(ml) };
+        if (desc.includes(filterNorm)) return { m, rank: 3, bias: toolIntentBias(ml) };
         return null;
       })
       .filter((x): x is { m: string; rank: number; bias: number } => x !== null);

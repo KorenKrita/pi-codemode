@@ -110,6 +110,7 @@ export interface TableOptions {
   columns?: string[];
   maxRows?: number;
   maxCellChars?: number;
+  maxColWidth?: number;
   maxColumns?: number;
   maxTotalChars?: number;
 }
@@ -119,7 +120,6 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
     return "(empty table)";
   }
   const maxRows = clampInt(opts.maxRows, 50, 1, MAX_TABLE_ROWS);
-  const maxCell = clampInt(opts.maxCellChars, 60, 4, MAX_TABLE_CELL_CHARS);
   const maxCols = clampInt(opts.maxColumns, MAX_TABLE_COLUMNS, 1, 100);
   const maxTotal = clampInt(opts.maxTotalChars, MAX_TABLE_TOTAL_CHARS, 128, 128_000);
   const sliced = rows.slice(0, maxRows);
@@ -134,6 +134,8 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   if (allCols.length === 0) return "(empty table)";
   const omittedCols = Math.max(0, allCols.length - maxCols);
   const cols = allCols.slice(0, maxCols);
+  const defaultCellChars = cols.length <= 3 ? 100 : 60;
+  const maxCell = clampInt(opts.maxCellChars ?? opts.maxColWidth, defaultCellChars, 4, MAX_TABLE_CELL_CHARS);
 
   const cellText = (v: unknown): string => {
     let raw: string;

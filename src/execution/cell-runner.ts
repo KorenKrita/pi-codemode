@@ -562,16 +562,16 @@ export class CellRunner {
           } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
             if (code === "ENOENT") {
-              throw Object.assign(new Error(`File not found: ${filePath}`), { code: "ENOENT", toolName: "read" });
+              throw Object.assign(new Error(`File not found: ${filePath}`), { code: "ENOENT", toolName: "read.hex" });
             }
             if (code === "EISDIR") {
               throw Object.assign(
                 new Error(`Cannot read "${filePath}": path is a directory (use find() or find.paths() to list files)`),
-                { code: "EISDIR", toolName: "read" },
+                { code: "EISDIR", toolName: "read.hex" },
               );
             }
             if (err && typeof err === "object") {
-              Object.assign(err, { toolName: "read" });
+              Object.assign(err, { toolName: "read.hex" });
             }
             throw err;
           }
@@ -1178,7 +1178,7 @@ export class CellRunner {
             String(args[0] ?? ""),
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
-              ? (args[1] as { namespace?: string; limit?: number; full?: boolean; nameOnly?: boolean; matchNameOnly?: boolean; namesOnly?: boolean })
+              ? (args[1] as { namespace?: string; limit?: number; full?: boolean; nameOnly?: boolean; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean })
               : undefined,
           );
         case "describeTool":
