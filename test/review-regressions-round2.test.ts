@@ -1461,6 +1461,62 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         helpGrouped: true,
         mcpHint: true,
       });
+
+      // 9. Round 4 V6 polish: forget.all() suppresses cleanup-cell var publish, non-enum handle methods,
+      // jobs({ running }) & compact receipt, lean namesOnly, describeNamespace call header, write format metadata
+      const v6Cleanup = await runner.run({
+        toolCallId: "tc-v6-1",
+        assistantEntryId: "a-v6-1",
+        source: [
+          "const tempLeak = 42;",
+          "const cleared = forget.all();",
+          "const afterLeak = 99;",
+          "return { clearedCount: cleared.length, tempLeak, afterLeak };",
+        ].join("\n"),
+      });
+      expect(v6Cleanup.cellExec?.error).toBeUndefined();
+
+      const v6Check = await runner.run({
+        toolCallId: "tc-v6-2",
+        assistantEntryId: "a-v6-2",
+        source: [
+          "const remainingVars = vars();",
+          "const wMeta = await write('v6-meta.txt', '\\uFEFFa\\r\\nb\\n');",
+          "const sh = await $('printf hi').nothrow();",
+          "const shKeys = Object.keys(sh).sort();",
+          "const runningJobs = await jobs({ running: true });",
+          "const allJobsCompact = await jobs();",
+          "const firstReceipt = allJobsCompact.find((j) => j.receipt)?.receipt;",
+          "const leanHits = await searchTools('project_read', { matchNameOnly: true, namesOnly: true });",
+          "const nsDoc = await describeNamespace('t3_code');",
+          "return {",
+          "  remainingVars,",
+          "  wHasBom: wMeta.hasBom,",
+          "  wLineEndings: wMeta.lineEndings,",
+          "  shKeys,",
+          "  hasKillFn: typeof sh.kill === 'function',",
+          "  hasStatusFn: typeof sh.status === 'function',",
+          "  runningCount: runningJobs.length,",
+          "  receiptHasDupJobId: firstReceipt ? ('jobId' in firstReceipt) : false,",
+          "  leanKeys: leanHits[0] ? Object.keys(leanHits[0]).sort() : [],",
+          "  nsHasCallHint: nsDoc.includes('call via mcp(\"t3_code\").<method>(args)'),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v6Check.cellExec?.error).toBeUndefined();
+      expect(v6Check.ok).toBe(true);
+      expect(v6Check.cellExec?.value).toEqual({
+        remainingVars: [],
+        wHasBom: true,
+        wLineEndings: "mixed",
+        shKeys: ["exitCode", "jobId", "output", "state"],
+        hasKillFn: true,
+        hasStatusFn: true,
+        runningCount: 0,
+        receiptHasDupJobId: false,
+        leanKeys: ["call", "params"],
+        nsHasCallHint: true,
+      });
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

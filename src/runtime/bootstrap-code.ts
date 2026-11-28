@@ -121,6 +121,7 @@ export const PRELUDE_SOURCE = `
   // Cell-generation guard for Promise reactions so cancelled cells cannot mutate live state later.
   let activeCellGen = 0;
   let activeCellRunning = false;
+  let suppressPublishThisCell = false;
   const nativePromiseThen = Promise.prototype.then;
   const nativeReflectApply = Reflect.apply;
   Promise.prototype.then = function (onFulfilled, onRejected) {
@@ -137,6 +138,7 @@ export const PRELUDE_SOURCE = `
   defineLocked(globalThis, "__cm_begin_cell", () => {
     activeCellGen += 1;
     activeCellRunning = true;
+    suppressPublishThisCell = false;
     return activeCellGen;
   }, false);
   defineLocked(globalThis, "__cm_end_cell", () => {
@@ -199,7 +201,11 @@ export const PRELUDE_SOURCE = `
 
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
   defineLocked(globalThis, "__cm_has", (k) => nativeHasOwn(meta, k), false);
-  defineLocked(globalThis, "__cm_set", (k, v, kind) => { ns[k] = v; meta[k] = kind; }, false);
+  defineLocked(globalThis, "__cm_set", (k, v, kind) => {
+    if (suppressPublishThisCell) return;
+    ns[k] = v;
+    meta[k] = kind;
+  }, false);
   const keptGlobals = Object.create(null);
   defineLocked(globalThis, "__cm_delete", (k) => {
     const existed = nativeHasOwn(meta, k);
@@ -340,16 +346,22 @@ export const PRELUDE_SOURCE = `
               : undefined;
       delete val.exit_code;
       delete val.stdout;
+      delete val.status;
       Object.assign(val, {
         ...(state !== undefined ? { state } : {}),
         ...(output !== undefined ? { output } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
+      });
+      const methods = {
         waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
         tail: (opts) => callHost("job_tail", [id, opts]),
         kill: () => callHost("job_kill", [id]),
         status: () => callHost("job_status", [id]).then(attachJobMethods),
         adopt: (reason) => callHost("job_adopt", [id, reason]),
-      });
+      };
+      for (const [mk, mv] of Object.entries(methods)) {
+        nativeDefProp(val, mk, { value: mv, enumerable: false, writable: true, configurable: true });
+      }
       if (output !== undefined) {
         nativeDefProp(val, "stdout", { get: () => val.output, enumerable: false, configurable: true });
       }
@@ -627,6 +639,9 @@ export const PRELUDE_SOURCE = `
             globalThis.__cm_delete(key);
             emitSync("forget", { name: key });
           }
+          // Suppress publishing newly declared bindings from this cleanup cell so
+          // 'const cleared = forget.all(); return cleared;' leaves vars() empty.
+          suppressPublishThisCell = true;
           return names;
         },
       },
@@ -636,8 +651,8 @@ export const PRELUDE_SOURCE = `
     advisor: () => callHost("advisor", []),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
-    jobs: () =>
-      callHost("jobs", []).then((list) =>
+    jobs: (opts) =>
+      callHost("jobs", opts === undefined ? [] : [opts]).then((list) =>
         Array.isArray(list)
           ? list.map((item) => {
               if (!item || typeof item !== "object") return item;
@@ -670,16 +685,22 @@ export const PRELUDE_SOURCE = `
                 : undefined;
         delete val.exit_code;
         delete val.stdout;
+        delete val.status;
         Object.assign(val, {
           ...(state !== undefined ? { state } : {}),
           ...(output !== undefined ? { output } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
+        });
+        const methods = {
           waitFor: (ms) => callHost("job_wait_for", [val.jobId, ms]).then(attach),
           tail: (opts) => callHost("job_tail", [val.jobId, opts]),
           kill: () => callHost("job_kill", [val.jobId]),
           status: () => callHost("job_status", [val.jobId]).then(attach),
           adopt: (reason) => callHost("job_adopt", [val.jobId, reason]),
-        });
+        };
+        for (const [mk, mv] of Object.entries(methods)) {
+          nativeDefProp(val, mk, { value: mv, enumerable: false, writable: true, configurable: true });
+        }
         if (output !== undefined) {
           nativeDefProp(val, "stdout", { get: () => val.output, enumerable: false, configurable: true });
         }

@@ -27,8 +27,8 @@ export interface SearchToolsOptions {
 
 export interface ToolSearchResult {
   call: string;
-  name: string;
-  scriptName: string;
+  name?: string;
+  scriptName?: string;
   description?: string;
   params?: string;
   namespace?: string;
@@ -41,7 +41,7 @@ const TOPICS = {
     "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string> (1-based offset, raw text unless lineNumbers: true)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
-    "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes }>; write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes }>",
+    "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>; write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
     "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string>",
@@ -58,14 +58,14 @@ const TOPICS = {
   jobs: [
     "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, output, waitFor, tail, kill, status, adopt }> (.stdout and .exit_code are also readable as non-enumerable aliases)",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode, output }> (with non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
     "- $(cmd).text(): Promise<string>; $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
-    "- jobs(): Promise<Array<{ jobId, commandSummary, status, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy } }>>",
+    "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, elapsedMs, reachable, receipt?: { exitCode, signal, killedBy, ... } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
     "- handle.waitFor(ms?): Promise<JobWaitResult>; handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ killed, signal, killedBy }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<JobSnapshot>",
   ].join("\n"),
   state: [
-    "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (forget removes both VM bindings and branch-kept helpers). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes; newly declared top-level vars publish after cell completion).",
+    "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (removes all VM bindings & branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run):",
     "- await ask(questions): returns structured { status, dialogId, response }",
     "- await advisor(): forwards cell outputs + effect ledger to advisor",
@@ -96,7 +96,7 @@ const GLOBALS = {
   history: ["history(args: HistoryArgs)", "Query session history."],
   image: ["image(dataUrlOrBlock: string | ImageBlock)", "Attach an image to the result."],
   job: ["job(id: string)", "Look up a job. An explicit job.waitFor(ms) observes it without applying a new kill deadline."],
-  jobs: ["jobs()", "List jobs and their status."],
+  jobs: ["jobs(opts?: { running?: boolean; status?: string })", "List jobs and their state (pass { running: true } for active jobs only)."],
   keep: ["keep(name: string, fn: Function): Promise<{ kept, revision, sha256 }>", "Retain a pure helper on this branch. Registers `name` directly — call `name(...)`, not the return value. See also keep.save(name)."],
   load: ["load(key: string)", "Read a value from session storage."],
   mcp: ["mcp(name: string)", TOPICS.mcp],
@@ -242,18 +242,28 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     const params = compact || opts.namesOnly ? summarizeParamsInline(tool.parameters) : undefined;
     ranked.push({
       rank,
-      result: {
-        call: callExpr,
-        name: tool.name,
-        scriptName: sName,
-        ...(opts.namesOnly ? {} : { description: compact ? compactFirstSentence(rawDesc) : rawDesc }),
-        ...(params ? { params } : {}),
-        ...(ns ? { namespace: scriptToolName(ns) } : {}),
-      },
+      result: opts.namesOnly
+        ? {
+            call: callExpr,
+            ...(params ? { params } : {}),
+          }
+        : {
+            call: callExpr,
+            name: tool.name,
+            scriptName: sName,
+            description: compact ? compactFirstSentence(rawDesc) : rawDesc,
+            ...(params ? { params } : {}),
+            ...(ns ? { namespace: scriptToolName(ns) } : {}),
+          },
     });
   }
 
-  ranked.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.result.name < b.result.name ? -1 : a.result.name > b.result.name ? 1 : 0));
+  ranked.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    const ak = a.result.name ?? a.result.call;
+    const bk = b.result.name ?? b.result.call;
+    return ak < bk ? -1 : ak > bk ? 1 : 0;
+  });
   const strongWordHits = ranked.filter((r) => r.rank <= 2);
   const nameMatches = ranked.filter((r) => r.rank <= 3);
   const filtered =
@@ -385,7 +395,7 @@ function namespaceDoc(
         return cleaned.length > 240 ? `${cleaned.slice(0, 239).trimEnd()}…` : cleaned;
       });
     return [
-      `MCP namespace: ${scriptToolName(resolution.namespace)} (${methodNames.length} tools — compact summary; required params have no ?)`,
+      `MCP namespace: ${scriptToolName(resolution.namespace)} — ${methodNames.length} tools (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
       lines.join("\n"),
       ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}`] : []),
       `Use describeTool("${short}.<method>", { signatureOnly: true | argsOnly: true }) or describeTool.schema("${short}.<method>"), or describeNamespace("${short}", { full: true }).`,
@@ -428,7 +438,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") for signatures & examples)`,
       "Globals — files: read/read.json/read.lines/read.hex, write/write.json, edit, modify, undo/undo.list, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ask, advisor, new_context, notes, history, sleep, exit, models, _",
-      `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name)).map(({ scriptName }) => scriptName).join(", ") || "none"} (call via tools.<name>(...); notes/history/advisor/new_context are also globals)`,
+      `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...); notes/history/advisor/new_context are also globals)`,
       `MCP namespaces: ${namespaces.map((ns) => scriptToolName(ns)).join(", ") || "none"}`,
       mcpToolsLine,
       `Kept helpers: ${kept.join(", ") || "none"}`,

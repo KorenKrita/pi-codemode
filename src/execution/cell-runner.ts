@@ -503,7 +503,10 @@ export class CellRunner {
             content,
             expectedHash,
           });
-          return outcome.structuredContent ?? outcome.text;
+          const fmt = inspectTextFormat(Buffer.from(content, "utf8"));
+          return outcome.structuredContent && typeof outcome.structuredContent === "object"
+            ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
+            : outcome.text;
         }
 
         case "edit":
@@ -677,11 +680,39 @@ export class CellRunner {
         }
 
         case "jobs": {
+          const opts = (args[0] && typeof args[0] === "object" ? args[0] : undefined) as
+            | { running?: boolean; status?: string }
+            | undefined;
           const ids = this.deps.jobManager.scanReceipts();
           const snaps = await Promise.all(
             ids.map((id) => this.deps.jobManager.status(id, this.deps.branchId, this.deps.branchAncestorIds)),
           );
-          return snaps.map((s) => ({ ...s, state: s.status }));
+          const filtered = snaps.filter((s) => {
+            if (opts?.running) return s.status === "running" || s.status === "starting";
+            if (typeof opts?.status === "string" && opts.status) return s.status === opts.status;
+            return true;
+          });
+          return filtered.map((s) => {
+            const compactReceipt =
+              s.receipt && typeof s.receipt === "object"
+                ? (() => {
+                    const {
+                      jobId: _j,
+                      commandSummary: _c,
+                      elapsedMs: _e,
+                      branchId: _b,
+                      ownerBranchId: _ob,
+                      ...rest
+                    } = s.receipt as unknown as Record<string, unknown>;
+                    return rest;
+                  })()
+                : undefined;
+            return {
+              ...s,
+              state: s.status,
+              ...(compactReceipt ? { receipt: compactReceipt } : {}),
+            };
+          });
         }
 
         case "job": {
@@ -902,9 +933,9 @@ export class CellRunner {
     });
 
     const initialAllTools = searchTools("", liveCatalog()).map((t) => ({
-      name: t.name,
-      scriptName: t.scriptName,
-      description: t.description,
+      name: t.name ?? t.call,
+      scriptName: t.scriptName ?? t.call,
+      description: t.description ?? "",
       ...(t.namespace ? { namespace: t.namespace } : {}),
     }));
 
