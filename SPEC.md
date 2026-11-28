@@ -313,7 +313,8 @@
 ### 6.2 双时钟一策略（Two Clocks + One Policy）
 1. **`.timeout(ms)`（唯一含义 = 硬杀 `killAfterMs`）**：默认 60 分钟，硬上限 4 小时。到期由 supervisor 强制终止整个进程组。
 2. **`.waitFor(ms)`（观察预算 `waitForMs`）**：默认 45 秒。
-   - **显式 `.waitFor(0)`**：立即返回作业句柄，**不封口**当前 cell，脚本可继续执行后续逻辑；
+   - **立即后台启动**：`await $(cmd).background({ wake: true })` 立即交回句柄，不封口，完成时请求在原会话的相应分支触发一次后续轮次；若调用方先观察到终态，不重复通知。`wake: false` 只交回句柄，后续查询或短等待也不会自动唤醒。`wake` 必须是布尔值；可先链式设置 `cwd`、`timeout` 和 `survive`。宿主退出后的存活策略与通知分开。
+   - **兼容的显式 `.waitFor(0)`（启动时不登记完成唤醒）**：立即返回作业句柄，**不封口**当前 cell，脚本可继续执行后续逻辑；
    - **隐式默认观察预算到期**：**fail-closed 封口**当前 cell 后续所有副作用，宿主先调用一次 `globalThis.__cellPublish()` 保存封口前已初始化的绑定（见 §2.4），随后返回 `job_pending` 及本 cell 已启动的全部 job ID 列表；
    - **脚本内显式 `await job.waitFor(ms)`（`ms > 0`）**：返回结构化联合结果（已完成含退出码与输出摘要，或仍在运行含最新 tail）。
 3. **`onHostExit` 策略与交接瞬间（Handoff Instant）**：

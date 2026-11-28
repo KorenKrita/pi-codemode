@@ -112,7 +112,7 @@ export class SessionController {
   private startedNestedCallCounts = new Map<string, number>();
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
-  private observedFinishedJobs = new Set<string>();
+  private suppressedWakeupJobs = new Set<string>();
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
   private disposed = false;
@@ -256,7 +256,7 @@ export class SessionController {
     if (
       this.disposed ||
       this.watchedWakeupJobs.has(jobId) ||
-      this.observedFinishedJobs.has(jobId) ||
+      this.suppressedWakeupJobs.has(jobId) ||
       this.shutdownAbort.signal.aborted
     ) return;
     this.watchedWakeupJobs.add(jobId);
@@ -315,7 +315,7 @@ export class SessionController {
   }
 
   cancelJobWakeup(jobId: string): void {
-    this.observedFinishedJobs.add(jobId);
+    this.suppressedWakeupJobs.add(jobId);
     const ac = this.watchedWakeupAborts.get(jobId);
     if (ac) {
       this.watchedWakeupAborts.delete(jobId);
@@ -339,7 +339,7 @@ export class SessionController {
       ownerBranchId: notice.ownerBranchId ?? this.branchId,
     };
     if (tagged.sessionId !== this.sessionId) return;
-    if (this.observedFinishedJobs.has(tagged.jobId)) return;
+    if (this.suppressedWakeupJobs.has(tagged.jobId)) return;
     this.pendingWakeups.push(tagged);
     if (!this.noteContextBusy && this.activeCodemodeCallId === null) {
       this.flushJobWakeups();
@@ -399,7 +399,7 @@ export class SessionController {
       this.pendingWakeups.length = 0;
       this.watchedWakeupJobs.clear();
       this.watchedWakeupAborts.clear();
-      this.observedFinishedJobs.clear();
+      this.suppressedWakeupJobs.clear();
       this.sessionWakeupAbort.abort();
       this.sessionWakeupAbort = new AbortController();
     }
@@ -949,7 +949,7 @@ export class SessionController {
     this.pendingWakeups.length = 0;
     this.watchedWakeupJobs.clear();
     this.watchedWakeupAborts.clear();
-    this.observedFinishedJobs.clear();
+    this.suppressedWakeupJobs.clear();
     this.sessionWakeupAbort.abort();
     this.sessionWakeupAbort = new AbortController();
     this.syncSessionMeta(ctx);
@@ -961,7 +961,7 @@ export class SessionController {
     this.sessionWakeupAbort.abort();
     this.watchedWakeupJobs.clear();
     this.watchedWakeupAborts.clear();
-    this.observedFinishedJobs.clear();
+    this.suppressedWakeupJobs.clear();
     this.pendingWakeups.length = 0;
     if (this.vm) {
       await this.vm.dispose();

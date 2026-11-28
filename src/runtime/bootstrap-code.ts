@@ -375,6 +375,11 @@ export const PRELUDE_SOURCE = `
       cwd(dir) { return makeShellBuilder(command, { ...cfg, cwd: dir }); },
       timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }); },
       waitFor(ms) { return makeShellBuilder(command, { ...cfg, waitForMs: ms }); },
+      background(options) {
+        if (typeof options?.wake !== "boolean") throw new TypeError("background({wake}): wake must be a boolean");
+        if (cfg.waitForMs !== undefined || cfg.mode !== "full") throw new TypeError("background() returns a job handle; use it instead of waitFor(), text(), lines() or json()");
+        return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: options.wake }]).then(attachJobMethods);
+      },
       nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }); },
       quiet() { return makeShellBuilder(command, { ...cfg, quiet: true }); },
       survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }); },
@@ -413,7 +418,7 @@ export const PRELUDE_SOURCE = `
         '$.raw(val) returns an interpolation token for tagged $ templates — pass it inside a tagged $ template or use $("...").text(), not $.raw("...").text()',
       );
     };
-    for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "cwd", "survive", "then"]) {
+    for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "background", "cwd", "survive", "then"]) {
       nativeDefProp(marker, m, { value: misuse, enumerable: false, configurable: false });
     }
     return Object.freeze(marker);

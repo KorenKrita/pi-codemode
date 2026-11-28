@@ -59,7 +59,7 @@ const TOPICS = {
     "  === end:BODY ===",
   ].join("\n"),
   jobs: [
-    "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
+    "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode?, output, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
     "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
@@ -89,7 +89,7 @@ const TOPICS = {
 type GlobalDoc = [signature: string, usage: string];
 
 const GLOBALS = {
-  $: ['$(command: string, opts?: ShellOptions); $`command ${value}`', "Shell builder: .text(), .json(), .lines(), .nothrow(), .quiet(), .timeout(ms), .waitFor(ms), .cwd(dir), .survive(flag?). See help(\"jobs\")."],
+  $: ['$(command: string, opts?: ShellOptions); $`command ${value}`', "Shell builder: .background({ wake: boolean }), .text(), .json(), .lines(), .nothrow(), .quiet(), .timeout(ms), .waitFor(ms), .cwd(dir), .survive(flag?). See help(\"jobs\")."],
   ALL_TOOLS: ["ALL_TOOLS", "Live callable-tool directory."],
   _: ["_: unknown", "Result of the previous expression."],
   advisor: ["advisor()", "Consult the advisor and end this cell."],

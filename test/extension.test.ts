@@ -279,6 +279,49 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
+  test("explicit background jobs request exactly one follow-up only when wake is true", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-wake-"));
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const cell = (id: string, code: string) => controller.executeCodemodeCall(id, code, undefined, mock.makeCtx() as any);
+      for (const [n, arg] of ["", "{}", "{wake:'false'}"].entries()) {
+        const bad = await cell(`bad-${n}`, `await $('echo bad').background(${arg})`);
+        expect(bad.ok).toBe(false);
+        expect(bad.text).toContain("wake must be a boolean");
+        expect(bad.ledger.some(e => e.toolName === "bash")).toBe(false);
+      }
+      mock.eventsBus.emit("pi-note-context:busy");
+      const launched = await cell("launch", `const silent = await $('sleep 0.1; echo silent').background({wake:false});
+        const probe = await job(silent.jobId).waitFor(1);
+        const old = await $('echo legacy').waitFor(0);
+        const notify = await $('sleep 0.1; echo notify; exit 7').background({wake:true});
+        return {notify:notify.jobId, silent:silent.jobId, old:old.jobId, handle:typeof notify.tail, probe:probe.outcome};`);
+      expect(launched.ok, launched.text).toBe(true);
+      const ids = launched.cellExec!.value as {notify:string; silent:string; old:string; handle:string; probe:string};
+      expect(ids.handle).toBe("function");
+      expect(ids.probe).toBe("pending");
+      expect(mock.sentMessages).toHaveLength(0);
+      // Draining while the supervisor finishes mirrors an idle host. Never
+      // observe notify via its handle here: that would suppress the follow-up.
+      const until = Date.now() + 3_000;
+      do {
+        await Bun.sleep(20);
+        mock.eventsBus.emit("pi-note-context:idle");
+      } while (!mock.sentMessages.length && Date.now() < until);
+      const settled = await cell("settled", "return [await silent.waitFor(1000), await old.waitFor(1000)]");
+      expect(settled.ok, settled.text).toBe(true);
+      await mock.emitEvent("agent_settled", {}, mock.makeCtx());
+      expect(mock.sentMessages).toHaveLength(1);
+      expect(mock.sentMessages[0]).toMatchObject({msg:{customType:"pi-codemode:job-done",details:{jobId:ids.notify}},opts:{triggerTurn:true,deliverAs:"followUp"}});
+      expect(mock.sentMessages[0]!.msg.content).toContain("exit_code=7");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("sole job-mode bash override emits 'launched <id>; exit unknown' with exit_code omitted, and pi-note-context:idle drains wakeups", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-bash-"));
     const mock = createMockPi(dir, {

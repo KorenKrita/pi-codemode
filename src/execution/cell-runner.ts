@@ -141,6 +141,7 @@ interface ShellBuilderConfig {
   cwd?: string;
   timeoutMs?: number;
   waitForMs?: number;
+  backgroundWake?: boolean;
   nothrow?: boolean;
   quiet?: boolean;
   survive?: boolean;
@@ -850,6 +851,12 @@ export class CellRunner {
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
           if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
 
+          if (cfg.backgroundWake !== undefined) {
+            if (!jobId) throw new Error("background() requires a job handle from the active bash tool");
+            if (cfg.backgroundWake) this.deps.onJobWatchForWakeup?.(jobId);
+            else this.deps.onJobCancelWakeup?.(jobId);
+            return sc;
+          }
           const status = sc.status as string | undefined;
           if (status === "running" || status === "detached") {
             if (explicitWaitFor && waitForMs === 0) {
