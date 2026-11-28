@@ -44,7 +44,9 @@ export async function writeIfLocal(opts: {
   // Called under the file queue; must call commit exactly once after successful preparation.
   aroundCommit?: (result: WriteResult, commit: () => Promise<void>) => Promise<void>;
 }): Promise<WriteResult> {
-  const { expectedHash, queue = defaultQueue, parentQueueAdapter, beforeCommit, afterCommit, aroundCommit } = opts;
+  const { queue = defaultQueue, parentQueueAdapter, beforeCommit, afterCommit, aroundCommit } = opts;
+  const trimmedExpected = opts.expectedHash.trim();
+  const expectedHash = /^[0-9a-fA-F]{64}$/.test(trimmedExpected) ? trimmedExpected.toLowerCase() : trimmedExpected;
   const filePath = await resolvePathSymlinkSafe(opts.filePath);
   const bytes = opts.bytes === null ? null : Buffer.from(opts.bytes);
   const mismatch = (currentHash: string) => new WriteIfError(

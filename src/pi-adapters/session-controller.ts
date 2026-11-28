@@ -252,7 +252,7 @@ export class SessionController {
     return set;
   }
 
-  watchJobForWakeup(jobId: string): void {
+  watchJobForWakeup(jobId: string, opts?: { quiet?: boolean }): void {
     if (
       this.disposed ||
       this.watchedWakeupJobs.has(jobId) ||
@@ -285,9 +285,13 @@ export class SessionController {
           if (combined.signal.aborted || this.disposed) return;
           if (res.outcome === "finished") {
             const exitCode = res.receipt?.exitCode;
-            const summary = `Background job ${jobId} finished (status=${res.status}${
-              exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
-            }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
+            const summary = opts?.quiet
+              ? `Background job ${jobId} finished (status=${res.status}${
+                  exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
+                }) (quiet).`
+              : `Background job ${jobId} finished (status=${res.status}${
+                  exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
+                }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
             this.enqueueJobWakeup({
               jobId,
               text: summary,
@@ -653,7 +657,7 @@ export class SessionController {
       branchId: this.branchId,
       branchAncestorIds: this.getBranchAncestorIds(),
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
-      onJobWatchForWakeup: (jobId) => this.watchJobForWakeup(jobId),
+      onJobWatchForWakeup: (jobId, opts) => this.watchJobForWakeup(jobId, opts),
       onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
       registerActiveJobLaunchListener: (cb) => {
         this.activeJobLaunchListener = cb;

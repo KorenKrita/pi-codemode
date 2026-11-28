@@ -103,6 +103,7 @@ const BASH_PARAMS = Type.Object({
   waitForMs: Type.Optional(Type.Number({ minimum: 0 })),
   survive: Type.Optional(Type.Boolean()),
   nothrow: Type.Optional(Type.Boolean()),
+  quiet: Type.Optional(Type.Boolean()),
 });
 /**
  * Registers pi-codemode's owned overrides for `read`, `write`, `edit`, and sole
@@ -521,9 +522,10 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           ? `, status=${initial.status}${killedBy ? `, killedBy=${killedBy}` : ""}`
           : "";
         const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : (!wasKilled ? ", exit_code=unknown" : "");
-        const safeOutput = output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
+        const quiet = Boolean(params.quiet);
+        const safeOutput = !quiet && output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
         throw makeCodedError(
-          `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${safeOutput ? `:\n${safeOutput}` : ""}`,
+          `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${quiet ? " (quiet)" : safeOutput ? `:\n${safeOutput}` : ""}`,
           {
             code: wasKilled ? (killedBy === "timeout" ? "ETIMEDOUT" : "EKILLED") : "EXIT_NONZERO",
             toolName: "bash",
@@ -531,7 +533,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             exitCode,
             status: initial.status,
             state: initial.status,
-            output: safeOutput,
+            output: quiet ? "" : safeOutput,
             truncated: Boolean(initial.receipt?.truncated),
             ...(typeof initial.receipt?.outputBytes === "number" ? { outputBytes: initial.receipt.outputBytes } : {}),
             ...(killedBy ? { killedBy } : {}),

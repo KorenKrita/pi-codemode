@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { existsSync, lstatSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   DEFAULT_TOOL_ADAPTERS,
@@ -103,7 +103,7 @@ export interface CellRunnerDeps {
   branchId: string;
   branchAncestorIds?: ReadonlySet<string>;
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
-  onJobWatchForWakeup?: (jobId: string) => void;
+  onJobWatchForWakeup?: (jobId: string, opts?: { quiet?: boolean }) => void;
   onJobCancelWakeup?: (jobId: string) => void;
   registerActiveJobLaunchListener?: (cb: ((jobId: string) => void) | null) => void;
   cwd: string;
@@ -145,6 +145,7 @@ export interface RunCodemodeCellResult {
 
 interface PreparedModify {
   filePath: string;
+  preRealPath: string;
   preBytes: Buffer;
   preHash: string;
 }
@@ -246,7 +247,7 @@ export class CellRunner {
       if (typeof det?.code === "string") props.code = det.code;
       if (typeof sc?.code === "string") props.code = sc.code;
       const txt = outcome.text;
-      const cmdMatch = /^Command failed \(job=([^,\n)]+)(?:, exit_code=([^,\n)]+))?(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?(?:, signal=([^,\n)]+))?\)(?::\n([\s\S]*))?$/.exec(txt);
+      const cmdMatch = /^Command failed \(job=([^,\n)]+)(?:, exit_code=([^,\n)]+))?(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?(?:, signal=([^,\n)]+))?\)(?: \(quiet\))?(?::\n([\s\S]*))?$/.exec(txt);
       if (cmdMatch) {
         props.jobId = cmdMatch[1];
         props.exitCode = cmdMatch[2] && /^-?\d+$/.test(cmdMatch[2]) ? Number(cmdMatch[2]) : null;
@@ -345,7 +346,14 @@ export class CellRunner {
         const exitCode = typeof sc?.exitCode === "number" ? sc.exitCode : undefined;
         let detail: string;
         if (runOpts?.quiet) {
-          detail = exitCode !== undefined && exitCode !== 0 ? `(quiet, exited ${exitCode})` : "(quiet)";
+          if (okStatus === "killed") {
+            const reason = [sc?.killedBy, sc?.signal].filter((v) => typeof v === "string" && v).join(": ");
+            detail = reason ? `(quiet, terminated: ${reason})` : "(quiet, killed)";
+          } else if (okStatus === "detached") {
+            detail = jobId ? `(quiet, launched ${jobId}; exit unknown)` : "(quiet, detached)";
+          } else {
+            detail = exitCode !== undefined && exitCode !== 0 ? `(quiet, exited ${exitCode})` : "(quiet)";
+          }
         } else {
           const baseDetail = runOpts?.ledgerDetailOverride ?? redactLedgerDetail(outcome.text, 120);
           if (toolName === "bash" && exitCode !== undefined && exitCode !== 0 && !baseDetail.includes(`exited ${exitCode}`)) {
@@ -418,13 +426,18 @@ export class CellRunner {
         Boolean(errDetails?.signal) ||
         /^Command failed \(job=[^,\n)]+(?:, exit_code=[^,\n)]+)?(?:, status=(?:killed|timed_out)\b|(?:, status=[^,\n)]+)?(?:, killedBy=[^,\n)]+)?, signal=)/.test(outcome.text) ||
         (Boolean(effectiveSignal?.aborted) && /\b(?:abort(?:ed)?|cancel(?:led)?|killed|timed?\s*out)\b/i.test(outcome.text));
+      let errText = outcome.text;
+      if (runOpts?.quiet) {
+        const firstLine = outcome.text.split(/\r?\n/, 1)[0] ?? "Command failed";
+        errText = firstLine.includes("(quiet)") ? firstLine : `${firstLine.replace(/:$/, "")} (quiet)`;
+      }
       ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
         retryAdvice: wasKilled ? undefined : readOnlyFailAdvice,
-        detail: outcome.text,
+        detail: errText,
         jobId: errJobId,
       });
-      throw makeStructuredOutcomeError(toolName, outcome, outcome.text);
+      throw makeStructuredOutcomeError(toolName, outcome, errText);
     };
 
     const readSearchText = async (path: string): Promise<string> => {
@@ -1118,8 +1131,9 @@ export class CellRunner {
             }
             throw err;
           }
+          const preRealPath = await realpath(abs);
           const prepareId = randomUUID();
-          preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash });
+          preparedModifies.set(prepareId, { filePath: abs, preRealPath, preBytes: pre.bytes, preHash: pre.hash });
           return { prepareId, lfText: lfView };
         }
 
@@ -1131,6 +1145,14 @@ export class CellRunner {
           preparedModifies.delete(prepareId);
           if (!prep) {
             throw Object.assign(new Error(`Invalid or expired modify prepareId for "${filePath}"`), { code: "ESTALE", toolName: "modify" });
+          }
+          const currentAbs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
+          const currentRealPath = await realpath(currentAbs).catch(() => undefined);
+          if (currentRealPath !== prep.preRealPath) {
+            const msg = `Refusing modify("${filePath}"): target changed from ${prep.preRealPath} to ${currentRealPath ?? "(missing)"}`;
+            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            ledger.finish(eff, { status: "failed", detail: msg });
+            throw Object.assign(new Error(msg), { code: currentRealPath === undefined ? "ENOENT" : "SYMLINK_RETARGETED", toolName: "modify" });
           }
           let nextBytes: Buffer;
           try {
@@ -1323,6 +1345,7 @@ export class CellRunner {
               waitForMs,
               survive: Boolean(cfg.survive),
               nothrow: Boolean(cfg.nothrow),
+              ...(cfg.quiet ? { quiet: true } : {}),
             },
             undefined,
             undefined,
@@ -1336,7 +1359,7 @@ export class CellRunner {
           const pending = status === "running" || status === "detached";
           if (cfg.backgroundWake !== undefined) {
             if (!jobId) throw new Error("background() requires a job handle from the active bash tool");
-            if (cfg.backgroundWake && pending) this.deps.onJobWatchForWakeup?.(jobId);
+            if (cfg.backgroundWake && pending) this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
             else this.deps.onJobCancelWakeup?.(jobId);
             return sc;
           }
@@ -1347,7 +1370,7 @@ export class CellRunner {
               return wrapShell("job", sc);
             }
             if (jobId) {
-              this.deps.onJobWatchForWakeup?.(jobId);
+              this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
             }
             if (!explicitWaitFor) {
               // Implicit default observation budget expired -> fail-closed seal + job_pending
@@ -1974,6 +1997,7 @@ export class CellRunner {
 
     this.deps.registerActiveJobLaunchListener?.((jobId) => {
       if (!launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
+      ledger.attachJobIdToLatestBash(jobId);
     });
 
     const initialAllTools = searchTools("", liveCatalog(), { limit: Number.MAX_SAFE_INTEGER }).map((t) => ({

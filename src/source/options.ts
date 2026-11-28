@@ -41,7 +41,7 @@ export function parseCellOptions(jsSource: string): ParseCellOptionsResult {
     parsed = JSON.parse(match[1]!);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw new CellOptionsError(`Invalid JSON in first-line // @options: directive: ${detail}`);
+    throw new CellOptionsError(`Invalid JSON in first-line // @options: directive: ${detail} (allowed keys: timeout_ms, max_output_tokens; JSON requires quoted keys)`);
   }
 
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -53,7 +53,7 @@ export function parseCellOptions(jsSource: string): ParseCellOptionsResult {
 
   for (const [key, value] of Object.entries(record)) {
     if (!ALLOWED_OPTION_KEYS.has(key)) {
-      throw new CellOptionsError(`Unknown // @options: key "${key}"`);
+      throw new CellOptionsError(`Unknown // @options: key "${key}" (allowed: timeout_ms, max_output_tokens)`);
     }
     if (key === "timeout_ms") {
       if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {

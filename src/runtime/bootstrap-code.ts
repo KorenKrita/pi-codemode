@@ -201,36 +201,40 @@ export const PRELUDE_SOURCE = `
       return { typeSummary: t, sizeSummary: "-" };
     }
     if (t === "function") return { typeSummary: "function", sizeSummary: "-" };
-    if (nativeArrayIsArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
-    if (nativeIsView(val)) {
-      let bl = 0;
-      try {
-        bl = val instanceof DataView
-          ? (nativeDvByteLength ? nativeDvByteLength.call(val) : 0)
-          : (nativeTaByteLength ? nativeTaByteLength.call(val) : 0);
-      } catch {}
-      return { typeSummary: safeCtorName(val, "TypedArray"), sizeSummary: bl + " B" };
+    try {
+      if (nativeArrayIsArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
+      if (nativeIsView(val)) {
+        let bl = 0;
+        try {
+          bl = val instanceof DataView
+            ? (nativeDvByteLength ? nativeDvByteLength.call(val) : 0)
+            : (nativeTaByteLength ? nativeTaByteLength.call(val) : 0);
+        } catch {}
+        return { typeSummary: safeCtorName(val, "TypedArray"), sizeSummary: bl + " B" };
+      }
+      if (val instanceof ArrayBuffer) {
+        let bl = 0;
+        try { bl = nativeAbByteLength ? nativeAbByteLength.call(val) : 0; } catch {}
+        return { typeSummary: "ArrayBuffer", sizeSummary: bl + " B" };
+      }
+      if (val instanceof Map) {
+        let sz = 0;
+        try { sz = nativeMapSize ? nativeMapSize.call(val) : 0; } catch {}
+        return { typeSummary: "Map", sizeSummary: sz + " entries" };
+      }
+      if (val instanceof Set) {
+        let sz = 0;
+        try { sz = nativeSetSize ? nativeSetSize.call(val) : 0; } catch {}
+        return { typeSummary: "Set", sizeSummary: sz + " items" };
+      }
+      if (val instanceof RegExp) return { typeSummary: "RegExp", sizeSummary: "-" };
+      if (val instanceof Date) return { typeSummary: "Date", sizeSummary: "-" };
+      // Never invoke getters: inspect own keys only.
+      const keys = nativeObjectKeys(val);
+      return { typeSummary: safeCtorName(val, "Object"), sizeSummary: keys.length + " keys" };
+    } catch {
+      return { typeSummary: safeCtorName(val, "Object"), sizeSummary: "uninspectable" };
     }
-    if (val instanceof ArrayBuffer) {
-      let bl = 0;
-      try { bl = nativeAbByteLength ? nativeAbByteLength.call(val) : 0; } catch {}
-      return { typeSummary: "ArrayBuffer", sizeSummary: bl + " B" };
-    }
-    if (val instanceof Map) {
-      let sz = 0;
-      try { sz = nativeMapSize ? nativeMapSize.call(val) : 0; } catch {}
-      return { typeSummary: "Map", sizeSummary: sz + " entries" };
-    }
-    if (val instanceof Set) {
-      let sz = 0;
-      try { sz = nativeSetSize ? nativeSetSize.call(val) : 0; } catch {}
-      return { typeSummary: "Set", sizeSummary: sz + " items" };
-    }
-    if (val instanceof RegExp) return { typeSummary: "RegExp", sizeSummary: "-" };
-    if (val instanceof Date) return { typeSummary: "Date", sizeSummary: "-" };
-    // Never invoke getters: inspect own keys only.
-    const keys = nativeObjectKeys(val);
-    return { typeSummary: safeCtorName(val, "Object"), sizeSummary: keys.length + " keys" };
   };
 
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
@@ -507,8 +511,8 @@ export const PRELUDE_SOURCE = `
     return err;
   };
   const rawFn = (name) => {
-    if (typeof name !== "string" || !nativeStrTrim.call(name)) {
-      const e = new TypeError("raw(name) requires a non-empty block name string");
+    if (typeof name !== "string" || !nativeStrTrim.call(name) || nativeRegExpTest.call(/[\\r\\n]/, name)) {
+      const e = new TypeError("raw(name) requires a non-empty single-line block name string");
       e.code = "INVALID_OPTION";
       e.toolName = "raw";
       throw e;
@@ -610,21 +614,23 @@ export const PRELUDE_SOURCE = `
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
       const methods = {
-        waitFor: (ms) => {
-          if (ms !== undefined && (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 2147483647)) {
+        waitFor: async (ms) => {
+          if (ms !== undefined && (typeof ms !== "number" || !nativeNumberIsFinite(ms) || ms < 0 || ms > 2147483647)) {
             const e = new TypeError("handle.waitFor(ms?) requires a finite number from 0 to 2147483647");
             e.code = "INVALID_OPTION"; e.toolName = "bash";
             throw e;
           }
-          return callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]).then(attachJobMethods);
+          return attachJobMethods(await callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]));
         },
-        tail: (opts) => {
+        tail: async (opts) => {
+          let cleanTailOpts;
           if (opts !== undefined) {
-            if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+            if (!opts || typeof opts !== "object" || nativeArrayIsArray(opts)) {
               const e = new TypeError("handle.tail(opts?) requires an object ({ bytes?, lines? })");
               e.code = "INVALID_OPTION"; e.toolName = "bash";
               throw e;
             }
+            cleanTailOpts = Object.create(null);
             for (const k of nativeObjectKeys(opts)) {
               if (k !== "bytes" && k !== "lines") {
                 const e = new TypeError('handle.tail(opts): unknown option "' + k + '" (allowed: bytes, lines)');
@@ -632,14 +638,15 @@ export const PRELUDE_SOURCE = `
                 throw e;
               }
               const v = opts[k];
-              if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) {
+              if (v !== undefined && (typeof v !== "number" || !nativeNumberIsFinite(v) || v < 0)) {
                 const e = new TypeError("handle.tail(opts): " + k + " must be a non-negative finite number");
                 e.code = "INVALID_OPTION"; e.toolName = "bash";
                 throw e;
               }
+              if (v !== undefined) cleanTailOpts[k] = v;
             }
           }
-          return callHost("job_tail", [id, opts]);
+          return callHost("job_tail", [id, cleanTailOpts]);
         },
         kill: () => callHost("job_kill", [id]),
         status: () => callHost("job_status", [id]).then(attachJobMethods),
@@ -818,7 +825,12 @@ export const PRELUDE_SOURCE = `
     return cmd;
   };
   const dollarFn = (first, ...rest) => {
-    if (Array.isArray(first) && Object.prototype.hasOwnProperty.call(first, "raw")) {
+    if (nativeArrayIsArray(first) && nativeHasOwn(first, "raw")) {
+      if (nativeArraySome.call(first, (part) => part === undefined)) {
+        const e = new TypeError("Tagged $ template contains an invalid JS escape sequence (e.g. \\\\u or \\\\x); escape backslashes or use $(String.raw\`...\`) or raw(NAME)");
+        e.code = "INVALID_OPTION"; e.toolName = "bash";
+        throw e;
+      }
       let cmd = first[0] ?? "";
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
@@ -1420,34 +1432,45 @@ export const PRELUDE_SOURCE = `
         );
       }
     }
-    if (opts.expectedHash !== undefined && (typeof opts.expectedHash !== "string" || !nativeStrTrim.call(opts.expectedHash))) {
-      throw invalidOptionError(toolName, toolName + ': expectedHash must be a non-empty SHA-256 hex string or "absent"');
+    const clean = Object.create(null);
+    if (opts.expectedHash !== undefined) {
+      if (typeof opts.expectedHash !== "string" || !nativeStrTrim.call(opts.expectedHash)) {
+        throw invalidOptionError(toolName, toolName + ': expectedHash must be a non-empty SHA-256 hex string or "absent"');
+      }
+      clean.expectedHash = opts.expectedHash;
     }
     if (allowIndent && opts.indent !== undefined) {
       if (typeof opts.indent !== "number" || !nativeNumberIsInteger(opts.indent) || opts.indent < 0 || opts.indent > 10) {
         throw invalidOptionError(toolName, toolName + ": indent must be an integer from 0 to 10");
       }
+      clean.indent = opts.indent;
     }
-    return opts;
+    return clean;
+  };
+  const makeHostWriteOpts = (clean) => {
+    if (!clean || clean.expectedHash === undefined) return undefined;
+    const hostOpts = Object.create(null);
+    hostOpts.expectedHash = clean.expectedHash;
+    return hostOpts;
   };
   const writeFn = (path, content, opts, ...extra) => {
     const p = requirePathArg("write(path, content, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+    if (extra.length > 0 && nativeArraySome.call(extra, (a) => a !== undefined)) {
       throw invalidOptionError("write", "write(path, content, opts?) takes at most 3 arguments");
     }
     if (typeof content !== "string") {
       throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
     }
-    validateWriteOpts("write", opts, false);
-    return callHost("write", [p, content, opts]);
+    const clean = validateWriteOpts("write", opts, false);
+    return callHost("write", [p, content, makeHostWriteOpts(clean)]);
   };
   writeFn.json = async (path, val, opts, ...extra) => {
     const p = requirePathArg("write.json(path, val, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+    if (extra.length > 0 && nativeArraySome.call(extra, (a) => a !== undefined)) {
       throw invalidOptionError("write.json", "write.json(path, val, opts?) takes at most 3 arguments");
     }
-    validateWriteOpts("write.json", opts, true);
-    const indent = opts?.indent ?? 2;
+    const clean = validateWriteOpts("write.json", opts, true);
+    const indent = clean?.indent ?? 2;
     let serialized;
     try {
       serialized = nativeStringify(val, null, indent);
@@ -1461,28 +1484,27 @@ export const PRELUDE_SOURCE = `
       err.code = "INVALID_JSON"; err.toolName = "write.json";
       throw err;
     }
-    const hostOpts = opts?.expectedHash !== undefined ? { expectedHash: opts.expectedHash } : undefined;
-    return callHost("write", [p, serialized + "\\n", hostOpts]).catch(remapWriteErr("write.json"));
+    return callHost("write", [p, serialized + "\\n", makeHostWriteOpts(clean)]).catch(remapWriteErr("write.json"));
   };
   writeFn.bytes = (path, data, opts, ...extra) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+    if (extra.length > 0 && nativeArraySome.call(extra, (a) => a !== undefined)) {
       throw invalidOptionError("write.bytes", "write.bytes(path, data, opts?) takes at most 3 arguments");
     }
-    validateWriteOpts("write.bytes", opts, false);
+    const clean = validateWriteOpts("write.bytes", opts, false);
     const u8 = toUint8Array(data);
-    return callHost("write_bytes", [p, encodeBytesToBase64(u8), opts]).catch(remapWriteErr("write.bytes"));
+    return callHost("write_bytes", [p, encodeBytesToBase64(u8), makeHostWriteOpts(clean)]).catch(remapWriteErr("write.bytes"));
   };
   writeFn.base64 = (path, b64, opts, ...extra) => {
     const p = requirePathArg("write.base64(path, base64, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+    if (extra.length > 0 && nativeArraySome.call(extra, (a) => a !== undefined)) {
       throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) takes at most 3 arguments");
     }
     if (typeof b64 !== "string") {
       throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) requires a base64 string");
     }
-    validateWriteOpts("write.base64", opts, false);
-    return callHost("write_bytes", [p, b64, opts]).catch(remapWriteErr("write.base64"));
+    const clean = validateWriteOpts("write.base64", opts, false);
+    return callHost("write_bytes", [p, b64, makeHostWriteOpts(clean)]).catch(remapWriteErr("write.base64"));
   };
 
   const editFn = (path, oldOrBatch, newStr, ...extra) => {
@@ -1718,7 +1740,7 @@ export const PRELUDE_SOURCE = `
       );
     })(),
     preview: (val, opts) => Promise.resolve().then(() => formatPreviewVm(val, opts)),
-    table: (rows, opts) => {
+    table: async (rows, opts) => {
       if (!nativeArrayIsArray(rows)) {
         throw invalidOptionError("table", "table(rows, opts?) requires an array of rows");
       }
@@ -1810,11 +1832,24 @@ export const PRELUDE_SOURCE = `
       nativeDefProp(normalizedRows, "toJSON", { value: undefined, enumerable: false, configurable: true });
       return callHost("table", [normalizedRows, cleanOpts]);
     },
-    diff: (a, b, opts) => callHost("diff", [a, b, opts]),
+    diff: async (a, b, opts) => {
+      if (typeof a !== "string" || typeof b !== "string") {
+        throw invalidOptionError("diff", "diff(a, b, opts?) requires string arguments for a and b");
+      }
+      let cleanDiffOpts;
+      if (opts !== undefined) {
+        if (!opts || typeof opts !== "object" || nativeArrayIsArray(opts)) {
+          throw invalidOptionError("diff", "diff(a, b, opts?) options must be an object");
+        }
+        cleanDiffOpts = Object.create(null);
+        for (const k of nativeObjectKeys(opts)) cleanDiffOpts[k] = opts[k];
+      }
+      return callHost("diff", [a, b, cleanDiffOpts]);
+    },
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
     forget: Object.assign(
       (name) => {
-        if (typeof name !== "string" || !name.trim()) {
+        if (typeof name !== "string" || !nativeStrTrim.call(name)) {
           throw invalidOptionError("forget", "forget(name) requires a non-empty variable or helper name string");
         }
         const existed = globalThis.__cm_delete(name);
@@ -1841,33 +1876,39 @@ export const PRELUDE_SOURCE = `
     advisor: (...args) => callHost("advisor", args),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
-    jobs: (opts, ...extra) => {
-      if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+    jobs: async (opts, ...extra) => {
+      if (extra.length > 0 && nativeArraySome.call(extra, (a) => a !== undefined)) {
         throw invalidOptionError("jobs", "jobs(opts?) takes at most 1 argument");
       }
       const VALID_JOB_STATUSES = new Set(["starting", "running", "exited", "killed", "unknown"]);
+      let cleanJobOpts;
       if (opts !== undefined) {
-        if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+        if (!opts || typeof opts !== "object" || nativeArrayIsArray(opts)) {
           throw invalidOptionError("jobs", "jobs(opts?) requires an object ({ running?, status? })");
         }
+        cleanJobOpts = Object.create(null);
         for (const k of nativeObjectKeys(opts)) {
           if (k !== "running" && k !== "status") {
             throw invalidOptionError("jobs", 'jobs(opts): unknown option "' + k + '" (allowed: running, status)');
           }
         }
-        if (opts.running !== undefined && typeof opts.running !== "boolean") {
-          throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
+        if (opts.running !== undefined) {
+          if (typeof opts.running !== "boolean") {
+            throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
+          }
+          cleanJobOpts.running = opts.running;
         }
         if (opts.status !== undefined) {
           if (typeof opts.status !== "string" || !nativeSetHas.call(VALID_JOB_STATUSES, opts.status)) {
             throw invalidOptionError("jobs", 'jobs(opts): status must be one of "starting", "running", "exited", "killed", "unknown"');
           }
+          cleanJobOpts.status = opts.status;
         }
         if (opts.running !== undefined && opts.status !== undefined) {
           throw invalidOptionError("jobs", "jobs(opts): specify either running or status, not both");
         }
       }
-      return callHost("jobs", opts === undefined ? [] : [opts]).then((list) =>
+      return callHost("jobs", cleanJobOpts === undefined ? [] : [cleanJobOpts]).then((list) =>
         Array.isArray(list)
           ? list.map((item) => {
               if (!item || typeof item !== "object") return item;

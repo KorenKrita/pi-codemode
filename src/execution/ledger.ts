@@ -167,6 +167,15 @@ export class EffectLedger {
     return abandoned;
   }
 
+  attachJobIdToLatestBash(jobId: string): void {
+    for (const tracked of this.inFlight.values()) {
+      if (tracked.entry.toolName === "bash" && !tracked.entry.jobId) {
+        tracked.entry.jobId = jobId;
+        return;
+      }
+    }
+  }
+
   get inFlightCount(): number {
     return this.inFlight.size;
   }

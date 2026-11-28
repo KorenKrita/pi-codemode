@@ -42,13 +42,17 @@ export interface ToolSearchResult {
 const TOPICS = {
   files: "",
   jobs: [
-    "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh; interpolated strings/numbers in tagged templates are shell-quoted automatically — wrap intentional raw shell fragments in $.raw(val)). .timeout(ms) sets the kill deadline (1..14400000; cell wall-timeout does not kill running jobs); .waitFor(ms) sets the observation budget (0..2147483647; positive .waitFor(ms) schedules a completion wakeup if the job is still running at expiry — use .background({ wake: false }) + handle.waitFor(ms) for silent observation); .quiet() / .quiet(flag?) (default true) suppresses output on the resolved job object and Effect Ledger (quiet(true) cannot be combined with .text()/.lines()/.json()/.background(); quiet(false) is a no-op); .survive(flag?) keeps a job alive past host exit. Captures up to the last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on the resolved job object when output exceeded 64 KiB; redirect large or binary output to a file for exact bytes). For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job, including after a pending handle wait or same-session tree navigation. If you directly observe that job finish (e.g. handle.status() or handle.waitFor(ms)) before delivery, its follow-up is cancelled; listing jobs() does not cancel it. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) can still schedule one (use .background({ wake: false }) when later waits must stay silent). Note: rg/grep exit 1 on no match (chain .nothrow()). Use jobs({ running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }) or job(id) to inspect jobs.",
+    "Shell execution & unified jobs ($(cmd) or $`...` in configured bash shell from settings.json shellPath, falling back to bash/sh):",
+    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; other types String()-coerced, e.g. arrays join with ','); wrap intentional raw shell fragments in $.raw(val). Template text uses JS cooked strings — use $(String.raw`...`) or raw(NAME) for backslashes.",
+    "- Modifiers: .cwd(dir) (expands ~); .timeout(ms) (kill deadline 1..14400000; cell wall-timeout does not kill running jobs); .waitFor(ms) (observation budget 0..2147483647; positive .waitFor(ms) schedules a wakeup if still running at expiry); .nothrow(flag?) (returns nonzero/killed instead of throwing — rg/grep exit 1 on no match); .quiet() / .quiet(flag?) (default true; suppresses output on resolved object, Effect Ledger, thrown errors & completion wakeups; quiet(true) cannot combine with .text()/.lines()/.json()/.background(); quiet(false) clears quiet mode); .survive(flag?) (keeps job past host exit).",
+    "- Output capture: last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on plain await $() when exceeded; redirect large or binary output to a file for exact bytes).",
+    "- Background jobs: await $(cmd).background({ wake: true | false }) (boolean required; terminal builder method — put cwd/timeout/survive before it). Directly observing completion via handle.status()/waitFor() cancels pending wakeup; listing jobs() does not. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) may still schedule one (use .background({ wake: false }) for guaranteed silent waits).",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> Promise<{ jobId, state, exitCode?, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> Promise<{ jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running, null when killed by signal; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
     "- $(cmd).text(): Promise<string | JobHandle> (strips trailing newline; returns running JobHandle if .waitFor(ms) expires before exit); same JobHandle fallback for $(cmd).json() and $(cmd).lines() (.text()/.lines() do not signal 64 KiB truncation — check .truncated on plain await $()); $.raw(val) for unquoted fragments inside tagged $ templates",
-    "- jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
+    "- jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?: number | null, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
-    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (ms 0..2147483647, default 45000; pending snapshots may omit output; `outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
+    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?: number | null, output?, reachable, ... }> (ms 0..2147483647, default 45000; pending snapshots may omit output; `outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode: number | null, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: "",
   mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. Obtaining the namespace proxy `const ns = mcp(name)` is synchronous (no await), while all proxy methods are async: await ns.<method>(args), await ns.$tools(), await ns.$help(method?), await ns.$schema(method), or await ns.$call("exactName", args) for reserved names and exact lookup. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Call describeNamespace() with no args to list all live namespaces.',
@@ -56,7 +60,7 @@ const TOPICS = {
     "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }). Cell output order: text() blocks, then <console_output>, then return value.",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
     "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 100 for <=3 cols / 60 for >3 cols; e.g. `text(await table(rows))`)",
-    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1)",
+    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; returns '(no differences)', or '' with patch: true, when equal; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1)",
     "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview; handles circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray; defaults: maxDepth 3, maxItems 20, maxStringChars 200 [depth-0 800], maxTotalChars 16000)",
   ].join("\n"),
   options: [
@@ -187,7 +191,7 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
   return [
     `Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. ${searchLead}`,
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF; offset/limit slices, lineNumbers: true, and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
     "- read.json(path): Promise<any>; read.lines(path, startLine?, endLine?) | read.lines(path, { offset?, limit?, lineNumbers? }): Promise<string[]> (1-based inclusive; splits LF/CRLF [not bare \\r]; strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, integer opts, default max 65536)",
     "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?: { expectedHash?: string; indent?: number }) (default indent 2, trailing \\n); write.bytes(path, ArrayBufferView | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
@@ -220,7 +224,7 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
   ];
   return [
     "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name)/forget.all() clears VM bindings & kept helpers while store.delete()/store.clear() clears session store.",
-    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while `{ ... }` block scope does not; persisted top-level let/var are copied into each cell so earlier closures keep their own copy — share mutable state via an object or store()), forget(name): boolean (clears binding for next cell; in-scope name stays lexically bound until next cell), forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names stay lexically bound until next cell), _ (previous cell's return value), exit(value?) (exits the cell early, committing prior bindings and optionally returning value), personal.<name> (approved read-only personal helpers). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; may reference params, host globals, _, itself & other kept helpers — not user const/let/function bindings; survives later cell errors), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await sleep(ms) (0..2147483647), await recycle() (schedules VM reset after the current cell completes).",
+    "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while `{ ... }` block scope does not; persisted top-level let/var are copied into each cell so earlier closures keep their own copy — share mutable state via an object or store()), forget(name): boolean (immediately removes a saved var or kept helper from vars() and future cells; in-scope name stays lexically bound until next cell), forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names stay lexically bound until next cell), _ (previous cell's return value), exit(value?) (exits the cell early, committing prior bindings and optionally returning value), personal.<name> (approved read-only personal helpers). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; may reference params, host globals, _, itself & other kept helpers — not user const/let/function bindings; survives later cell errors), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await sleep(ms) (0..2147483647), await recycle() (schedules VM reset after the current cell completes).",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
     ...terminalLines,
     "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, process, or Intl.",
@@ -386,18 +390,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     if (namespace !== undefined && namespace !== ns) continue;
     const rawDesc = tool.description ?? "";
     const sName = scriptToolName(tool.name);
-    const nameHay = scriptToolName(`${tool.name} ${ns ?? ""}`.toLowerCase());
-    const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${rawDesc}`.toLowerCase());
-    if (opts.nameOnly || opts.matchNameOnly) {
-      if (!wordPrefixRes.every((re) => re.test(nameHay))) continue;
-    } else if (!tokens.every((token) => fullHay.includes(token))) {
-      continue;
-    }
-
-    // Prioritize method/tool name (exact > word-boundary > word-prefix > substring)
-    // over pure namespace-name or description-only hits so queries like "code" do not
-    // flood rank 1 with unrelated tools from `mcp__t3_code`.
-    let rank = 5;
+    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot));
     const lowerName = sName.toLowerCase();
     const nsScript = ns ? scriptToolName(ns.toLowerCase()) : undefined;
     const shortNsLower = nsScript ? nsScript.replace(/^mcp__/, "") : "";
@@ -405,6 +398,32 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
       ? sName.slice(nsScript.length + 2)
       : sName;
     const shortMethodLower = shortMethod.toLowerCase();
+    const trimmedLower = trimmed.toLowerCase();
+    const normalizedLookup = trimmed ? normalizeToolLookupName(trimmed).toLowerCase() : "";
+    const exactCallMatch = Boolean(
+      trimmed &&
+      (callExpr.toLowerCase() === trimmedLower ||
+        backendCall?.toLowerCase() === trimmedLower ||
+        tool.name.toLowerCase() === trimmedLower ||
+        lowerName === trimmedLower ||
+        tool.name.toLowerCase() === normalizedLookup ||
+        lowerName === normalizedLookup ||
+        (shortNsLower && `${shortNsLower}.${shortMethodLower}` === normalizedLookup)),
+    );
+    const nameHay = scriptToolName(`${tool.name} ${ns ?? ""}`.toLowerCase());
+    const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${rawDesc}`.toLowerCase());
+    if (!exactCallMatch) {
+      if (opts.nameOnly || opts.matchNameOnly) {
+        if (!wordPrefixRes.every((re) => re.test(nameHay))) continue;
+      } else if (!tokens.every((token) => fullHay.includes(token))) {
+        continue;
+      }
+    }
+
+    // Prioritize exact canonical call / method name (exactCall > exact > word-boundary > word-prefix > substring)
+    // over pure namespace-name or description-only hits so queries like "code" do not
+    // flood rank 1 with unrelated tools from `mcp__t3_code`.
+    let rank = 5;
     const methodMatchesPrefix = wordPrefixRes.every((re) => re.test(shortMethodLower));
     const methodMatchesSub = tokens.every((token) => shortMethodLower.includes(token));
     const nsMatchesExact = Boolean(nsScript && (qNorm === nsScript || qNorm === shortNsLower));
@@ -415,7 +434,9 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
       firstSentLower = firstSentLower.replace(nsPhraseRe, " ");
     }
     const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
-    if (tokens.length > 0) {
+    if (exactCallMatch) {
+      rank = -1;
+    } else if (tokens.length > 0) {
       const subjectPrefixRe = tokens.length === 1 ? new RegExp(`(?:^|_)${escapeRegExp(qNorm)}_`) : null;
       const verbBeforeSubjectRe = tokens.length === 1
         ? new RegExp(`^(?:list|get|read|find|search|create|update|delete|set|watch|unwatch|link|unlink|comment|run)_${escapeRegExp(qNorm)}_`)
@@ -439,8 +460,6 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
         rank = 6;
       }
     }
-
-    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot));
     const wantCompact = Boolean(opts.compact);
     const wantNamesOnly = Boolean(opts.namesOnly) && !wantCompact;
     const params = summarizeParamsInline(tool.parameters) || undefined;
@@ -859,7 +878,11 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   const liveNames = liveToolNameSet(snapshot);
   if (topic === undefined) {
     const tools = searchTools("", snapshot, { limit: Number.MAX_SAFE_INTEGER });
-    const namespaces = [...new Set(tools.flatMap(({ namespace }) => (namespace ? [namespace] : [])))].sort();
+    const nsCounts = new Map<string, number>();
+    for (const t of tools) {
+      if (t.namespace) nsCounts.set(t.namespace, (nsCounts.get(t.namespace) ?? 0) + 1);
+    }
+    const namespaces = [...nsCounts.keys()].sort();
     const mcpTools = tools.filter(({ namespace }) => Boolean(namespace));
     const kept = [...new Set(snapshot.keptHelpers?.map(({ name }) => name))].sort();
     const mcpToolsLine =
@@ -887,7 +910,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models"))`,
       `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
       `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
-      `MCP namespaces: ${namespaces.map((ns) => scriptToolName(ns)).join(", ") || "none"}`,
+      `MCP namespaces: ${namespaces.map((ns) => `${scriptToolName(ns)} (${nsCounts.get(ns)})`).join(", ") || "none"}`,
       mcpToolsLine,
       `Kept helpers: ${kept.join(", ") || "none"}`,
     ].join("\n");

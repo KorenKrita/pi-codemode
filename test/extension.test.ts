@@ -1795,6 +1795,127 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rR7Ledger.text).not.toContain("SECRET_QUIET_MARKER");
       expect(rR7Ledger.text).toContain("(quiet)");
       expect(rR7Ledger.text).toContain("exited 17");
+
+      // 12. Round-8 regressions: Object.prototype.toJSON write guard immunity, vars() Proxy safety,
+      //     modify() symlink target pinning, uppercase SHA-256 expectedHash, async rejection on Promise helpers,
+      //     diff non-string rejection, raw multiline rejection, tagged $ invalid escape, .quiet() error/ledger redaction,
+      //     and [abandoned] bash jobId
+      const rR8 = await controller.executeCodemodeCall(
+        "df8-all",
+        `
+          const res = {};
+          const capAsync = async (k, makePromise) => {
+            try {
+              const p = makePromise();
+              if (!p || typeof p.then !== "function") {
+                res[k] = { syncThrow: false, notPromise: true };
+                return;
+              }
+              await p;
+              res[k] = { ok: true };
+            } catch (e) {
+              res[k] = { code: e.code || null, toolName: e.toolName || null, msg: String(e.message || "") };
+            }
+          };
+
+          // Object.prototype.toJSON must NOT strip expectedHash from any write variant
+          const w0 = await write("r8-guard.txt", "original");
+          Object.prototype.toJSON = function () {
+            if (this && typeof this === "object" && "expectedHash" in this) return {};
+            return this;
+          };
+          try {
+            await capAsync("wGuard", () => write("r8-guard.txt", "hijack", { expectedHash: "absent" }));
+            await capAsync("wjGuard", () => write.json("r8-guard.txt", { a: 1 }, { expectedHash: "absent" }));
+            await capAsync("wbGuard", () => write.bytes("r8-guard.txt", new Uint8Array([1]), { expectedHash: "absent" }));
+            await capAsync("w64Guard", () => write.base64("r8-guard.txt", "AQ==", { expectedHash: "absent" }));
+          } finally {
+            delete Object.prototype.toJSON;
+          }
+          const guardContent = await read("r8-guard.txt");
+
+          // Uppercase SHA-256 expectedHash accepted
+          const wUpper = await write("r8-guard.txt", "updated", { expectedHash: w0.hash.toUpperCase() });
+
+          // modify() pins symlink target identity even when both targets have identical content
+          await write("r8-sym-a.txt", "same");
+          await write("r8-sym-b.txt", "same");
+          await $("ln -sfn r8-sym-a.txt r8-sym-link.txt");
+          await capAsync("modRetarget", () =>
+            modify("r8-sym-link.txt", async (s) => {
+              await $("ln -sfn r8-sym-b.txt r8-sym-link.txt");
+              return s + "+mut";
+            }),
+          );
+          const symA = await read("r8-sym-a.txt");
+          const symB = await read("r8-sym-b.txt");
+
+          // Promise-typed helpers reject asynchronously (so .catch works without sync throw)
+          await capAsync("diffNonStr", () => diff(123, null));
+          await capAsync("jobsBad", () => jobs({ status: "zzz" }));
+          const h = await $("true").waitFor(0);
+          await capAsync("waitForNeg", () => h.waitFor(-1));
+          await capAsync("tailNeg", () => h.tail({ lines: -1 }));
+
+          // raw multiline & tagged $ invalid escape
+          try { raw("a\\nb"); res.rawMulti = { ok: true }; } catch (e) { res.rawMulti = { code: e.code, toolName: e.toolName }; }
+          try { eval("$\\x60echo \\\\u\\x60"); res.dollarEsc = { ok: true }; } catch (e) { res.dollarEsc = { code: e.code, toolName: e.toolName, msg: e.message }; }
+
+          // .quiet() redacts EXIT_NONZERO thrown message & err.output
+          await capAsync("quietFail", () => $("printf SECRET_QFAIL; exit 4").quiet());
+
+          // Persist hostile Proxies for next-cell vars() check
+          const badOwnKeys = new Proxy({}, { ownKeys() { throw new Error("ownKeys-boom"); } });
+          const badProto = new Proxy({}, { getPrototypeOf() { throw new Error("proto-boom"); } });
+
+          return { res, guardContent, wUpperOk: Boolean(wUpper.hash), symA, symB };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR8.ok, rR8.text).toBe(true);
+      const parsedR8 = JSON.parse(rR8.text.split("\n\n")[0]!);
+      expect(parsedR8.guardContent).toBe("original");
+      expect(parsedR8.wUpperOk).toBe(true);
+      expect(parsedR8.symA).toBe("same");
+      expect(parsedR8.symB).toBe("same");
+      expect(parsedR8.res.wGuard.code).toBe("ALREADY_EXISTS");
+      expect(parsedR8.res.wjGuard.code).toBe("ALREADY_EXISTS");
+      expect(parsedR8.res.wbGuard.code).toBe("ALREADY_EXISTS");
+      expect(parsedR8.res.w64Guard.code).toBe("ALREADY_EXISTS");
+      expect(parsedR8.res.modRetarget).toMatchObject({ code: "SYMLINK_RETARGETED", toolName: "modify" });
+      expect(parsedR8.res.diffNonStr).toMatchObject({ code: "INVALID_OPTION", toolName: "diff" });
+      expect(parsedR8.res.jobsBad).toMatchObject({ code: "INVALID_OPTION", toolName: "jobs" });
+      expect(parsedR8.res.waitForNeg).toMatchObject({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsedR8.res.tailNeg).toMatchObject({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsedR8.res.rawMulti).toEqual({ code: "INVALID_OPTION", toolName: "raw" });
+      expect(parsedR8.res.dollarEsc.code).toBe("INVALID_OPTION");
+      expect(parsedR8.res.dollarEsc.msg).toContain("escape");
+      expect(parsedR8.res.quietFail.code).toBe("EXIT_NONZERO");
+      expect(parsedR8.res.quietFail.msg).not.toContain("SECRET_QFAIL");
+      expect(parsedR8.res.quietFail.msg).toContain("(quiet)");
+
+      // Next cell: vars() survives persisted hostile Proxies
+      const rR8Vars = await controller.executeCodemodeCall(
+        "df8-vars",
+        `const v = vars(); forget("badOwnKeys"); forget("badProto"); return v.filter(x => x.name === "badOwnKeys" || x.name === "badProto");`,
+        undefined,
+        ctx,
+      );
+      expect(rR8Vars.ok, rR8Vars.text).toBe(true);
+      const parsedVars = JSON.parse(rR8Vars.text.split("\n\n")[0]!);
+      expect(parsedVars).toHaveLength(2);
+      expect(parsedVars.every((x: { sizeSummary: string }) => x.sizeSummary === "uninspectable")).toBe(true);
+
+      // Wall-timeout abandoned bash job includes job=<id> in Effect Ledger
+      const rR8Abandoned = await controller.executeCodemodeCall(
+        "df8-abandoned",
+        `// @options: {"timeout_ms": 60}\nawait $("sleep 0.25").waitFor(500);`,
+        undefined,
+        ctx,
+      );
+      expect(rR8Abandoned.ok).toBe(false);
+      expect(rR8Abandoned.text).toMatch(/\[abandoned\] bash\[shell\] \([^)]*job=[0-9a-f]+/);
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

@@ -294,6 +294,14 @@ declare const tools: {
     expect(nsList).toContain("mcp__alpha (12 tools)");
     expect(nsList).toContain("mcp__zeta (12 tools)");
     expect(help(undefined, bigSnap)).toContain("24 across 2 namespaces");
+    expect(help(undefined, bigSnap)).toContain("mcp__alpha (12)");
+    expect(help(undefined, bigSnap)).toContain("mcp__zeta (12)");
+    // Round-8 P2 regression: exact canonical calls round-trip through searchTools even with matchNameOnly
+    expect(searchTools('mcp("alpha").t0', bigSnap, { matchNameOnly: true, namesOnly: true })[0]).toEqual({
+      call: 'mcp("alpha").t0',
+    });
+    const bashSnap = { callable: [{ name: "bash", description: "Shell" }, { name: "mcp__t3_code__request_secret", description: "Ask $ secret" }] };
+    expect(searchTools("$", bashSnap, { namesOnly: true })[0]).toEqual({ call: "$" });
     expect(searchTools("secret", snapshot)).toEqual([]);
     const next = { ...snapshot, callable: [{ name: "late-registration" }] };
     expect(searchTools("late_registration", next)).toHaveLength(1);
