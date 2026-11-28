@@ -203,6 +203,62 @@ posix("cross-branch callers get safe metadata and need an audited adoption for c
   }
 });
 
+posix("observation does not transfer an unchanged live tail on every poll and returns fresh output", async () => {
+  const line = "x".repeat(1024);
+  const job = await jobs.launch({
+    command: `printf '%s\\n' '${line}'; while [ ! -f second ]; do sleep 0.01; done; printf 'second\\n'; while [ ! -f done ]; do sleep 0.01; done; printf 'final\\n'`,
+    cwd: runDir, branchId: "A", waitForMs: 0,
+  });
+  await until(() => job.tail().then(tail => tail === `${line}\n` ? true : undefined));
+  const control = jobs["control"].bind(jobs);
+  const transfers: string[] = [];
+  let polls = 0;
+  jobs["control"] = async (...args) => {
+    const [, request] = args;
+    const response = await control(...args);
+    if (request.type === "status" && ++polls === 3) {
+      await Bun.write(join(runDir, "second"), "");
+      await until(() => readFileSync(receiptPath(job.jobId, "output.log"), "utf8").endsWith("second\n") ? true : undefined);
+    }
+    if (response.type === "tail") transfers.push(response.tail);
+    return response;
+  };
+  try {
+    const pending = await jobs.waitFor(job.jobId, 400, undefined, "descendant", new Set(["A"]));
+    expect(pending).toMatchObject({ outcome: "pending", tail: `${line}\nsecond\n` });
+    expect(polls).toBeGreaterThan(4);
+    expect(transfers).toEqual([`${line}\n`, `${line}\nsecond\n`]);
+    await Bun.write(join(runDir, "done"), "");
+    expect(await job.waitFor(2000)).toMatchObject({ outcome: "finished", tail: `${line}\nsecond\nfinal\n` });
+  } finally {
+    jobs["control"] = control;
+  }
+});
+
+posix("an in-progress wait drops its cached tail when another branch adopts the job", async () => {
+  const job = await jobs.launch({ command: "printf 'before\\n'; sleep 30", cwd: runDir, branchId: "A", waitForMs: 0 });
+  await until(() => job.tail().then(tail => tail || undefined));
+  const control = jobs["control"].bind(jobs);
+  let adopted = false;
+  jobs["control"] = async (...args) => {
+    const response = await control(...args);
+    if (response.type === "tail" && !adopted) {
+      await jobs.adopt(job.jobId, "B");
+      adopted = true;
+    }
+    return response;
+  };
+  try {
+    const pending = await job.waitFor(250);
+    expect(adopted).toBe(true);
+    expect(pending).toMatchObject({ outcome: "pending", commandSummary: "Shell command" });
+    expect(pending).not.toHaveProperty("tail");
+    expect(await jobs.waitFor(job.jobId, 100, undefined, "B")).toMatchObject({ outcome: "pending", tail: "before\n" });
+  } finally {
+    jobs["control"] = control;
+  }
+});
+
 posix("hard timeout kills descendants ignoring TERM and preserves the output and receipt", async () => {
   const job = await jobs.launch({
     command: "printf 'first\\nlast\\n'; (trap '' TERM; exec sleep 30) & wait", cwd: runDir, branchId: "A",

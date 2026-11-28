@@ -492,6 +492,7 @@ export class JobManager {
     const entry = this.requireJob(jobId);
     const deadline = performance.now() + ms;
     let snapshot: JobSnapshot & { tail?: string } = this.snapshot(entry, "unknown", false);
+    let cachedTail: { ownerBranchId: string; outputRevision: number; tail: string } | undefined;
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
       const exit = this.exit(entry);
@@ -504,15 +505,25 @@ export class JobManager {
           entry.ownerBranchId = response.ownerBranchId;
           const owned = this.isBranchOwned(response.ownerBranchId, branchId, branchAncestorIds);
           snapshot = this.snapshot(entry, response.status, true, response.elapsedMs, owned);
-          const tailBudget = deadline - performance.now();
-          if (this.isBranchOwned(response.ownerBranchId, branchId, branchAncestorIds) && tailBudget > 0) {
-            const output = await this.control(
-              entry,
-              { type: "tail", branchId: response.ownerBranchId },
-              Math.min(2000, tailBudget),
-              signal,
-            ).catch(() => undefined);
-            if (output?.type === "tail") snapshot.tail = output.tail;
+          if (!owned || cachedTail?.ownerBranchId !== response.ownerBranchId) cachedTail = undefined;
+          if (cachedTail && cachedTail.outputRevision === response.outputRevision) {
+            snapshot.tail = cachedTail.tail;
+          } else {
+            const tailBudget = deadline - performance.now();
+            if (owned && tailBudget > 0) {
+              const output = await this.control(
+                entry,
+                { type: "tail", branchId: response.ownerBranchId },
+                Math.min(2000, tailBudget),
+                signal,
+              ).catch(() => undefined);
+              if (output?.type === "tail") {
+                snapshot.tail = output.tail;
+                // Use the revision of the actual output, not the preceding status response.
+                cachedTail = output.outputRevision === undefined ? undefined
+                  : { ownerBranchId: response.ownerBranchId, outputRevision: output.outputRevision, tail: output.tail };
+              }
+            }
           }
         }
       } catch (error) {
@@ -520,6 +531,7 @@ export class JobManager {
         if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
         if (this.exit(entry)) continue;
         snapshot = this.snapshot(entry, "unknown", false);
+        cachedTail = undefined;
       }
       const left = deadline - performance.now();
       if (left <= 0) continue;

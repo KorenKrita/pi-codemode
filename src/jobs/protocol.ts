@@ -65,8 +65,8 @@ export type ControlRequest = { token: string } & (
 );
 
 export type ControlResponse = { ok: false; error: string } | { ok: true } & (
-  | { type: "status"; status: "running"; elapsedMs: number; ownerBranchId: string; policy: Policy }
-  | { type: "tail"; tail: string }
+  | { type: "status"; status: "running"; elapsedMs: number; ownerBranchId: string; policy: Policy; outputRevision?: number }
+  | { type: "tail"; tail: string; outputRevision?: number }
   | { type: "kill"; receipt: ExitReceipt }
   | { type: "adopt"; adoption: Adoption }
 );

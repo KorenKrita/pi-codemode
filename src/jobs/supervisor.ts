@@ -33,6 +33,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   let policy: Policy = "attached";
   let handoff: HandoffReceipt | undefined;
   let output = Buffer.alloc(0);
+  let outputRevision = 0;
   let logBytes = 0;
   let parentClosed = false;
   let shutdown: Promise<ExitReceipt> | undefined;
@@ -147,10 +148,10 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
     }
     switch (request.type) {
       case "status":
-        return { ok: true, type: "status", status: "running", elapsedMs: elapsed(), ownerBranchId: metadata.ownerBranchId, policy };
+        return { ok: true, type: "status", status: "running", elapsedMs: elapsed(), ownerBranchId: metadata.ownerBranchId, policy, outputRevision };
       case "tail":
         if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
-        return { ok: true, type: "tail", tail: sliceTail(output, request) };
+        return { ok: true, type: "tail", tail: sliceTail(output, request), outputRevision };
       case "kill":
         if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
         return { ok: true, type: "kill", receipt: await finish(request.reason === "abort" ? "abort" : "requested") };
@@ -178,6 +179,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   function capture(chunk: Buffer) {
     const suffix = chunk.subarray(Math.max(0, chunk.length - MAX_TAIL_BYTES));
     output = Buffer.concat([output.subarray(Math.max(0, output.length + suffix.length - MAX_TAIL_BYTES)), suffix]);
+    outputRevision++;
     try {
       if (logBytes + chunk.length > 16 * MAX_TAIL_BYTES) {
         writeFileSync(outputLogPath, output);
