@@ -296,4 +296,72 @@ declare const tools: {
     expect(help("describeTool", snapshot)).toContain("signatureOnly");
     expect(help("describeTool", snapshot)).toContain("argsOnly");
   });
+
+  test("searchTools namesOnly omits params while compact keeps { call, params }", () => {
+    const localSnap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "mcp__docs__query_docs",
+          description: "Query documentation pages.",
+          parameters: {
+            type: "object",
+            properties: { query: { type: "string" }, limit: { type: "number" } },
+            required: ["query"],
+          },
+        },
+      ],
+      getNamespace: (n) => (n.startsWith("mcp__docs__") ? "mcp__docs" : undefined),
+    };
+    const names = searchTools("query_docs", localSnap, { namesOnly: true });
+    const compact = searchTools("query_docs", localSnap, { compact: true });
+    expect(names).toEqual([{ call: 'mcp("docs").query_docs' }]);
+    expect(compact).toEqual([{ call: 'mcp("docs").query_docs', params: "query, limit?" }]);
+  });
+
+  test("describeTool unwraps pure MCP envelope outputSchema and makes signatureOnly param comments tighter than argsOnly", () => {
+    const snap = {
+      callable: [
+        {
+          name: "mcp__t3_code__html_preview",
+          description: "Preview HTML page.",
+          parameters: {
+            type: "object",
+            properties: {
+              html: {
+                type: "string",
+                description:
+                  "Inline HTML document to render in headless preview. Supports full CSS, inline scripts, and theme variables from the host.",
+              },
+            },
+          },
+          outputSchema: {
+            type: "object",
+            properties: {
+              _meta: { type: "object" },
+              content: { type: "array", items: { type: "object" } },
+              isError: { type: "boolean" },
+            },
+            required: ["content"],
+          },
+        },
+      ],
+      getNamespace: (n: string) => (n.startsWith("mcp__t3_code__") ? "mcp__t3_code" : undefined),
+    };
+    const sig = describeTool("t3_code.html_preview", snap, { signatureOnly: true });
+    const args = describeTool("t3_code.html_preview", snap, { argsOnly: true });
+    expect(sig).toContain("unwrapped MCP object or string");
+    expect(sig).not.toContain("content: Array");
+    expect(sig.length).toBeLessThan(args.length);
+    expect(args).toContain("Supports full CSS, inline scripts");
+    expect(sig).not.toContain("Supports full CSS, inline scripts");
+  });
+
+  test("docs align trash ENOENT/ignoreMissing, output channel order, and fuzzy find hints", () => {
+    expect(CORE_CODEMODE_DESCRIPTION).toContain("ignoreMissing");
+    expect(CORE_CODEMODE_DESCRIPTION).toContain("ENOENT");
+    expect(help("files", snapshot)).toContain("ignoreMissing");
+    expect(help("files", snapshot)).toContain("fuzzy");
+    expect(help("output", snapshot)).toContain("text() blocks");
+    expect(help("output", snapshot)).toContain("<console_output>");
+  });
 });

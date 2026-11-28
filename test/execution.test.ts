@@ -512,6 +512,18 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       });
       expect(optInBig.ok).toBe(true);
       expect(optInBig.text.length).toBe(60000);
+
+      // 4. trash(missing, { ignoreMissing: true }) returns { trashed: false, existedBefore: false }
+      const trashIgnoreRes = await runner.run({
+        toolCallId: "tc-g3-5",
+        assistantEntryId: "asst-g3-5",
+        source: `return await trash(${JSON.stringify(join(dir, "never-existed.txt"))}, { ignoreMissing: true });`,
+      });
+      expect(trashIgnoreRes.ok, trashIgnoreRes.text).toBe(true);
+      expect(JSON.parse(trashIgnoreRes.text)).toMatchObject({
+        trashed: false,
+        existedBefore: false,
+      });
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

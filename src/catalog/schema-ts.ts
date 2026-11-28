@@ -36,10 +36,20 @@ function isOpaqueField(schema: unknown): boolean {
   return false;
 }
 
-function compactComment(value: string, maxLen = 200): string {
+function compactComment(value: string, maxLen = 100): string {
   const c = comment(value);
-  if (c.length <= maxLen) return c;
-  let cut = c.slice(0, maxLen - 1);
+  // Prefer the first sentence when compacting so signatureOnly stays meaningfully tighter than argsOnly.
+  let first = c;
+  const re = /[.!?](?=\s|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(c)) !== null) {
+    const before = c.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
+    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
+    first = c.slice(0, m.index + 1);
+    break;
+  }
+  if (first.length <= maxLen) return first;
+  let cut = first.slice(0, maxLen - 1);
   const sp = cut.lastIndexOf(" ");
   if (sp > Math.floor(maxLen * 0.6)) cut = cut.slice(0, sp);
   return `${cut.replace(/[,:;(\s-]+$/, "")}…`;
@@ -75,7 +85,7 @@ function renderObject(
       (commentMode === "all" || commentMode === "compact" || (commentMode === "opaque" && isOpaqueField(field)));
     return [
       ...(showComment
-        ? [`${indent}/** ${commentMode === "compact" ? compactComment(description, 260) : commentMode === "opaque" ? compactComment(description, 260) : comment(description)} */`]
+        ? [`${indent}/** ${commentMode === "compact" ? compactComment(description, 100) : commentMode === "opaque" ? compactComment(description, 120) : comment(description)} */`]
         : []),
       `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];
@@ -175,13 +185,21 @@ function render(value: unknown, depth: number, commentMode: "all" | "compact" | 
   }
 }
 
-function unwrapMcpOutputSchema(schema: unknown): unknown {
+const MCP_ENVELOPE_KEYS = new Set(["content", "isError", "_meta"]);
+
+function unwrapMcpOutputSchema(schema: unknown): { kind: "schema"; value: unknown } | { kind: "unwrapped_envelope" } {
   const rec = record(schema);
   const props = rec ? record(rec.properties) : undefined;
-  if (props && "content" in props && "structuredContent" in props && props.structuredContent !== undefined) {
-    return props.structuredContent;
+  if (props && "content" in props) {
+    if ("structuredContent" in props && props.structuredContent !== undefined) {
+      return { kind: "schema", value: props.structuredContent };
+    }
+    const keys = Object.keys(props);
+    if (keys.length > 0 && keys.every((k) => MCP_ENVELOPE_KEYS.has(k))) {
+      return { kind: "unwrapped_envelope" };
+    }
   }
-  return schema;
+  return { kind: "schema", value: schema };
 }
 
 export interface FormatSchemaTsOptions {
@@ -207,11 +225,15 @@ export function formatJsonSchemaAsTs(
     ret = toolName.startsWith("mcp__") ? "unknown /* unwrapped MCP object or string */" : "unknown";
   } else {
     const unwrapped = unwrapMcpOutputSchema(outputSchema);
-    const fullRet = render(unwrapped, 1, signatureOnly ? "none" : "all");
-    if (signatureOnly && fullRet.split("\n").length > 8) {
-      ret = summarizeLargeReturnObject(unwrapped) ?? fullRet;
+    if (unwrapped.kind === "unwrapped_envelope") {
+      ret = "unknown /* unwrapped MCP object or string */";
     } else {
-      ret = fullRet;
+      const fullRet = render(unwrapped.value, 1, signatureOnly ? "none" : "all");
+      if (signatureOnly && fullRet.split("\n").length > 8) {
+        ret = summarizeLargeReturnObject(unwrapped.value) ?? fullRet;
+      } else {
+        ret = fullRet;
+      }
     }
   }
   return `${doc ? `/** ${doc} */\n` : ""}declare const tools: {\n  ${propertyName(toolName)}(args: ${render(parametersSchema, 1, argCommentMode)}): Promise<${ret}>;\n};`;

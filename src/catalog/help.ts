@@ -48,10 +48,10 @@ const TOPICS = {
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
     "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (omitting both literal and regex uses backend auto-detect/smart-case — pass literal: true or regex: true explicitly when exact semantics matter; structured matches preserve verbatim leading indentation; raw omitted unless includeRaw: true; FFF exact-file searches use rg on PATH or in Pi's bin directory and require a complete read; repeat the same query with its cursor. For FFF directory searches, limit is a page target: the last file can add extra matches. Follow cursor until absent, not matches.length.)",
-    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (paths inside cwd are relative; external FFF paths are absolute; repeat the original path with each cursor); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
+    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching; paths inside cwd are relative, external FFF paths are absolute; repeat the original path with each cursor); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
-    "- trash(path: string): Promise<{ trashed: true, path, resolvedPath, existedBefore: true }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing)",
+    "- trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing unless { ignoreMissing: true })",
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
     '  await write("/tmp/demo.txt", raw("BODY"));',
     "  === raw:BODY ===",
@@ -78,7 +78,7 @@ const TOPICS = {
   ].join("\n"),
   mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. Obtaining the namespace proxy `const ns = mcp(name)` is synchronous (no await), while all proxy methods are async: await ns.<method>(args), await ns.$tools(), await ns.$help(method?), await ns.$schema(method), or await ns.$call("exactName", args) for reserved names and exact lookup. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Call describeNamespace() with no args to list all live namespaces.',
   output: [
-    "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }).",
+    "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }). Cell output order: text() blocks, then <console_output>, then return value.",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
     "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 60; e.g. `text(await table(rows))`)",
     "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; emits # format headers on BOM/EOL diff or always with showFormat: true; patch: true emits strict git-applicable unified diff)",
@@ -127,7 +127,7 @@ const GLOBALS = {
   table: ["table(rows: unknown[], opts?: TableOptions): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
   text: ["text(val: unknown)", "Emit text or a JSON representation of the value."],
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
-  trash: ["trash(path: string): Promise<{ trashed: true, path, resolvedPath, existedBefore: true }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent."],
+  trash: ["trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent unless { ignoreMissing: true }."],
   undo: ["undo(path: string, n?: number)", "Undo tracked edits, refusing to overwrite a mismatched file. See also undo.list(path?)."],
   vars: ["vars()", "List live variable names, kinds, and type/size summaries without invoking getters."],
   write: ["write(path: string, content: string, opts?: WriteOptions)", "Write whole-file UTF-8 content. See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
@@ -357,26 +357,29 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     }
 
     const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns);
-    const lean = Boolean(opts.namesOnly || opts.compact);
+    const wantCompact = Boolean(opts.compact);
+    const wantNamesOnly = Boolean(opts.namesOnly) && !wantCompact;
     const params = summarizeParamsInline(tool.parameters) || undefined;
     ranked.push({
       rank,
       intentBias: tokens.length > 0 ? toolIntentBias(shortMethodLower) : 1,
       descWordHit,
-      result: lean
-        ? {
-            call: callExpr,
-            ...(params ? { params } : {}),
-          }
-        : {
-            call: callExpr,
-            ...(backendCall ? { backendCall } : {}),
-            name: tool.name,
-            scriptName: sName,
-            description: compact ? compactFirstSentence(rawDesc, 120) : rawDesc,
-            ...(params ? { params } : {}),
-            ...(ns ? { namespace: scriptToolName(ns) } : {}),
-          },
+      result: wantNamesOnly
+        ? { call: callExpr }
+        : wantCompact
+          ? {
+              call: callExpr,
+              ...(params ? { params } : {}),
+            }
+          : {
+              call: callExpr,
+              ...(backendCall ? { backendCall } : {}),
+              name: tool.name,
+              scriptName: sName,
+              description: compact ? compactFirstSentence(rawDesc, 120) : rawDesc,
+              ...(params ? { params } : {}),
+              ...(ns ? { namespace: scriptToolName(ns) } : {}),
+            },
     });
   }
 
@@ -397,25 +400,28 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
         else if (wordBoundaryRe?.test(nameHay)) rank = 1;
         else if (wordPrefixRes.every((re) => re.test(nameHay))) rank = 2;
         else if (tokens.every((token) => nameHay.includes(token))) rank = 3;
-        const lean = Boolean(opts.namesOnly || opts.compact);
-        const params = compact || lean ? summarizeParamsInline(findTool.parameters) : undefined;
+        const wantCompact = Boolean(opts.compact);
+        const wantNamesOnly = Boolean(opts.namesOnly) && !wantCompact;
+        const params = compact || wantCompact ? summarizeParamsInline(findTool.parameters) : undefined;
         ranked.push({
           rank,
           intentBias: 0,
           descWordHit: true,
-          result: lean
-            ? {
-                call: "ffind",
-                ...(params ? { params } : {}),
-              }
-            : {
-                call: "ffind",
-                aliasOf: "find",
-                name: "ffind",
-                scriptName: "ffind",
-                description: compact ? compactFirstSentence(ffindDesc, 120) : ffindDesc,
-                ...(params ? { params } : {}),
-              },
+          result: wantNamesOnly
+            ? { call: "ffind" }
+            : wantCompact
+              ? {
+                  call: "ffind",
+                  ...(params ? { params } : {}),
+                }
+              : {
+                  call: "ffind",
+                  aliasOf: "find",
+                  name: "ffind",
+                  scriptName: "ffind",
+                  description: compact ? compactFirstSentence(ffindDesc, 120) : ffindDesc,
+                  ...(params ? { params } : {}),
+                },
         });
       }
     }

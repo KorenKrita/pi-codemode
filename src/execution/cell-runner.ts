@@ -801,6 +801,7 @@ export class CellRunner {
         case "trash": {
           checkAdmission("trash", "trash");
           const filePath = String(args[0] ?? "").trim();
+          const opts = (args[1] && typeof args[1] === "object" ? args[1] : undefined) as { ignoreMissing?: boolean } | undefined;
           if (!filePath) {
             throw Object.assign(new TypeError("trash(path) requires a non-empty path string"), {
               code: "INVALID_OPTION",
@@ -810,6 +811,10 @@ export class CellRunner {
           const abs = resolvePath(filePath);
           const eff = ledger.start({ toolName: "trash", op: "trash" });
           if (!existsSync(abs)) {
+            if (opts?.ignoreMissing === true) {
+              ledger.finish(eff, { status: "ok", detail: `absent (ignored): ${filePath}` });
+              return { trashed: false, path: filePath, resolvedPath: abs, existedBefore: false };
+            }
             ledger.finish(eff, { status: "failed", detail: `Path not found: ${filePath}` });
             throw Object.assign(new Error(`Path not found: ${filePath}`), { code: "ENOENT", toolName: "trash" });
           }

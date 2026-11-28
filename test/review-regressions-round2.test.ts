@@ -1539,7 +1539,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         hasStatusFn: true,
         runningCount: 0,
         receiptHasDupJobId: false,
-        leanKeys: ["call", "params"],
+        leanKeys: ["call"],
         nsHasCallHint: true,
       });
 
