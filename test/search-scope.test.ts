@@ -327,3 +327,73 @@ test("external find preserves notices and does not guess across possible auxilia
     expect(f.calls.some((c) => c.name === "read")).toBe(false);
   });
 });
+
+test("FFF ignoreCase/caseSensitive bridges auto, regex, literal, and exact-file paths consistently", async () => {
+  await fixture(async (f) => {
+    const file = join(f.cwd, "case.ts");
+    await writeFile(file, "const FOO_BAR = 1;\nconst foo_bar = 2;\n");
+
+    // 1. Directory auto (plain uppercase) + ignoreCase: true -> lowercase literal for FFF
+    await f.cell(`await grep({ pattern: "FOO_BAR", path: ${JSON.stringify(f.cwd)}, ignoreCase: true })`);
+    // 2. Directory auto (plain uppercase) + caseSensitive: false -> lowercase literal for FFF
+    await f.cell(`await grep({ pattern: "FOO_BAR", path: ${JSON.stringify(f.cwd)}, caseSensitive: false })`);
+    // 3. Directory regex + ignoreCase: true -> inline (?i:...) for FFF
+    await f.cell(`await grep({ pattern: "FOO.BAR", path: ${JSON.stringify(f.cwd)}, regex: true, ignoreCase: true })`);
+    // 4. Directory regex + caseSensitive: false -> inline (?i:...) for FFF
+    await f.cell(`await grep({ pattern: "FOO|BAR", path: ${JSON.stringify(f.cwd)}, regex: true, caseSensitive: false })`);
+    // 5. Directory auto with regex metachars + ignoreCase: true -> regex + inline (?i:...)
+    await f.cell(`await grep({ pattern: "FOO.BAR", path: ${JSON.stringify(f.cwd)}, ignoreCase: true })`);
+
+    const grepCalls = f.calls.filter((c) => c.name === "grep").map((c) => c.args);
+    expect(grepCalls).toEqual([
+      { path: f.cwd, pattern: "foo_bar", regex: false, caseSensitive: false },
+      { path: f.cwd, pattern: "foo_bar", regex: false, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i:FOO.BAR)", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i:FOO|BAR)", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i:FOO.BAR)", regex: true, caseSensitive: false },
+    ]);
+
+    // 6. Exact-file path with caseSensitive: false matches both uppercase and lowercase lines
+    const exactCaseFalse = value(await f.cell(
+      `await grep({ pattern: "FOO_BAR", path: ${JSON.stringify(file)}, caseSensitive: false, structured: true })`,
+    )) as { matches: Array<{ line: number; text: string }> };
+    expect(exactCaseFalse.matches.map((m) => m.line)).toEqual([1, 2]);
+  });
+});
+
+test("invalid regex fails with INVALID_REGEX across both FFF directory and exact-file grep", async () => {
+  await fixture(async (f) => {
+    const file = join(f.cwd, "re.ts");
+    await writeFile(file, "const alpha = 1;\n");
+
+    const dirErr = value(await f.cell(`
+      try {
+        await grep({ pattern: "[unclosed", path: ${JSON.stringify(f.cwd)}, regex: true });
+        return { threw: false };
+      } catch (e) {
+        return { threw: true, code: e.code, toolName: e.toolName, message: e.message };
+      }
+    `)) as { threw: boolean; code?: string; toolName?: string; message?: string };
+    expect(dirErr.threw).toBe(true);
+    expect(dirErr.code).toBe("INVALID_REGEX");
+    expect(dirErr.toolName).toBe("grep");
+
+    const fileErr = value(await f.cell(`
+      try {
+        await grep({ pattern: "[unclosed", path: ${JSON.stringify(file)}, regex: true });
+        return { threw: false };
+      } catch (e) {
+        return { threw: true, code: e.code, toolName: e.toolName, message: e.message };
+      }
+    `)) as { threw: boolean; code?: string; toolName?: string; message?: string };
+    expect(fileErr.threw).toBe(true);
+    expect(fileErr.code).toBe("INVALID_REGEX");
+    expect(fileErr.toolName).toBe("grep");
+
+    // Valid Rust regex syntax (inline flags, POSIX classes, literal ] first in class) must pass
+    for (const pat of ["(?i)alpha", "[[:alpha:]]+", "[]a]"]) {
+      const ok = await f.cell(`await grep({ pattern: ${JSON.stringify(pat)}, path: ${JSON.stringify(f.cwd)}, regex: true })`);
+      expect(ok.ok, `expected valid regex ${pat} to succeed, got: ${ok.text}`).toBe(true);
+    }
+  });
+});

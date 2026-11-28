@@ -1050,11 +1050,15 @@ export class CellRunner {
           if ("structured" in raw) delete raw.structured;
           if ("includeRaw" in raw) delete raw.includeRaw;
           if ("literal" in raw && "regex" in raw && Boolean(raw.literal) === Boolean(raw.regex)) {
-            throw new Error(`grep(): conflicting options literal=${Boolean(raw.literal)} and regex=${Boolean(raw.regex)}`);
+            throw Object.assign(
+              new Error(`grep(): conflicting options literal=${Boolean(raw.literal)} and regex=${Boolean(raw.regex)}`),
+              { code: "INVALID_OPTION", toolName: "grep" },
+            );
           }
           if ("ignoreCase" in raw && "caseSensitive" in raw && Boolean(raw.ignoreCase) === Boolean(raw.caseSensitive)) {
-            throw new Error(
-              `grep(): conflicting options ignoreCase=${Boolean(raw.ignoreCase)} and caseSensitive=${Boolean(raw.caseSensitive)}`,
+            throw Object.assign(
+              new Error(`grep(): conflicting options ignoreCase=${Boolean(raw.ignoreCase)} and caseSensitive=${Boolean(raw.caseSensitive)}`),
+              { code: "INVALID_OPTION", toolName: "grep" },
             );
           }
           const requestedGlob = typeof raw.glob === "string" && raw.glob.trim() ? raw.glob.trim() : undefined;
@@ -1096,17 +1100,52 @@ export class CellRunner {
               delete raw.regex;
             }
             if ("ignoreCase" in raw && !("ignoreCase" in props) && "caseSensitive" in props && !("caseSensitive" in raw)) {
-              const ignoreCase = Boolean(raw.ignoreCase);
-              raw.caseSensitive = !ignoreCase;
-              // opensec-pi-fff treats caseSensitive: false as smart-case (uppercase letters force
-              // case-sensitive matching), so lowercase literal patterns to honor ignoreCase: true.
-              if (ignoreCase && raw.regex === false && typeof raw.pattern === "string") {
-                raw.pattern = raw.pattern.toLowerCase();
-              }
+              raw.caseSensitive = !Boolean(raw.ignoreCase);
               delete raw.ignoreCase;
             } else if ("caseSensitive" in raw && !("caseSensitive" in props) && "ignoreCase" in props && !("ignoreCase" in raw)) {
               raw.ignoreCase = !Boolean(raw.caseSensitive);
               delete raw.caseSensitive;
+            }
+            if (isFff && typeof raw.pattern === "string") {
+              if (raw.regex === true && !exactFile) {
+                const syntaxErr = validateRegexSyntax(raw.pattern);
+                if (syntaxErr) {
+                  throw Object.assign(
+                    new Error(`grep(): invalid regex ${JSON.stringify(raw.pattern)}: ${syntaxErr}`),
+                    { code: "INVALID_REGEX", toolName: "grep" },
+                  );
+                }
+              }
+              // opensec-pi-fff treats caseSensitive: false as smart-case (uppercase letters force
+              // case-sensitive matching), so honor explicit case-insensitivity across literal,
+              // regex, and auto modes.
+              const explicitIgnoreCase = raw.caseSensitive === false;
+              if (explicitIgnoreCase) {
+                if (raw.regex === false) {
+                  raw.pattern = raw.pattern.toLowerCase();
+                } else if (raw.regex === true) {
+                  if (!/^\(\?i[:)]/.test(raw.pattern)) {
+                    raw.pattern = `(?i:${raw.pattern})`;
+                  }
+                } else if (!/[.*+?^${}()|[\]\\]/.test(raw.pattern)) {
+                  raw.regex = false;
+                  raw.pattern = raw.pattern.toLowerCase();
+                } else {
+                  if (!exactFile) {
+                    const syntaxErr = validateRegexSyntax(raw.pattern);
+                    if (syntaxErr) {
+                      throw Object.assign(
+                        new Error(`grep(): invalid regex ${JSON.stringify(raw.pattern)}: ${syntaxErr}`),
+                        { code: "INVALID_REGEX", toolName: "grep" },
+                      );
+                    }
+                  }
+                  raw.regex = true;
+                  if (!/^\(\?i[:)]/.test(raw.pattern)) {
+                    raw.pattern = `(?i:${raw.pattern})`;
+                  }
+                }
+              }
             }
             if ("glob" in raw && !("glob" in props) && "path" in props) {
               bridgedGlob = true;
@@ -1137,7 +1176,8 @@ export class CellRunner {
               : typeof exactArgs.regex === "boolean" ? !exactArgs.regex
               : outcome.details?.mode === "plain" || (outcome.details?.mode !== "regex" && !/[.*+?^${}()|[\]\\]/.test(pattern));
             const ignoreCase = typeof exactArgs.ignoreCase === "boolean" ? exactArgs.ignoreCase
-              : exactArgs.caseSensitive !== true && outcome.details?.caseSensitive !== true && pattern === pattern.toLowerCase();
+              : typeof exactArgs.caseSensitive === "boolean" ? !exactArgs.caseSensitive
+              : outcome.details?.caseSensitive !== true && pattern === pattern.toLowerCase();
             const content = await readSearchText(exactFile);
             checkAdmission("grep", "grep");
             const { raw: exactText, ...exact } = await grepAuthorizedFile(searchResultPath(exactFile, this.deps.cwd), content, {
@@ -1602,6 +1642,84 @@ function unwrapToolOutcome(outcome: NestedToolOutcome): unknown {
     return sc;
   }
   return outcome.text;
+}
+
+function validateRegexSyntax(pattern: string): string | null {
+  let parenDepth = 0;
+  let inClass = false;
+  let classStart = false;
+  let escaped = false;
+  let expectAtom = true;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (escaped) {
+      escaped = false;
+      expectAtom = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "[" && pattern[i + 1] === ":") {
+        // Skip POSIX character class like [:alpha:] inside [...]
+        const closePos = pattern.indexOf(":]", i + 2);
+        if (closePos !== -1) {
+          i = closePos + 1;
+          classStart = false;
+          continue;
+        }
+      }
+      if (classStart && ch === "^") {
+        // Negation marker at start of class still allows literal ']' immediately after it
+        continue;
+      }
+      if (ch === "]" && !classStart) {
+        inClass = false;
+        expectAtom = false;
+      } else {
+        classStart = false;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      classStart = true;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      expectAtom = true;
+      // Allow inline flags / group prefixes like (?i), (?:...), (?P<name>...)
+      if (pattern[i + 1] === "?") {
+        i++;
+        while (i + 1 < pattern.length && /[imsxU\-:]/.test(pattern[i + 1]!)) {
+          i++;
+          if (pattern[i] === ":") break;
+        }
+      }
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth === 0) return "unmatched closing parenthesis";
+      parenDepth--;
+      expectAtom = false;
+      continue;
+    }
+    if (ch === "|") {
+      expectAtom = true;
+      continue;
+    }
+    if (expectAtom && (ch === "*" || ch === "+" || ch === "?")) {
+      return `dangling quantifier '${ch}'`;
+    }
+    expectAtom = false;
+  }
+  if (escaped) return "trailing backslash";
+  if (inClass) return "unclosed character class";
+  if (parenDepth > 0) return "unclosed group";
+  return null;
 }
 
 function safeJsonStringify(value: unknown): string {

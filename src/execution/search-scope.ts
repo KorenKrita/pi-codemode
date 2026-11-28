@@ -127,7 +127,11 @@ export async function grepAuthorizedFile(file: string, content: string, opts: Ex
     const child = execFile(executable, [...rgArgs, "--", pattern, "-"], { signal, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (!error || error.code === 1) ok(stdout);
       else if (error.code === "ENOENT") fail(error);
-      else fail(new Error(`Exact-file grep failed: ${stderr.trim() || error.message}`));
+      else {
+        const detail = stderr.trim() || error.message;
+        const code = /regex parse error/i.test(detail) ? "INVALID_REGEX" : "GREP_FAILED";
+        fail(Object.assign(new Error(`Exact-file grep failed: ${detail}`), { code, toolName: "grep" }));
+      }
     });
     child.stdin?.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") fail(error); });
     child.stdin?.end(remaining);
