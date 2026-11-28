@@ -11,7 +11,7 @@ function overrides(refs: Partial<OverrideRuntimeRefs>) {
 
 test("silent bash jobs show the actual signal, kill reason, unknown code or numeric exit", async () => {
   for (const [status, exitCode, signal, killedBy, message] of [
-    ["exited", null, "SIGTERM", null, "SIGTERM"], ["killed", null, null, "timeout", "timeout"],
+    ["exited", null, "SIGTERM", null, "SIGTERM"], ["killed", null, "SIGTERM", "timeout", "timeout"],
     ["killed", null, null, null, "killed"], ["exited", null, null, null, "unknown"], ["exited", 0, null, null, "exited 0"],
   ] as const) {
     const initial = { outcome: "finished", status, receipt: { exitCode, signal, killedBy } };
@@ -20,5 +20,6 @@ test("silent bash jobs show the actual signal, kill reason, unknown code or nume
     expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(message) });
     if (exitCode === null) expect(JSON.stringify(result.content)).not.toContain("exited 0");
     expect(result.structuredContent).toMatchObject({ status, exitCode });
+    if (killedBy) await expect(run("bash", { command: "true" })).rejects.toThrow(/exit_code=unknown, status=killed/);
   }
 });
