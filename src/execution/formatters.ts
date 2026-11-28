@@ -190,11 +190,41 @@ export interface DiffOptions {
 /**
  * Compact unified line diff for sandbox inspection (`diff(a, b)`).
  */
-function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean } {
-  if (text.length === 0) return { lines: [], trailingNewline: false };
-  const trailingNewline = /\r?\n$/.test(text);
-  const body = trailingNewline ? text.replace(/\r?\n$/, "") : text;
-  return { lines: body.split(/\r?\n/), trailingNewline };
+type DiffLineEnding = "LF" | "CRLF" | "CR" | "mixed" | "none";
+
+function detectLineEnding(text: string): DiffLineEnding {
+  let crlf = 0;
+  let lf = 0;
+  let cr = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (text.charCodeAt(i + 1) === 10) {
+        crlf++;
+        i++;
+      } else {
+        cr++;
+      }
+    } else if (ch === 10) {
+      lf++;
+    }
+  }
+  const kinds = (crlf > 0 ? 1 : 0) + (lf > 0 ? 1 : 0) + (cr > 0 ? 1 : 0);
+  if (kinds === 0) return "none";
+  if (kinds > 1) return "mixed";
+  if (crlf > 0) return "CRLF";
+  if (lf > 0) return "LF";
+  return "CR";
+}
+
+function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean; hasBom: boolean; lineEndings: DiffLineEnding } {
+  const hasBom = text.startsWith("\uFEFF");
+  const withoutBom = hasBom ? text.slice(1) : text;
+  const lineEndings = detectLineEnding(withoutBom);
+  if (withoutBom.length === 0) return { lines: [], trailingNewline: false, hasBom, lineEndings };
+  const trailingNewline = /(?:\r\n|\n|\r)$/.test(withoutBom);
+  const body = trailingNewline ? withoutBom.replace(/(?:\r\n|\n|\r)$/, "") : withoutBom;
+  return { lines: body.split(/\r\n|\n|\r/), trailingNewline, hasBom, lineEndings };
 }
 
 export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}): string {
@@ -207,6 +237,13 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   const ctx = clampInt(opts.context, 3, 0, 50);
   const maxLines = clampInt(opts.maxLines, MAX_DIFF_LINES, 10, 4000);
   const maxTotal = clampInt(opts.maxTotalChars, MAX_DIFF_TOTAL_CHARS, 128, 128_000);
+  const formatNotes: string[] = [];
+  if (splitA.hasBom !== splitB.hasBom) {
+    formatNotes.push(splitB.hasBom ? "# format: BOM added (no BOM -> UTF-8 BOM)" : "# format: BOM removed (UTF-8 BOM -> no BOM)");
+  }
+  if (splitA.lineEndings !== splitB.lineEndings) {
+    formatNotes.push(`# format: line endings changed (${splitA.lineEndings} -> ${splitB.lineEndings})`);
+  }
 
   // Compute LCS table for moderate inputs; fall back to linear prefix/suffix diff on huge texts.
   const maxDpCells = 400_000;
@@ -264,6 +301,13 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     for (let i = linesA.length - suffix; i < linesA.length; i++) ops.push({ type: " ", text: linesA[i]! });
   }
 
+  // If the final line is shared text but trailing-newline state changed, expand it into -/+ ops
+  // so unified diff emits standard `\\ No newline at end of file` markers alongside other edits.
+  if (splitA.trailingNewline !== splitB.trailingNewline && ops.length > 0 && ops[ops.length - 1]!.type === " ") {
+    const sharedLast = ops.pop()!;
+    ops.push({ type: "-", text: sharedLast.text }, { type: "+", text: sharedLast.text });
+  }
+
   const changedIndices = new Set<number>();
   ops.forEach((op, i) => {
     if (op.type !== " ") {
@@ -274,22 +318,10 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   });
 
   if (changedIndices.size === 0) {
-    if (splitA.trailingNewline === splitB.trailingNewline) {
+    if (splitA.trailingNewline === splitB.trailingNewline && formatNotes.length === 0) {
       return "(no differences)";
     }
-    const lastIdx = linesA.length;
-    const lastText = linesA[lastIdx - 1] ?? "";
-    const noteA = splitA.trailingNewline ? [] : ["\\ No newline at end of file"];
-    const noteB = splitB.trailingNewline ? [] : ["\\ No newline at end of file"];
-    return [
-      `--- ${labelA}`,
-      `+++ ${labelB}`,
-      `@@ -${lastIdx},1 +${lastIdx},1 @@`,
-      `-${lastText}`,
-      ...noteA,
-      `+${lastText}`,
-      ...noteB,
-    ].join("\n");
+    return [`--- ${labelA}`, `+++ ${labelB}`, ...formatNotes].join("\n");
   }
 
   // Precompute 1-based line coordinates in A and B for each diff op.
@@ -320,8 +352,12 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     }
   }
 
-  const out: string[] = [`--- ${labelA}`, `+++ ${labelB}`];
+  const out: string[] = [`--- ${labelA}`, `+++ ${labelB}`, ...formatNotes];
   let truncatedLines = 0;
+  const pushLine = (line: string): void => {
+    if (out.length < maxLines) out.push(line);
+    else truncatedLines++;
+  };
   for (const hunk of hunks) {
     let countA = 0;
     let countB = 0;
@@ -332,17 +368,17 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     }
     const startA = countA === 0 ? Math.max(0, coords[hunk.start]!.lineA - 1) : coords[hunk.start]!.lineA;
     const startB = countB === 0 ? Math.max(0, coords[hunk.start]!.lineB - 1) : coords[hunk.start]!.lineB;
-    if (out.length < maxLines) {
-      out.push(`@@ -${startA},${countA} +${startB},${countB} @@`);
-    } else {
-      truncatedLines++;
-    }
+    pushLine(`@@ -${startA},${countA} +${startB},${countB} @@`);
     for (let i = hunk.start; i <= hunk.end; i++) {
-      if (out.length >= maxLines) {
-        truncatedLines++;
-        continue;
+      const op = ops[i]!;
+      pushLine(`${op.type}${op.text}`);
+      if (op.type === "-" && !splitA.trailingNewline && linesA.length > 0 && coords[i]!.lineA === linesA.length) {
+        pushLine("\\ No newline at end of file");
+      } else if (op.type === "+" && !splitB.trailingNewline && linesB.length > 0 && coords[i]!.lineB === linesB.length) {
+        pushLine("\\ No newline at end of file");
+      } else if (op.type === " " && !splitA.trailingNewline && !splitB.trailingNewline && linesA.length > 0 && coords[i]!.lineA === linesA.length) {
+        pushLine("\\ No newline at end of file");
       }
-      out.push(`${ops[i]!.type}${ops[i]!.text}`);
     }
   }
   if (truncatedLines > 0) {

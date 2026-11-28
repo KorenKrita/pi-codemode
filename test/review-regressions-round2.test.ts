@@ -1762,7 +1762,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "  ffindSchemaCall: ffindSchema?.call,",
           "  ffindSearchCall: ffindHits[0]?.call,",
           "  grepStructOk: gStruct.matches.length === 1 && gStruct.matches[0].file === 'src/help.ts' && gStruct.matches[0].line === 69 && gStruct.cursor === 'fff_c1' && gStruct.truncated === true,",
-          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('shellPath') && jobsHelp.includes(\"'pending', jobId, state,\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
+          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('write.bytes(') && filesHelp.includes('write.base64(') && jobsHelp.includes('shellPath') && jobsHelp.includes(\"'pending', jobId, state,\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
           "};",
         ].join("\n"),
       });
@@ -1992,6 +1992,142 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         assistantEntryId: "a-v18-clean",
         source: "forget('v18Helper'); await store.delete('v18_k');",
       });
+
+      // 18. Block 2 full-audit regressions (V19):
+      // - native write.bytes / write.base64 through conditional queue + undoStore
+      // - read(imagePath) defaults to attach: true, includeData: false (no base64 text duplication)
+      // - read(imagePath, { attach: false }) omits native image attachment; includeData: true includes data
+      // - read(text, { lineNumbers: true }) records lineNumbers=true in ledger detail
+      // - structured host error properties survive VM bridge (e.code, e.exitCode, e.jobId, e.toolName)
+      // - formatUnifiedDiff reports BOM-only, CRLF/LF-only, and combined content+EOF-newline changes
+      const realUndo = new UndoStore({ storageMode: "memory" });
+      const realTools = new Map<string, { execute: (...a: unknown[]) => Promise<unknown> }>();
+      const realMarker = Symbol("v19-real");
+      registerToolOverrides(
+        {
+          registerTool: (def: { name: string; execute: (...a: unknown[]) => Promise<unknown> }) => {
+            realTools.set(def.name, def);
+          },
+        } as never,
+        {
+          getSessionId: () => "s-v19",
+          getBranchId: () => "b-v19",
+          getUndoStore: () => realUndo,
+          getJobManager: () => jm,
+          fileQueue: new FileMutationQueue(),
+          config: { allowUnsafeLinuxSurvive: false, images: { autoResize: true, blockImages: false } } as never,
+          ownToolMarker: realMarker,
+        },
+      );
+      const realRunner = new CellRunner({
+        sessionId: "s-v19",
+        branchId: "b-v19",
+        cwd: tmpDir,
+        vm,
+        undoStore: realUndo,
+        jobManager: jm,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [], getExposure: () => "deferred" }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "", isError: false }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, rawArgs, sig) => {
+            const t = realTools.get(name);
+            if (!t) return { isError: true, text: `Tool ${name} not found`, immediate: true };
+            try {
+              const r = (await t.execute("nested", rawArgs, sig, undefined, { cwd: tmpDir })) as {
+                content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+                structuredContent?: Record<string, unknown>;
+                details?: Record<string, unknown>;
+              };
+              const texts = (r.content ?? []).filter((c) => c.type === "text" && c.text).map((c) => c.text!);
+              const imgs = (r.content ?? []).filter((c) => c.type === "image" && c.data && c.mimeType).map((c) => ({ data: c.data!, mimeType: c.mimeType! }));
+              return {
+                isError: false,
+                text: texts.join("\n"),
+                structuredContent: r.structuredContent,
+                details: r.details,
+                images: imgs.length ? imgs : undefined,
+              };
+            } catch (err) {
+              return { isError: true, text: err instanceof Error ? err.message : String(err), immediate: false };
+            }
+          },
+        },
+      });
+
+      const v19Bin = await realRunner.run({
+        toolCallId: "tc-v19-bin",
+        assistantEntryId: "a-v19-bin",
+        source: [
+          "const w1 = await write.bytes('bin1.dat', new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]));",
+          "const h1 = await read.hex('bin1.dat');",
+          "const w2 = await write.base64('bin1.dat', 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=');",
+          "const imgDef = await read('bin1.dat');",
+          "const imgInc = await read('bin1.dat', { attach: false, includeData: true });",
+          "const u1 = await undo('bin1.dat');",
+          "const hAfterUndo = await read.hex('bin1.dat');",
+          "const u2 = await undo('bin1.dat');",
+          "let badB64Code = null;",
+          "try { await write.base64('bad.dat', 'not-valid!!!'); } catch (e) { badB64Code = e.code; }",
+          "let bashErr = null;",
+          "try { await $('echo oops; exit 7'); } catch (e) { bashErr = { isErr: e instanceof Error, code: e.code, exitCode: e.exitCode, hasJobId: typeof e.jobId === 'string', output: e.output, toolName: e.toolName }; }",
+          "let enoentCode = null;",
+          "try { await read('definitely-missing-v19.txt'); } catch (e) { enoentCode = e.code; }",
+          "let eisdirCode = null;",
+          "try { await read('.'); } catch (e) { eisdirCode = e.code; }",
+          "let hashMismatchCode = null;",
+          "await write('hm.txt', 'hello');",
+          "try { await write('hm.txt', 'world', { expectedHash: 'deadbeef' }); } catch (e) { hashMismatchCode = e.code; }",
+          "await read('hm.txt', { lineNumbers: true });",
+          "return { w1Bytes: w1.bytes, h1, w2Bytes: w2.bytes, imgDefNoData: imgDef.images[0].data === undefined, imgDefAttached: imgDef.attached, imgDefMime: imgDef.images[0].mimeType, imgIncHasData: typeof imgInc.images[0].data === 'string' && imgInc.images[0].data.startsWith('iVBOR'), imgIncAttached: imgInc.attached, hAfterUndo, u2Deleted: u2.deleted, badB64Code, bashErr, enoentCode, eisdirCode, hashMismatchCode };",
+        ].join("\n"),
+      });
+      expect(v19Bin.cellExec?.error).toBeUndefined();
+      expect(v19Bin.ok).toBe(true);
+      // Exactly 1 native image attached (from imgDef, NOT imgInc with attach: false)
+      expect(v19Bin.images.length).toBe(1);
+      expect(v19Bin.ledger.some((e) => e.toolName === "read" && (e.detail ?? "").includes("lineNumbers=true"))).toBe(true);
+      expect(v19Bin.cellExec?.value).toEqual({
+        w1Bytes: 6,
+        h1: "89504e4700ff",
+        w2Bytes: 68,
+        imgDefNoData: true,
+        imgDefAttached: true,
+        imgDefMime: "image/png",
+        imgIncHasData: true,
+        imgIncAttached: false,
+        hAfterUndo: "89504e4700ff",
+        u2Deleted: true,
+        badB64Code: "EINVAL",
+        bashErr: { isErr: true, code: "EXIT_NONZERO", exitCode: 7, hasJobId: true, output: "oops\n", toolName: "bash" },
+        enoentCode: "ENOENT",
+        eisdirCode: "EISDIR",
+        hashMismatchCode: "HASH_MISMATCH",
+      });
+
+      // formatUnifiedDiff: BOM-only, CRLF/LF-only, combined content + EOF newline
+      const bomDiff = formatUnifiedDiff("\uFEFFhello\n", "hello\n");
+      expect(bomDiff).toContain("# format: BOM removed");
+      expect(bomDiff).not.toBe("(no differences)");
+      const eolDiff = formatUnifiedDiff("a\r\nb\r\n", "a\nb\n");
+      expect(eolDiff).toContain("# format: line endings changed (CRLF -> LF)");
+      expect(eolDiff).not.toBe("(no differences)");
+      const comboDiff = formatUnifiedDiff("a\nb\n", "a\nB");
+      expect(comboDiff).toContain("-b");
+      expect(comboDiff).toContain("+B");
+      expect(comboDiff).toContain("\\ No newline at end of file");
+      const comboSharedLast = formatUnifiedDiff("a\nb\n", "A\nb");
+      expect(comboSharedLast).toContain("-a");
+      expect(comboSharedLast).toContain("+A");
+      expect(comboSharedLast).toContain("-b");
+      expect(comboSharedLast).toContain("+b");
+      expect(comboSharedLast).toContain("\\ No newline at end of file");
 
     } finally {
       await vm.dispose();

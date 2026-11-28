@@ -7,7 +7,7 @@ import { CORE_CODEMODE_DESCRIPTION } from "./catalog/index.ts";
 import { extractReachesTools, stripPostludeRawBlocks } from "./source/index.ts";
 import { resolveCodemodeConfig, type RawSettingsLike } from "./pi-adapters/config.ts";
 import { SessionController } from "./pi-adapters/session-controller.ts";
-import { registerToolOverrides } from "./pi-adapters/tool-overrides.ts";
+import { checkOwnFileOverrideActive, registerToolOverrides } from "./pi-adapters/tool-overrides.ts";
 
 const CODEMODE_PARAMS = Type.Object({
   code: Type.String({
@@ -140,6 +140,19 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         await controller.resetForBranchOrSession(ctx);
       } else {
         controller.syncSessionMeta(ctx);
+      }
+      // Heal sessions reloaded/resumed from hashline-style extensions that disabled `edit`
+      // while keeping `write` active: `/reload` does not re-enable previously disabled defaults.
+      if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
+        const active = pi.getActiveTools();
+        if (
+          active.includes("codemode") &&
+          active.includes("write") &&
+          !active.includes("edit") &&
+          checkOwnFileOverrideActive(pi, "edit", opts.extensionPathHint, ownToolMarker)
+        ) {
+          pi.setActiveTools([...active, "edit"]);
+        }
       }
     });
     pi.on("session_tree", async (_event, ctx) => {

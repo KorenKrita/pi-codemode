@@ -199,12 +199,51 @@ export class CellRunner {
       }
     };
 
+    const makeStructuredOutcomeError = (toolName: string, outcome: NestedToolOutcome, message: string): Error => {
+      const err = new Error(message);
+      const props: Record<string, unknown> = { toolName };
+      const sc = outcome.structuredContent;
+      const det = outcome.details;
+      const jobId = typeof sc?.jobId === "string" ? sc.jobId : typeof det?.jobId === "string" ? det.jobId : undefined;
+      if (jobId) props.jobId = jobId;
+      if (typeof sc?.exitCode === "number" || sc?.exitCode === null) props.exitCode = sc.exitCode;
+      else if (typeof det?.exitCode === "number" || det?.exitCode === null) props.exitCode = det.exitCode;
+      if (typeof sc?.status === "string") props.status = sc.status;
+      else if (typeof det?.status === "string") props.status = det.status;
+      if (typeof det?.killedBy === "string") props.killedBy = det.killedBy;
+      if (typeof det?.code === "string") props.code = det.code;
+      if (typeof sc?.code === "string") props.code = sc.code;
+      const txt = outcome.text;
+      const cmdMatch = /^Command failed \(job=([^,\n)]+), exit_code=([^,\n)]+)(?:, status=([^,\n)]+))?(?:, killedBy=([^,\n)]+))?\)(?::\n([\s\S]*))?$/.exec(txt);
+      if (cmdMatch) {
+        props.jobId = cmdMatch[1];
+        props.exitCode = cmdMatch[2] === "signal" ? null : Number(cmdMatch[2]);
+        if (cmdMatch[3]) props.status = cmdMatch[3];
+        if (cmdMatch[4]) props.killedBy = cmdMatch[4];
+        props.output = cmdMatch[5] ?? "";
+        props.code = props.killedBy === "timeout" ? "ETIMEDOUT" : props.status === "killed" ? "EKILLED" : "EXIT_NONZERO";
+      } else if (!props.code) {
+        if (/\bHASH_MISMATCH\b/.test(txt) || /^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
+        else if (/\bALREADY_EXISTS\b|File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
+        else if (/\bINVALID_ENCODING\b|as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
+        else if (/images\.blockImages:\s*true/.test(txt)) props.code = "IMAGE_BLOCKED";
+        else if (/exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
+        else if (/path is a directory|\bEISDIR\b/.test(txt)) props.code = "EISDIR";
+        else if (/^File not found:|file does not exist|\bENOENT\b/.test(txt)) props.code = "ENOENT";
+        else if (/invalid base64|\bEINVAL\b/.test(txt)) props.code = "EINVAL";
+        else if (/\bEACCES\b|permission denied/i.test(txt)) props.code = "EACCES";
+      }
+      Object.assign(err, props);
+      return err;
+    };
+
     const runNestedTool = async (
       toolName: string,
       op: string,
       args: unknown,
       overrideSignal?: AbortSignal,
       extraOpts?: unknown,
+      runOpts?: { suppressImageAttach?: boolean; ledgerDetailOverride?: string },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
       const effectId = ledger.start({ toolName, op });
@@ -223,7 +262,7 @@ export class CellRunner {
         throw err;
       }
 
-      if (outcome.images?.length) {
+      if (outcome.images?.length && !runOpts?.suppressImageAttach) {
         images.push(...outcome.images);
       }
 
@@ -240,7 +279,7 @@ export class CellRunner {
         }
         ledger.finish(effectId, {
           status: okStatus,
-          detail: redactLedgerDetail(outcome.text, 120),
+          detail: runOpts?.ledgerDetailOverride ?? redactLedgerDetail(outcome.text, 120),
           jobId,
         });
         return outcome;
@@ -259,10 +298,10 @@ export class CellRunner {
           const schema = this.deps.nestedTools.getToolSchema(toolName);
           if (schema) {
             const decl = formatJsonSchemaAsTs(toolName, schema.description, schema.parameters, schema.outputSchema);
-            throw new Error(`${outcome.text}\n\nExpected signature:\n${decl}`);
+            throw makeStructuredOutcomeError(toolName, outcome, `${outcome.text}\n\nExpected signature:\n${decl}`);
           }
         }
-        throw new Error(outcome.text);
+        throw makeStructuredOutcomeError(toolName, outcome, outcome.text);
       }
 
       const errSc = outcome.structuredContent;
@@ -279,7 +318,7 @@ export class CellRunner {
         detail: outcome.text,
         jobId: errJobId,
       });
-      throw new Error(outcome.text);
+      throw makeStructuredOutcomeError(toolName, outcome, outcome.text);
     };
 
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
@@ -454,10 +493,45 @@ export class CellRunner {
         case "read": {
           const filePath = String(args[0] ?? "");
           const rawOpts = (args[1] as Record<string, unknown> | undefined) ?? {};
-          const { lineNumbers, ...nestedOpts } = rawOpts;
-          const outcome = await runNestedTool("read", "read", { path: filePath, ...nestedOpts });
+          const { lineNumbers, attach, includeData, ...nestedOpts } = rawOpts;
+          const shouldAttach = attach !== false;
+          const shouldIncludeData = includeData === true;
+          const rangeBits: string[] = [];
+          if (nestedOpts.offset !== undefined) rangeBits.push(`offset=${nestedOpts.offset}`);
+          if (nestedOpts.limit !== undefined) rangeBits.push(`limit=${nestedOpts.limit}`);
+          if (lineNumbers) rangeBits.push("lineNumbers=true");
+          if (attach === false) rangeBits.push("attach=false");
+          if (shouldIncludeData) rangeBits.push("includeData=true");
+          const ledgerDetailOverride = lineNumbers
+            ? `read ${filePath} (${rangeBits.join(", ")})`
+            : undefined;
+          const outcome = await runNestedTool(
+            "read",
+            "read",
+            { path: filePath, ...nestedOpts },
+            undefined,
+            undefined,
+            { suppressImageAttach: !shouldAttach, ledgerDetailOverride },
+          );
           if (outcome.images?.length) {
-            return { images: outcome.images, text: outcome.text };
+            const meta = (outcome.details?.imageMeta ?? outcome.structuredContent?.imageMeta) as Record<string, unknown> | undefined;
+            const mappedImages = outcome.images.map((img, i) => {
+              const m = i === 0 ? meta : undefined;
+              const bytes = typeof m?.bytes === "number" ? m.bytes : Buffer.from(img.data, "base64").byteLength;
+              return {
+                mimeType: img.mimeType,
+                bytes,
+                ...(typeof m?.originalBytes === "number" ? { originalBytes: m.originalBytes } : {}),
+                ...(typeof m?.width === "number" ? { width: m.width } : {}),
+                ...(typeof m?.height === "number" ? { height: m.height } : {}),
+                ...(typeof m?.originalWidth === "number" ? { originalWidth: m.originalWidth } : {}),
+                ...(typeof m?.originalHeight === "number" ? { originalHeight: m.originalHeight } : {}),
+                ...(typeof m?.scale === "number" ? { scale: m.scale } : {}),
+                ...(typeof m?.wasResized === "boolean" ? { wasResized: m.wasResized } : {}),
+                ...(shouldIncludeData ? { data: img.data } : {}),
+              };
+            });
+            return { text: outcome.text, attached: shouldAttach, images: mappedImages };
           }
           // Fail-closed: raw-read MUST return structuredContent.content (SPEC §5.2).
           if (!outcome.structuredContent || typeof outcome.structuredContent.content !== "string") {
@@ -493,8 +567,11 @@ export class CellRunner {
           const content = String(args[1] ?? "");
           const opts = (args[2] as { expectedHash?: string } | undefined) ?? {};
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
-            throw new Error(
-              `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
+            throw Object.assign(
+              new Error(
+                `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
+              ),
+              { code: "BACKEND_UNSUPPORTED", toolName: "write" },
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
@@ -508,6 +585,31 @@ export class CellRunner {
           const fmt = inspectTextFormat(Buffer.from(content, "utf8"));
           return outcome.structuredContent && typeof outcome.structuredContent === "object"
             ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
+            : outcome.text;
+        }
+
+        case "write_bytes": {
+          const filePath = String(args[0] ?? "");
+          const contentBase64 = String(args[1] ?? "");
+          const opts = (args[2] as { expectedHash?: string } | undefined) ?? {};
+          if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
+            throw Object.assign(
+              new Error(
+                `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
+              ),
+              { code: "BACKEND_UNSUPPORTED", toolName: "write" },
+            );
+          }
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
+          const pre = await readLocalFileWithHash(abs);
+          const expectedHash = opts.expectedHash ?? pre.hash;
+          const outcome = await runNestedTool("write", "write_bytes", {
+            path: filePath,
+            contentBase64,
+            expectedHash,
+          });
+          return outcome.structuredContent && typeof outcome.structuredContent === "object"
+            ? { ...outcome.structuredContent }
             : outcome.text;
         }
 
@@ -526,7 +628,7 @@ export class CellRunner {
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const pre = await readLocalFileWithHash(abs);
           if (!pre.exists || pre.bytes === null) {
-            throw new Error(`Cannot edit "${filePath}": file does not exist`);
+            throw Object.assign(new Error(`Cannot edit "${filePath}": file does not exist`), { code: "ENOENT", toolName: "edit" });
           }
           const original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes);
           const nextContent = applyEdits(original, edits);
@@ -552,7 +654,7 @@ export class CellRunner {
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const pre = await readLocalFileWithHash(abs);
           if (!pre.exists || pre.bytes === null) {
-            throw new Error(`Cannot modify "${filePath}": file does not exist`);
+            throw Object.assign(new Error(`Cannot modify "${filePath}": file does not exist`), { code: "ENOENT", toolName: "modify" });
           }
           // Extract strict UTF-8 LF view without altering original bytes.
           let lfView = "";

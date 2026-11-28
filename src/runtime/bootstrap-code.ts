@@ -442,10 +442,45 @@ export const PRELUDE_SOURCE = `
   };
   readFn.hex = (path, opts) => callHost("read_hex", [requirePathArg("read.hex(path, opts?)", path), opts]);
 
+  const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const encodeBytesToBase64 = (bytes) => {
+    let out = "";
+    const len = bytes.length;
+    for (let i = 0; i < len; i += 3) {
+      const a = bytes[i];
+      const hasB = i + 1 < len;
+      const hasC = i + 2 < len;
+      const b = hasB ? bytes[i + 1] : 0;
+      const c = hasC ? bytes[i + 2] : 0;
+      const triplet = (a << 16) | (b << 8) | c;
+      out += B64_CHARS[(triplet >> 18) & 63];
+      out += B64_CHARS[(triplet >> 12) & 63];
+      out += hasB ? B64_CHARS[(triplet >> 6) & 63] : "=";
+      out += hasC ? B64_CHARS[triplet & 63] : "=";
+    }
+    return out;
+  };
+  const toUint8Array = (data) => {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (nativeIsView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (nativeArrayIsArray(data)) {
+      const out = new Uint8Array(data.length);
+      for (let i = 0; i < data.length; i++) {
+        const v = data[i];
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 255) {
+          throw new TypeError("write.bytes(path, data, opts?) array elements must be integers in 0..255 (invalid element at index " + i + ")");
+        }
+        out[i] = v;
+      }
+      return out;
+    }
+    throw new TypeError("write.bytes(path, data, opts?) requires a Uint8Array, ArrayBuffer, TypedArray, or number[] of bytes (0..255)");
+  };
   const writeFn = (path, content, opts) => {
     const p = requirePathArg("write(path, content, opts?)", path);
     if (typeof content !== "string") {
-      throw new TypeError("write(path, content, opts?) requires a string content argument");
+      throw new TypeError("write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
     }
     return callHost("write", [p, content, opts]);
   };
@@ -453,6 +488,18 @@ export const PRELUDE_SOURCE = `
     const p = requirePathArg("write.json(path, val, opts?)", path);
     const indent = opts?.indent ?? 2;
     return callHost("write", [p, JSON.stringify(val, null, indent) + "\\n", opts]);
+  };
+  writeFn.bytes = (path, data, opts) => {
+    const p = requirePathArg("write.bytes(path, data, opts?)", path);
+    const u8 = toUint8Array(data);
+    return callHost("write_bytes", [p, encodeBytesToBase64(u8), opts]);
+  };
+  writeFn.base64 = (path, b64, opts) => {
+    const p = requirePathArg("write.base64(path, base64, opts?)", path);
+    if (typeof b64 !== "string") {
+      throw new TypeError("write.base64(path, base64, opts?) requires a base64 string");
+    }
+    return callHost("write_bytes", [p, b64, opts]);
   };
 
   const editFn = (path, oldOrBatch, newStr) => {

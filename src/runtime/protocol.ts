@@ -104,7 +104,7 @@ export type WorkerCommand =
       rawBlocks: Record<string, string>;
       cpuBudgetMs: number;
     }
-  | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string }
+  | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string; errorPropsJson?: string }
   | { type: "seal_cell"; reqId: string; reason: string }
   | { type: "eval_internal"; reqId: string; code: string }
   | { type: "get_meta"; reqId: string }

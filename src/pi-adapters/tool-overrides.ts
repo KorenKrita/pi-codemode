@@ -49,9 +49,24 @@ const READ_OUTPUT_SCHEMA = Type.Object({
   lineCount: Type.Integer(),
 });
 
+function makeCodedError(message: string, props: Record<string, unknown>): Error {
+  const err = new Error(message);
+  Object.assign(err, props);
+  return err;
+}
+
+function decodeStrictBase64(raw: string, path: string): Buffer {
+  const cleaned = raw.replace(/[\r\n\t ]+/g, "");
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    throw makeCodedError(`write.base64("${path}") received invalid base64 data`, { code: "EINVAL", toolName: "write" });
+  }
+  return Buffer.from(cleaned, "base64");
+}
+
 const WRITE_PARAMS = Type.Object({
   path: Type.String({ description: "File path to write" }),
   content: Type.Optional(Type.String({ description: "Full UTF-8 file content" })),
+  contentBase64: Type.Optional(Type.String({ description: "Full binary file content encoded as base64" })),
   undoToken: Type.Optional(Type.String({ description: "Internal one-time host undo token" })),
   expectedHash: Type.Optional(Type.String({ description: "Expected preimage SHA-256 hash or 'absent'" })),
 });
@@ -119,45 +134,68 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw err;
       });
       if (st?.isDirectory()) {
-        throw new Error(`Cannot read "${params.path}": path is a directory (use find() or find.paths() to list files)`);
+        throw makeCodedError(`Cannot read "${params.path}": path is a directory (use find() or find.paths() to list files)`, { code: "EISDIR", toolName: "read" });
       }
 
       const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
       if (imageMime) {
         if (refs.config.images?.blockImages) {
-          throw new Error(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`);
+          throw makeCodedError(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`, { code: "IMAGE_BLOCKED", toolName: "read" });
         }
         const bytes = await readFile(absPath);
         let finalData = bytes.toString("base64");
         let finalMime = imageMime;
         let dimNote: string | undefined;
+        let resizedInfo: { originalWidth: number; originalHeight: number; width: number; height: number; wasResized: boolean } | null = null;
         if (refs.config.images?.autoResize !== false) {
           const resized = await resizeImage(bytes, imageMime).catch(() => null);
           if (resized) {
             finalData = resized.data;
             finalMime = resized.mimeType;
             dimNote = formatDimensionNote(resized);
+            resizedInfo = {
+              originalWidth: resized.originalWidth,
+              originalHeight: resized.originalHeight,
+              width: resized.width,
+              height: resized.height,
+              wasResized: resized.wasResized,
+            };
           }
         }
+        const encodedBytes = resizedInfo?.wasResized ? Buffer.from(finalData, "base64").byteLength : bytes.byteLength;
+        const scale = resizedInfo?.wasResized && resizedInfo.width > 0 ? Number((resizedInfo.originalWidth / resizedInfo.width).toFixed(4)) : undefined;
+        const imageMeta: Record<string, unknown> = {
+          mimeType: finalMime,
+          bytes: encodedBytes,
+          ...(encodedBytes !== bytes.byteLength ? { originalBytes: bytes.byteLength } : {}),
+          ...(resizedInfo ? {
+            width: resizedInfo.width,
+            height: resizedInfo.height,
+            originalWidth: resizedInfo.originalWidth,
+            originalHeight: resizedInfo.originalHeight,
+            wasResized: resizedInfo.wasResized,
+            ...(scale !== undefined ? { scale } : {}),
+          } : {}),
+        };
         const noteLine = dimNote ? `\n${dimNote}` : "";
         return {
           content: [
             { type: "text", text: `Read image file ${params.path} (${finalMime}, ${bytes.byteLength} bytes)${noteLine}` },
             { type: "image", data: finalData, mimeType: finalMime },
           ],
-          details: { path: params.path, mimeType: finalMime },
+          details: { path: params.path, mimeType: finalMime, imageMeta },
         };
       }
 
       const info = await readLocalFileWithHash(absPath);
       if (!info.exists || info.bytes === null) {
-        throw new Error(`File not found: ${params.path}`);
+        throw makeCodedError(`File not found: ${params.path}`, { code: "ENOENT", toolName: "read" });
       }
       let rawText: string;
       try {
         rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(info.bytes);
       } catch {
-        throw new Error(`Cannot read "${params.path}" as UTF-8 text (binary or non-UTF-8 file; use read.hex() for raw bytes)`);
+        throw makeCodedError(`Cannot read "${params.path}" as UTF-8 text (binary or non-UTF-8 file; use read.hex() for raw bytes)`, { code: "INVALID_ENCODING", toolName: "read" });
       }
       const lines = rawText.split(/\r?\n/);
       let content = rawText;
@@ -170,8 +208,9 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const contentBytes = Buffer.byteLength(content, "utf8");
       if (contentBytes > MAX_TEXT_SLICE_BYTES) {
         const mb = (contentBytes / (1024 * 1024)).toFixed(1);
-        throw new Error(
+        throw makeCodedError(
           `File "${params.path}" text slice is ${mb} MB (exceeds 16 MB cell safety limit); pass { offset, limit } to read in pages or use grep().`,
+          { code: "EFBIG", toolName: "read" },
         );
       }
       return {
@@ -194,7 +233,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     parameters: writeParams,
     async execute(
       _toolCallId: string,
-      params: { path: string; content?: string; undoToken?: string; expectedHash?: string },
+      params: { path: string; content?: string; contentBase64?: string; undoToken?: string; expectedHash?: string },
       _signal: AbortSignal | undefined,
       _onUpdate: unknown,
       ctx: { cwd: string },
@@ -260,15 +299,20 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         }
       }
 
-      if (typeof params.content !== "string") {
-        throw new Error(`write("${params.path}") requires either content or undoToken`);
+      const hasText = typeof params.content === "string";
+      const hasBase64 = typeof params.contentBase64 === "string";
+      if (hasText && hasBase64) {
+        throw makeCodedError(`write("${params.path}") cannot specify both content and contentBase64`, { code: "EINVAL", toolName: "write" });
+      }
+      if (!hasText && !hasBase64) {
+        throw makeCodedError(`write("${params.path}") requires content, contentBase64, or undoToken`, { code: "EINVAL", toolName: "write" });
       }
 
       const preInfo = await readLocalFileWithHash(absPath);
       // Pre-mutation undo quota & storage readiness check (SPEC §5.4): refuse BEFORE mutating disk!
       await undoStore.assertCanRecordAsync(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
-      const nextBytes = Buffer.from(params.content, "utf8");
+      const nextBytes = hasBase64 ? decodeStrictBase64(params.contentBase64!, params.path) : Buffer.from(params.content!, "utf8");
       const res = await writeIfLocal({
         filePath: absPath,
         bytes: nextBytes,
@@ -336,7 +380,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
 
       const preInfo = await readLocalFileWithHash(absPath);
       if (!preInfo.exists || preInfo.bytes === null) {
-        throw new Error(`Cannot edit "${params.path}": file does not exist`);
+        throw makeCodedError(`Cannot edit "${params.path}": file does not exist`, { code: "ENOENT", toolName: "edit" });
       }
 
       let nextContent: string;
@@ -451,8 +495,18 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           ? `, status=${initial.status}${killedBy ? `, killedBy=${killedBy}` : ""}`
           : "";
         const safeOutput = output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
-        throw new Error(
+        throw makeCodedError(
           `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "signal"}${statusInfo})${safeOutput ? `:\n${safeOutput}` : ""}`,
+          {
+            code: wasKilled ? (killedBy === "timeout" ? "ETIMEDOUT" : "EKILLED") : "EXIT_NONZERO",
+            toolName: "bash",
+            jobId: handle.jobId,
+            exitCode,
+            status: initial.status,
+            output: safeOutput,
+            ...(killedBy ? { killedBy } : {}),
+            ...(initial.receipt?.signal ? { signal: initial.receipt.signal } : {}),
+          },
         );
       }
 

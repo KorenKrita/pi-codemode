@@ -691,6 +691,23 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           } else {
             const errHandle = vm.newError(new Error(cmd.error ?? "Host call failed"));
             try {
+              if (cmd.errorPropsJson) {
+                try {
+                  const props = JSON.parse(cmd.errorPropsJson) as Record<string, unknown>;
+                  if (props && typeof props === "object") {
+                    for (const [k, v] of Object.entries(props)) {
+                      const vh = vm.hostToHandle(v);
+                      try {
+                        vm.setProp(errHandle, k, vh);
+                      } finally {
+                        vh.dispose();
+                      }
+                    }
+                  }
+                } catch {
+                  // Ignore malformed structured error properties.
+                }
+              }
               deferred.reject(errHandle);
             } finally {
               errHandle.dispose();

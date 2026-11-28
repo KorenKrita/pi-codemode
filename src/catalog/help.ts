@@ -39,10 +39,10 @@ const TOPICS = {
   files: [
     "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string | { text: string; images: Array<{ data: string; mimeType: string }> }> (1-based offset, raw text unless lineNumbers: true; for image files, returns { text, images } AND attaches the image to the tool result)",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset, raw text unless lineNumbers: true; for image files, attaches natively by default [attach: true] and returns metadata without duplicating base64 unless includeData: true)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
-    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; QuickJS sandbox has no Node Buffer/process — use $ for binary file writes); write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
+    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
     "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (bridges literal<->regex, ignoreCase<->caseSensitive, and strict glob filtering; match file paths are relative to cwd; raw omitted unless includeRaw: true)",
@@ -115,7 +115,7 @@ const GLOBALS = {
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: PreviewOptions): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
-  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string | { text, images }>", "Read text or an image (1-based offset; raw text unless lineNumbers: true; returns { text, images } for image files). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
+  read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; raw text unless lineNumbers: true; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
   recycle: ["recycle()", "Rebuild the VM to reclaim its memory."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
@@ -125,7 +125,7 @@ const GLOBALS = {
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
   undo: ["undo(path: string, n?: number)", "Undo tracked edits, refusing to overwrite a mismatched file. See also undo.list(path?)."],
   vars: ["vars()", "List live variable names, kinds, and type/size summaries without invoking getters."],
-  write: ["write(path: string, content: string, opts?: WriteOptions)", "Write whole-file content. See also write.json(path, val, opts?)."],
+  write: ["write(path: string, content: string, opts?: WriteOptions)", "Write whole-file UTF-8 content. See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
 } satisfies Record<(typeof HOST_GLOBAL_NAMES)[number], GlobalDoc>;
 
 const SUBHELPERS = {
@@ -143,6 +143,8 @@ const SUBHELPERS = {
   "store.clear": ["store.clear(): Promise<number>", "Clear all keys from session storage and return how many were removed."],
   "undo.list": ["undo.list(path?: string)", "List tracked edits, optionally for a single path."],
   "write.json": ["write.json(path: string, val: unknown, opts?: WriteOptions)", "Serialize and write JSON."],
+  "write.bytes": ["write.bytes(path: string, data: Uint8Array | ArrayBuffer | number[], opts?: WriteOptions)", "Write raw binary bytes through conditional write queue and undo history."],
+  "write.base64": ["write.base64(path: string, base64: string, opts?: WriteOptions)", "Decode and write base64 binary data through conditional write queue and undo history."],
 } satisfies Record<string, GlobalDoc>;
 
 const globalDocs: ReadonlyMap<string, GlobalDoc> = new Map(Object.entries({ ...GLOBALS, ...SUBHELPERS }));

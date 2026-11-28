@@ -431,11 +431,23 @@ export class VmClient {
           }
         } catch (err) {
           if (this.child && this.child.connected) {
+            const errorProps: Record<string, unknown> = {};
+            if (err && typeof err === "object") {
+              const rec = err as Record<string, unknown>;
+              for (const key of ["code", "exitCode", "jobId", "status", "killedBy", "signal", "toolName", "expectedHash", "actualHash"] as const) {
+                if (rec[key] !== undefined) errorProps[key] = rec[key];
+              }
+              if (typeof rec.output === "string") {
+                errorProps.output = rec.output.length > 8192 ? `${rec.output.slice(0, 8192)}\n… (truncated)` : rec.output;
+              }
+            }
+            const hasProps = Object.keys(errorProps).length > 0;
             this.child.send({
               type: "host_result",
               callId,
               ok: false,
               error: err instanceof Error ? err.message : String(err),
+              ...(hasProps ? { errorPropsJson: JSON.stringify(errorProps) } : {}),
             } satisfies ParentToHostMessage);
           }
         }
