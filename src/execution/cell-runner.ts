@@ -928,6 +928,7 @@ export class CellRunner {
               throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "write" });
             }
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "write" });
             throw err;
           }
           const expectedHash = opts.expectedHash ?? pre.hash;
@@ -982,6 +983,7 @@ export class CellRunner {
               throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "write" });
             }
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "write" });
             throw err;
           }
           const expectedHash = opts.expectedHash ?? pre.hash;
@@ -1021,6 +1023,7 @@ export class CellRunner {
               throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "edit" });
             }
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "edit" });
             throw err;
           }
           if (!pre.exists || pre.bytes === null) {
@@ -1081,6 +1084,7 @@ export class CellRunner {
               throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "modify" });
             }
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "modify" });
             throw err;
           }
           if (!pre.exists || pre.bytes === null) {
@@ -1126,12 +1130,20 @@ export class CellRunner {
             throw err;
           }
           const nextText = nextBytes.toString("utf8");
-          const outcome = await runNestedTool("write", "modify", {
-            path: filePath,
-            content: nextText,
-            expectedHash: prep.preHash,
-            ...(this.deps.nestedTools.isOwnFileOverrideActive("write") ? { mutationOp: "modify" } : {}),
-          });
+          let outcome: NestedToolOutcome;
+          try {
+            outcome = await runNestedTool("write", "modify", {
+              path: filePath,
+              content: nextText,
+              expectedHash: prep.preHash,
+              ...(this.deps.nestedTools.isOwnFileOverrideActive("write") ? { mutationOp: "modify" } : {}),
+            });
+          } catch (err) {
+            if (err && typeof err === "object" && (err as { toolName?: unknown }).toolName === "write") {
+              (err as { toolName: string }).toolName = "modify";
+            }
+            throw err;
+          }
           const fmt = inspectTextFormat(nextBytes);
           return outcome.structuredContent && typeof outcome.structuredContent === "object"
             ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }

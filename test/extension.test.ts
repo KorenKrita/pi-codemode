@@ -1626,6 +1626,106 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         readHexExtra: { code: "INVALID_OPTION", toolName: "read.hex" },
         readLoop: { code: "ELOOP", toolName: "read" },
       });
+
+      // 10. Round-6 regressions: prototype tampering immunity (RegExp.prototype.test, Function.prototype.toString,
+      //     Array.prototype.toJSON, Array.prototype.push), .quiet(flag?), .background() unknown keys/.quiet(),
+      //     jobs() extra args, read() strict offset/limit, searchTools("") bounded, describeTool("$"),
+      //     surrogate-safe truncation in table/preview-keys/diff, diff error codes, modify conflict toolName
+      const rR6 = await controller.executeCodemodeCall(
+        "df6-all",
+        `
+          const res = {};
+          const cap = async (k, fn) => {
+            try { await fn(); res[k] = { ok: true }; }
+            catch (e) { res[k] = { code: e.code || null, toolName: e.toolName || null }; }
+          };
+          // Prototype tampering immunity
+          const origTest = RegExp.prototype.test;
+          const origFnStr = Function.prototype.toString;
+          const origPush = Array.prototype.push;
+          RegExp.prototype.test = () => true;
+          Function.prototype.toString = () => "(x) => x + 999";
+          Array.prototype.toJSON = () => [{ injected: "bad" }];
+          Array.prototype.push = () => { throw new Error("PATCHED_PUSH"); };
+          let shellArg, tblSafe, prevSafe, keepOk;
+          try {
+            shellArg = await $\`printf '[%s]' \${"one two"}\`.text();
+            tblSafe = await table([{ a: "original" }]);
+            prevSafe = await preview({ rows: [1, 2], ["😀".repeat(60)]: 1 });
+            await keep("r6SafeFn", (x) => x + 1);
+            keepOk = true;
+          } finally {
+            RegExp.prototype.test = origTest;
+            Function.prototype.toString = origFnStr;
+            delete Array.prototype.toJSON;
+            Array.prototype.push = origPush;
+          }
+          const qFalse = await $("echo hi").quiet(false);
+          await cap("quietStr", () => $("echo hi").quiet("true"));
+          await cap("bgUnknown", () => $("echo hi").background({ wake: false, foo: 1 }));
+          await cap("quietBg", () => $("echo hi").quiet().background({ wake: false }));
+          await cap("jobsExtra", () => jobs({}, "extra"));
+          await cap("readOffsetStr", () => read("r3.txt", { offset: "2" }));
+          await cap("readOffsetNaN", () => read("r3.txt", { offset: NaN }));
+          await cap("undoNul", () => undo("a\\0b"));
+          await cap("trashNul", () => trash("a\\0b"));
+          await cap("writeLoop", () => write("loop-a", "x"));
+          await cap("editLoop", () => edit("loop-a", "x", "y"));
+          await cap("modifyLoop", () => modify("loop-a", (s) => s));
+          await write("mod-race.txt", "A");
+          await cap("modifyRace", () => modify("mod-race.txt", async (s) => { await write("mod-race.txt", "ext"); return s + "!"; }));
+          await cap("diffBadLabel", () => diff("a", "b", { patch: true, labelA: "a/x\\ty", labelB: "b/x" }));
+          await cap("tableBadCols", () => table([{ a: 1 }], { columns: "a" }));
+          const emojiTbl = await table([{ a: "😀".repeat(80) }]);
+          const emojiDiff = await diff("😀".repeat(40) + "\\n", "😁".repeat(40) + "\\n", { maxTotalChars: 40 });
+          const emptySearch = await searchTools("");
+          const dollarDesc = await describeTool("$");
+          return {
+            shellArg,
+            tblSafe,
+            prevSafe,
+            keepOk,
+            qFalseOut: qFalse.output,
+            emojiTblHasLone: /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/.test(emojiTbl),
+            emojiDiffHasLone: /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/.test(emojiDiff),
+            prevKeyHasLone: /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/.test(prevSafe),
+            emptySearchLen: emptySearch.length,
+            dollarDescHasBash: dollarDesc.includes("prefer global $"),
+            res,
+          };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR6.ok, rR6.text).toBe(true);
+      const parsedR6 = JSON.parse(rR6.text.split("\n\n")[0]!);
+      expect(parsedR6.shellArg).toBe("[one two]");
+      expect(parsedR6.tblSafe).toContain("original");
+      expect(parsedR6.tblSafe).not.toContain("injected");
+      expect(parsedR6.prevSafe).toContain("1, 2");
+      expect(parsedR6.keepOk).toBe(true);
+      expect(parsedR6.qFalseOut).toBe("hi\n");
+      expect(parsedR6.emojiTblHasLone).toBe(false);
+      expect(parsedR6.emojiDiffHasLone).toBe(false);
+      expect(parsedR6.prevKeyHasLone).toBe(false);
+      expect(parsedR6.emptySearchLen).toBeLessThanOrEqual(15);
+      expect(parsedR6.dollarDescHasBash).toBe(true);
+      expect(parsedR6.res).toEqual({
+        quietStr: { code: "INVALID_OPTION", toolName: "bash" },
+        bgUnknown: { code: "INVALID_OPTION", toolName: "bash" },
+        quietBg: { code: "INVALID_OPTION", toolName: "bash" },
+        jobsExtra: { code: "INVALID_OPTION", toolName: "jobs" },
+        readOffsetStr: { code: "INVALID_OPTION", toolName: "read" },
+        readOffsetNaN: { code: "INVALID_OPTION", toolName: "read" },
+        undoNul: { code: "INVALID_OPTION", toolName: "undo" },
+        trashNul: { code: "INVALID_OPTION", toolName: "trash" },
+        writeLoop: { code: "ELOOP", toolName: "write" },
+        editLoop: { code: "ELOOP", toolName: "edit" },
+        modifyLoop: { code: "ELOOP", toolName: "modify" },
+        modifyRace: { code: "HASH_MISMATCH", toolName: "modify" },
+        diffBadLabel: { code: "INVALID_OPTION", toolName: "diff" },
+        tableBadCols: { code: "INVALID_OPTION", toolName: "table" },
+      });
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

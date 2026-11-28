@@ -119,6 +119,13 @@ export const PRELUDE_SOURCE = `
   const nativeGetPrototypeOf = Object.getPrototypeOf;
   const nativeHasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const nativeArrayIsArray = Array.isArray;
+  const nativeArrayPush = Array.prototype.push;
+  const nativeArrayJoin = Array.prototype.join;
+  const nativeArrayMap = Array.prototype.map;
+  const nativeArraySome = Array.prototype.some;
+  const nativeFnToString = Function.prototype.toString;
+  const nativeRegExpTest = RegExp.prototype.test;
+  const nativeStrReplace = String.prototype.replace;
   const nativeIsView = ArrayBuffer.isView;
   const nativeMapSize = nativeGetOwnPropDesc(Map.prototype, "size")?.get;
   const nativeSetSize = nativeGetOwnPropDesc(Set.prototype, "size")?.get;
@@ -549,10 +556,11 @@ export const PRELUDE_SOURCE = `
   };
 
   // Chainable shell builder ($)
+  const SAFE_SHELL_ARG_RE = /^[A-Za-z0-9_./:@%+=,-]+$/;
   const shellEscapeArg = (v) => {
     const s = String(v);
-    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
-    return "'" + s.replace(/'/g, "'\\\\''") + "'";
+    if (nativeRegExpTest.call(SAFE_SHELL_ARG_RE, s)) return s;
+    return "'" + nativeStrReplace.call(s, /'/g, "'\\\\''") + "'";
   };
 
   const makeShellBuilder = (command, opts = {}, capturedStack = "", capturedGen = activeCellGen) => {
@@ -688,15 +696,32 @@ export const PRELUDE_SOURCE = `
         }
         return nextBuilder({ ...cfg, waitForMs: Math.trunc(ms) });
       },
-      background(options) {
-        const wake = options?.wake;
+      background(options, ...extra) {
+        if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+          const e = new TypeError("background({ wake }) takes only 1 argument");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        if (!options || typeof options !== "object" || Array.isArray(options)) {
+          const e = new TypeError("background({wake}): wake must be a boolean");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        for (const k of nativeObjectKeys(options)) {
+          if (k !== "wake") {
+            const e = new TypeError('background(opts): unknown option "' + k + '" (allowed: wake)');
+            e.code = "INVALID_OPTION"; e.toolName = "bash";
+            throw e;
+          }
+        }
+        const wake = options.wake;
         if (typeof wake !== "boolean") {
           const e = new TypeError("background({wake}): wake must be a boolean");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        if (cfg.waitForMs !== undefined || cfg.mode !== "full") {
-          const e = new TypeError("background() returns a job handle; use it instead of waitFor(), text(), lines() or json()");
+        if (cfg.waitForMs !== undefined || cfg.mode !== "full" || cfg.quiet) {
+          const e = new TypeError("background() returns a job handle; use it instead of waitFor(), quiet(), text(), lines() or json()");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
@@ -710,13 +735,18 @@ export const PRELUDE_SOURCE = `
         }
         return nextBuilder({ ...cfg, nothrow: flag });
       },
-      quiet() {
-        if (cfg.mode !== "full") {
+      quiet(flag = true) {
+        if (typeof flag !== "boolean") {
+          const e = new TypeError(".quiet(flag?) requires a boolean when provided");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        if (flag && cfg.mode !== "full") {
           const e = new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        return nextBuilder({ ...cfg, quiet: true });
+        return nextBuilder({ ...cfg, quiet: flag });
       },
       survive(flag = true) {
         if (typeof flag !== "boolean") {
@@ -899,6 +929,15 @@ export const PRELUDE_SOURCE = `
       budgetRemaining -= chunk.length;
       return chunk;
     };
+    const safeCut = (s, max) => {
+      let cut = Math.max(0, max);
+      if (cut > 0 && cut < s.length) {
+        const hi = s.charCodeAt(cut - 1);
+        const lo = s.charCodeAt(cut);
+        if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) cut--;
+      }
+      return s.slice(0, cut);
+    };
     const safeThrown = (err) => {
       let detail = "";
       try {
@@ -914,17 +953,17 @@ export const PRELUDE_SOURCE = `
           detail = "unprintable error";
         }
       }
-      if (detail.length > 160) detail = detail.slice(0, 159) + "…";
+      if (detail.length > 160) detail = safeCut(detail, 159) + "…";
       return consume("[Thrown: " + detail + "]");
     };
-    const renderKey = (k) => (k.length <= 80 ? k : k.slice(0, 79) + "…");
+    const renderKey = (k) => (k.length <= 80 ? k : safeCut(k, 79) + "…");
     const joinBlock = (open, close, items, depth, spaceInside) => {
       if (items.length === 0) return open + close;
-      const inline = spaceInside ? open + " " + items.join(", ") + " " + close : open + items.join(", ") + close;
-      if (!items.some((s) => s.includes("\\n")) && inline.length <= 80) return inline;
+      const inline = spaceInside ? open + " " + nativeArrayJoin.call(items, ", ") + " " + close : open + nativeArrayJoin.call(items, ", ") + close;
+      if (!nativeArraySome.call(items, (s) => s.includes("\\n")) && inline.length <= 80) return inline;
       const pad = "  ".repeat(depth + 1);
       const closePad = "  ".repeat(depth);
-      return open + "\\n" + items.map((it) => pad + it).join(",\\n") + "\\n" + closePad + close;
+      return open + "\\n" + nativeArrayMap.call(items, (it) => pad + it).join(",\\n") + "\\n" + closePad + close;
     };
     const render = (v, depth) => {
       if (budgetRemaining <= 0) return "…";
@@ -1008,12 +1047,12 @@ export const PRELUDE_SOURCE = `
               try {
                 propVal = v[k];
               } catch (err) {
-                shown.push(consume(renderKey(k)) + ": " + safeThrown(err));
+                nativeArrayPush.call(shown, consume(renderKey(k)) + ": " + safeThrown(err));
                 continue;
               }
-              shown.push(consume(renderKey(k)) + ": " + render(propVal, depth + 1));
+              nativeArrayPush.call(shown, consume(renderKey(k)) + ": " + render(propVal, depth + 1));
             }
-            if (extraKeys.length > maxItems) shown.push("… +" + (extraKeys.length - maxItems) + " keys");
+            if (extraKeys.length > maxItems) nativeArrayPush.call(shown, "… +" + (extraKeys.length - maxItems) + " keys");
             return consume(header) + " " + joinBlock("{", "}", shown, depth, true);
           }
           if (nativeIsView(v)) {
@@ -1035,17 +1074,17 @@ export const PRELUDE_SOURCE = `
             const limit = Math.min(len, maxItems);
             for (let i = 0; i < limit; i++) {
               if (budgetRemaining <= 0) {
-                shown.push("… +" + (len - i) + " more");
+                nativeArrayPush.call(shown, "… +" + (len - i) + " more");
                 return consume(name + "(" + len + ")") + " " + joinBlock("[", "]", shown, depth, false);
               }
               try {
                 const item = v[i];
-                shown.push(consume(typeof item === "bigint" ? String(item) + "n" : String(item)));
+                nativeArrayPush.call(shown, consume(typeof item === "bigint" ? String(item) + "n" : String(item)));
               } catch (err) {
-                shown.push(safeThrown(err));
+                nativeArrayPush.call(shown, safeThrown(err));
               }
             }
-            if (len > maxItems) shown.push("… +" + (len - maxItems) + " more");
+            if (len > maxItems) nativeArrayPush.call(shown, "… +" + (len - maxItems) + " more");
             return consume(name + "(" + len + ")") + " " + joinBlock("[", "]", shown, depth, false);
           }
           if (nativeMapSize) {
@@ -1058,14 +1097,14 @@ export const PRELUDE_SOURCE = `
               try {
                 for (const pair of nativeMapEntries.call(v)) {
                   if (i >= maxItems || budgetRemaining <= 0) {
-                    shown.push("… +" + (mapSize - i) + " more");
+                    nativeArrayPush.call(shown, "… +" + (mapSize - i) + " more");
                     return consume("Map(" + mapSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
                   }
-                  shown.push(render(pair[0], depth + 1) + " => " + render(pair[1], depth + 1));
+                  nativeArrayPush.call(shown, render(pair[0], depth + 1) + " => " + render(pair[1], depth + 1));
                   i++;
                 }
               } catch (err) {
-                shown.push(safeThrown(err));
+                nativeArrayPush.call(shown, safeThrown(err));
               }
               return consume("Map(" + mapSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
             }
@@ -1080,14 +1119,14 @@ export const PRELUDE_SOURCE = `
               try {
                 for (const sv of nativeSetValues.call(v)) {
                   if (i >= maxItems || budgetRemaining <= 0) {
-                    shown.push("… +" + (setSize - i) + " more");
+                    nativeArrayPush.call(shown, "… +" + (setSize - i) + " more");
                     return consume("Set(" + setSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
                   }
-                  shown.push(render(sv, depth + 1));
+                  nativeArrayPush.call(shown, render(sv, depth + 1));
                   i++;
                 }
               } catch (err) {
-                shown.push(safeThrown(err));
+                nativeArrayPush.call(shown, safeThrown(err));
               }
               return consume("Set(" + setSize + ")") + " " + joinBlock("{", "}", shown, depth, true);
             }
@@ -1105,19 +1144,19 @@ export const PRELUDE_SOURCE = `
             const limit = Math.min(arrLen, maxItems);
             for (let i = 0; i < limit; i++) {
               if (budgetRemaining <= 0) {
-                shown.push("… +" + (arrLen - i) + " more");
+                nativeArrayPush.call(shown, "… +" + (arrLen - i) + " more");
                 return joinBlock("[", "]", shown, depth, false);
               }
               let elem;
               try {
                 elem = v[i];
               } catch (err) {
-                shown.push(safeThrown(err));
+                nativeArrayPush.call(shown, safeThrown(err));
                 continue;
               }
-              shown.push(render(elem, depth + 1));
+              nativeArrayPush.call(shown, render(elem, depth + 1));
             }
-            if (arrLen > maxItems) shown.push("… +" + (arrLen - maxItems) + " more");
+            if (arrLen > maxItems) nativeArrayPush.call(shown, "… +" + (arrLen - maxItems) + " more");
             return joinBlock("[", "]", shown, depth, false);
           }
           let keys;
@@ -1131,7 +1170,7 @@ export const PRELUDE_SOURCE = `
           const limit = Math.min(keys.length, maxItems);
           for (let i = 0; i < limit; i++) {
             if (budgetRemaining <= 0) {
-              shown.push("… +" + (keys.length - i) + " keys");
+              nativeArrayPush.call(shown, "… +" + (keys.length - i) + " keys");
               return joinBlock("{", "}", shown, depth, true);
             }
             const k = keys[i];
@@ -1139,12 +1178,12 @@ export const PRELUDE_SOURCE = `
             try {
               propVal = v[k];
             } catch (err) {
-              shown.push(consume(renderKey(k)) + ": " + safeThrown(err));
+              nativeArrayPush.call(shown, consume(renderKey(k)) + ": " + safeThrown(err));
               continue;
             }
-            shown.push(consume(renderKey(k)) + ": " + render(propVal, depth + 1));
+            nativeArrayPush.call(shown, consume(renderKey(k)) + ": " + render(propVal, depth + 1));
           }
-          if (keys.length > maxItems) shown.push("… +" + (keys.length - maxItems) + " keys");
+          if (keys.length > maxItems) nativeArrayPush.call(shown, "… +" + (keys.length - maxItems) + " keys");
           return joinBlock("{", "}", shown, depth, true);
         } finally {
           active.delete(v);
@@ -1159,19 +1198,29 @@ export const PRELUDE_SOURCE = `
   };
 
   const READ_ALLOWED_KEYS = new Set(["offset", "limit", "lineNumbers", "attach", "includeData"]);
-  const readFn = (path, opts) => {
+  const readFn = (path, opts, ...extra) => {
     const p = requirePathArg("read(path, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("read", "read(path, opts?) takes at most 2 arguments");
+    }
     if (opts !== undefined) {
       if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
-        const e = new TypeError("read(path, opts?) options must be an object ({ offset?, limit?, lineNumbers?, attach?, includeData? })");
-        e.code = "INVALID_OPTION"; e.toolName = "read";
-        throw e;
+        throw invalidOptionError("read", "read(path, opts?) options must be an object ({ offset?, limit?, lineNumbers?, attach?, includeData? })");
       }
       for (const k of nativeObjectKeys(opts)) {
         if (!READ_ALLOWED_KEYS.has(k)) {
-          const e = new TypeError('read(path, opts): unknown option "' + k + '" (allowed: offset, limit, lineNumbers, attach, includeData)');
-          e.code = "INVALID_OPTION"; e.toolName = "read";
-          throw e;
+          throw invalidOptionError("read", 'read(path, opts): unknown option "' + k + '" (allowed: offset, limit, lineNumbers, attach, includeData)');
+        }
+      }
+      if (opts.offset !== undefined && (typeof opts.offset !== "number" || !Number.isFinite(opts.offset))) {
+        throw invalidOptionError("read", "read(path, opts): offset must be a finite integer >= 1");
+      }
+      if (opts.limit !== undefined && (typeof opts.limit !== "number" || !Number.isFinite(opts.limit))) {
+        throw invalidOptionError("read", "read(path, opts): limit must be a finite integer >= 1");
+      }
+      for (const bk of ["lineNumbers", "attach", "includeData"]) {
+        if (opts[bk] !== undefined && typeof opts[bk] !== "boolean") {
+          throw invalidOptionError("read", "read(path, opts): " + bk + " must be a boolean");
         }
       }
     }
@@ -1460,26 +1509,26 @@ export const PRELUDE_SOURCE = `
     if (typeof path !== "string" || !path.trim()) {
       throw invalidOptionError("undo", "undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.");
     }
+    const p = requirePathArg("undo(path, steps = 1)", path);
     if (extra.length > 0 && extra.some((a) => a !== undefined)) {
       throw invalidOptionError("undo", "undo(path, steps = 1) takes at most 2 arguments");
     }
     if (typeof steps !== "number" || !Number.isInteger(steps) || steps < 1) {
       throw invalidOptionError("undo", "undo(path, steps = 1): steps must be a positive integer >= 1");
     }
-    return callHost("undo", [path, steps]);
+    return callHost("undo", [p, steps]);
   };
   undoFn.list = (path, ...extra) => {
     if (extra.length > 0 && extra.some((a) => a !== undefined)) {
       throw invalidOptionError("undo.list", "undo.list(path?) takes at most 1 argument");
     }
-    if (path !== undefined && (typeof path !== "string" || !path.trim())) {
-      throw invalidOptionError("undo.list", "undo.list(path?) requires a non-empty path string when provided");
-    }
+    if (path !== undefined) requirePathArg("undo.list(path?)", path);
     return callHost("undo_list", [path]);
   };
-  const trashFn = (path, opts) => {
-    if (typeof path !== "string" || !path.trim()) {
-      throw invalidOptionError("trash", "trash(path) requires a non-empty file or directory path string");
+  const trashFn = (path, opts, ...extra) => {
+    const p = requirePathArg("trash(path, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("trash", "trash(path, opts?) takes at most 2 arguments");
     }
     if (opts !== undefined) {
       if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
@@ -1494,7 +1543,7 @@ export const PRELUDE_SOURCE = `
         throw invalidOptionError("trash", "trash(path, opts): ignoreMissing must be a boolean");
       }
     }
-    return callHost("trash", [path, opts]);
+    return callHost("trash", [p, opts]);
   };
 
   const keepFn = (name, fn) => {
@@ -1504,7 +1553,7 @@ export const PRELUDE_SOURCE = `
     if (typeof fn !== "function") {
       throw invalidOptionError("keep", "keep(name, fn) requires a pure function, arrow function, or async function");
     }
-    const fnSource = Function.prototype.toString.call(fn);
+    const fnSource = nativeFnToString.call(fn);
     return callHost("keep", [name, fnSource]).then((res) => {
       keptThisCell[name] = true;
       ns[name] = fn;
@@ -1669,13 +1718,32 @@ export const PRELUDE_SOURCE = `
           return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
         }
       };
-      const explicitCols =
-        opts && typeof opts === "object" && nativeArrayIsArray(opts.columns)
-          ? opts.columns.map((c) => String(c))
-          : null;
+      let explicitCols = null;
+      let cleanOpts;
+      if (opts !== undefined) {
+        if (!opts || typeof opts !== "object" || nativeArrayIsArray(opts)) {
+          throw invalidOptionError("table", "table(rows, opts?) options must be an object");
+        }
+        cleanOpts = Object.create(null);
+        for (const ok of nativeObjectKeys(opts)) {
+          const ov = opts[ok];
+          if (ok === "columns") {
+            if (ov !== undefined) {
+              if (!nativeArrayIsArray(ov)) {
+                throw invalidOptionError("table", "table(rows, opts): columns must be an array of column names");
+              }
+              explicitCols = nativeArrayMap.call(ov, (c) => String(c));
+              nativeDefProp(explicitCols, "toJSON", { value: undefined, enumerable: false, configurable: true });
+              cleanOpts.columns = explicitCols;
+            }
+          } else {
+            cleanOpts[ok] = ov;
+          }
+        }
+      }
       // Preserve own keys whose value is undefined across the JSON host bridge (JSON.stringify omits undefined values).
       // When explicit columns are provided, read ONLY those keys without touching unrequested getters or ownKeys.
-      const normalizedRows = rows.map((row) => {
+      const normalizedRows = nativeArrayMap.call(rows, (row) => {
         if (!row || typeof row !== "object" || nativeArrayIsArray(row)) return safeCellVal(row);
         const out = Object.create(null);
         let keys;
@@ -1710,7 +1778,9 @@ export const PRELUDE_SOURCE = `
         }
         return out;
       });
-      return callHost("table", [normalizedRows, opts]);
+      // Neutralize tampered Array.prototype.toJSON before crossing JSON bridge
+      nativeDefProp(normalizedRows, "toJSON", { value: undefined, enumerable: false, configurable: true });
+      return callHost("table", [normalizedRows, cleanOpts]);
     },
     diff: (a, b, opts) => callHost("diff", [a, b, opts]),
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
@@ -1743,7 +1813,10 @@ export const PRELUDE_SOURCE = `
     advisor: (...args) => callHost("advisor", args),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
-    jobs: (opts) => {
+    jobs: (opts, ...extra) => {
+      if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+        throw invalidOptionError("jobs", "jobs(opts?) takes at most 1 argument");
+      }
       const VALID_JOB_STATUSES = new Set(["starting", "running", "exited", "killed", "unknown"]);
       if (opts !== undefined) {
         if (!opts || typeof opts !== "object" || Array.isArray(opts)) {

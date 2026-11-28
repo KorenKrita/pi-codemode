@@ -44,7 +44,7 @@ const TOPICS = {
   jobs: [
     "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh; interpolated values in tagged templates are shell-quoted automatically — wrap intentional raw shell fragments in $.raw(val)). .timeout(ms) sets the kill deadline (1..14400000); .waitFor(ms) sets the observation budget (0..2147483647; positive .waitFor(ms) may schedule a completion wakeup if the job is still running — use .background({ wake: false }) + handle.waitFor(ms) for silent observation); .quiet() sets output to \"\" on the resolved job object (cannot be combined with .text()/.lines()/.json()). Captures up to the last 64 KiB of merged stdout/stderr decoded as UTF-8 (`truncated: true` on the resolved job object when output exceeded 64 KiB; redirect large or binary output to a file for exact bytes). For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job, including after a pending handle wait or same-session tree navigation. If you directly observe that job finish (e.g. handle.status() or handle.waitFor(ms)) before delivery, its follow-up is cancelled; listing jobs() does not cancel it. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup, but a later pending handle.waitFor(ms) can still schedule one (use .background({ wake: false }) when later waits must stay silent). Use jobs({ running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }) or job(id) to inspect jobs.",
     "Signatures & return shapes:",
-    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet().survive(flag?) -> Promise<{ jobId, state, exitCode?, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
+    "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow(flag?).quiet(flag?).survive(flag?) -> Promise<{ jobId, state, exitCode?, output, truncated?, outputBytes?, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'host_exit' | 'abort' | 'supervisor_error'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object; legacy object form $(cmd, { cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? }) enforces the same validation)",
     "- $(cmd).text(): Promise<string | JobHandle> (strips trailing newline; returns running JobHandle if .waitFor(ms) expires before exit); same JobHandle fallback for $(cmd).json() and $(cmd).lines() (.text()/.lines() do not signal 64 KiB truncation — check .truncated on plain await $()); $.raw(val) for unquoted fragments inside tagged $ templates",
     "- jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
@@ -74,9 +74,9 @@ const GLOBALS = {
   advisor: ["advisor()", "Consult the advisor and end this cell."],
   ask: ["ask(questions: AskQuestion[])", "Ask the user and end this cell; inspect the structured outcome."],
   console: ["console.log(...args: unknown[])", "Emit a console message; also supports info, warn, and error."],
-  describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean })", "List live MCP namespaces or inspect one namespace's tools (supports filter/prefix/namesOnly/limit/full)."],
+  describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean; structured?: boolean })", "List live MCP namespaces or inspect one namespace's tools (supports filter/prefix/namesOnly/limit/full/structured)."],
   describeTool: ["describeTool(name: string, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines. signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
-  diff: ["diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applyable patches)."],
+  diff: ["diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applyable patches — labels cannot contain NUL/CR/LF/tab, patch mode enforces min context 1 and hard cap 4000 lines)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value)."],
   ffind: ["ffind(args: FfindArgs)", "Search paths by fuzzy frecency."],
@@ -99,8 +99,8 @@ const GLOBALS = {
   preview: ["preview(val: unknown, opts?: PreviewOptions): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
   read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; whole-file text preserves BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
-  recycle: ["recycle()", "Rebuild the VM to reclaim its memory."],
-  searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools. Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
+  recycle: ["recycle()", "After this cell, reset guest globals, bindings, and `_` to reclaim memory; branch-kept helpers and session store survive."],
+  searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools (default limit 15; multi-word queries AND-match; pass { full: true } for untruncated descriptions and no default limit). Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
   store: ["store(key: string, val: unknown)", "Write a value to session storage, not encrypted snapshots."],
   table: ["table(rows: unknown[], opts?: TableOptions): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
@@ -246,9 +246,10 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
     return `// Call directly as ${adapter.global}(args) (or tools.${sName}(args))`;
   }
   if (SHADOWED_BUILTIN_TOOLS.has(tool.name)) {
-    const g = GLOBALS[tool.name as keyof typeof GLOBALS];
+    const globalKey = tool.name === "bash" || tool.name === "powershell" ? "$" : tool.name;
+    const g = GLOBALS[globalKey as keyof typeof GLOBALS];
     const topic = tool.name === "bash" || tool.name === "powershell" ? "jobs" : "files";
-    return `// NOTE: In codemode, prefer global ${g ? g[0] : tool.name} (see help("${topic}")); below is the underlying wrapped Pi tool:`;
+    return `// NOTE: In codemode, prefer global ${g ? g[0] : globalKey} (see help("${topic}")); below is the underlying wrapped Pi tool:`;
   }
   return undefined;
 }
@@ -265,6 +266,7 @@ function withGuidelines(doc: string, guidelines?: readonly string[]): string {
 
 function normalizeToolLookupName(raw: string): string {
   const trimmed = raw.trim();
+  if (trimmed === "$") return "bash";
   const mcpCall = /^mcp\(\s*(['"])([^'"]+)\1\s*\)\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
   if (mcpCall) {
     return `${mcpCall[2]}.${mcpCall[3]}`;
@@ -367,7 +369,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
   const namespace = opts.namespace === undefined ? undefined : resolveNamespace(opts.namespace, snapshot, tools)?.namespace;
   if (opts.namespace !== undefined && namespace === undefined) return [];
 
-  const compact = trimmed.length > 0 && !opts.full;
+  const compact = !opts.full;
   const ranked: Array<{ rank: number; intentBias: number; descWordHit: boolean; result: ToolSearchResult }> = [];
   const seen = new Set<string>();
   const qNorm = scriptToolName(trimmed.toLowerCase());
@@ -529,7 +531,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
           ? relevantHits
           : ranked;
   const results = filtered.map((r) => r.result);
-  const effectiveLimit = opts.limit !== undefined ? opts.limit : trimmed.length > 0 ? DEFAULT_SEARCH_LIMIT : undefined;
+  const effectiveLimit = opts.limit !== undefined ? opts.limit : opts.full ? undefined : DEFAULT_SEARCH_LIMIT;
   return effectiveLimit === undefined ? results : results.slice(0, Math.max(0, effectiveLimit));
 }
 

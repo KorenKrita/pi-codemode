@@ -17,10 +17,20 @@ function clampInt(value: number | undefined, fallback: number, min: number, max:
   return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
+function safeSlice(text: string, maxLen: number): string {
+  let cut = Math.max(0, Math.min(text.length, maxLen));
+  if (cut > 0 && cut < text.length) {
+    const hi = text.charCodeAt(cut - 1);
+    const lo = text.charCodeAt(cut);
+    if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) cut--;
+  }
+  return text.slice(0, cut);
+}
+
 function capTotalChars(text: string, limit: number): string {
   if (text.length <= limit) return text;
   const omitted = text.length - limit;
-  return `${text.slice(0, Math.max(0, limit - 32))}… (${omitted} chars truncated)`;
+  return `${safeSlice(text, Math.max(0, limit - 32))}… (${omitted} chars truncated)`;
 }
 
 export interface PreviewOptions {
@@ -45,7 +55,7 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
   };
 
   const renderKey = (k: string): string =>
-    k.length <= MAX_PREVIEW_KEY_CHARS ? k : `${k.slice(0, MAX_PREVIEW_KEY_CHARS - 1)}…`;
+    k.length <= MAX_PREVIEW_KEY_CHARS ? k : `${safeSlice(k, MAX_PREVIEW_KEY_CHARS - 1)}…`;
   const joinPreviewBlock = (open: string, close: string, items: string[], depth: number, spaceInside: boolean): string => {
     if (items.length === 0) return `${open}${close}`;
     const inline = spaceInside ? `${open} ${items.join(", ")} ${close}` : `${open}${items.join(", ")}${close}`;
@@ -432,7 +442,7 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
       }
     }
     const single = raw.replace(/\r?\n/g, " ");
-    const clipped = single.length > maxCell ? `${single.slice(0, maxCell - 1)}…` : single;
+    const clipped = single.length > maxCell ? `${safeSlice(single, maxCell - 1)}…` : single;
     return escapeTablePipes(clipped);
   };
 
@@ -532,7 +542,10 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   if (opts.patch) {
     if (a === b) return "";
     if ([labelA, labelB].some((label) => !label.trim() || /[\0\r\n\t]/.test(label))) {
-      throw new Error("Patch labels must be non-empty and cannot contain NUL, CR, LF or tab.");
+      throw Object.assign(
+        new TypeError("Patch labels must be non-empty and cannot contain NUL, CR, LF or tab."),
+        { code: "INVALID_OPTION", toolName: "diff" },
+      );
     }
     if ((labelA === "/dev/null" && a !== "") || (labelB === "/dev/null" && b !== "")) {
       throw new Error("A /dev/null patch label requires empty content on that side.");
@@ -671,9 +684,13 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   let patchChars = out[0]!.length + out[1]!.length + 2;
   const pushLine = (line: string): void => {
     if (opts.patch) {
-      if (out.length >= maxLines) throw new Error(`Patch exceeds maxLines (${maxLines}).`);
+      if (out.length >= maxLines) {
+        throw Object.assign(new Error(`Patch exceeds maxLines (${maxLines}).`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
+      }
       patchChars += line.length + 1;
-      if (patchChars > maxTotal) throw new Error(`Patch exceeds maxTotalChars (${maxTotal}).`);
+      if (patchChars > maxTotal) {
+        throw Object.assign(new Error(`Patch exceeds maxTotalChars (${maxTotal}).`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
+      }
     }
     if (out.length < maxLines) out.push(line);
     else truncatedLines++;
