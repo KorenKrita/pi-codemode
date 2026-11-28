@@ -1,0 +1,88 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { formatUnifiedDiff, type DiffOptions } from "../src/execution/formatters.ts";
+
+const labels = { labelA: "a/named file.txt", labelB: "b/named file.txt" };
+
+function expectPatchToApply(a: string, b: string, opts: DiffOptions = {}): void {
+  const patch = formatUnifiedDiff(a, b, { ...labels, ...opts, patch: true });
+  const cwd = mkdtempSync(join(tmpdir(), "codemode-formatter-"));
+  const path = join(cwd, "named file.txt");
+  try {
+    if (opts.labelA !== "/dev/null") writeFileSync(path, a);
+    for (const args of [["apply", "--check", "-"], ["apply", "-"]]) {
+      const { status, stderr } = spawnSync("git", ["-c", "apply.whitespace=nowarn", ...args], {
+        cwd, input: patch, encoding: "utf8", timeout: 5_000,
+      });
+      expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
+    }
+    if (opts.labelB === "/dev/null") expect(existsSync(path)).toBe(false);
+    else expect(readFileSync(path)).toEqual(Buffer.from(b));
+    expect(patch.startsWith(`--- ${opts.labelA ?? labels.labelA}\n+++ ${opts.labelB ?? labels.labelB}\n`)).toBe(true);
+    expect(patch.endsWith("\n")).toBe(true);
+    expect(patch).not.toContain("# format:");
+  } finally {
+    if (existsSync(path)) unlinkSync(path);
+    rmdirSync(cwd);
+  }
+}
+
+describe("strict unified diff output", () => {
+  test.each([
+    ["LF content change", "keep\nold\nlast\n", "keep\nnew\nlast\n"],
+    ["CRLF content change", "keep\r\nold\r\nlast\r\n", "keep\r\nnew\r\nlast\r\n"],
+    ["mixed endings and unterminated context", "keep\r\nold\nlast", "keep\r\nnew\r\nlast"],
+    ["format-only mixed endings with unchanged dominant style", "a\r\nb\nc\n", "a\nb\r\nc\n"],
+    ["format-only BOM removal", "\uFEFFkeep\n", "keep\n"],
+    ["format-only BOM addition to an unterminated line", "keep", "\uFEFFkeep"],
+    ["format-only CRLF to LF", "a\r\nb\r\n", "a\nb\n"],
+    ["format-only final newline removal", "a\r\nb\n", "a\r\nb"],
+    ["format-only final newline addition", "a\r\nb", "a\r\nb\r\n"],
+    ["bare CR is content in Git line records", "old\rrest\r", "new\rrest\r"],
+    ["append after an unterminated line", "first\nlast", "first\nlast\nnext"],
+    ["insert at start", "first\n", "\nfirst\n"],
+    ["delete at end", "first\nlast\n", "first\n"],
+    ["empty preimage", "", "\n"],
+    ["empty postimage", "\uFEFF", ""],
+  ])("round-trips %s", (_name, a, b) => expectPatchToApply(a, b, { showFormat: true }));
+
+  test("creates and deletes files with /dev/null labels", () => {
+    expectPatchToApply("", "\uFEFFnew\r\nlast", { labelA: "/dev/null" });
+    expectPatchToApply("\uFEFFold\r\nlast", "", { labelB: "/dev/null" });
+  });
+
+  test("uses enough context for git apply even when zero was requested", () => {
+    expectPatchToApply("one\nold\nthree\n", "one\nnew\nthree\n", { context: 0 });
+  });
+
+  test("round-trips the large-input diff fallback", () => {
+    const prefix = "keep\r\n".repeat(640);
+    expectPatchToApply(`${prefix}old\r\nlast`, `${prefix}new\nlast`);
+  });
+
+  test("returns an empty patch for identical content", () => {
+    expect(formatUnifiedDiff("", "", { patch: true })).toBe("");
+    expect(formatUnifiedDiff("\uFEFFa\r\nb", "\uFEFFa\r\nb", { patch: true })).toBe("");
+  });
+
+  test("fails explicitly rather than returning a partial patch", () => {
+    expect(() => formatUnifiedDiff("", "added\n".repeat(20), { patch: true, maxLines: 10 })).toThrow(/maxLines/);
+    expect(() => formatUnifiedDiff("", "x".repeat(200), { patch: true, maxTotalChars: 128 })).toThrow(/maxTotalChars/);
+  });
+});
+
+describe("bounded display diff output", () => {
+  test("keeps format notes, human-readable no-op output, and truncation", () => {
+    expect(formatUnifiedDiff("\uFEFFa\r\n", "a\n")).toBe(
+      "--- a\n+++ b\n# format: BOM removed (UTF-8 BOM -> no BOM)\n# format: line endings changed (CRLF -> LF)",
+    );
+    expect(formatUnifiedDiff("", "")).toBe("(no differences)");
+    expect(formatUnifiedDiff("", "added\n".repeat(20), { maxLines: 10 })).toContain("more diff lines omitted");
+    const bounded = formatUnifiedDiff("", "x".repeat(200), { maxTotalChars: 128 });
+    expect(bounded).toContain("chars truncated");
+    expect(bounded.length).toBeLessThanOrEqual(128);
+  });
+});
