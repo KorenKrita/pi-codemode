@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, truncate, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   cleanCellCheck, computeBranchHelpersHash, ContinuityCoordinator, installTrackAIntoVm,
@@ -125,6 +125,30 @@ describe("Track A", () => {
       expect(await library.list()).toEqual([{ name: "mixed", ...original }]);
     }
     expect(await library.read("mixed")).toBe("() => 3");
+  }));
+
+  test("keeps a missing personal source reserved for its original name on case-insensitive filesystems", async () => withTemp(async (root) => {
+    const library = new PersonalLibraryStore(root);
+    await library.save("foo", "() => 1");
+    await library.save("other", "() => 2");
+    const caseSensitive = await stat(join(root, "Foo.js")).then(() => false, (err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return true;
+    });
+    const manifest = await readFile(join(root, "manifest.json"));
+    await unlink(join(root, "foo.js"));
+    if (caseSensitive) {
+      await library.save("Foo", "() => 3");
+    } else {
+      await expect(library.save("Foo", "() => 3")).rejects.toThrow(/Foo.*foo/);
+      expect(await readFile(join(root, "manifest.json"))).toEqual(manifest);
+      expect((await readdir(root)).sort()).toEqual(["manifest.json", "other.js"]);
+    }
+    await library.save("foo", "() => 4");
+    expect(await library.read("foo")).toBe("() => 4");
+    expect(await library.read("other")).toBe("() => 2");
+    expect(await library.remove("foo")).toBe(true);
+    expect(await library.read("Foo")).toBe(caseSensitive ? "() => 3" : undefined);
   }));
 
   test("serializes concurrent personal saves without losing entries or overwriting a case alias", async () => withTemp(async (root) => {

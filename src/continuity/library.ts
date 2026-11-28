@@ -102,7 +102,7 @@ export class PersonalLibraryStore {
     return entry && this.readSource(name, entry);
   }
 
-  private async assertUnsharedSource(name: string, manifest: Manifest): Promise<void> {
+  private async assertUnsharedSource(name: string, manifest: Manifest) {
     const source = await sourceStat(join(this.baseDir, `${name}.js`));
     if (!source) return;
     for (const [other, entry] of Object.entries(manifest.helpers)) {
@@ -112,6 +112,7 @@ export class PersonalLibraryStore {
         throw new Error(`Personal helper ${name} shares a source file with ${other}`);
       }
     }
+    return source;
   }
 
   async save(name: string, source: string): Promise<PersonalLibraryEntry> {
@@ -122,9 +123,9 @@ export class PersonalLibraryStore {
     return mutations.run(join(this.baseDir, "manifest.json"), async () => {
       const manifest = await this.manifest();
       const path = join(this.baseDir, entry.file);
-      await this.assertUnsharedSource(name, manifest);
-      const existing = manifest.helpers[name] !== undefined;
-      if (existing) {
+      const sourceOnDisk = await this.assertUnsharedSource(name, manifest);
+      const replace = sourceOnDisk !== undefined && manifest.helpers[name] !== undefined;
+      if (replace) {
         await writePrivateFileAtomic(path, Buffer.from(validated.canonicalSource));
       } else {
         // Exclusive creation follows the volume's filename equivalence rules,
@@ -135,6 +136,8 @@ export class PersonalLibraryStore {
         });
         try {
           try {
+            // Creating the source can make another manifest entry's missing path resolve to it.
+            await this.assertUnsharedSource(name, manifest);
             await handle.writeFile(validated.canonicalSource);
             await handle.sync();
           } finally {
@@ -149,7 +152,7 @@ export class PersonalLibraryStore {
       try {
         await this.writeManifest(manifest);
       } catch (err) {
-        if (!existing) await unlink(path).catch(() => {});
+        if (!replace) await unlink(path).catch(() => {});
         throw err;
       }
       return entry;
