@@ -303,6 +303,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           };
         } catch (err) {
           // NEVER include file content in error text (prevents NestedCallRecorder 500-char error leak, SPEC §5.4).
+          if (err instanceof WriteIfError && err.code === "POST_COMMIT_FAILED") throw err;
           const code = err instanceof WriteIfError ? err.code : "IO_ERROR";
           throw new Error(`Undo write failed for ${params.path} (${code})`);
         }
@@ -318,8 +319,6 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
 
       const preInfo = await readLocalFileWithHash(absPath);
-      // Pre-mutation undo quota & storage readiness check (SPEC §5.4): refuse BEFORE mutating disk!
-      await undoStore.assertCanRecordAsync(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = hasBase64 ? decodeStrictBase64(params.contentBase64!, params.path) : Buffer.from(params.content!, "utf8");
       const res = await writeIfLocal({
@@ -328,19 +327,14 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        beforeCommit: async (preBytes) => {
-          await undoStore.assertCanRecordAsync(preBytes);
-        },
-        afterCommit: async (commitRes) => {
-          await undoStore.recordMutation({
-            branchId,
-            toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
-            filePath: absPath,
-            preHash: commitRes.preHash,
-            postHash: commitRes.postHash,
-            preBytes: commitRes.preBytes,
-          });
-        },
+        aroundCommit: (commitRes, commit) => undoStore.recordMutationAround({
+          branchId,
+          toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
+          filePath: absPath,
+          preHash: commitRes.preHash,
+          postHash: commitRes.postHash,
+          preBytes: commitRes.preBytes,
+        }, commit),
       });
 
       return {
@@ -406,8 +400,6 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw new Error(`edit("${params.path}") requires content, edits[], or oldText + newText`);
       }
 
-      // Pre-mutation undo quota & storage readiness check (SPEC §5.4): refuse BEFORE mutating disk!
-      await undoStore.assertCanRecordAsync(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = Buffer.from(nextContent, "utf8");
       const res = await writeIfLocal({
@@ -416,19 +408,14 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        beforeCommit: async (preBytes) => {
-          await undoStore.assertCanRecordAsync(preBytes);
-        },
-        afterCommit: async (commitRes) => {
-          await undoStore.recordMutation({
-            branchId,
-            toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
-            filePath: absPath,
-            preHash: commitRes.preHash,
-            postHash: commitRes.postHash,
-            preBytes: commitRes.preBytes,
-          });
-        },
+        aroundCommit: (commitRes, commit) => undoStore.recordMutationAround({
+          branchId,
+          toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
+          filePath: absPath,
+          preHash: commitRes.preHash,
+          postHash: commitRes.postHash,
+          preBytes: commitRes.preBytes,
+        }, commit),
       });
 
       return {
