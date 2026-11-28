@@ -114,6 +114,14 @@ interface Entry extends JobMetadata {
   survived?: boolean;
 }
 
+interface WaitTail {
+  entry: Entry;
+  branchId: string;
+  ownerBranchId: string;
+  outputRevision: number;
+  tail: string;
+}
+
 class ControlUnavailable extends Error {}
 
 function readReceipt<T extends HandoffReceipt | ExitReceipt>(path: string, jobId: string): T | undefined {
@@ -167,6 +175,7 @@ export class JobManager {
   readonly receiptDir: string;
   readonly defaultShellPath?: string;
   private readonly jobs = new Map<string, Entry>();
+  private latestWaitTail?: WaitTail;
 
   constructor(opts: JobManagerOptions = {}) {
     this.runDir = resolve(opts.runDir ?? join(homedir(), ".pi", "agent", "cm", "run"));
@@ -208,8 +217,14 @@ export class JobManager {
     return entry;
   }
 
+  private forgetWaitTail(entry: Entry) {
+    if (this.latestWaitTail?.entry === entry) this.latestWaitTail = undefined;
+  }
+
   private exit(entry: Entry) {
-    return readReceipt<ExitReceipt>(join(entry.receiptDir, "exit.json"), entry.jobId);
+    const receipt = readReceipt<ExitReceipt>(join(entry.receiptDir, "exit.json"), entry.jobId);
+    if (receipt) this.forgetWaitTail(entry);
+    return receipt;
   }
 
   private snapshot(
@@ -319,7 +334,10 @@ export class JobManager {
     const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
     const launchSettled = Promise.withResolvers<void>();
     Object.assign(entry, { child, closed, token, launching: true, launchSettled: launchSettled.promise });
-    void closed.then(() => { entry.child = undefined; });
+    void closed.then(() => {
+      entry.child = undefined;
+      this.forgetWaitTail(entry);
+    });
     this.jobs.set(jobId, entry);
     opts.onJobLaunched?.(jobId);
     const ready = Promise.withResolvers<ReadyMessage>();
@@ -492,7 +510,7 @@ export class JobManager {
     const entry = this.requireJob(jobId);
     const deadline = performance.now() + ms;
     let snapshot: JobSnapshot & { tail?: string } = this.snapshot(entry, "unknown", false);
-    let cachedTail: { ownerBranchId: string; outputRevision: number; tail: string } | undefined;
+    let cachedTail: WaitTail | undefined;
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
       const exit = this.exit(entry);
@@ -505,12 +523,21 @@ export class JobManager {
           entry.ownerBranchId = response.ownerBranchId;
           const owned = this.isBranchOwned(response.ownerBranchId, branchId, branchAncestorIds);
           snapshot = this.snapshot(entry, response.status, true, response.elapsedMs, owned);
-          if (!owned || cachedTail?.ownerBranchId !== response.ownerBranchId) cachedTail = undefined;
-          if (cachedTail && cachedTail.outputRevision === response.outputRevision) {
+          const latest = this.latestWaitTail;
+          if (latest?.entry === entry &&
+            (latest.ownerBranchId !== response.ownerBranchId || latest.outputRevision !== response.outputRevision)) {
+            this.forgetWaitTail(entry);
+          }
+          // Only reuse output after this poll has independently confirmed ownership and revision.
+          const matches = (tail?: WaitTail) => tail?.entry === entry && tail.branchId === branchId &&
+            tail.ownerBranchId === response.ownerBranchId && tail.outputRevision === response.outputRevision;
+          if (!owned) cachedTail = undefined;
+          else if (!matches(cachedTail)) cachedTail = matches(this.latestWaitTail) ? this.latestWaitTail : undefined;
+          if (cachedTail) {
             snapshot.tail = cachedTail.tail;
           } else {
             const tailBudget = deadline - performance.now();
-            if (owned && tailBudget > 0) {
+            if (owned && branchId !== undefined && tailBudget > 0) {
               const output = await this.control(
                 entry,
                 { type: "tail", branchId: response.ownerBranchId },
@@ -520,8 +547,13 @@ export class JobManager {
               if (output?.type === "tail") {
                 snapshot.tail = output.tail;
                 // Use the revision of the actual output, not the preceding status response.
-                cachedTail = output.outputRevision === undefined ? undefined
-                  : { ownerBranchId: response.ownerBranchId, outputRevision: output.outputRevision, tail: output.tail };
+                if (response.outputRevision !== undefined && output.outputRevision !== undefined) {
+                  cachedTail = {
+                    entry, branchId, ownerBranchId: response.ownerBranchId,
+                    outputRevision: output.outputRevision, tail: output.tail,
+                  };
+                  if (entry.ownerBranchId === response.ownerBranchId && !this.exit(entry)) this.latestWaitTail = cachedTail;
+                }
               }
             }
           }
@@ -532,6 +564,7 @@ export class JobManager {
         if (this.exit(entry)) continue;
         snapshot = this.snapshot(entry, "unknown", false);
         cachedTail = undefined;
+        this.forgetWaitTail(entry);
       }
       const left = deadline - performance.now();
       if (left <= 0) continue;
@@ -569,6 +602,7 @@ export class JobManager {
     try {
       const response = await this.control(entry, { type: "kill", branchId: effectiveBranchId });
       if (response.type !== "kill") throw new Error("Unexpected kill response");
+      this.forgetWaitTail(entry);
       return {
         receipt: response.receipt,
         disposition: response.receipt.killedBy === "requested" ? "killed" : "already_terminal",
@@ -619,6 +653,7 @@ export class JobManager {
     }
     const response = await this.control(entry, { type: "adopt", newBranchId, auditNote });
     if (response.type !== "adopt") throw new Error("Unexpected adoption response");
+    this.forgetWaitTail(entry);
     entry.ownerBranchId = newBranchId;
     return response.adoption;
   }

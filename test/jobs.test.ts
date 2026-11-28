@@ -203,7 +203,7 @@ posix("cross-branch callers get safe metadata and need an audited adoption for c
   }
 });
 
-posix("observation does not transfer an unchanged live tail on every poll and returns fresh output", async () => {
+posix("observation reuses an unchanged live tail across polls and waits, but not callers", async () => {
   const line = "x".repeat(1024);
   const job = await jobs.launch({
     command: `printf '%s\\n' '${line}'; while [ ! -f second ]; do sleep 0.01; done; printf 'second\\n'; while [ ! -f done ]; do sleep 0.01; done; printf 'final\\n'`,
@@ -213,23 +213,57 @@ posix("observation does not transfer an unchanged live tail on every poll and re
   const control = jobs["control"].bind(jobs);
   const transfers: string[] = [];
   let polls = 0;
+  let publishAtPoll = 0;
+  let legacy = false;
   jobs["control"] = async (...args) => {
     const [, request] = args;
     const response = await control(...args);
-    if (request.type === "status" && ++polls === 3) {
+    if (request.type === "status" && ++polls === publishAtPoll) {
       await Bun.write(join(runDir, "second"), "");
       await until(() => readFileSync(receiptPath(job.jobId, "output.log"), "utf8").endsWith("second\n") ? true : undefined);
     }
     if (response.type === "tail") transfers.push(response.tail);
-    return response;
+    return legacy && (response.type === "status" || response.type === "tail")
+      ? { ...response, outputRevision: undefined }
+      : response;
   };
   try {
-    const pending = await jobs.waitFor(job.jobId, 400, undefined, "descendant", new Set(["A"]));
-    expect(pending).toMatchObject({ outcome: "pending", tail: `${line}\nsecond\n` });
+    expect(await job.waitFor(250)).toMatchObject({ outcome: "pending", tail: `${line}\n` });
+    expect(polls).toBeGreaterThan(1);
+    expect(transfers.splice(0)).toEqual([`${line}\n`]);
+    polls = 0;
+    expect(await job.waitFor(250)).toMatchObject({ outcome: "pending", tail: `${line}\n` });
+    expect(polls).toBeGreaterThan(1);
+    expect(transfers).toEqual([]);
+
+    polls = 0;
+    publishAtPoll = 3;
+    expect(await job.waitFor(400)).toMatchObject({ outcome: "pending", tail: `${line}\nsecond\n` });
     expect(polls).toBeGreaterThan(4);
-    expect(transfers).toEqual([`${line}\n`, `${line}\nsecond\n`]);
+    expect(transfers.splice(0)).toEqual([`${line}\nsecond\n`]);
+
+    const sibling = await jobs.waitFor(job.jobId, 100, undefined, "B");
+    expect(sibling).toMatchObject({ outcome: "pending", commandSummary: "Shell command" });
+    expect(sibling).not.toHaveProperty("tail");
+    expect(transfers).toEqual([]);
+    const ancestors = new Set(["A"]);
+    expect(await jobs.waitFor(job.jobId, 100, undefined, "descendant", ancestors))
+      .toMatchObject({ outcome: "pending", tail: `${line}\nsecond\n` });
+    expect(transfers.splice(0)).toEqual([`${line}\nsecond\n`]);
+    expect(await jobs.waitFor(job.jobId, 100, undefined, "descendant")).not.toHaveProperty("tail");
+    expect(transfers).toEqual([]);
+
+    legacy = true;
+    expect(await jobs.waitFor(job.jobId, 250, undefined, "descendant", ancestors))
+      .toMatchObject({ outcome: "pending", tail: `${line}\nsecond\n` });
+    expect(transfers.length).toBeGreaterThan(0);
+    legacy = false;
+    expect(await job.waitFor(100)).toMatchObject({ outcome: "pending", tail: `${line}\nsecond\n` });
+    expect(jobs["latestWaitTail"]?.tail).toBe(`${line}\nsecond\n`);
     await Bun.write(join(runDir, "done"), "");
     expect(await job.waitFor(2000)).toMatchObject({ outcome: "finished", tail: `${line}\nsecond\nfinal\n` });
+    expect(jobs["latestWaitTail"]).toBeUndefined();
+    expect(await job.tail()).toBe(`${line}\nsecond\nfinal\n`);
   } finally {
     jobs["control"] = control;
   }
