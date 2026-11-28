@@ -549,11 +549,16 @@ export class SessionController {
         const t =
           ctx.tools.find((tool) => tool.name === name) ??
           this.lastLoadout?.callable.find((tool) => tool.name === name);
+        // Pi's runtime wrapper omits provenance; the registered tool inventory retains it.
+        const isBuiltinFind = name === "find" && this.pi.getAllTools?.().some((tool) =>
+          tool.name === name && tool.parameters === t?.parameters && tool.sourceInfo?.source === "builtin"
+        );
         return t
           ? {
               description: t.description ?? "",
               parameters: t.parameters,
               outputSchema: (t as { outputSchema?: unknown }).outputSchema,
+              isBuiltinFind,
             }
           : undefined;
       },

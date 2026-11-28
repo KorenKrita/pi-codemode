@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createFindToolDefinition, type ExtensionAPI, type ExtensionToolContext, type FindToolInput } from "@earendil-works/pi-coding-agent";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AssistantBatchLatch, CellRunner, type NestedToolExecutor } from "../src/execution/index.ts";
 import { UndoStore } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
+import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
+import { SessionController } from "../src/pi-adapters/session-controller.ts";
 import { VmClient } from "../src/runtime/index.ts";
 
 const noMatch = "No files found matching pattern";
@@ -103,4 +106,60 @@ test("a sole filename identical to the FFF no-hit notice is still a match", asyn
     isError: false, text: noMatch, details: { totalMatched: 1, totalFiles: 1, pageIndex: 0, hasMore: false },
   }));
   expect(result).toEqual([[noMatch], [noMatch]]);
+});
+
+test.skipIf(!Bun.which("fd") && !Bun.which("fdfind"))("builtin find distinguishes a sole sentinel filename from a miss without escaping its search scope", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "cm-find-builtin-"));
+  const cwd = join(tmp, "project");
+  const find = createFindToolDefinition(cwd);
+  // Pi wraps executable AgentTools without source info. getAllTools exposes provenance.
+  let sourceInfo: { source: string } | undefined = { source: "builtin" };
+  const pi = { getAllTools: () => [{ name: "find", parameters: find.parameters, sourceInfo }] } as unknown as ExtensionAPI;
+  const config = resolveCodemodeConfig({ codemode: { baseDir: tmp, jobRunDir: join(tmp, "run") } }, {});
+  const controller = new SessionController(pi, config);
+  const ctx = {
+    cwd,
+    sessionManager: { getSessionId: () => "find-paths", getLeafId: () => null, getBranch: () => [] },
+    tools: [find],
+    async executeTool(_name: string, args: FindToolInput, opts?: { signal?: AbortSignal }) {
+      const result = await find.execute("nested", args, opts?.signal, undefined, ctx);
+      return { isError: false, result };
+    },
+  } as unknown as ExtensionToolContext;
+  try {
+    await mkdir(cwd);
+    for (const dir of ["ignored", "empty"]) await mkdir(join(cwd, dir));
+    for (const dir of ["", "ignored"]) await writeFile(join(cwd, dir, noMatch), "");
+    await writeFile(join(cwd, "ignored", ".gitignore"), `${noMatch}\n`);
+
+    const actualHit = await ctx.executeTool("find", { pattern: noMatch });
+    const actualMiss = await ctx.executeTool("find", { pattern: "missing" });
+    expect(actualHit.result).toEqual({ content: [{ type: "text", text: noMatch }], details: undefined });
+    expect(actualMiss.result).toEqual(actualHit.result);
+
+    const absoluteGlob = process.platform === "win32" ? "" : `await find.paths(${JSON.stringify(join(cwd, "No*pattern"))}),`;
+    const result = await controller.executeCodemodeCall("find-paths", `
+      const name = ${JSON.stringify(noMatch)};
+      return [
+        await find.paths(name), await ffind.paths(name), await find.paths('missing'),
+        await find.paths('n* pattern'), await find.paths('./[N]o* pattern'),
+        ${absoluteGlob}
+        await find.paths(name, 'ignored'), await ffind.paths(name, 'empty'),
+        await find(name), await ffind('missing'),
+      ];
+    `, undefined, ctx);
+    expect(result.cellExec?.error).toBeUndefined();
+    expect(result.cellExec?.value).toEqual([
+      [noMatch], [noMatch], [], [noMatch], [noMatch], ...(absoluteGlob ? [[noMatch]] : []), [], [], noMatch, noMatch,
+    ]);
+
+    for (const source of [{ source: "local" }, undefined]) {
+      sourceInfo = source;
+      const override = await controller.executeCodemodeCall("override", `return await find.paths(${JSON.stringify(noMatch)});`, undefined, ctx);
+      expect(override.cellExec?.value).toEqual([]);
+    }
+  } finally {
+    await controller.shutdown();
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

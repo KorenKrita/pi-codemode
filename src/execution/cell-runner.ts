@@ -35,6 +35,7 @@ import {
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
+import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
 import { concreteSearchFile, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation } from "./search-scope.ts";
 import {
@@ -64,7 +65,7 @@ export interface NestedToolOutcome {
 export interface NestedToolExecutor {
   executeTool(name: string, args: unknown, signal?: AbortSignal): Promise<NestedToolOutcome>;
   getValidationHooks(name: string): ToolValidationHooks;
-  getToolSchema(name: string): { description: string; parameters?: unknown; outputSchema?: unknown } | undefined;
+  getToolSchema(name: string): { description: string; parameters?: unknown; outputSchema?: unknown; isBuiltinFind?: boolean } | undefined;
   isOwnFileOverrideActive(toolName: "write" | "edit"): boolean;
 }
 
@@ -338,19 +339,23 @@ export class CellRunner {
       return content;
     };
 
-    const finalizeFind = (toolName: string, path: unknown, outcome: NestedToolOutcome, wantPaths: boolean): unknown => {
+    const finalizeFind = async (toolName: string, raw: Record<string, unknown>, outcome: NestedToolOutcome, wantPaths: boolean): Promise<unknown> => {
       if (outcome.structuredContent !== undefined) return outcome.structuredContent;
-      const parameters = this.deps.nestedTools.getToolSchema(toolName)?.parameters as { properties?: Record<string, unknown> } | undefined;
-      const props = parameters?.properties;
+      const schema = this.deps.nestedTools.getToolSchema(toolName);
+      if (wantPaths && outcome.text === FIND_NO_MATCH && outcome.details === undefined && schema?.isBuiltinFind) {
+        const normalized = normalizeArgsAgainstSchema(raw, schema.parameters) as Record<string, unknown>;
+        return await confirmBuiltinFindSentinel(normalized, this.deps.cwd, signal) ? [FIND_NO_MATCH] : [];
+      }
+      // Only a recognized backend can confirm an ambiguous text-only result.
+      const props = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
       if (!props || !("cursor" in props) || !("exclude" in props)) return outcome.text;
       // Keep backend cursors opaque. External continuations must repeat path:
       // FFF resumes the index internally but does not return its auxiliary root.
-      const scoped = externalFffScope(path, this.deps.cwd);
-      const empty = "No files found matching pattern";
-      if (outcome.text === empty) {
+      const scoped = externalFffScope(raw.path, this.deps.cwd);
+      if (outcome.text === FIND_NO_MATCH) {
         const count = outcome.details?.totalMatched;
         if (typeof count === "number" && count > 0) {
-          const file = scoped ? scoped(empty) : empty;
+          const file = scoped ? scoped(FIND_NO_MATCH) : FIND_NO_MATCH;
           return wantPaths ? [file] : file;
         }
         return outcome.text;
@@ -1174,7 +1179,7 @@ export class CellRunner {
             }
           }
           const outcome = await runNestedTool("find", "find", raw);
-          return finalizeFind("find", raw.path, outcome, args[1] === true);
+          return finalizeFind("find", raw, outcome, args[1] === true);
         }
         case "notes":
         case "history": {
@@ -1194,7 +1199,7 @@ export class CellRunner {
           const snap = liveCatalog();
           const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
           const outcome = await runNestedTool(target, "ffind", raw);
-          return finalizeFind(target, raw.path, outcome, args[1] === true);
+          return finalizeFind(target, raw, outcome, args[1] === true);
         }
 
         case "image": {
