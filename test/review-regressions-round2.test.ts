@@ -11,6 +11,7 @@ import {
   normalizeArgsAgainstSchema,
   resolveMcpServerTools,
   searchTools,
+  type CatalogSnapshot,
 } from "../src/catalog/index.ts";
 import { PersonalLibraryStore } from "../src/continuity/index.ts";
 import type { KeyStore } from "../src/crypto/index.ts";
@@ -1772,7 +1773,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         diff5Lines: true,
         diffEofNotice: true,
         ffindResolved: true,
-        ffindSchemaName: "find",
+        ffindSchemaName: "ffind",
         ffindSchemaCall: "ffind",
         ffindSearchCall: "ffind",
         grepStructOk: true,
@@ -2128,6 +2129,64 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(comboSharedLast).toContain("-b");
       expect(comboSharedLast).toContain("+b");
       expect(comboSharedLast).toContain("\\ No newline at end of file");
+
+      // 19. Block 3 full-audit regressions (V20):
+      // - searchTools excludes self-reference codemode by default, returns preferred global call for wrapped built-ins (grep/find/read/$),
+      //   boosts read/list ahead of clone/create/delete on ties, and tightens description-only noise
+      // - describeTool("ffind", { argsOnly: true }) starts with runnable ffind(...) signature (alias note below)
+      // - describeNamespace supports prefix, filter, namesOnly, limit
+      // - ALL_TOOLS entries include copy-ready `call`
+      // - schema-ts renders homogeneous patternProperties (Type.Record<string, string>) as Record<string, string>
+      const v20Catalog: CatalogSnapshot = {
+        callable: [
+          { name: "codemode", description: "Run JS code." },
+          { name: "grep", description: "Search file contents." },
+          { name: "find", description: "Search files by path.", parameters: { type: "object", properties: { pattern: { type: "string" } } } },
+          { name: "bash", description: "Run shell command." },
+          { name: "history", description: "Query current session history." },
+          { name: "session_search", description: "Search past session history." },
+          { name: "session_read", description: "Read past session history verbatim." },
+          { name: "mcp__pinky__phone_logs", description: "Read Android logcat buffer (not conversation history)." },
+          { name: "mcp__t3_code__t3_project_clone", description: "Clone a project repo." },
+          { name: "mcp__t3_code__t3_project_create", description: "Create a project." },
+          { name: "mcp__t3_code__t3_project_delete", description: "Delete a project." },
+          { name: "mcp__t3_code__t3_project_list", description: "List projects." },
+          { name: "mcp__t3_code__t3_project_read", description: "Read project metadata." },
+          { name: "mcp__t3_code__t3_thread_list", description: "List threads." },
+          { name: "notes", description: "Session notebook.", parameters: { type: "object", properties: { sections: { type: "object", patternProperties: { "^(.*)$": { type: "string" } }, description: "Section map (Task, State, Decisions, Next, Refs)." } } } },
+        ],
+        getExposure: () => "codemode",
+      };
+      const codeHits = searchTools("code", v20Catalog);
+      expect(codeHits.some((h) => h.name === "codemode")).toBe(false);
+      const grepHit = searchTools("grep", v20Catalog)[0];
+      expect(grepHit?.call).toBe("grep");
+      expect(grepHit?.backendCall).toBe("tools.grep");
+      const bashHit = searchTools("bash", v20Catalog)[0];
+      expect(bashHit?.call).toBe("$");
+      expect(bashHit?.backendCall).toBe("tools.bash");
+      const projHits = searchTools("project", v20Catalog);
+      expect(projHits[0]?.call).toBe('mcp("t3_code").t3_project_list');
+      expect(projHits[1]?.call).toBe('mcp("t3_code").t3_project_read');
+      const ffindArgsOnly = describeTool("ffind", v20Catalog, { argsOnly: true });
+      expect(ffindArgsOnly.startsWith("declare const tools:")).toBe(true);
+      expect(ffindArgsOnly).toContain("ffind(args:");
+      expect(ffindArgsOnly).toContain("aliases find(args)");
+      const nsFiltered = describeNamespace("t3_code", v20Catalog, { prefix: "t3_project_", namesOnly: true, limit: 2 });
+      expect(nsFiltered).toContain("t3_project_clone, t3_project_create");
+      expect(nsFiltered).toContain("+3 more");
+      const nsFilterWord = describeNamespace("t3_code", v20Catalog, { filter: "threads" });
+      expect(nsFilterWord).toContain("t3_thread_list");
+      expect(nsFilterWord).not.toContain("t3_project_clone");
+      const notesDoc = describeTool("notes", v20Catalog, { signatureOnly: true });
+      expect(notesDoc).toContain("sections?: Record<string, string>;");
+      const allToolsCheck = await runner.run({
+        toolCallId: "tc-v20-alltools",
+        assistantEntryId: "a-v20-alltools",
+        source: "return ALL_TOOLS.every((t) => typeof t.call === 'string' && t.call.length > 0);",
+      });
+      expect(allToolsCheck.ok).toBe(true);
+      expect(allToolsCheck.cellExec?.value).toBe(true);
 
     } finally {
       await vm.dispose();

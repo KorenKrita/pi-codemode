@@ -1,5 +1,5 @@
 import { HOST_GLOBAL_NAMES } from "../source/index.ts";
-import { isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
+import { compactFirstSentence, isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
 import { inferMcpNamespace, resolveMcpServerTools } from "./mcp-resolver.ts";
 import { formatJsonSchemaAsTs } from "./schema-ts.ts";
 
@@ -28,6 +28,8 @@ export interface SearchToolsOptions {
 
 export interface ToolSearchResult {
   call: string;
+  backendCall?: string;
+  aliasOf?: string;
   name?: string;
   scriptName?: string;
   description?: string;
@@ -91,7 +93,7 @@ const GLOBALS = {
   advisor: ["advisor()", "Consult the advisor and end this cell."],
   ask: ["ask(questions: AskQuestion[])", "Ask the user and end this cell; inspect the structured outcome."],
   console: ["console.log(...args: unknown[])", "Emit a console message; also supports info, warn, and error."],
-  describeNamespace: ["describeNamespace(namespace: string)", "Show a live MCP namespace's tools and signatures."],
+  describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean })", "List live MCP namespaces or inspect one namespace's tools (supports filter/prefix/namesOnly/limit/full)."],
   describeTool: ["describeTool(name: string)", "Show a callable tool's declaration and guidelines."],
   diff: ["diff(a: string, b: string, opts?: DiffOptions): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
@@ -232,6 +234,44 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const WRAPPED_GLOBAL_CALLS: Readonly<Record<string, string>> = {
+  read: "read",
+  write: "write",
+  edit: "edit",
+  grep: "grep",
+  find: "find",
+  bash: "$",
+  powershell: "$",
+};
+
+const READ_INTENT_RE = /(?:^|_)(?:read|list|search|get|query|find|status|help|inspect|preview|snapshot|check|describe)(?:$|_)/;
+const MUTATION_INTENT_RE = /(?:^|_)(?:create|clone|delete|remove|update|write|kill|interrupt|cancel|discard|unlink|transfer|stop|set|send|run|launch)(?:$|_)/;
+
+function toolIntentBias(shortMethodLower: string): number {
+  if (READ_INTENT_RE.test(shortMethodLower)) return 0;
+  if (MUTATION_INTENT_RE.test(shortMethodLower)) return 2;
+  return 1;
+}
+
+function resolveToolCallExpr(toolName: string, ns: string | undefined): { call: string; backendCall?: string } {
+  const sName = scriptToolName(toolName);
+  if (ns) {
+    const nsScript = scriptToolName(ns);
+    const shortNs = ns.replace(/^mcp__/, "").replace(/-/g, "_");
+    const shortMethod = sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
+      ? sName.slice(nsScript.length + 2)
+      : sName;
+    return { call: `mcp("${shortNs}").${shortMethod}` };
+  }
+  if (Object.hasOwn(WRAPPED_GLOBAL_CALLS, toolName)) {
+    return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
+  }
+  if (DIRECT_GLOBAL_TOOLS.has(sName)) {
+    return { call: sName, backendCall: `tools.${sName}` };
+  }
+  return { call: `tools.${sName}` };
+}
+
 export function searchTools(query: string, snapshot: CatalogSnapshot, opts: SearchToolsOptions = {}): ToolSearchResult[] {
   const trimmed = query.trim();
   const tokens = scriptToolName(trimmed.toLowerCase()).split(/\s+/).filter(Boolean);
@@ -240,15 +280,18 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
   if (opts.namespace !== undefined && namespace === undefined) return [];
 
   const compact = trimmed.length > 0 && !opts.full;
-  const ranked: Array<{ rank: number; result: ToolSearchResult }> = [];
+  const ranked: Array<{ rank: number; intentBias: number; descWordHit: boolean; result: ToolSearchResult }> = [];
   const seen = new Set<string>();
   const qNorm = scriptToolName(trimmed.toLowerCase());
   const wordBoundaryRe = qNorm ? new RegExp(`(?:^|_)${escapeRegExp(qNorm)}(?:$|_)`) : null;
   const wordPrefixRes = tokens.map((tok) => new RegExp(`(?:^|_)${escapeRegExp(tok)}`));
+  const descWordRes = tokens.map((tok) => new RegExp(`(?:^|[^a-z0-9_])${escapeRegExp(tok)}(?:$|[^a-z0-9_])`));
 
   for (const tool of [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     if (seen.has(tool.name)) continue;
     seen.add(tool.name);
+    // Exclude self-reference `codemode` unless explicitly queried.
+    if (tool.name === "codemode" && qNorm !== "codemode" && !opts.full) continue;
     const ns = namespaceOf(tool.name, snapshot);
     if (namespace !== undefined && namespace !== ns) continue;
     const rawDesc = tool.description ?? "";
@@ -281,12 +324,15 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
       }
     }
 
-    const shortNs = ns ? ns.replace(/^mcp__/, "").replace(/-/g, "_") : undefined;
-    const callExpr = shortNs ? `mcp("${shortNs}").${shortMethod}` : `tools.${sName}`;
+    const firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
+    const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
+    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns);
     const lean = Boolean(opts.namesOnly || opts.compact);
     const params = compact || lean ? summarizeParamsInline(tool.parameters) : undefined;
     ranked.push({
       rank,
+      intentBias: tokens.length > 0 ? toolIntentBias(shortMethodLower) : 1,
+      descWordHit,
       result: lean
         ? {
             call: callExpr,
@@ -294,9 +340,10 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
           }
         : {
             call: callExpr,
+            ...(backendCall ? { backendCall } : {}),
             name: tool.name,
             scriptName: sName,
-            description: compact ? compactFirstSentence(rawDesc) : rawDesc,
+            description: compact ? compactFirstSentence(rawDesc, 120) : rawDesc,
             ...(params ? { params } : {}),
             ...(ns ? { namespace: scriptToolName(ns) } : {}),
           },
@@ -324,6 +371,8 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
         const params = compact || lean ? summarizeParamsInline(findTool.parameters) : undefined;
         ranked.push({
           rank,
+          intentBias: 0,
+          descWordHit: true,
           result: lean
             ? {
                 call: "ffind",
@@ -331,9 +380,10 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
               }
             : {
                 call: "ffind",
+                aliasOf: "find",
                 name: "ffind",
                 scriptName: "ffind",
-                description: compact ? compactFirstSentence(ffindDesc) : ffindDesc,
+                description: compact ? compactFirstSentence(ffindDesc, 120) : ffindDesc,
                 ...(params ? { params } : {}),
               },
         });
@@ -343,18 +393,23 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
 
   ranked.sort((a, b) => {
     if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.rank === 4 && a.descWordHit !== b.descWordHit) return a.descWordHit ? -1 : 1;
+    if (a.intentBias !== b.intentBias) return a.intentBias - b.intentBias;
     const ak = a.result.name ?? a.result.call;
     const bk = b.result.name ?? b.result.call;
     return ak < bk ? -1 : ak > bk ? 1 : 0;
   });
   const strongWordHits = ranked.filter((r) => r.rank <= 2);
   const nameMatches = ranked.filter((r) => r.rank <= 3);
+  const nonIncidental = ranked.filter((r) => r.rank <= 3 || r.descWordHit);
   const filtered =
-    trimmed.length > 0 && !opts.full && strongWordHits.length >= 5
+    trimmed.length > 0 && !opts.full && strongWordHits.length >= 4
       ? strongWordHits
-      : trimmed.length > 0 && !opts.full && nameMatches.length >= 5
+      : trimmed.length > 0 && !opts.full && nameMatches.length >= 3
         ? nameMatches
-        : ranked;
+        : trimmed.length > 0 && !opts.full && nonIncidental.length > 0 && nonIncidental.length < ranked.length
+          ? nonIncidental
+          : ranked;
   const results = filtered.map((r) => r.result);
   const effectiveLimit = opts.limit !== undefined ? opts.limit : trimmed.length > 0 ? DEFAULT_SEARCH_LIMIT : undefined;
   return effectiveLimit === undefined ? results : results.slice(0, Math.max(0, effectiveLimit));
@@ -362,6 +417,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
 
 export interface ToolSchemaInfo {
   call: string;
+  aliasOf?: string;
   name: string;
   scriptName: string;
   description: string;
@@ -373,6 +429,10 @@ export interface ToolSchemaInfo {
 
 export interface DescribeNamespaceOptions {
   full?: boolean;
+  filter?: string;
+  prefix?: string;
+  namesOnly?: boolean;
+  limit?: number;
 }
 
 export interface DescribeToolOptions {
@@ -389,8 +449,8 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
     const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.map((s) => s.call).join(", ")}?` : "";
     return `No callable tool named ${JSON.stringify(name)}.${hint}`;
   }
-  const aliasPrefix = ffindFallback
-    ? `// NOTE: Global ffind(args) aliases find(args) when no separate ffind tool is registered (see help("files")).\n`
+  const aliasNote = ffindFallback
+    ? `// NOTE: Global ffind(args) aliases find(args) when no separate ffind tool is registered (see help("files")).`
     : "";
   const renderedName = ffindFallback ? "ffind" : scriptToolName(tool.name);
   if (opts?.signatureOnly || opts?.argsOnly) {
@@ -398,12 +458,15 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
       signatureOnly: opts.signatureOnly,
       argsOnly: opts.argsOnly,
     });
+    if (ffindFallback) {
+      return `${body}\n${aliasNote}`;
+    }
     const hint = preferredCallHint(tool, snapshot);
-    return `${aliasPrefix}${hint ? `${hint}\n${body}` : body}`;
+    return hint ? `${hint}\n${body}` : body;
   }
   if (ffindFallback) {
     const body = formatJsonSchemaAsTs(renderedName, tool.description ?? "", tool.parameters, tool.outputSchema);
-    return `${aliasPrefix}${withGuidelines(body, snapshot.getPromptGuidelines?.(tool.name))}`;
+    return `${aliasNote}\n${withGuidelines(body, snapshot.getPromptGuidelines?.(tool.name))}`;
   }
   return toolDoc(tool, snapshot);
 }
@@ -428,12 +491,13 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   const shortNs = ns ? ns.replace(/^mcp__/, "").replace(/-/g, "_") : undefined;
   const shortMethod =
     nsScript && sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`) ? sName.slice(nsScript.length + 2) : sName;
-  const callExpr = ffindFallback ? "ffind" : shortNs ? `mcp("${shortNs}").${shortMethod}` : `tools.${sName}`;
+  const resolvedCall = ffindFallback ? { call: "ffind" } : resolveToolCallExpr(tool.name, ns);
   const guidelines = snapshot.getPromptGuidelines?.(tool.name);
   return {
-    call: callExpr,
-    name: tool.name,
-    scriptName: sName,
+    call: resolvedCall.call,
+    ...(ffindFallback ? { aliasOf: "find" } : {}),
+    name: ffindFallback ? "ffind" : tool.name,
+    scriptName: ffindFallback ? "ffind" : sName,
     description: tool.description ?? "",
     ...(ns ? { namespace: ns } : {}),
     ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
@@ -457,26 +521,7 @@ function summarizeParamsInline(parameters: unknown): string {
   return preview.join(", ");
 }
 
-function compactFirstSentence(description = ""): string {
-  const compact = description.trim().replace(/\s+/g, " ");
-  if (!compact) return "";
-  let end = -1;
-  const re = /[.!?](?=\s|$)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(compact)) !== null) {
-    const before = compact.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
-    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
-    end = m.index;
-    break;
-  }
-  const sentence = end === -1 ? compact : compact.slice(0, end + 1);
-  if (sentence.length <= 120) return sentence;
-  let cut = sentence.slice(0, 119);
-  const lastSpace = cut.lastIndexOf(" ");
-  if (lastSpace > 60) cut = cut.slice(0, lastSpace);
-  cut = cut.replace(/\s*\((?:e\.g\.|i\.e\.|[^)]*)?$/i, "").replace(/[,:;(\-\s]+$/, "");
-  return `${cut}…`;
-}
+// compactFirstSentence is imported from ./loadout.ts so loadout & help stay in lockstep.
 
 function listLiveNamespacesText(snapshot: CatalogSnapshot): string {
   const tools = searchTools("", snapshot);
@@ -499,17 +544,48 @@ function namespaceDoc(
   snapshot: CatalogSnapshot,
   opts?: DescribeNamespaceOptions,
 ): string {
-  const methodNames = resolution.$tools();
+  const allMethodNames = resolution.$tools();
+  const prefixNorm = opts?.prefix?.trim().toLowerCase();
+  const filterNorm = opts?.filter?.trim().toLowerCase();
+  let filteredMethods = allMethodNames;
+  if (prefixNorm) {
+    filteredMethods = filteredMethods.filter((m) => m.toLowerCase().startsWith(prefixNorm));
+  }
+  if (filterNorm) {
+    filteredMethods = filteredMethods.filter((m) => {
+      if (m.toLowerCase().includes(filterNorm)) return true;
+      const desc = (resolution.$call(m)?.description ?? "").toLowerCase();
+      return desc.includes(filterNorm);
+    });
+  }
+  const totalMatched = filteredMethods.length;
+  const limitVal = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? Math.max(0, Math.trunc(opts.limit)) : undefined;
+  const shownMethods = limitVal !== undefined ? filteredMethods.slice(0, limitVal) : filteredMethods;
+  const omittedCount = Math.max(0, totalMatched - shownMethods.length);
+  const short = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_");
+  const countLabel =
+    totalMatched === allMethodNames.length
+      ? `${allMethodNames.length} tools`
+      : `${totalMatched} of ${allMethodNames.length} tools matching filter`;
+
+  if (opts?.namesOnly) {
+    const header = `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (namesOnly; call via mcp("${short}").<method>(args))`;
+    const body = shownMethods.length > 0 ? shownMethods.join(", ") : "(no matching tools)";
+    const more = omittedCount > 0 ? `\n… (+${omittedCount} more; raise limit or narrow prefix/filter)` : "";
+    return `${header}\n${body}${more}`;
+  }
   if (!opts?.full) {
-    const short = resolution.namespace.replace(/^mcp__/, "").replace(/-/g, "_");
-    const lines = methodNames.map((method) => {
+    const lines = shownMethods.map((method) => {
       const tool = resolution.$call(method)!;
       const params = summarizeParamsInline(tool.parameters);
-      const summary = compactFirstSentence(tool.description);
+      const summary = compactFirstSentence(tool.description, 120);
       return params
         ? `- ${method}({ ${params} })${summary ? `: ${summary}` : ""}`
         : `- ${method}({})${summary ? `: ${summary}` : ""}`;
     });
+    if (omittedCount > 0) {
+      lines.push(`… (+${omittedCount} more; pass { limit } or { prefix, filter } to narrow)`);
+    }
     const noteParts = [resolution.description, resolution.instructions]
       .filter((s): s is string => Boolean(s && s.trim()))
       .map((s) => {
@@ -517,19 +593,22 @@ function namespaceDoc(
         return cleaned.length > 240 ? `${cleaned.slice(0, 239).trimEnd()}…` : cleaned;
       });
     return [
-      `MCP namespace: ${scriptToolName(resolution.namespace)} — ${methodNames.length} tools (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
-      lines.join("\n"),
+      `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
+      lines.length > 0 ? lines.join("\n") : "(no matching tools)",
       ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}`] : []),
-      `Use describeTool("${short}.<method>", { signatureOnly: true | argsOnly: true }) or describeTool.schema("${short}.<method>"), or describeNamespace("${short}", { full: true }).`,
+      `Use describeNamespace("${short}", { prefix?, filter?, namesOnly?, limit?, full? }) or describeTool("${short}.<method>", { signatureOnly?, argsOnly? }).`,
     ]
       .filter(Boolean)
       .join("\n\n");
   }
-  const methods = methodNames.map((method) => {
+  const methods = shownMethods.map((method) => {
     // $call intentionally uses exact lookup, so all colliding alias spellings can be documented.
     const tool = resolution.$call(method)!;
     return `${method}:\n${toolDoc(tool, snapshot)}`;
   });
+  if (omittedCount > 0) {
+    methods.push(`… (+${omittedCount} more; raise limit or narrow prefix/filter)`);
+  }
   return [`MCP namespace: ${resolution.namespace}`, resolution.description, resolution.instructions, ...methods]
     .filter(Boolean)
     .join("\n\n");
@@ -559,7 +638,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
         : `MCP tools: ${mcpTools.length} across ${namespaces.length} namespaces (use describeNamespace("<ns>") or searchTools("<query>"))`;
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") for signatures & examples)`,
-      "Globals — files: read/read.json/read.lines/read.hex, write/write.json, edit, modify, undo/undo.list, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ask, advisor, new_context, notes, history, sleep, exit, models, _",
+      "Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ask, advisor, new_context, notes, history, sleep, exit, models, _",
       `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...); notes/history/advisor/new_context are also globals)`,
       `MCP namespaces: ${namespaces.map((ns) => scriptToolName(ns)).join(", ") || "none"}`,
       mcpToolsLine,

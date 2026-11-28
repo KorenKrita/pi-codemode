@@ -51,6 +51,14 @@ function renderObject(
   const keys = [...new Set([...Object.keys(properties), ...[...required].filter((key): key is string => typeof key === "string")])].sort();
   const extra = schema.additionalProperties;
   if (!keys.length) {
+    const patternProps = record(schema.patternProperties);
+    if (patternProps && (extra === undefined || extra === false)) {
+      const patternValues = Object.values(patternProps);
+      if (patternValues.length > 0) {
+        const rendered = union(patternValues.map((v) => render(v, depth, commentMode)));
+        return `Record<string, ${rendered}>`;
+      }
+    }
     return `Record<string, ${extra === false ? "never" : render(extra, depth, commentMode)}>`;
   }
   const indent = "  ".repeat(depth + 1);
@@ -196,7 +204,7 @@ export function formatJsonSchemaAsTs(
   } else {
     const unwrapped = unwrapMcpOutputSchema(outputSchema);
     const fullRet = render(unwrapped, 1, signatureOnly ? "none" : "all");
-    if (signatureOnly && fullRet.split("\n").length > 12) {
+    if (signatureOnly && fullRet.split("\n").length > 8) {
       ret = summarizeLargeReturnObject(unwrapped) ?? fullRet;
     } else {
       ret = fullRet;

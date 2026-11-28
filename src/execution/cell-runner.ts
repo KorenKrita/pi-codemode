@@ -1151,7 +1151,9 @@ export class CellRunner {
           return describeNamespace(
             args[0] == null ? undefined : String(args[0]),
             liveCatalog(),
-            args[1] != null && typeof args[1] === "object" ? (args[1] as { full?: boolean }) : undefined,
+            args[1] != null && typeof args[1] === "object"
+              ? (args[1] as { full?: boolean; filter?: string; prefix?: string; namesOnly?: boolean; limit?: number })
+              : undefined,
           );
 
         case "models_classify":
@@ -1171,6 +1173,8 @@ export class CellRunner {
     });
 
     const initialAllTools = searchTools("", liveCatalog()).map((t) => ({
+      call: t.call,
+      ...(t.backendCall ? { backendCall: t.backendCall } : {}),
       name: t.name ?? t.call,
       scriptName: t.scriptName ?? t.call,
       description: t.description ?? "",

@@ -143,6 +143,7 @@ function inspectTemplateLiteralEscapes(
   warnings: EscapeLintWarning[],
 ): void {
   if (!node || typeof node !== "object") return;
+  if (calleeName === "modify" && node.type === "ThrowStatement") return;
   if (node.type === "TemplateLiteral") {
     const quasis = (node.quasis as AcornNode[]) ?? [];
     for (const quasi of quasis) {

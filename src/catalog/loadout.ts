@@ -63,15 +63,15 @@ export interface CodemodeLoadout {
 }
 
 export const CORE_CODEMODE_DESCRIPTION = [
-  "Run JavaScript with tools/mcp and $; read, edit, write, modify, grep, find; preview, vars, ask, keep.",
-  "Quick signatures (all I/O & search helpers are async — use await):",
-  "- Files: await read(path, { offset?, limit?, lineNumbers? }): Promise<string | { text, images }> (1-based offset, raw text unless lineNumbers: true; returns { text, images } for image files); read.json(path) / read.lines(path, start?, end?) / read.hex(path, { offsetBytes?, maxBytes? }): Promise<string> (lowercase hex); await write(path, content) (auto-creates parent dirs) / write.json; await edit(path, old, new | [[old,new]...]); await modify(path, lfText => nextLf) (preserves BOM & per-line EOL); await undo(path, steps?) / undo.list(path?); delete via await $(\"trash <path>\").",
-  "- Search: await grep(pattern, pathOrOpts?) | grep({ pattern, path?, context?, literal?, ... }): Promise<string>; await find(pattern, pathOrOpts?): Promise<string>; await find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (paths relative to cwd; opts: { path?, glob?, pattern?, exclude?, limit? }).",
-  "- Shell: await $(cmd).cwd(dir).text() | .lines() | .json() returns string/string[]/value directly (.text() strips trailing newline); await $(cmd) / .nothrow() / .waitFor(ms) resolves to { jobId, state, exitCode, output } (stderr merged into output; do not call .text() on the resolved object; non-enumerable handle methods: .status(), .tail(), .waitFor(ms), .kill()); await jobs({ running? }) / job(id).",
-  "- State: vars() (sync; bindings published from completed prior cells), forget(name) / forget.all() (sync; forget.all() also suppresses publishing new vars from that cleanup cell), await keep(name, fn) (pure fn — pass data via params, no local captures; registers name directly — call name(...), not the return value), await store(k, v) / store.delete(k) / store.keys() / store.clear() / await load(k).",
-  "- MCP & tools: await mcp(ns).method(args) and tools.<name>(args) return unwrapped objects/strings directly (no .structuredContent or .content[0].text wrapper); notes(...) & history(...) are also direct globals. Discovery (all async — use await): await help(topic?) (files|jobs|state|mcp|output), await describeNamespace(ns), await describeTool(nameOrNsDotMethod, { signatureOnly?, argsOnly? }) / describeTool.schema(name), await searchTools(q, { namespace?, limit?, matchNameOnly?, namesOnly?, compact? }) (namesOnly/compact returns { call, params? }[]).",
-  'Use edit for exact, unique replacements and modify for computed changes. For backslashes or backticks use raw("NAME") with a postlude raw block (a literal mechanism, not a third editor).',
-  'help() lists all helpers; use help("files" | "jobs" | "state" | "mcp") for details.',
+  "Run JavaScript with tools/mcp and $; read, edit, write, modify, grep, find; preview, table, diff, vars, ask, keep.",
+  "Quick signatures (all I/O, search & formatting helpers are async — use await):",
+  "- Files: await read(path, { offset?, limit?, lineNumbers?, attach?, includeData? }): Promise<string | { text, attached, images }> (1-based offset, raw text unless lineNumbers: true; image reads attach natively by default and return metadata without base64 unless includeData: true); read.json(path) / read.lines(path, start?, end?) / read.hex(path, { offsetBytes?, maxBytes? }); await write(path, content) (auto-creates parent dirs) / write.json / write.bytes(path, Uint8Array | number[]) / write.base64(path, b64); await edit(path, old, new | [[old,new]...]); await modify(path, lfText => nextLf) (preserves BOM & per-line EOL); await undo(path, steps?) / undo.list(path?); delete via await $(\"trash <path>\").",
+  "- Search: await grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, literal?, ignoreCase?, structured?, includeRaw? }): Promise<string | { matches, suggestions?, cursor?, truncated, raw? }>; await find(pattern, pathOrOpts?) / ffind(pattern, pathOrOpts?); await find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (paths relative to cwd; opts: { path?, glob?, pattern?, exclude?, limit? }).",
+  "- Shell: await $(cmd).cwd(dir).text() | .lines() | .json() returns string/string[]/value directly (.text() strips a single trailing newline); await $(cmd) / .nothrow() / .quiet() / .waitFor(ms) resolves to { jobId, state, exitCode?, output } (stderr merged into output; do not call .text() on the resolved object; non-enumerable handle methods: .status(), .tail(), .waitFor(ms), .kill()); await jobs({ running? }) / job(id).",
+  "- State & output: vars() (sync; bindings from prior cells), forget(name) / forget.all() (sync; in-scope names stay lexically bound until next cell; forget.all() suppresses publishing new vars from that cell), await keep(name, fn) (pure fn — registers name directly, call name(...), not the return value), await store(k, v) / store.delete / store.keys / store.clear / await load(k), await recycle(). Direct emitters: text(val) (reserved global — do not declare const text), await image(dataUrl | block). Formatters return strings (do not auto-print): await preview(v), await table(rows), await diff(a, b). Terminal controls (ask / advisor / new_context) seal immediately and do not resume guest code.",
+  "- MCP & discovery: await mcp(ns).method(args) and tools.<name>(args) return unwrapped objects/strings directly; notes(...) & history(...) are also direct globals. All discovery helpers are async: await help(topic?) (files|jobs|state|mcp|output), await describeNamespace(ns?, { filter?, prefix?, namesOnly?, limit?, full? }), await describeTool(nameOrNsDotMethod, { signatureOnly?, argsOnly? }) / describeTool.schema(name), await searchTools(q, { namespace?, limit?, matchNameOnly?, namesOnly?, compact? }).",
+  'Use edit for exact, unique replacements and modify for computed changes. For backslashes or backticks use sync raw("NAME") / raw.NAME with a postlude raw block (a literal mechanism, not a third editor).',
+  'help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output") for details.',
 ].join("\n");
 
 const FALLBACK_TOOLS = {
@@ -98,7 +98,7 @@ export function isDiscoverableExposure(exposure: string | undefined): boolean {
   return exposure !== "hidden" && exposure !== "model-only";
 }
 
-function firstSentence(description = ""): string {
+export function compactFirstSentence(description = "", maxChars = 250): string {
   const compact = description.trim().replace(/\s+/g, " ");
   if (!compact) return "";
   let end = -1;
@@ -111,10 +111,10 @@ function firstSentence(description = ""): string {
     break;
   }
   const sentence = end === -1 ? compact : compact.slice(0, end + 1);
-  if (sentence.length <= 250) return sentence;
-  let cut = sentence.slice(0, 249);
+  if (sentence.length <= maxChars) return sentence;
+  let cut = sentence.slice(0, Math.max(1, maxChars - 1));
   const lastSpace = cut.lastIndexOf(" ");
-  if (lastSpace > 120) cut = cut.slice(0, lastSpace);
+  if (lastSpace > Math.floor(maxChars * 0.5)) cut = cut.slice(0, lastSpace);
   cut = cut.replace(/\s*\((?:e\.g\.|i\.e\.|[^)]*)?$/i, "").replace(/[,:;(\-\s]+$/, "");
   return `${cut}…`;
 }
@@ -159,7 +159,7 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     indexedExternalTools.push({
       name,
       scriptName: scriptToolName(name),
-      summary: firstSentence(callable.get(name)?.description),
+      summary: compactFirstSentence(callable.get(name)?.description, 250),
     });
   }
 
