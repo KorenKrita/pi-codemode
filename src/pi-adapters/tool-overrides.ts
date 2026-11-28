@@ -17,6 +17,7 @@ import {
   writeIfLocal,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
+import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
 
 export interface OverrideRuntimeRefs {
@@ -410,8 +411,9 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const statusInfo = wasKilled
           ? `, status=${initial.status}${killedBy ? `, killedBy=${killedBy}` : ""}`
           : "";
+        const safeOutput = output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
         throw new Error(
-          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "signal"}${statusInfo})${output ? `:\n${output}` : ""}`,
+          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "signal"}${statusInfo})${safeOutput ? `:\n${safeOutput}` : ""}`,
         );
       }
 

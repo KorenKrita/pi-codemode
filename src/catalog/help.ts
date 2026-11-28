@@ -39,14 +39,14 @@ const TOPICS = {
   files: [
     "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
     "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string | { text: string; images: Array<{ data: string; mimeType: string }> }> (1-based offset, raw text unless lineNumbers: true; returns { text, images } for image files)",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean }): Promise<string | { text: string; images: Array<{ data: string; mimeType: string }> }> (1-based offset, raw text unless lineNumbers: true; for image files, returns { text, images } AND attaches the image to the tool result)",
     "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
-    "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>; write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
+    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; QuickJS sandbox has no Node Buffer/process — use $ for binary file writes); write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
-    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string>",
-    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (returns paths relative to cwd)",
+    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string> (bridges literal<->regex and ignoreCase<->caseSensitive to the active grep backend)",
+    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (returns paths relative to cwd); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
     '- Delete files/dirs via await $("trash <path>") (trash is a shell command, not a global)',
@@ -57,16 +57,16 @@ const TOPICS = {
     "  === end:BODY ===",
   ].join("\n"),
   jobs: [
-    "Use $(command) or the $ tagged template. .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
+    "Use $(command) or the $ tagged template (executes via /bin/sh — wrap Bash-only syntax like <(...) in bash -c). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode?, output, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'parent_eof' | 'abort'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
     "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
     "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
-    "- handle.waitFor(ms?): Promise<JobWaitResult>; handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
+    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, status, state?, ... }> (non-killing observation — returns outcome: 'pending' if still running after ms); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
-    "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (removes all VM bindings & branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
+    "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; already-bound names in the current cell remain lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run):",
     "- await ask(questions): returns structured { status, dialogId, response }",
     "- await advisor(): forwards cell outputs + effect ledger to advisor",
@@ -76,9 +76,9 @@ const TOPICS = {
   output: [
     "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }).",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
-    "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (e.g. `text(await table(rows))`)",
-    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number }): Promise<string>  (unified diff with @@ -a,b +c,d @@ hunks)",
-    "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview for nested objects/arrays)",
+    "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 60; e.g. `text(await table(rows))`)",
+    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3)",
+    "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview; defaults: maxDepth 3, maxItems 20, maxStringChars 200, maxTotalChars 16000)",
   ].join("\n"),
 } as const;
 
@@ -341,21 +341,26 @@ export interface DescribeToolOptions {
 }
 
 export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: DescribeToolOptions): string {
-  const tool = toolByName(name, snapshot);
+  const directTool = toolByName(name, snapshot);
+  const ffindFallback = !directTool && name === "ffind" ? toolByName("find", snapshot) : undefined;
+  const tool = directTool ?? ffindFallback;
   if (!tool) {
     const suggestions = searchTools(name, snapshot, { namesOnly: true, limit: 5 });
     const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.map((s) => s.call).join(", ")}?` : "";
     return `No callable tool named ${JSON.stringify(name)}.${hint}`;
   }
+  const aliasPrefix = ffindFallback
+    ? `// NOTE: Global ffind(args) aliases find(args) when no separate ffind tool is registered (see help("files")).\n`
+    : "";
   if (opts?.signatureOnly || opts?.argsOnly) {
     const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema, {
       signatureOnly: opts.signatureOnly,
       argsOnly: opts.argsOnly,
     });
     const hint = preferredCallHint(tool, snapshot);
-    return hint ? `${hint}\n${body}` : body;
+    return `${aliasPrefix}${hint ? `${hint}\n${body}` : body}`;
   }
-  return toolDoc(tool, snapshot);
+  return `${aliasPrefix}${toolDoc(tool, snapshot)}`;
 }
 
 function unwrapMcpOutputSchemaForInfo(schema: unknown): unknown {
@@ -368,7 +373,7 @@ function unwrapMcpOutputSchemaForInfo(schema: unknown): unknown {
 }
 
 export function describeToolSchema(name: string, snapshot: CatalogSnapshot): ToolSchemaInfo | null {
-  const tool = toolByName(name, snapshot);
+  const tool = toolByName(name, snapshot) ?? (name === "ffind" ? toolByName("find", snapshot) : undefined);
   if (!tool) return null;
   const ns = namespaceOf(tool.name, snapshot);
   const sName = scriptToolName(tool.name);

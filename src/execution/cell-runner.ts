@@ -799,23 +799,36 @@ export class CellRunner {
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
           const schema = this.deps.nestedTools.getToolSchema("grep");
+          const paramsSchema =
+            schema && typeof schema === "object"
+              ? "parameters" in schema && schema.parameters && typeof schema.parameters === "object"
+                ? (schema.parameters as Record<string, unknown>)
+                : (schema as Record<string, unknown>)
+              : undefined;
           const props =
-            schema &&
-            typeof schema === "object" &&
-            "properties" in schema &&
-            schema.properties &&
-            typeof schema.properties === "object"
-              ? (schema.properties as Record<string, unknown>)
+            paramsSchema &&
+            "properties" in paramsSchema &&
+            paramsSchema.properties &&
+            typeof paramsSchema.properties === "object"
+              ? (paramsSchema.properties as Record<string, unknown>)
               : undefined;
           if (props) {
-            // Bridge literal <-> regex transparently so both Pi built-in grep (literal)
-            // and opensec-pi-fff grep (regex) honor the caller's intent.
+            // Bridge literal <-> regex and ignoreCase <-> caseSensitive transparently so both
+            // Pi built-in grep (literal/ignoreCase) and opensec-pi-fff grep (regex/caseSensitive)
+            // honor the caller's intent.
             if ("literal" in raw && !("literal" in props) && "regex" in props && !("regex" in raw)) {
               raw.regex = !Boolean(raw.literal);
               delete raw.literal;
             } else if ("regex" in raw && !("regex" in props) && "literal" in props && !("literal" in raw)) {
               raw.literal = !Boolean(raw.regex);
               delete raw.regex;
+            }
+            if ("ignoreCase" in raw && !("ignoreCase" in props) && "caseSensitive" in props && !("caseSensitive" in raw)) {
+              raw.caseSensitive = !Boolean(raw.ignoreCase);
+              delete raw.ignoreCase;
+            } else if ("caseSensitive" in raw && !("caseSensitive" in props) && "ignoreCase" in props && !("ignoreCase" in raw)) {
+              raw.ignoreCase = !Boolean(raw.caseSensitive);
+              delete raw.caseSensitive;
             }
           }
           const outcome = await runNestedTool("grep", "grep", raw);
@@ -1088,8 +1101,17 @@ export class CellRunner {
         const lineNum = Number(lineMatch[1]);
         const srcLines = source.split(/\r?\n/);
         if (lineNum >= 1 && lineNum <= srcLines.length) {
-          const lineText = srcLines[lineNum - 1] ?? "";
-          sourceSnippet = `\n> ${lineNum} | ${lineText.length > 200 ? `${lineText.slice(0, 199)}…` : lineText}`;
+          const startIdx = Math.max(0, lineNum - 2);
+          const endIdx = Math.min(srcLines.length - 1, lineNum);
+          const width = String(endIdx + 1).length;
+          const snippetLines: string[] = [];
+          for (let idx = startIdx; idx <= endIdx; idx++) {
+            const num = idx + 1;
+            const lineText = srcLines[idx] ?? "";
+            const clipped = lineText.length > 200 ? `${lineText.slice(0, 199)}…` : lineText;
+            snippetLines.push(`${num === lineNum ? ">" : " "} ${String(num).padStart(width)} | ${clipped}`);
+          }
+          sourceSnippet = `\n${snippetLines.join("\n")}`;
         }
       }
       const discarded =

@@ -100,9 +100,23 @@ export function isDiscoverableExposure(exposure: string | undefined): boolean {
 
 function firstSentence(description = ""): string {
   const compact = description.trim().replace(/\s+/g, " ");
-  const end = compact.search(/[.!?](?=\s|$)/);
+  if (!compact) return "";
+  let end = -1;
+  const re = /[.!?](?=\s|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(compact)) !== null) {
+    const before = compact.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
+    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
+    end = m.index;
+    break;
+  }
   const sentence = end === -1 ? compact : compact.slice(0, end + 1);
-  return sentence.length > 250 ? sentence.slice(0, 249).trimEnd() + "…" : sentence;
+  if (sentence.length <= 250) return sentence;
+  let cut = sentence.slice(0, 249);
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace > 120) cut = cut.slice(0, lastSpace);
+  cut = cut.replace(/\s*\((?:e\.g\.|i\.e\.|[^)]*)?$/i, "").replace(/[,:;(\-\s]+$/, "");
+  return `${cut}…`;
 }
 
 export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: LoadoutBuildOptions = {}): CodemodeLoadout {

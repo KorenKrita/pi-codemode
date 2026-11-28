@@ -190,9 +190,18 @@ export interface DiffOptions {
 /**
  * Compact unified line diff for sandbox inspection (`diff(a, b)`).
  */
+function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean } {
+  if (text.length === 0) return { lines: [], trailingNewline: false };
+  const trailingNewline = /\r?\n$/.test(text);
+  const body = trailingNewline ? text.replace(/\r?\n$/, "") : text;
+  return { lines: body.split(/\r?\n/), trailingNewline };
+}
+
 export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}): string {
-  const linesA = a.split(/\r?\n/);
-  const linesB = b.split(/\r?\n/);
+  const splitA = splitDiffLines(a);
+  const splitB = splitDiffLines(b);
+  const linesA = splitA.lines;
+  const linesB = splitB.lines;
   const labelA = opts.labelA ?? "a";
   const labelB = opts.labelB ?? "b";
   const ctx = clampInt(opts.context, 3, 0, 50);
@@ -265,7 +274,22 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   });
 
   if (changedIndices.size === 0) {
-    return "(no differences)";
+    if (splitA.trailingNewline === splitB.trailingNewline) {
+      return "(no differences)";
+    }
+    const lastIdx = linesA.length;
+    const lastText = linesA[lastIdx - 1] ?? "";
+    const noteA = splitA.trailingNewline ? [] : ["\\ No newline at end of file"];
+    const noteB = splitB.trailingNewline ? [] : ["\\ No newline at end of file"];
+    return [
+      `--- ${labelA}`,
+      `+++ ${labelB}`,
+      `@@ -${lastIdx},1 +${lastIdx},1 @@`,
+      `-${lastText}`,
+      ...noteA,
+      `+${lastText}`,
+      ...noteB,
+    ].join("\n");
   }
 
   // Precompute 1-based line coordinates in A and B for each diff op.

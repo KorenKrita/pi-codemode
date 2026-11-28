@@ -24,6 +24,7 @@ import {
 } from "../src/execution/index.ts";
 import {
   UndoStore,
+  FileMutationQueue,
   computeContentHash,
   modify,
   resolvePathSymlinkSafe,
@@ -31,7 +32,7 @@ import {
 import { createPiCodemodeExtension } from "../src/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { sliceTail } from "../src/jobs/protocol.ts";
-import { checkOwnFileOverrideActive } from "../src/pi-adapters/tool-overrides.ts";
+import { checkOwnFileOverrideActive, registerToolOverrides } from "../src/pi-adapters/tool-overrides.ts";
 import { resolvePackageFile } from "../src/resolve-package-file.ts";
 import { VmClient } from "../src/runtime/index.ts";
 import { CELL_WRAPPER_HASH, stripPostludeRawBlocks } from "../src/source/index.ts";
@@ -1223,6 +1224,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       const jm = new JobManager({ runDir: join(tmpDir, "run"), receiptDir: join(tmpDir, "rec") });
       const activeKeep = new Map<string, { name: string; source: string; sha256: string; revision: number }>();
       const seenFindArgs: unknown[] = [];
+      const seenGrepArgs: unknown[] = [];
       const hugeReturnSchema = {
         type: "object",
         properties: Object.fromEntries(
@@ -1251,6 +1253,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         getCatalogSnapshot: () => ({
           callable: [
             { name: "read", description: "Wrapped built-in read." },
+            { name: "find", description: "Fuzzy path finder.", parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" } } } },
             { name: "bash", description: "Wrapped built-in bash." },
             { name: "codemode", description: "Self tool." },
             { name: "session_search", description: "Search past sessions." },
@@ -1270,13 +1273,30 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         },
         nestedTools: {
           isOwnFileOverrideActive: () => true,
-          getToolSchema: () => undefined,
+          getToolSchema: (toolName) =>
+            toolName === "grep"
+              ? {
+                  description: "FFF grep tool.",
+                  parameters: {
+                    type: "object",
+                    properties: {
+                      pattern: { type: "string" },
+                      regex: { type: "boolean" },
+                      caseSensitive: { type: "boolean" },
+                    },
+                  },
+                }
+              : undefined,
           getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
           executeTool: async (name, rawArgs) => {
             const a = (rawArgs ?? {}) as Record<string, unknown>;
             if (name === "write" || name === "edit") {
               writeFileSync(join(tmpDir, String(a.path)), String(a.content), "utf8");
               return { isError: false, text: "ok", structuredContent: { path: a.path, bytes: Buffer.byteLength(String(a.content)) } };
+            }
+            if (name === "grep") {
+              seenGrepArgs.push(a);
+              return { isError: false, text: "matched" };
             }
             if (name === "find") {
               seenFindArgs.push(a);
@@ -1705,6 +1725,103 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       });
       expect(v13Err.ok).toBe(false);
       expect(v13Err.text).toContain("> 2 | const boomVal = okVal.nope();");
+      expect(v13Err.text).toContain("  1 | const okVal = 1;");
+      expect(v13Err.text).toContain("  3 | return boomVal;");
+
+      // 16. Round 11 V14 polish:
+      // - grep literal<->regex & ignoreCase<->caseSensitive bridge via real { parameters: { properties } } schema
+      // - formatUnifiedDiff trailing-newline exact hunk count (5 lines, not 6) & EOF-newline-only diff
+      // - describeTool('ffind') & describeTool.schema('ffind') fallback to find
+      // - buildCodemodeLoadout firstSentence skips e.g. abbreviation
+      // - bash override redacts secrets in thrown Command failed error message
+      const v14Check = await runner.run({
+        toolCallId: "tc-v14-1",
+        assistantEntryId: "a-v14-1",
+        source: [
+          "await grep({ pattern: 'e.g.', literal: true, ignoreCase: true });",
+          "const d5 = await diff('a\\nb\\nc\\nd\\ne\\n', 'a\\nB\\nc\\nd\\nE\\n', { context: 1 });",
+          "const dEof = await diff('a', 'a\\n');",
+          "const ffindDoc = await describeTool('ffind');",
+          "const ffindSchema = await describeTool.schema('ffind');",
+          "const filesHelp = await help('files');",
+          "const jobsHelp = await help('jobs');",
+          "const stateHelp = await help('state');",
+          "const outHelp = await help('output');",
+          "return {",
+          "  diff5Lines: d5.includes('@@ -1,5 +1,5 @@') && !d5.includes('@@ -1,6 +1,6 @@'),",
+          "  diffEofNotice: dEof.includes('No newline at end of file'),",
+          "  ffindResolved: ffindDoc.includes('Global ffind(args) aliases find(args)') && ffindDoc.includes('pattern?: string'),",
+          "  ffindSchemaName: ffindSchema?.name,",
+          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('/bin/sh') && jobsHelp.includes(\"'pending'\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v14Check.cellExec?.error).toBeUndefined();
+      expect(v14Check.ok).toBe(true);
+      expect(v14Check.cellExec?.value).toEqual({
+        diff5Lines: true,
+        diffEofNotice: true,
+        ffindResolved: true,
+        ffindSchemaName: "find",
+        helpDocsUpdated: true,
+      });
+      expect(seenGrepArgs).toEqual([
+        { pattern: "e.g.", regex: false, caseSensitive: false },
+      ]);
+
+      // Loadout firstSentence must not truncate at `e.g.` inside session_read description
+      const srLoadout = buildCodemodeLoadout({
+        declared: [{ name: "codemode" }],
+        callable: [
+          {
+            name: "session_read",
+            description:
+              "Deterministically read verbatim, untruncated entries from a Pi session .jsonl file by 1-indexed JSONL line number (e.g. 142 from [L142]). Second sentence.",
+          },
+        ],
+        registered: [{ name: "codemode" }, { name: "session_read" }],
+        getExposure: () => "codemode",
+        getNamespace: () => undefined,
+        getPromptGuidelines: () => [],
+      });
+      expect(srLoadout.indexedExternalTools[0]?.summary).toBe(
+        "Deterministically read verbatim, untruncated entries from a Pi session .jsonl file by 1-indexed JSONL line number (e.g. 142 from [L142]).",
+      );
+
+      // bash override must redact secrets inside thrown Command failed output
+      const registeredTools = new Map<string, { execute: (...a: unknown[]) => Promise<unknown> }>();
+      registerToolOverrides(
+        {
+          registerTool: (def: { name: string; execute: (...a: unknown[]) => Promise<unknown> }) => {
+            registeredTools.set(def.name, def);
+          },
+        } as never,
+        {
+          getSessionId: () => "s-v14",
+          getBranchId: () => "b-v14",
+          getUndoStore: () => new UndoStore({ storageMode: "memory" }),
+          getJobManager: () => jm,
+          fileQueue: new FileMutationQueue(),
+          config: { allowUnsafeLinuxSurvive: false } as never,
+          ownToolMarker: Symbol("v14-test"),
+        },
+      );
+      const bashOverride = registeredTools.get("bash")!;
+      let bashErr = "";
+      try {
+        await bashOverride.execute(
+          "tc-bash-sec",
+          { command: 'echo "Authorization: Bearer sk-dummy-secret-999999" && exit 2' },
+          undefined,
+          undefined,
+          { cwd: tmpDir },
+        );
+      } catch (err) {
+        bashErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(bashErr).toContain("Command failed");
+      expect(bashErr).toContain("[REDACTED]");
+      expect(bashErr).not.toContain("sk-dummy-secret-999999");
 
     } finally {
       await vm.dispose();
