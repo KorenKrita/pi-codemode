@@ -289,7 +289,7 @@ declare const tools: {
 
   test("help topics stay aligned with grep exclude, diff showFormat/patch, async mcp helpers, $.raw, quiet, and exit/state docs", () => {
     expect(help(undefined, snapshot)).toContain('help("<global>")');
-    expect(help("files", snapshot)).toContain("exclude?");
+    expect(help("files", { ...snapshot, callable: [...snapshot.callable, { name: "grep" }, { name: "find" }] })).toContain("exclude?");
     expect(help("files", snapshot)).toContain("offset/limit slices");
     expect(help("jobs", snapshot)).toContain("$.raw(val)");
     expect(help("jobs", snapshot)).toContain(".quiet()");
@@ -363,8 +363,9 @@ declare const tools: {
   test("docs align trash ENOENT/ignoreMissing, output channel order, and fuzzy find hints", () => {
     expect(CORE_CODEMODE_DESCRIPTION).toContain("ignoreMissing");
     expect(CORE_CODEMODE_DESCRIPTION).toContain("ENOENT");
-    expect(help("files", snapshot)).toContain("ignoreMissing");
-    expect(help("files", snapshot)).toContain("fuzzy");
+    const filesWithSearch = help("files", { ...snapshot, callable: [...snapshot.callable, { name: "grep" }, { name: "find" }] });
+    expect(filesWithSearch).toContain("ignoreMissing");
+    expect(filesWithSearch).toContain("fuzzy");
     expect(help("output", snapshot)).toContain("text() blocks");
     expect(help("output", snapshot)).toContain("<console_output>");
   });
@@ -465,6 +466,7 @@ declare const tools: {
           description: "Read or update notes.",
           parameters: { type: "object", properties: { reviewed: { type: "boolean", description: "Attest current revision." } } },
         },
+        { name: "grep", description: "Search contents." },
       ],
     };
     const found = searchTools("ask_user_question", snap);
@@ -521,6 +523,8 @@ declare const tools: {
     expect(bareLoadout.description).not.toContain("new_context");
     expect(bareLoadout.description).not.toContain("notes(...)");
     expect(bareLoadout.description).not.toContain("history(...)");
+    expect(bareLoadout.description).not.toContain("- Search:");
+    expect(bareLoadout.description).toContain("read, edit, write, modify, trash; preview");
 
     const bareSnap: CatalogSnapshot = {
       callable: [{ name: "read" }, { name: "codex_research", description: "Web research." }],
@@ -528,6 +532,14 @@ declare const tools: {
     const bareDir = help(undefined, bareSnap);
     expect(bareDir).toContain("control: sleep, exit, models, _");
     expect(bareDir).not.toContain("are also globals");
+    expect(bareDir).not.toContain("search: ");
+    expect(help("files", bareSnap)).not.toContain("- grep(");
+    expect(help("files", bareSnap)).not.toContain("- find(");
+    expect(help("files", bareSnap)).toContain("rg/fd");
+    expect(help("grep", bareSnap)).toContain("not available in this environment");
+    expect(help("find", bareSnap)).toContain("not available in this environment");
+    expect(help("find.paths", bareSnap)).toContain("not available in this environment");
+    expect(help("ffind", bareSnap)).toContain("not available in this environment");
     expect(help("state", bareSnap)).not.toContain("await ask(");
     expect(help("state", bareSnap)).not.toContain("await advisor(");
     expect(help("state", bareSnap)).toContain("await keep.save(");

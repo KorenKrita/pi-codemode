@@ -40,26 +40,7 @@ export interface ToolSearchResult {
 }
 
 const TOPICS = {
-  files: [
-    "Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits.",
-    "Signatures:",
-    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
-    "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
-    "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
-    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
-    "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
-    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
-    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (omitting both literal and regex uses backend auto-detect/smart-case — pass literal: true or regex: true explicitly when exact semantics matter; structured matches contain only matched lines with verbatim leading indentation while context lines appear in plain output or in raw (raw is auto-included when context >= 1 unless includeRaw: false, and otherwise omitted unless includeRaw: true); FFF exact-file searches use rg on PATH or in Pi's bin directory and require a complete read; repeat the same query with its cursor. For FFF directory searches, limit is a page target: the last file can add extra matches. Follow cursor until absent, not matches.length.)",
-    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit?, cursor?, structured?, includeRaw? }): Promise<string | { paths: string[], cursor?, truncated, raw? }>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (single-page path array; use find({ ..., structured: true }) when paginating with cursor; bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching; paths inside cwd are relative, external FFF paths are absolute; repeat the original path with each cursor); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit?, cursor?, structured?, includeRaw? }): Promise<string | { paths: string[], cursor?, truncated, raw? }> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
-    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
-    "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
-    "- trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing unless { ignoreMissing: true })",
-    "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
-    '  await write("/tmp/demo.txt", raw("BODY"));',
-    "  === raw:BODY ===",
-    "  literal `code` ${TEMPLATE} C:\\Users\\demo",
-    "  === end:BODY ===",
-  ].join("\n"),
+  files: "",
   jobs: [
     "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh; interpolated values in tagged templates are shell-quoted automatically — wrap intentional raw shell fragments in $.raw(val)). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget; .quiet() sets output to \"\" on the resolved job object (cannot be combined with .text()/.lines()/.json()). For immediate launch use await $(cmd).background({ wake: true }) for a follow-up on completion, or { wake: false } for a silent job, including after a pending handle wait or same-session tree navigation. If you directly observe that job finish (e.g. handle.status() or handle.waitFor(ms)) before delivery, its follow-up is cancelled; listing jobs() does not cancel it. The boolean is required. This terminal builder method returns a job handle; put cwd/timeout/survive before it. Legacy .waitFor(0) launches without registering a wakeup. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
@@ -175,6 +156,48 @@ function liveToolNameSet(snapshot: CatalogSnapshot): Set<string> {
 
 function isAdapterPresent(adapter: ToolAdapterSpec, liveNames: ReadonlySet<string>): boolean {
   return liveNames.has(adapter.tool) || liveNames.has(scriptToolName(adapter.tool));
+}
+
+const FILES_GREP_LINE =
+  "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?: Array<{ file, line, text }>, cursor?, truncated, raw? }> (omitting both literal and regex uses backend auto-detect/smart-case — pass literal: true or regex: true explicitly when exact semantics matter; structured matches contain only matched lines with verbatim leading indentation while context lines appear in plain output or in raw (raw is auto-included when context >= 1 unless includeRaw: false, and otherwise omitted unless includeRaw: true); FFF exact-file searches use rg on PATH or in Pi's bin directory and require a complete read; repeat the same query with its cursor. For FFF directory searches, limit is a page target: the last file can add extra matches. Follow cursor until absent, not matches.length.)";
+const FILES_FIND_PART =
+  "find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit?, cursor?, structured?, includeRaw? }): Promise<string | { paths: string[], cursor?, truncated, raw? }>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (single-page path array; use find({ ..., structured: true }) when paginating with cursor; bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching; paths inside cwd are relative, external FFF paths are absolute; repeat the original path with each cursor)";
+const FILES_FFIND_PART =
+  "ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit?, cursor?, structured?, includeRaw? }): Promise<string | { paths: string[], cursor?, truncated, raw? }> (fuzzy frecency search; aliases find when no separate ffind tool is registered)";
+
+function buildFilesTopic(snapshot: CatalogSnapshot): string {
+  const liveNames = liveToolNameSet(snapshot);
+  const hasGrep = liveNames.has("grep");
+  const hasFind = liveNames.has("find");
+  const hasFfind = liveNames.has("ffind") || hasFind;
+  const searchLead =
+    hasGrep || hasFind || hasFfind
+      ? "Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits."
+      : "Use undo or undo.list for tracked edits (use $ with rg/fd for content/file search).";
+  const findParts = [
+    ...(hasFind ? [FILES_FIND_PART] : []),
+    ...(hasFfind ? [FILES_FFIND_PART] : []),
+  ];
+  return [
+    `Read with read(path), read.json(path), read.lines(path), or read.hex(path). Use edit for exact replacements, modify for computed changes, and write for whole-file content (auto-creates parent dirs). Use a postlude raw block for literal text. ${searchLead}`,
+    "Signatures:",
+    "- read(path, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text: string; attached: boolean; images: Array<{ mimeType: string; bytes: number; originalBytes?: number; width?: number; height?: number; originalWidth?: number; originalHeight?: number; scale?: number; wasResized?: boolean; data?: string }> }> (1-based offset; whole-file text returns raw UTF-8 preserving BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image files attach natively by default [attach: true] and omit base64 unless includeData: true)",
+    "- read.json(path): Promise<any>; read.lines(path, optsOrStart?, endLine?): Promise<string[]> (strips trailing newline)",
+    "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
+    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; hashes are SHA-256 hex); write.json(path, val, opts?); write.bytes(path, Uint8Array | ArrayBuffer | number[], opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo); write.base64(path, b64: string, opts?): Promise<{ path, hash, preHash, bytes }> (binary, tracked by undo)",
+    "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
+    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
+    ...(hasGrep ? [FILES_GREP_LINE] : []),
+    ...(findParts.length > 0 ? [`- ${findParts.join("; ")}`] : []),
+    "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true or restoring binary files); undo.list(path?): Promise<UndoEntry[]>",
+    "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
+    "- trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing unless { ignoreMissing: true })",
+    "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
+    '  await write("/tmp/demo.txt", raw("BODY"));',
+    "  === raw:BODY ===",
+    "  literal `code` ${TEMPLATE} C:\\Users\\demo",
+    "  === end:BODY ===",
+  ].join("\n");
 }
 
 function buildStateTopic(snapshot: CatalogSnapshot): string {
@@ -807,6 +830,15 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       mcpTools.length <= COMPACT_HELP_MCP_THRESHOLD
         ? `MCP tools: ${mcpTools.map(({ scriptName }) => scriptName).join(", ") || "none"}`
         : `MCP tools: ${mcpTools.length} across ${namespaces.length} namespaces (use describeNamespace("<ns>") or searchTools("<query>"))`;
+    const hasGrep = liveNames.has("grep");
+    const hasFind = liveNames.has("find");
+    const hasFfind = liveNames.has("ffind") || hasFind;
+    const searchGlobals = [
+      ...(hasGrep ? ["grep"] : []),
+      ...(hasFind ? ["find/find.paths"] : []),
+      ...(hasFfind ? ["ffind"] : []),
+    ];
+    const searchSegment = searchGlobals.length > 0 ? ` | search: ${searchGlobals.join(", ")}` : "";
     const activeAdapterGlobals = adapters
       .filter((a) => a.global && isAdapterPresent(a, liveNames))
       .map((a) => a.global!);
@@ -817,7 +849,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
         : "";
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models"))`,
-      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
+      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
       `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => scriptToolName(ns)).join(", ") || "none"}`,
       mcpToolsLine,
@@ -827,10 +859,22 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   if (topic === "mcp") {
     return `${GLOBALS.mcp.join("\n")}\n\n${listLiveNamespacesText(snapshot)}`;
   }
+  if (topic === "files") {
+    return buildFilesTopic(snapshot);
+  }
   if (topic === "state") {
     return buildStateTopic(snapshot);
   }
   if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
+  if (topic === "grep" && !liveNames.has("grep")) {
+    return 'grep is not available in this environment (backing tool "grep" is not registered). Use $ with rg instead.';
+  }
+  if ((topic === "find" || topic === "find.paths") && !liveNames.has("find")) {
+    return `${topic} is not available in this environment (backing tool "find" is not registered). Use $ with fd instead.`;
+  }
+  if (topic === "ffind" && !liveNames.has("ffind") && !liveNames.has("find")) {
+    return 'ffind is not available in this environment (backing tool "ffind"/"find" is not registered). Use $ with fd instead.';
+  }
   const defaultAdapterGlobalNames = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
   const adapterForTopic = findAdapterByGlobal(topic, adapters);
   if (adapterForTopic) {

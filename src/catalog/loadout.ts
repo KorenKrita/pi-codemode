@@ -70,6 +70,13 @@ function isAdapterLive(adapter: ToolAdapterSpec, liveToolNames?: ReadonlySet<str
   return liveToolNames.has(adapter.tool) || liveToolNames.has(scriptToolName(adapter.tool));
 }
 
+const CORE_GREP_SIG =
+  "await grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?, cursor?, truncated, raw? }> (paths in cwd are relative, external FFF paths are absolute; literal/regex auto-detect unless set; structured matches preserve verbatim indentation; FFF may finish the last file past limit, so follow cursor until absent)";
+const CORE_FIND_SIG =
+  "await find(patternOrOpts, pathOrOpts?): Promise<string | { paths, cursor?, truncated, raw? }> supports { path?, glob?, pattern?, exclude?, limit?, cursor?, structured?, includeRaw? } (omitting pattern defaults to ''; path takes a dir or glob); find.paths(...) returns a single-page string[] (use find({ ..., structured: true }) to paginate)";
+const CORE_FFIND_SIG =
+  "await ffind(pattern, { path?, exclude?, limit?, cursor?, structured? }?)";
+
 export function buildCoreCodemodeDescription(
   liveToolNames?: ReadonlySet<string>,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
@@ -77,21 +84,39 @@ export function buildCoreCodemodeDescription(
   const activeTerminals = adapters.filter((a) => a.kind === "terminal" && isAdapterLive(a, liveToolNames));
   const activeDirectGlobals = adapters.filter((a) => a.kind === "direct" && a.global && isAdapterLive(a, liveToolNames));
   const hasAsk = activeTerminals.some((a) => a.global === "ask");
+  const hasGrep = !liveToolNames || liveToolNames.has("grep");
+  const hasFind = !liveToolNames || liveToolNames.has("find");
+  const hasFfind = !liveToolNames || liveToolNames.has("ffind") || liveToolNames.has("find");
+  const hasAnySearch = hasGrep || hasFind || hasFfind;
+  const fileAndSearchTools = [
+    "read",
+    "edit",
+    "write",
+    "modify",
+    "trash",
+    ...(hasGrep ? ["grep"] : []),
+    ...(hasFind ? ["find"] : []),
+  ].join(", ");
+  const searchParts = [
+    ...(hasGrep ? [CORE_GREP_SIG] : []),
+    ...(hasFind ? [CORE_FIND_SIG] : []),
+    ...(hasFfind ? [CORE_FFIND_SIG] : []),
+  ];
   const terminalLabels = [...activeTerminals.map((a) => a.global ?? `tools.${scriptToolName(a.tool)}`), "keep.save"];
   const directClause =
     activeDirectGlobals.length > 0
       ? `; ${activeDirectGlobals.map((a) => `${a.global}(...)`).join(" & ")} ${activeDirectGlobals.length === 1 ? "is also a direct global" : "are also direct globals"}`
       : "";
   return [
-    `Run JavaScript with tools/mcp and $; read, edit, write, modify, trash, grep, find; preview, table, diff, vars, ${hasAsk ? "ask, " : ""}keep.`,
-    "Quick signatures (all I/O, search & formatting helpers are async — use await):",
+    `Run JavaScript with tools/mcp and $; ${fileAndSearchTools}; preview, table, diff, vars, ${hasAsk ? "ask, " : ""}keep.`,
+    `Quick signatures (all I/O${hasAnySearch ? ", search" : ""} & formatting helpers are async — use await):`,
     "- Read: await read(path, { offset?, limit?, lineNumbers?, attach?, includeData? }): Promise<string | { text, attached, images }> (1-based offset; whole-file text preserves BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF keeping BOM, while lineNumbers: true also strips leading UTF-8 BOM on line 1; images attach natively and omit base64 unless includeData: true); read.json(path) / read.lines(path, start?, end?) / read.hex(path, { offsetBytes?, maxBytes? }): Promise<string> (lowercase hex).",
     "- Write & edit: await write(path, content) (auto-creates parent dirs; returns { path, hash, preHash, bytes, hasBom, lineEndings }, SHA-256 hex) / write.json / write.bytes(path, Uint8Array | number[]) / write.base64(path, b64); await edit(path, old, new | [[old,new]...]); await modify(path, lfText => nextLf) (preserves BOM & per-line EOL); await undo(path, steps?) (returns { undone, deleted, restoredHash, ... }; undoing a created file deletes it) / undo.list(path?); await trash(path, { ignoreMissing? }) (safe Trash move without shell quoting; throws ENOENT if missing unless { ignoreMissing: true }; returns { trashed, path, resolvedPath, existedBefore }).",
-    "- Search: await grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? }): Promise<string | { matches: Array<{ file, line, text }>, suggestions?, cursor?, truncated, raw? }> (paths in cwd are relative, external FFF paths are absolute; literal/regex auto-detect unless set; structured matches preserve verbatim indentation; FFF may finish the last file past limit, so follow cursor until absent); await find(patternOrOpts, pathOrOpts?): Promise<string | { paths, cursor?, truncated, raw? }> supports { path?, glob?, pattern?, exclude?, limit?, cursor?, structured?, includeRaw? } (omitting pattern defaults to ''; path takes a dir or glob); find.paths(...) returns a single-page string[] (use find({ ..., structured: true }) to paginate); await ffind(pattern, { path?, exclude?, limit?, cursor?, structured? }?).",
+    ...(searchParts.length > 0 ? [`- Search: ${searchParts.join("; ")}.`] : []),
     "- Shell: await $(cmd).cwd(dir).text() | .lines() | .json() merge stderr, throw on non-zero exit unless .nothrow() is chained (e.g. $(cmd).nothrow().text()), and return string/string[]/value directly (.text() strips one trailing newline); await $(cmd).background({ wake: true }) to return a handle and request a completion follow-up, or { wake: false } to stay silent; await $(cmd) / .nothrow() / .quiet() / .waitFor(ms) resolves to { jobId, state, exitCode?, output } (exitCode omitted while running; do not call .text() on the resolved object; handle methods: .status(), .tail(), .waitFor(ms) -> { outcome, jobId, state, exitCode?, output?, reachable }, .kill()); await jobs({ running? }) / job(id).",
     "- State: vars() (sync; prior cells' bindings + current keep(); use `{ ... }` block scope for temporary large values), forget(name) / forget.all() (sync; in-scope names stay lexically bound until next cell; forget.all() suppresses publishing new vars from that cell), await keep(name, fn) (pure fn — registers name directly, call name(...), not return value), await store(k, v) / store.delete / store.keys / store.clear / await load(k), await recycle().",
     "- Output: text(val) (do not declare top-level variables with reserved host global names like text, raw, read, write, edit, grep, find, trash; prefer text(str) for large multiline source instead of JSON-wrapping), await image(dataUrl | block). Formatters return strings (do not auto-print): await preview(v) (JSON-quoted/escaped string summary; depth-0 strings keep up to 800 chars), await table(rows), await diff(a, b, { showFormat?, patch? }) (# format headers on BOM/EOL diff, always with showFormat: true, or strict unified diff with patch: true).",
-    `- Errors & controls: file/search/shell errors carry structured err.code & err.toolName (e.g. ENOENT on nonexistent concrete paths). Terminal controls (${terminalLabels.join(" / ")}) seal immediately, do not resume guest code, and return their outcome as the cell result.`,
+    `- Errors & controls: file${hasAnySearch ? "/search" : ""}/shell errors carry structured err.code & err.toolName (e.g. ENOENT on nonexistent concrete paths). Terminal controls (${terminalLabels.join(" / ")}) seal immediately, do not resume guest code, and return their outcome as the cell result.`,
     `- MCP & discovery: await mcp(ns).method(args) and tools.<name>(args) return unwrapped objects/strings directly${directClause}. Sync: ALL_TOOLS ({ call, name, scriptName, params?, description, namespace? }[]). Async: await help(topicOrGlobal?) / describeNamespace(ns?, { filter?, prefix?, namesOnly?, limit?, full?, structured? }) / describeTool(nameOrNsDotMethod, { signatureOnly?, argsOnly? }) (signatureOnly keeps compact param comments + return type; argsOnly keeps full param comments and omits return type); await searchTools(q, { namespace?, limit?, matchNameOnly?, namesOnly?, compact? }) -> array (namesOnly returns { call }[]; compact returns { call, params? }[]); await describeTool.schema(name) -> JSON schema.`,
     'Use edit for exact, unique replacements and modify for computed changes. For backslashes or backticks use sync raw("NAME") / raw.NAME with a postlude block === raw:NAME === ... === end:NAME === (a literal mechanism, not a third editor).',
     'help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output") for details.',
