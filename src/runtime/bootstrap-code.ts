@@ -139,6 +139,8 @@ export const PRELUDE_SOURCE = `
     activeCellGen += 1;
     activeCellRunning = true;
     suppressPublishThisCell = false;
+    exitHasValue = false;
+    exitValue = undefined;
     return activeCellGen;
   }, false);
   defineLocked(globalThis, "__cm_end_cell", () => {
@@ -264,22 +266,54 @@ export const PRELUDE_SOURCE = `
     globalThis.__cm_host_sync(kind, nativeStringify(payload));
   };
 
-  // Exit sentinel
+  // Exit sentinel + optional return payload
   const EXIT_SENTINEL = Object.freeze({ __cm_exit_sentinel: true });
+  let exitHasValue = false;
+  let exitValue = undefined;
   defineLocked(globalThis, "__cm_is_exit_sentinel", (e) => e === EXIT_SENTINEL, false);
+  defineLocked(globalThis, "__cm_exit_has_value", () => exitHasValue, false);
+  defineLocked(globalThis, "__cm_take_exit_value", () => {
+    const v = exitValue;
+    exitHasValue = false;
+    exitValue = undefined;
+    return v;
+  }, false);
 
   // 4. Core immutable sandbox globals
-  const rawFn = (name) => currentRaw[name];
+  const RAW_RESERVED = new Set([
+    "then", "toJSON", "constructor", "prototype", "valueOf", "toString",
+    "inspect", "name", "length", "call", "apply", "bind", "__proto__",
+  ]);
+  const missingRawBlockError = (name) => {
+    const avail = nativeObjectKeys(currentRaw);
+    const availText = avail.length ? "available: " + avail.join(", ") : "no raw blocks declared in this cell";
+    const err = new Error(
+      'Raw block "' + name + '" not found (' + availText + "; append === raw:" + name + " === ... === end:" + name + " === after the JS)",
+    );
+    err.code = "RAW_BLOCK_NOT_FOUND";
+    err.toolName = "raw";
+    return err;
+  };
+  const rawFn = (name) => {
+    const key = String(name ?? "");
+    if (!nativeHasOwn(currentRaw, key)) throw missingRawBlockError(key);
+    return currentRaw[key];
+  };
   const rawProxy = new Proxy(rawFn, {
     get(_t, prop) {
-      if (typeof prop === "string") return currentRaw[prop];
-      return undefined;
+      if (typeof prop !== "string") return undefined;
+      if (nativeHasOwn(currentRaw, prop)) return currentRaw[prop];
+      if (RAW_RESERVED.has(prop)) return undefined;
+      throw missingRawBlockError(prop);
+    },
+    has(_t, prop) {
+      return typeof prop === "string" && nativeHasOwn(currentRaw, prop);
     },
     ownKeys() {
-      return Object.keys(currentRaw);
+      return nativeObjectKeys(currentRaw);
     },
     getOwnPropertyDescriptor(_t, prop) {
-      if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(currentRaw, prop)) {
+      if (typeof prop === "string" && nativeHasOwn(currentRaw, prop)) {
         return { configurable: true, enumerable: true, writable: false, value: currentRaw[prop] };
       }
       return undefined;
@@ -803,7 +837,11 @@ export const PRELUDE_SOURCE = `
     raw: rawProxy,
     console: consoleObj,
     sleep: (ms) => callHost("sleep", [ms]),
-    exit: () => { throw EXIT_SENTINEL; },
+    exit: (...args) => {
+      exitHasValue = args.length > 0;
+      exitValue = args.length > 0 ? args[0] : undefined;
+      throw EXIT_SENTINEL;
+    },
     searchTools: (query, opts) => callHost("searchTools", [query, opts]),
     describeTool: Object.assign((name, opts) => callHost("describeTool", opts === undefined ? [name] : [name, opts]), {
       schema: (name) => callHost("describeToolSchema", [name]),

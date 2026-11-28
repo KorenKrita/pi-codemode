@@ -298,4 +298,76 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("raw() and raw.NAME throw structured RAW_BLOCK_NOT_FOUND on missing blocks while preserving introspection", async () => {
+    const client = new VmClient();
+    try {
+      const r1 = await client.runCell({
+        source: `
+          let fnErr = null;
+          let propErr = null;
+          try { raw("MISSING"); } catch (e) { fnErr = { msg: e.message, code: e.code, toolName: e.toolName }; }
+          try { void raw.MISSING; } catch (e) { propErr = { msg: e.message, code: e.code, toolName: e.toolName }; }
+          return {
+            body: raw("BODY"),
+            prop: raw.BODY,
+            hasBody: "BODY" in raw,
+            hasMissing: "MISSING" in raw,
+            keys: Object.keys(raw),
+            thenable: raw.then,
+            fnErr,
+            propErr,
+          };
+        `,
+        rawBlocks: { BODY: "hello" },
+      });
+      expect(r1.ok).toBe(true);
+      expect(r1.value).toMatchObject({
+        body: "hello",
+        prop: "hello",
+        hasBody: true,
+        hasMissing: false,
+        keys: ["BODY"],
+        fnErr: { code: "RAW_BLOCK_NOT_FOUND", toolName: "raw" },
+        propErr: { code: "RAW_BLOCK_NOT_FOUND", toolName: "raw" },
+      });
+      expect((r1.value as any).fnErr.msg).toContain("available: BODY");
+      expect((r1.value as any).propErr.msg).toContain("available: BODY");
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("exit() commits prior bindings and returns optional value (setting _)", async () => {
+    const client = new VmClient();
+    try {
+      const rVal = await client.runCell({
+        source: `
+          const kept = 10;
+          exit({ status: "early", kept });
+          const unreachable = 999;
+          return { unreachable };
+        `,
+      });
+      expect(rVal.ok).toBe(true);
+      expect(rVal.exitedEarly).toBe(true);
+      expect(rVal.value).toEqual({ status: "early", kept: 10 });
+
+      const rNext = await client.runCell({
+        source: "return { kept, prev: _, hasUnreachable: typeof globalThis.__cm_get('unreachable') };",
+      });
+      expect(rNext.ok).toBe(true);
+      expect(rNext.value).toEqual({ kept: 10, prev: { status: "early", kept: 10 }, hasUnreachable: "undefined" });
+
+      // Bare exit() still yields undefined without leaking previous exit value
+      const rBare = await client.runCell({
+        source: "exit(); return 'never';",
+      });
+      expect(rBare.ok).toBe(true);
+      expect(rBare.exitedEarly).toBe(true);
+      expect(rBare.value).toBeUndefined();
+    } finally {
+      await client.dispose();
+    }
+  });
 });

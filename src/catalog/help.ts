@@ -99,7 +99,7 @@ const GLOBALS = {
   describeTool: ["describeTool(name: string)", "Show a callable tool's declaration and guidelines."],
   diff: ["diff(a: string, b: string, opts?: DiffOptions): Promise<string>", "Return a unified diff string (does not auto-print; emit via text(...) or return)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
-  exit: ["exit(): never", "Exit the current cell."],
+  exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value)."],
   ffind: ["ffind(args: FfindArgs)", "Search paths by fuzzy frecency."],
   find: ["find(args: FindArgs)", "Find paths by exact glob or fd matching."],
   forget: ["forget(name: string): boolean", "Remove a VM binding."],

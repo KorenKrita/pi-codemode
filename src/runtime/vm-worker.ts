@@ -391,6 +391,39 @@ function safeDeletePublish(targetVm: QuickJSType): void {
   }
 }
 
+function captureReturnHandle(
+  targetVm: QuickJSType,
+  handle: JSValueHandle,
+  cell: ActiveCell,
+): unknown {
+  targetVm.setProp(targetVm.global, "__cm_tmp_res", handle);
+  const unawaitedKeys = targetVm
+    .evalCode(
+      `(() => {
+        const v = globalThis.__cm_tmp_res;
+        globalThis.__cm_set_last_result(v);
+        delete globalThis.__cm_tmp_res;
+        if (!v || typeof v !== "object" || Array.isArray(v)) return "";
+        const keys = Object.keys(v).filter((k) => {
+          try {
+            const p = v[k];
+            return p && (p instanceof Promise || typeof p.then === "function");
+          } catch { return false; }
+        });
+        return keys.length ? keys.join(", ") : "";
+      })()`,
+    )
+    .consume((h) => h.toString());
+  if (unawaitedKeys) {
+    cell.outputs.push({
+      kind: "console",
+      level: "warn",
+      text: `Returned object contains un-awaited Promise/thenable field(s): ${unawaitedKeys} (serialized as {}). Did you forget await?`,
+    });
+  }
+  return targetVm.dump(handle);
+}
+
 async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   const cell = activeCell;
   if (!cell || cell.settled) return;
@@ -467,33 +500,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     try {
       // Commit __cellPublish ONLY on fulfillment with zero pump errors (SPEC §2.4).
       pubResult = invokeCellPublish(targetVm, cell.declaredNames);
-      // Store last result into `_` inside VM.
-      targetVm.setProp(targetVm.global, "__cm_tmp_res", settled.value);
-      const unawaitedKeys = targetVm
-        .evalCode(
-          `(() => {
-            const v = globalThis.__cm_tmp_res;
-            globalThis.__cm_set_last_result(v);
-            delete globalThis.__cm_tmp_res;
-            if (!v || typeof v !== "object" || Array.isArray(v)) return "";
-            const keys = Object.keys(v).filter((k) => {
-              try {
-                const p = v[k];
-                return p && (p instanceof Promise || typeof p.then === "function");
-              } catch { return false; }
-            });
-            return keys.length ? keys.join(", ") : "";
-          })()`,
-        )
-        .consume((h) => h.toString());
-      if (unawaitedKeys) {
-        cell.outputs.push({
-          kind: "console",
-          level: "warn",
-          text: `Returned object contains un-awaited Promise/thenable field(s): ${unawaitedKeys} (serialized as {}). Did you forget await?`,
-        });
-      }
-      val = targetVm.dump(settled.value);
+      val = captureReturnHandle(targetVm, settled.value, cell);
     } finally {
       settled.value.dispose();
     }
@@ -528,9 +535,19 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
 
   if (isExit) {
     const pubResult = invokeCellPublish(targetVm, cell.declaredNames);
+    let val: unknown = undefined;
+    const hasExitVal = targetVm.evalCode("Boolean(globalThis.__cm_exit_has_value())").consume((h) => h.toBoolean());
+    if (hasExitVal) {
+      const exitHandle = targetVm.evalCode("globalThis.__cm_take_exit_value()");
+      try {
+        val = captureReturnHandle(targetVm, exitHandle, cell);
+      } finally {
+        exitHandle.dispose();
+      }
+    }
     respond(cell.reqId, true, {
       ok: true,
-      value: undefined,
+      value: val,
       publishedBindings: pubResult.publishedBindings,
       discardedBindings: pubResult.discardedBindings,
       outputs: cell.outputs,
