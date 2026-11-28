@@ -612,11 +612,18 @@ export class CellRunner {
             expectedHash: cur.hash,
           });
           const sc = outcome.structuredContent ?? {};
+          const deleted = sc.hash === ABSENT_PREIMAGE;
+          const post = deleted ? null : await readLocalFileWithHash(abs);
+          const fmt = post && post.exists && post.bytes ? inspectTextFormat(post.bytes) : null;
+          const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
           return {
             undone: steps,
             path: filePath,
-            restoredHash: typeof sc.hash === "string" ? sc.hash : undefined,
-            deleted: sc.hash === ABSENT_PREIMAGE,
+            restoredHash,
+            hash: restoredHash,
+            deleted,
+            bytes: post && post.exists && post.bytes ? post.bytes.length : 0,
+            ...(fmt ? { hasBom: fmt.hasBom, lineEndings: fmt.lineEndings } : {}),
             detail: outcome.text,
           };
         }

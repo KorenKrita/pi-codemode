@@ -46,7 +46,7 @@ const TOPICS = {
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
     "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string>",
     "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]>",
-    "- undo(path, steps = 1): Promise<{ undone, path, restoredHash, deleted, detail }>; undo.list(path?): Promise<UndoEntry[]>",
+    "- undo(path, steps = 1): Promise<{ undone, path, restoredHash, hash, deleted, bytes, hasBom?, lineEndings?, detail }>; undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
     '- Delete files/dirs via await $("trash <path>") (trash is a shell command, not a global)',
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
