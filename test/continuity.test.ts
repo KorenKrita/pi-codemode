@@ -1,0 +1,316 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  cleanCellCheck, computeBranchHelpersHash, ContinuityCoordinator, installTrackAIntoVm,
+  PersonalLibraryStore, projectActiveKeepHelpers, resolveEffectiveSnapshotMode, SnapshotStore, validateKeepHelper,
+  type BranchMessageRef, type ExactCheckpointOptions, type KeepBranchEntry, type SnapshotMetadata,
+} from "../src/continuity/index.ts";
+import type { KeyStore } from "../src/crypto/index.ts";
+import { VmClient, type VmMemoryStats } from "../src/runtime/index.ts";
+
+const keyStore: KeyStore = {
+  backendName: "memory", available: true,
+  async getOrCreateKey() { return Buffer.alloc(32, 0x61); }, async deleteKey() {},
+};
+const locked: KeyStore = {
+  ...keyStore, available: false,
+  async getOrCreateKey() { throw new Error("Unavailable key must not be requested"); },
+};
+const when = "2025-01-01T00:00:00.000Z";
+const memory: VmMemoryStats = { allocatedBytes: 100, linearMemoryBytes: 4096, peakAllocatedBytes: 200,
+  postGcAllocatedBytes: 100, bloatDetected: false, exceedsHardCap: false };
+const metadata: SnapshotMetadata = {
+  cellCallId: "A", memoryStats: memory, vars: [{ name: "scratch", kind: "const", typeSummary: "array", sizeSummary: "2 items" }],
+  fingerprints: { qjsWrapperVersion: "3.7.0", quickjsVersion: "0.18.0", wasmHash: "wasm", preludeHash: "prelude",
+    extensionHashes: { url: "url", crypto: "crypto" } },
+  rewriterHash: "rewriter", branchHelpersHash: "branch", personalLibHash: "personal", trustContext: { readonly: true, scope: "sandbox" },
+};
+function set(name: string, source: string, revision = 1): KeepBranchEntry {
+  return { type: "keep_set", name, source, revision, createdAt: when, sha256: createHash("sha256").update(source).digest("hex") };
+}
+function assistant(...ids: string[]): BranchMessageRef {
+  return { role: "assistant", entryId: `assistant-${ids.join("+")}`, toolCalls: ids.map((toolCallId) => ({ toolCallId, name: "codemode" })) };
+}
+function result(toolCallId: string): BranchMessageRef {
+  return { role: "toolResult", entryId: `result-${toolCallId}`, toolCallId };
+}
+function expected(branchEntries: BranchMessageRef[], m = metadata, sessionId = "session"): ExactCheckpointOptions {
+  return { branchEntries, sessionId, expectedFingerprints: m.fingerprints, expectedRewriterHash: m.rewriterHash,
+    expectedBranchHelpersHash: m.branchHelpersHash, expectedPersonalLibHash: m.personalLibHash, expectedTrustContext: m.trustContext };
+}
+async function commit(store: SnapshotStore, id: string, sessionId = "session") {
+  const current = { ...metadata, cellCallId: id };
+  const invocationNonce = `nonce-${id}`;
+  await store.stageSnapshot({ sessionId, invocationNonce, metadata: current, snapshotBytes: Buffer.from(`heap-${id}`) });
+  await store.commitSnapshotMapping({ ...current, sessionId, invocationNonce, branchEntryId: `result-${id}` });
+}
+async function withTemp(fn: (root: string) => Promise<void>) {
+  const root = await mkdtemp("/tmp/pi-cm-continuity-");
+  try { await fn(root); } finally { await rm(root, { recursive: true, force: true }); }
+}
+
+describe("Track A", () => {
+  test("validates strict function syntax, scopes, recursion, and available globals", () => {
+    for (const source of [
+      "function recurse(n) { return n ? recurse(n - 1) : arguments.length; }",
+      "n => n ? helper(n - 1) : Math.min(0, 1)",
+      "async function (path) { const rows = await read(path); text(rows); return other(rows); }",
+      "({ key: a = Math.PI, ...rest }) => { if (true) { var v = a; } try { throw rest; } catch ({ x }) { return { x, value: v }; } }",
+      "() => { const a = f(); function f() { return 1; } class C { static [a] = 1; #x = a; get x() { return this.#x; } } return new C().x; }",
+      "async () => personal.other(await tools.example())",
+      "(list) => { let local; ({ x: local } = list); loop: for (let i = 0; i < local; i++) break loop; }",
+    ]) expect(validateKeepHelper("helper", source, new Set(["other"]))).toMatchObject({ ok: true });
+
+    for (const source of ["class C {}", "(class {})", "[() => 3]", "(() => 3, () => 4)", "() => { with (obj) {} }", "42"]) {
+      expect(validateKeepHelper("helper", source, new Set()).ok).toBe(false);
+    }
+    for (const source of [
+      "() => scratch.length", "() => { if (true) { let scratch; } return scratch; }",
+      "(x = scratch) => { var scratch; return x; }", "() => { try {} catch (scratch) {} return scratch; }",
+      "() => ({ scratch })", "(x) => ({ [scratch]: x })", "() => { const f = () => { var scratch; }; return scratch; }",
+    ]) expect(validateKeepHelper("helper", source, new Set())).toMatchObject({ ok: false, error: expect.stringContaining("pass it as a parameter") });
+    for (const name of ["bad/name", "await", "class", "eval", "tools", "personal", "__proto__"]) {
+      expect(validateKeepHelper(name, "() => 1", new Set()).ok).toBe(false);
+    }
+    expect(validateKeepHelper("λ", "  /* lead */ (((() => 7))) // end  ", new Set())).toEqual({
+      ok: true, canonicalSource: "() => 7", sha256: createHash("sha256").update("() => 7").digest("hex"),
+    });
+  });
+
+  test("stores canonical source privately, hashes sorted names and content without timestamps", async () => withTemp(async (root) => {
+    const library = new PersonalLibraryStore(join(root, "library"));
+    const empty = await library.computeManifestHash();
+    expect(await library.list()).toEqual([]);
+    await library.save("zeta", "() => personal.alpha() + 1");
+    const alpha = await library.save("alpha", " (( () => 3 )) // comment");
+    expect(await library.read("alpha")).toBe("() => 3");
+    expect(await library.list()).toMatchObject([{ name: "alpha", ...alpha }, { name: "zeta" }]);
+    await expect(library.save("invalid", "() => scratch")).rejects.toThrow("pass it as a parameter");
+    expect((await stat(library.baseDir)).mode & 0o777).toBe(0o700);
+    for (const file of ["manifest.json", "alpha.js", "zeta.js"]) {
+      expect((await stat(join(library.baseDir, file))).mode & 0o777).toBe(0o600);
+    }
+    const digest = await library.computeManifestHash();
+    const second = new PersonalLibraryStore(join(root, "other"));
+    await second.save("alpha", "() => 3");
+    await second.save("zeta", "() => personal.alpha() + 1");
+    expect(await second.computeManifestHash()).toBe(digest);
+    await library.save("alpha", "() => 4");
+    expect(await library.computeManifestHash()).not.toBe(digest);
+    expect(await library.remove("alpha")).toBe(true);
+    expect(await library.remove("alpha")).toBe(false);
+    expect(await library.read("alpha")).toBeUndefined();
+    expect(await library.remove("zeta")).toBe(true);
+    expect(await library.computeManifestHash()).toBe(empty);
+  }));
+
+  test("projects revisions and tombstones and isolates an actual guest compilation failure", async () => {
+    const active = projectActiveKeepHelpers([
+      set("caller", "v => twice(v) + personal.constant()"),
+      set("gone", "() => -1"), set("twice", "v => v * 2", 2),
+      { type: "keep_delete", name: "gone", revision: 3, createdAt: when },
+      set("gone", "() => -2", 2), set("twice", "v => v * 9"),
+      set("invalid", "() => scratch"), set("later", "n => n ? later(n - 1) + 1 : 0"),
+    ]);
+    expect([...active.keys()]).toEqual(["caller", "twice", "invalid", "later"]);
+    expect(computeBranchHelpersHash(new Map([...active].reverse()))).toBe(computeBranchHelpersHash(active));
+    expect(computeBranchHelpersHash(projectActiveKeepHelpers([set("twice", "v => v * 2", 2)])))
+      .not.toBe(computeBranchHelpersHash(projectActiveKeepHelpers([set("twice", "v => v * 2", 3)])));
+    class TrackedVm extends VmClient {
+      override evalInternal<T>(code: string): Promise<T> {
+        return super.evalInternal<T>(code.includes('__cm_set("broken"') ? "const invalid = ;" : code);
+      }
+    }
+    const vm = new TrackedVm();
+    try {
+      const broken = set("broken", "() => 0");
+      active.set(broken.name, { name: broken.name, source: broken.source!, sha256: broken.sha256!, revision: 1 });
+      active.set("after", { ...active.get("twice")!, name: "after" });
+      const constant = set("constant", "() => 5");
+      const installed = await installTrackAIntoVm(vm, active, [{ name: constant.name, source: constant.source!, sha256: constant.sha256! }]);
+      expect(installed.quarantined.map((item) => item.name)).toEqual(["invalid", "broken"]);
+      expect(await vm.runCell({ source: "[caller(3), later(4), after(4), typeof broken, typeof gone]" }))
+        .toMatchObject({ ok: true, value: [11, 4, 8, "undefined", "undefined"] });
+    } finally { await vm.dispose(); }
+  });
+});
+
+describe("Track B", () => {
+  test("stages only encrypted data, authenticates both phases, and pairs results by call ID", async () => withTemp(async (root) => {
+    const store = new SnapshotStore({ baseDir: root, keyStore });
+    const snapshotBytes = Buffer.from("highly private heap string");
+    const options = { sessionId: "session", invocationNonce: "stage-A" };
+    const branch = [assistant("A", "B"), result("B"), result("A")];
+    await store.stageSnapshot({ ...options, metadata, snapshotBytes, keyStore });
+    const staged = join(root, "staged", "stage-A.enc");
+    expect((await stat(join(root, "staged"))).mode & 0o777).toBe(0o700);
+    expect((await stat(staged)).mode & 0o777).toBe(0o600);
+    expect((await readFile(staged)).includes(snapshotBytes)).toBe(false);
+    expect(await store.findExactRestorableCheckpoint(expected(branch))).toMatchObject({ ok: false, reason: "mapping_missing" });
+    await expect(store.commitSnapshotMapping({ ...options, ...metadata, cellCallId: "wrong", branchEntryId: "result-A" }))
+      .rejects.toThrow("metadata does not match");
+    await expect(store.commitSnapshotMapping({ ...options, ...metadata, sessionId: "wrong", branchEntryId: "result-A" }))
+      .rejects.toThrow("session mismatch");
+    await store.commitSnapshotMapping({ ...options, ...metadata, branchEntryId: "result-A" });
+    expect(await readdir(join(root, "staged"))).toEqual([]);
+    for (const dir of ["blobs", "mappings"]) {
+      const files = await readdir(join(root, dir));
+      expect(files).toHaveLength(1);
+      expect((await stat(join(root, dir, files[0]!))).mode & 0o777).toBe(0o600);
+    }
+    expect(await store.findExactRestorableCheckpoint(expected(branch))).toMatchObject({ ok: true, snapshotBytes, branchEntryId: "result-A" });
+    for (const incomplete of [[assistant("A", "B"), result("A")], [assistant("X"), assistant("A"), result("A")]]) {
+      expect(await store.findExactRestorableCheckpoint(expected(incomplete))).toEqual({
+        ok: false, reason: "unpaired_codemode_call", lostVarNames: ["scratch"],
+      });
+    }
+    expect(await store.findExactRestorableCheckpoint(expected([assistant("A", "B"), result("A"), result("B")]))).toEqual({
+      ok: false, reason: "mapping_missing", lostVarNames: ["scratch"],
+    });
+    const checks = expected(branch);
+    for (const changed of [
+      { expectedPersonalLibHash: "changed" }, { expectedBranchHelpersHash: "changed" }, { expectedRewriterHash: "changed" },
+      { expectedTrustContext: { readonly: false, scope: "sandbox" } },
+      ...Object.keys(metadata.fingerprints).map((key) => ({ expectedFingerprints: { ...metadata.fingerprints,
+        [key]: key === "extensionHashes" ? { url: "different" } : "different" } })),
+    ]) expect(await store.findExactRestorableCheckpoint({ ...checks, ...changed })).toMatchObject({ ok: false, lostVarNames: ["scratch"] });
+    expect(await store.findExactRestorableCheckpoint({ ...checks,
+      expectedFingerprints: { ...metadata.fingerprints, extensionHashes: { crypto: "crypto", url: "url" } },
+      expectedTrustContext: { scope: "sandbox", readonly: true },
+    })).toMatchObject({ ok: true });
+    const blobDir = join(root, "blobs");
+    const blobPath = join(blobDir, (await readdir(blobDir))[0]!);
+    const blob = await readFile(blobPath);
+    const corrupt = Buffer.from(blob);
+    corrupt[corrupt.length - 1] = corrupt[corrupt.length - 1]! ^ 1;
+    await writeFile(blobPath, corrupt);
+    expect(await store.findExactRestorableCheckpoint(checks)).toMatchObject({ ok: false, reason: "blob_authentication_failed" });
+    await writeFile(blobPath, blob);
+    const dir = join(root, "mappings");
+    const mappingPath = join(dir, (await readdir(dir))[0]!);
+    const mapping = await readFile(mappingPath);
+    mapping[mapping.length - 1] = mapping[mapping.length - 1]! ^ 1;
+    await writeFile(mappingPath, mapping);
+    expect(await store.findExactRestorableCheckpoint(checks)).toMatchObject({ ok: false, reason: "mapping_authentication_failed" });
+  }));
+
+  test("fails closed with an unavailable or locked key and never creates a plaintext file", async () => withTemp(async (root) => {
+    for (const storeKey of [locked, { ...locked, available: true }]) {
+      const store = new SnapshotStore({ baseDir: root, keyStore: storeKey });
+      await expect(store.stageSnapshot({ sessionId: "session", invocationNonce: "A", metadata, snapshotBytes: Buffer.from("secret") })).rejects.toThrow();
+      expect(await readdir(root)).toEqual([]);
+      expect(await store.findExactRestorableCheckpoint(expected([assistant("A"), result("A")]))).toEqual({
+        ok: false, reason: "key_store_unavailable", lostVarNames: [],
+      });
+    }
+  }));
+
+  test("coordinator initializes Track A once and restores live functions, closures and rebound callbacks", async () => withTemp(async (root) => {
+    const personalLibrary = new PersonalLibraryStore(join(root, "library"));
+    await personalLibrary.save("factor", "() => 2");
+    const snapDir = join(root, "snap");
+    const store = new SnapshotStore({ baseDir: snapDir, keyStore });
+    const coordinator = new ContinuityCoordinator({ snapshots: "on", snapshotStore: store, personalLibrary });
+    const keepEntries = [set("plus", "v => v + 4"), set("doublePlus", "v => personal.factor() * plus(v)"),
+      set("fromHost", "async v => await read(v)")];
+    const startup = { sessionId: "session", rewriterHash: "rewriter", trustContext: "trusted", keepEntries };
+    const vms: VmClient[] = [];
+    const createVm = (onEval: () => void, host: string) => () => {
+      class ObserveVm extends VmClient {
+        override evalInternal<T>(code: string): Promise<T> { onEval(); return super.evalInternal<T>(code); }
+      }
+      const vm = new ObserveVm({ bridge: (op) => `${host}:${op}` });
+      vms.push(vm);
+      return vm;
+    };
+    try {
+      let freshEvaluations = 0;
+      const first = await coordinator.initialize({ ...startup, branchEntries: [], createVm: createVm(() => freshEvaluations++, "old") });
+      expect(first.kind).toBe("fresh");
+      expect(freshEvaluations).toBe(4);
+      const live = await first.vm.runCell({ source: "let count = 2; const tick = () => ++count; [tick(), doublePlus(5)]" });
+      expect(live).toMatchObject({ ok: true, value: [3, 18] });
+      const vars = await first.vm.getVars();
+      const cell = { vm: first.vm, sessionId: startup.sessionId, context: first.context, vars,
+        cellCallId: "A", invocationNonce: "capture-A", memoryStats: live.memoryStats, bridgeSealed: true, guestQuiescent: true };
+      const staged = await coordinator.prepareCheckpoint(cell);
+      if (staged.kind !== "staged") throw new Error(JSON.stringify(staged));
+      const commitResult = await coordinator.commitCheckpoint(staged, "result-A");
+      if (commitResult.kind !== "committed") throw new Error(JSON.stringify(commitResult));
+      const { checkpoint } = commitResult;
+      const next = { ...cell, cellCallId: "B", invocationNonce: "reuse-B", heapUnchanged: true, previousCheckpoint: checkpoint };
+      for (const flag of ["bloatDetected", "exceedsHardCap"] as const) {
+        const skipped = await coordinator.prepareCheckpoint({ ...next, memoryStats: { ...memory, [flag]: true } });
+        if (skipped.kind !== "gap") throw new Error(JSON.stringify(skipped));
+        expect(skipped.banner).toContain("checkpoint skipped");
+        expect(skipped.banner).toContain("recycle()");
+      }
+      expect(await coordinator.prepareCheckpoint({ ...next, bridgeSealed: false })).toMatchObject({ kind: "gap", reason: "not_quiescent" });
+      const gapBranch = [assistant("A", "B"), result("A"), result("B")];
+      expect(await store.findExactRestorableCheckpoint(expected(gapBranch, { ...staged.metadata })))
+        .toMatchObject({ ok: false, reason: "mapping_missing" });
+      const reused = await coordinator.prepareCheckpoint(next);
+      if (reused.kind !== "reuse") throw new Error(JSON.stringify(reused));
+      expect(await coordinator.commitCheckpoint(reused, "result-B")).toMatchObject({ kind: "committed" });
+      expect(await readdir(join(snapDir, "blobs"))).toHaveLength(1);
+      const branchEntries = [assistant("A", "B"), result("A"), result("B")];
+      await first.vm.dispose();
+      let restoredEvaluations = 0;
+      const restored = await coordinator.initialize({ ...startup, branchEntries, createVm: createVm(() => restoredEvaluations++, "current") });
+      expect(restored).toMatchObject({ kind: "restored", branchEntryId: "result-B" });
+      expect(restoredEvaluations).toBe(0);
+      expect(await restored.vm.runCell({ source: "[tick(), doublePlus(7), await fromHost('path')]" }))
+        .toMatchObject({ ok: true, value: [4, 22, "current:read"] });
+      await personalLibrary.save("factor", "() => 3");
+      const fresh = await coordinator.initialize({ ...startup, branchEntries, createVm: createVm(() => {}, "fresh") });
+      expect(fresh).toMatchObject({ kind: "fresh", reason: "personalLibHash_mismatch", lostVarNames: expect.arrayContaining(["tick"]) });
+      expect(await fresh.vm.runCell({ source: "[typeof tick, doublePlus(7)]" })).toMatchObject({ ok: true, value: ["undefined", 33] });
+    } finally { await Promise.all(vms.map((vm) => vm.dispose())); }
+  }), 20_000);
+
+  test("counts encrypted staged files against the global cap", async () => withTemp(async (root) => {
+    const store = new SnapshotStore({ baseDir: root, keyStore });
+    const stage = (invocationNonce: string) => store.stageSnapshot({ sessionId: "session", invocationNonce, metadata, snapshotBytes: Buffer.from("heap") });
+    await stage("sparse");
+    await truncate(join(root, "staged", "sparse.enc"), 1024 ** 3);
+    await stage("newest");
+    expect(await readdir(join(root, "staged"))).toEqual(["newest.enc"]);
+  }));
+
+  test("applies mode, quiescence/dirty proof, retention by image count, TTL and keyless purge", async () => withTemp(async (root) => {
+    expect(resolveEffectiveSnapshotMode("t3", {})).toBe("off");
+    expect(resolveEffectiveSnapshotMode("t3", { T3_MCP_URL: "http://t3" })).toBe("on");
+    expect(resolveEffectiveSnapshotMode("off", { T3_MCP_URL: "http://t3" })).toBe("off");
+    expect(cleanCellCheck({ guestQuiescent: true, bridgeSealed: true })).toBe(false);
+    expect(cleanCellCheck({ guestQuiescent: false, bridgeSealed: true, heapUnchanged: true })).toBe(false);
+    expect(cleanCellCheck({ guestQuiescent: true, bridgeSealed: true, heapUnchanged: true })).toBe(true);
+    const store = new SnapshotStore({ baseDir: root, keyStore });
+    const a = [assistant("A"), result("A")];
+    await commit(store, "A");
+    await commit(store, "other", "other-session");
+    for (const id of ["B", "C", "D"]) await commit(store, id);
+    expect(await readdir(join(root, "blobs"))).toHaveLength(4);
+    expect(await store.findExactRestorableCheckpoint(expected(a))).toMatchObject({ ok: false, reason: "mapping_missing" });
+    for (const id of ["C", "D"]) {
+      expect(await store.findExactRestorableCheckpoint(expected([assistant(id), result(id)]))).toMatchObject({ ok: true });
+    }
+    const blobs = join(root, "blobs");
+    const expired = new Date(Date.now() - 8 * 86400 * 1000);
+    for (const file of await readdir(blobs)) await utimes(join(blobs, file), expired, expired);
+    expect(await store.findExactRestorableCheckpoint(expected([assistant("D"), result("D")]))).toMatchObject({ ok: false, reason: "checkpoint_expired" });
+    await store.stageSnapshot({ sessionId: "session", invocationNonce: "pending", metadata, snapshotBytes: Buffer.from("pending") });
+    expect(await readdir(blobs)).toEqual([]);
+    await commit(store, "E");
+    await commit(store, "foreign", "other-session");
+    const lockedStore = new SnapshotStore({ baseDir: root, keyStore: locked });
+    await lockedStore.purgeSession("session");
+    expect(await readdir(join(root, "staged"))).toEqual([]);
+    expect(await readdir(blobs)).toHaveLength(1);
+    expect(await store.findExactRestorableCheckpoint(expected([assistant("foreign"), result("foreign")], metadata, "other-session")))
+      .toMatchObject({ ok: true });
+    await lockedStore.purgeAll();
+    for (const dir of ["staged", "blobs", "mappings"]) expect(await readdir(join(root, dir))).toEqual([]);
+  }));
+});

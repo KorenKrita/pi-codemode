@@ -1,0 +1,199 @@
+import { KeyStoreUnavailableError } from "../crypto/index.ts";
+import { VmClient, type VarSummary, type VmInitInfo, type VmMemoryStats } from "../runtime/index.ts";
+import {
+  computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
+  type KeepBranchEntry, type QuarantinedHelper,
+} from "./branch-helpers.ts";
+import { PersonalLibraryStore } from "./library.ts";
+import {
+  resolveEffectiveSnapshotMode, type BranchMessageRef, type SnapshotContext, type SnapshotMetadata,
+  type SnapshotMode, type SnapshotStore,
+} from "./snapshot-store.ts";
+
+export interface CellQuiescence {
+  bridgeSealed: boolean;
+  guestQuiescent: boolean;
+  /** True only with positive host proof; read-only tools on their own do not qualify. */
+  heapUnchanged?: boolean;
+}
+
+export function cleanCellCheck(proof: CellQuiescence): boolean {
+  return proof.bridgeSealed && proof.guestQuiescent && proof.heapUnchanged === true;
+}
+
+export interface ContinuityCoordinatorOptions {
+  snapshots?: SnapshotMode;
+  env?: NodeJS.ProcessEnv;
+  snapshotStore?: SnapshotStore;
+  personalLibrary?: PersonalLibraryStore;
+}
+
+export interface InitializeContinuityOptions {
+  sessionId: string;
+  keepEntries: readonly KeepBranchEntry[];
+  branchEntries: readonly BranchMessageRef[];
+  rewriterHash: string;
+  trustContext: unknown;
+  createVm?: () => VmClient;
+}
+
+export interface ReusableCheckpoint {
+  invocationNonce: string;
+  vars: readonly VarSummary[];
+}
+
+interface InitializedVm {
+  vm: VmClient;
+  info: VmInitInfo;
+  context: SnapshotContext;
+  banner: string;
+}
+
+export type ContinuityInitResult = InitializedVm & (
+  | { kind: "restored"; branchEntryId: string; checkpoint: ReusableCheckpoint }
+  | { kind: "fresh"; reason: string; quarantined: QuarantinedHelper[]; lostVarNames: string[] }
+);
+
+export interface PrepareCheckpointOptions extends CellQuiescence {
+  vm: VmClient;
+  sessionId: string;
+  cellCallId: string;
+  invocationNonce: string;
+  context: SnapshotContext;
+  memoryStats: VmMemoryStats;
+  vars: readonly VarSummary[];
+  /** The checkpoint for the VM state immediately before this cell, not an earlier checkpoint across a gap. */
+  previousCheckpoint?: ReusableCheckpoint;
+}
+
+export interface PreparedCheckpoint {
+  kind: "staged" | "reuse";
+  sessionId: string;
+  invocationNonce: string;
+  metadata: SnapshotMetadata;
+  cleanReuseOfNonce?: string;
+}
+
+export interface CheckpointGap {
+  kind: "gap";
+  reason: string;
+  cellCallId: string;
+  vars: readonly VarSummary[];
+  banner: string;
+}
+
+function listVars(names: readonly string[]): string {
+  return names.length ? names.join(", ") : "none";
+}
+
+function gap(cellCallId: string, vars: readonly VarSummary[], reason: string, suggestion = ""): CheckpointGap {
+  return { kind: "gap", reason, cellCallId, vars,
+    banner: `checkpoint skipped (${reason}); current variables: ${listVars(vars.map((v) => v.name))}.${suggestion}` };
+}
+
+function bloatReason(stats: VmMemoryStats): string | undefined {
+  return stats.exceedsHardCap ? "memory_hard_cap" : stats.bloatDetected ? "memory_bloat" : undefined;
+}
+
+export class ContinuityCoordinator {
+  readonly snapshotMode: "off" | "on";
+  private readonly library: PersonalLibraryStore;
+  private readonly store?: SnapshotStore;
+
+  constructor(options: ContinuityCoordinatorOptions = {}) {
+    this.snapshotMode = resolveEffectiveSnapshotMode(options.snapshots ?? "off", options.env);
+    this.library = options.personalLibrary ?? new PersonalLibraryStore();
+    this.store = options.snapshotStore;
+  }
+
+  async initialize(options: InitializeContinuityOptions): Promise<ContinuityInitResult> {
+    const { createVm = () => new VmClient(), sessionId, rewriterHash, trustContext } = options;
+    const branch = projectActiveKeepHelpers(options.keepEntries);
+    const personal = await this.library.loadForVm();
+    let vm = createVm();
+    try {
+      let info = await vm.ensureStarted();
+      const context: SnapshotContext = { fingerprints: info.fingerprints, rewriterHash, trustContext,
+        branchHelpersHash: computeBranchHelpersHash(branch), personalLibHash: personal.hash };
+      let reason = "snapshots_off";
+      let lostVarNames: string[] = [];
+      if (this.snapshotMode === "on") {
+        if (!this.store) reason = "snapshot_store_unavailable";
+        else if (personal.quarantined.length > 0) reason = "personal_library_integrity_failed";
+        else {
+          const checkpoint = await this.store.findExactRestorableCheckpoint({
+            branchEntries: options.branchEntries, sessionId,
+            expectedFingerprints: context.fingerprints, expectedRewriterHash: rewriterHash,
+            expectedBranchHelpersHash: context.branchHelpersHash, expectedPersonalLibHash: context.personalLibHash,
+            expectedTrustContext: trustContext,
+          });
+          if (checkpoint.ok) {
+            try {
+              // VmClient restore rebinds host callbacks. Track A must not run on this path.
+              const restored = await vm.restoreSnapshot(checkpoint.snapshotBytes);
+              return { kind: "restored", vm, info: { ...info, ...restored }, context,
+                branchEntryId: checkpoint.branchEntryId, checkpoint,
+                banner: `checkpoint restored; retained variables: ${listVars(restored.vars.map((v) => v.name))}.` };
+            } catch {
+              reason = "vm_restore_failed";
+              lostVarNames = checkpoint.vars.map((v) => v.name);
+              await vm.dispose();
+              vm = createVm();
+              info = await vm.ensureStarted();
+              context.fingerprints = info.fingerprints;
+            }
+          } else {
+            reason = checkpoint.reason;
+            lostVarNames = checkpoint.lostVarNames;
+          }
+        }
+      }
+      const installed = await installTrackAIntoVm(vm, branch, personal.helpers);
+      return { kind: "fresh", vm, info, context, reason, lostVarNames,
+        quarantined: [...personal.quarantined, ...installed.quarantined],
+        banner: `fresh VM (${reason}); lost variables: ${listVars(lostVarNames)}.` };
+    } catch (err) {
+      await vm.dispose();
+      throw err;
+    }
+  }
+
+  /** Await before allowing another cell to mutate the VM. Publish only after its tool result is durable. */
+  async prepareCheckpoint(options: PrepareCheckpointOptions): Promise<PreparedCheckpoint | CheckpointGap | { kind: "off" }> {
+    if (this.snapshotMode === "off") return { kind: "off" };
+    const { vm, sessionId, cellCallId, invocationNonce, memoryStats, vars, context, previousCheckpoint } = options;
+    if (!this.store) return gap(cellCallId, vars, "snapshot_store_unavailable");
+    const oversized = bloatReason(memoryStats);
+    if (oversized) return gap(cellCallId, vars, oversized, " Use recycle() to reclaim memory.");
+    if (!options.bridgeSealed || !options.guestQuiescent) return gap(cellCallId, vars, "not_quiescent");
+    if (cleanCellCheck(options) && previousCheckpoint) {
+      return { kind: "reuse", sessionId, invocationNonce, cleanReuseOfNonce: previousCheckpoint.invocationNonce,
+        metadata: { ...context, cellCallId, memoryStats, vars: previousCheckpoint.vars } };
+    }
+    try {
+      const exported = await vm.exportSnapshot();
+      const reason = bloatReason(exported.memoryStats);
+      if (reason) return gap(cellCallId, exported.vars, reason, " Use recycle() to reclaim memory.");
+      const metadata: SnapshotMetadata = { ...context, fingerprints: exported.fingerprints,
+        cellCallId, memoryStats: exported.memoryStats, vars: exported.vars };
+      await this.store.stageSnapshot({ sessionId, invocationNonce, metadata,
+        snapshotBytes: Buffer.from(exported.snapshotBase64, "base64") });
+      return { kind: "staged", sessionId, invocationNonce, metadata };
+    } catch (err) {
+      return gap(cellCallId, vars, err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_stage_failed");
+    }
+  }
+
+  async commitCheckpoint(prepared: PreparedCheckpoint, branchEntryId: string): Promise<
+    { kind: "committed"; checkpoint: ReusableCheckpoint } | CheckpointGap
+  > {
+    const { sessionId, invocationNonce, cleanReuseOfNonce, metadata } = prepared;
+    if (!this.store) return gap(metadata.cellCallId, metadata.vars, "snapshot_store_unavailable");
+    try {
+      await this.store.commitSnapshotMapping({ ...metadata, sessionId, invocationNonce, branchEntryId, cleanReuseOfNonce });
+      return { kind: "committed", checkpoint: { invocationNonce, vars: metadata.vars } };
+    } catch (err) {
+      return gap(metadata.cellCallId, metadata.vars, err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_commit_failed");
+    }
+  }
+}
