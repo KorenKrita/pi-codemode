@@ -71,7 +71,7 @@ function renderObject(
       (commentMode === "all" || commentMode === "compact" || (commentMode === "opaque" && isOpaqueField(field)));
     return [
       ...(showComment
-        ? [`${indent}/** ${commentMode === "opaque" || commentMode === "compact" ? compactComment(description, 180) : comment(description)} */`]
+        ? [`${indent}/** ${commentMode === "compact" ? compactComment(description, 110) : commentMode === "opaque" ? compactComment(description, 180) : comment(description)} */`]
         : []),
       `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];
@@ -195,7 +195,7 @@ export function formatJsonSchemaAsTs(
   const argsOnly = Boolean(opts?.argsOnly);
   const signatureOnly = Boolean(opts?.signatureOnly) || argsOnly;
   const doc = signatureOnly ? "" : comment(description);
-  const argCommentMode = argsOnly ? "all" : signatureOnly ? "opaque" : "all";
+  const argCommentMode = argsOnly ? "all" : signatureOnly ? "compact" : "all";
   let ret: string;
   if (argsOnly) {
     ret = "unknown /* omitted; argsOnly */";

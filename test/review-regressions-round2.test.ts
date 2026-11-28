@@ -1176,7 +1176,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "  firstHit: hits[0]?.scriptName,",
           "  firstHitCompact: hits[0]?.description?.length < 130 && hits[0]?.params?.includes('query'),",
           "  nsCompact: nsDoc.includes('compact summary') && nsDoc.includes('- query_docs({'),",
-          "  sigClean: !sigOnly.includes('Long parameter docs') && sigOnly.includes('+4 more enum values'),",
+          "  sigClean: sigOnly.includes('Long parameter docs') && !sigOnly.includes('Guidelines:') && sigOnly.includes('+4 more enum values'),",
           "  docText,",
           "  stdoutReadable: sh.stdout.trim(),",
           "  exitSnakeReadable: sh.exit_code,",
@@ -1364,7 +1364,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "  jobNoDupStatus: jobKeys.includes('state') && !jobKeys.includes('status'),",
           "  sigHugeCollapsed: sigHuge.includes('+8 fields') && sigHuge.split('\\n').length < 10,",
           "  argsOnlyClean: argsOnly.includes('omitted; argsOnly'),",
-          "  sigNotesKeepsSectionsDoc: sigNotes.includes('Task, State, Decisions') && !sigNotes.includes('Regular typed boolean'),",
+          "  sigNotesKeepsSectionsDoc: sigNotes.includes('Task, State, Decisions') && sigNotes.includes('Regular typed boolean'),",
           "  helpCleanExternal: bareHelp.includes('External tools: notes, session_search') && !bareHelp.includes('External tools: bash'),",
           "  nameOnlyExcludesInterrupt: nameOnlyHits.every((h) => !h.scriptName.includes('interrupt')),",
           "};",
@@ -2187,6 +2187,50 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       });
       expect(allToolsCheck.ok).toBe(true);
       expect(allToolsCheck.cellExec?.value).toBe(true);
+
+      // 20. Round 14 -> V21 polish regressions:
+      // - read.hex() missing file & dir throw uniform { code, toolName: "read" }
+      // - jobs() commandSummary preserves interior spaces (e.g. "printf 'abc   \\n'")
+      // - grep({ structured: true }) hydrates verbatim leading indentation from disk
+      // - describeNamespace({ filter: "thread", limit: 2 }) ranks method-name hits ahead of description-only hits
+      // - searchTools("code") ranks tool-name/desc hits ahead of unrelated namespace-only t3_code tools
+      // - ALL_TOOLS entries include compact `params`
+      writeFileSync(join(tmpDir, "indent.ts"), "export const x = {\n      indentedKey: 1,\n};\n", "utf8");
+      const v21Check = await realRunner.run({
+        toolCallId: "tc-v21-1",
+        assistantEntryId: "a-v21-1",
+        source: [
+          "let hexMiss = null; try { await read.hex('missing-v21.bin'); } catch (e) { hexMiss = { code: e.code, toolName: e.toolName }; }",
+          "let hexDir = null; try { await read.hex('.'); } catch (e) { hexDir = { code: e.code, toolName: e.toolName }; }",
+          `await $("printf 'abc   \\n'").text();`,
+          "const jList = await jobs();",
+          "const foundSpaceCmd = jList.some((j) => j.commandSummary.includes('abc   '));",
+          "return { hexMiss, hexDir, foundSpaceCmd };",
+        ].join("\n"),
+      });
+      expect(v21Check.ok).toBe(true);
+      expect(v21Check.cellExec?.value).toEqual({
+        hexMiss: { code: "ENOENT", toolName: "read" },
+        hexDir: { code: "EISDIR", toolName: "read" },
+        foundSpaceCmd: true,
+      });
+      const v21NsCat: CatalogSnapshot = {
+        callable: [
+          { name: "codex_research", description: "Search code and web docs.", parameters: { type: "object", properties: { q: { type: "string" } } } },
+          { name: "mcp__t3_code__device_list", description: "List devices attached to this thread." },
+          { name: "mcp__t3_code__html_render", description: "Render HTML into this thread." },
+          { name: "mcp__t3_code__t3_thread_list", description: "List threads." },
+          { name: "mcp__t3_code__t3_thread_read", description: "Read one thread." },
+        ],
+        getExposure: () => "codemode",
+      };
+      const nsThreadTop = describeNamespace("t3_code", v21NsCat, { filter: "thread", limit: 2 });
+      expect(nsThreadTop).toContain("t3_thread_list");
+      expect(nsThreadTop).toContain("t3_thread_read");
+      expect(nsThreadTop).not.toContain("device_list");
+      const codeSearch = searchTools("code", v21NsCat);
+      expect(codeSearch[0]?.call).toBe("tools.codex_research");
+      expect(codeSearch[0]?.params).toBe("q?");
 
     } finally {
       await vm.dispose();

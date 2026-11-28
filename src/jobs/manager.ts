@@ -14,7 +14,7 @@ import {
 } from "./protocol.ts";
 
 function summarizeCommand(command: string): string {
-  const flat = command.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/[ \t]+/g, " ").trim();
+  const flat = command.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t").trim();
   if (!flat) return "Shell command";
   const redacted = flat
     .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, "$1[REDACTED]")

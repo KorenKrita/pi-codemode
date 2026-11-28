@@ -556,7 +556,25 @@ export class CellRunner {
           const filePath = String(args[0] ?? "");
           const opts = (args[1] as { offsetBytes?: number; maxBytes?: number } | undefined) ?? {};
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const buf = await readFile(abs);
+          let buf: Buffer;
+          try {
+            buf = await readFile(abs);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "ENOENT") {
+              throw Object.assign(new Error(`File not found: ${filePath}`), { code: "ENOENT", toolName: "read" });
+            }
+            if (code === "EISDIR") {
+              throw Object.assign(
+                new Error(`Cannot read "${filePath}": path is a directory (use find() or find.paths() to list files)`),
+                { code: "EISDIR", toolName: "read" },
+              );
+            }
+            if (err && typeof err === "object") {
+              Object.assign(err, { toolName: "read" });
+            }
+            throw err;
+          }
           const start = typeof opts.offsetBytes === "number" && opts.offsetBytes > 0 ? Math.trunc(opts.offsetBytes) : 0;
           const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? Math.min(Math.trunc(opts.maxBytes), 1024 * 1024) : 65536;
           return buf.subarray(start, start + maxBytes).toString("hex");
@@ -1000,6 +1018,30 @@ export class CellRunner {
             }
           }
           if (wantStructured && parsed) {
+            // Hydrate exact verbatim source lines from disk so leading indentation trimmed by FFF is restored
+            // and structured matches can be passed directly into edit().
+            if (parsed.matches.length > 0) {
+              const lineCache = new Map<string, string[] | null>();
+              for (const m of parsed.matches) {
+                if (!lineCache.has(m.file)) {
+                  try {
+                    const absFile = await resolvePathSymlinkSafe(m.file, this.deps.cwd);
+                    const textBytes = await readFile(absFile);
+                    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(textBytes);
+                    lineCache.set(m.file, decoded.split(/\r?\n/));
+                  } catch {
+                    lineCache.set(m.file, null);
+                  }
+                }
+                const fileLines = lineCache.get(m.file);
+                if (fileLines && m.line >= 1 && m.line <= fileLines.length) {
+                  const exactLine = fileLines[m.line - 1]!;
+                  if (exactLine.trimStart() === m.text.trimStart() || exactLine.trim() === m.text.trim()) {
+                    m.text = exactLine;
+                  }
+                }
+              }
+            }
             return parsed;
           }
           return outcome.structuredContent ?? outcome.text;
@@ -1177,6 +1219,7 @@ export class CellRunner {
       ...(t.backendCall ? { backendCall: t.backendCall } : {}),
       name: t.name ?? t.call,
       scriptName: t.scriptName ?? t.call,
+      ...(t.params ? { params: t.params } : {}),
       description: t.description ?? "",
       ...(t.namespace ? { namespace: t.namespace } : {}),
     }));

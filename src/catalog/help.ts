@@ -65,7 +65,7 @@ const TOPICS = {
     "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",
     "- jobs(opts?: { running?: boolean; status?: string }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, adoptions } }>>",
     "- job(id) -> chainable handle/Promise (both `await job(id).tail()` and `(await job(id)).tail()` work)",
-    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, ... }> (non-killing observation — returns outcome: 'pending' if still running after ms); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
+    "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (`outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
     "Sync VM helpers: vars(): VarSummary[], forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; already-bound names in the current cell remain lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await keep.save(name), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
@@ -304,31 +304,44 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
       continue;
     }
 
-    // Prioritize exact > word-boundary > word-prefix > name-substring > description-only.
-    let rank = 4;
+    // Prioritize method/tool name (exact > word-boundary > word-prefix > substring)
+    // over pure namespace-name or description-only hits so queries like "code" do not
+    // flood rank 1 with unrelated tools from `mcp__t3_code`.
+    let rank = 5;
     const lowerName = sName.toLowerCase();
     const nsScript = ns ? scriptToolName(ns.toLowerCase()) : undefined;
+    const shortNsLower = nsScript ? nsScript.replace(/^mcp__/, "") : "";
     const shortMethod = nsScript && lowerName.startsWith(`${nsScript}__`)
       ? sName.slice(nsScript.length + 2)
       : sName;
     const shortMethodLower = shortMethod.toLowerCase();
+    const methodMatchesPrefix = wordPrefixRes.every((re) => re.test(shortMethodLower));
+    const methodMatchesSub = tokens.every((token) => shortMethodLower.includes(token));
+    const nsMatchesExact = Boolean(nsScript && (qNorm === nsScript || qNorm === shortNsLower));
+    const nsMatchesSub = Boolean(nsScript && tokens.every((token) => nsScript.includes(token)));
+    const firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
+    const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
     if (tokens.length > 0) {
       if (lowerName === qNorm || shortMethodLower === qNorm) {
         rank = 0;
-      } else if (wordBoundaryRe && (wordBoundaryRe.test(shortMethodLower) || wordBoundaryRe.test(lowerName))) {
+      } else if (wordBoundaryRe && wordBoundaryRe.test(shortMethodLower)) {
         rank = 1;
-      } else if (wordPrefixRes.every((re) => re.test(nameHay))) {
+      } else if (methodMatchesPrefix) {
         rank = 2;
-      } else if (tokens.every((token) => nameHay.includes(token))) {
+      } else if (methodMatchesSub || nsMatchesExact) {
         rank = 3;
+      } else if (descWordHit) {
+        rank = 4;
+      } else if (nsMatchesSub) {
+        rank = 5;
+      } else {
+        rank = 6;
       }
     }
 
-    const firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
-    const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
     const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns);
     const lean = Boolean(opts.namesOnly || opts.compact);
-    const params = compact || lean ? summarizeParamsInline(tool.parameters) : undefined;
+    const params = summarizeParamsInline(tool.parameters) || undefined;
     ranked.push({
       rank,
       intentBias: tokens.length > 0 ? toolIntentBias(shortMethodLower) : 1,
@@ -401,14 +414,14 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
   });
   const strongWordHits = ranked.filter((r) => r.rank <= 2);
   const nameMatches = ranked.filter((r) => r.rank <= 3);
-  const nonIncidental = ranked.filter((r) => r.rank <= 3 || r.descWordHit);
+  const relevantHits = ranked.filter((r) => r.rank <= 4);
   const filtered =
     trimmed.length > 0 && !opts.full && strongWordHits.length >= 4
       ? strongWordHits
       : trimmed.length > 0 && !opts.full && nameMatches.length >= 3
         ? nameMatches
-        : trimmed.length > 0 && !opts.full && nonIncidental.length > 0 && nonIncidental.length < ranked.length
-          ? nonIncidental
+        : trimmed.length > 0 && !opts.full && relevantHits.length > 0 && relevantHits.length < ranked.length
+          ? relevantHits
           : ranked;
   const results = filtered.map((r) => r.result);
   const effectiveLimit = opts.limit !== undefined ? opts.limit : trimmed.length > 0 ? DEFAULT_SEARCH_LIMIT : undefined;
@@ -552,11 +565,20 @@ function namespaceDoc(
     filteredMethods = filteredMethods.filter((m) => m.toLowerCase().startsWith(prefixNorm));
   }
   if (filterNorm) {
-    filteredMethods = filteredMethods.filter((m) => {
-      if (m.toLowerCase().includes(filterNorm)) return true;
-      const desc = (resolution.$call(m)?.description ?? "").toLowerCase();
-      return desc.includes(filterNorm);
-    });
+    const fNorm = scriptToolName(filterNorm);
+    const fBoundary = new RegExp(`(?:^|_)${escapeRegExp(fNorm)}(?:$|_)`);
+    const scored = filteredMethods
+      .map((m) => {
+        const ml = scriptToolName(m.toLowerCase());
+        if (fBoundary.test(ml)) return { m, rank: 0, bias: toolIntentBias(ml) };
+        if (ml.includes(fNorm)) return { m, rank: 1, bias: toolIntentBias(ml) };
+        const desc = (resolution.$call(m)?.description ?? "").toLowerCase();
+        if (desc.includes(filterNorm)) return { m, rank: 2, bias: toolIntentBias(ml) };
+        return null;
+      })
+      .filter((x): x is { m: string; rank: number; bias: number } => x !== null);
+    scored.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.bias !== b.bias ? a.bias - b.bias : a.m < b.m ? -1 : a.m > b.m ? 1 : 0));
+    filteredMethods = scored.map((x) => x.m);
   }
   const totalMatched = filteredMethods.length;
   const limitVal = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? Math.max(0, Math.trunc(opts.limit)) : undefined;
