@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { access, constants as fsConstants, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { access, constants as fsConstants, link, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   KeyStoreUnavailableError,
@@ -16,7 +16,7 @@ import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
 const MAX_ENTRIES = 100;
 const MAX_BYTES = 50 * 1024 * 1024;
 const DISK_ENTRY = /^[0-9a-f-]{36}\.undo$/;
-const DISK_HISTORY_FILE = /^[0-9a-f-]{36}\.undo(?:\.pending)?$/;
+const DISK_HISTORY_FILE = /^[0-9a-f-]{36}\.undo(?:\.pending|\.evicted)?$/;
 
 export interface UndoMutation {
   branchId: string;
@@ -179,19 +179,44 @@ export class UndoStore {
         const data = preBytes === null ? header : Buffer.concat([header, preBytes]);
         await writePrivateFileAtomic(pendingPath, sealEncryptedGzip(data, this.key!, meta.id));
       }
+      const evictions = new Set<string>();
+      let remainingBytes = this.totalBytes;
+      for (const [id, entry] of this.entries) {
+        if (this.entries.size - evictions.size < MAX_ENTRIES && remainingBytes + byteLength <= MAX_BYTES) break;
+        evictions.add(id);
+        remainingBytes -= entry.meta.byteLength;
+      }
+      const staged: Array<{ path: string; backup: string; unlinked: boolean }> = [];
       try {
-        while (this.entries.size >= MAX_ENTRIES || this.totalBytes + byteLength > MAX_BYTES) {
-          await this.removeEntries([this.entries.keys().next().value!]);
+        if (this.disk) {
+          for (const id of evictions) {
+            const path = this.diskPath(id);
+            const backup = `${path}.evicted`;
+            // Prove the old name can be unlinked before touching the target, but keep the ciphertext for rollback.
+            await link(path, backup);
+            const stage = { path, backup, unlinked: false };
+            staged.push(stage);
+            await unlink(path);
+            stage.unlinked = true;
+          }
         }
         if (commit) await commit();
         if (pendingPath !== undefined) await rename(pendingPath, recordPath!);
       } catch (err) {
-        if (pendingPath !== undefined) await unlink(pendingPath).catch(() => {});
+        const rollback = staged.map(({ path, backup, unlinked }) =>
+          unlinked ? rename(backup, path) : this.unlinkDiskFile(backup));
+        if (pendingPath !== undefined) rollback.push(this.unlinkDiskFile(pendingPath));
+        const failures = (await Promise.allSettled(rollback))
+          .flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        if (failures.length) throw new AggregateError([err, ...failures], "Undo history rollback incomplete");
         throw err;
       }
+      this.vault.revokeEntries(evictions);
+      for (const id of evictions) this.forgetEntry(id);
       this.nextSequence++;
       this.entries.set(meta.id, this.disk ? { meta } : { meta, preBytes });
       this.totalBytes += byteLength;
+      await Promise.all(staged.map(({ backup }) => this.unlinkDiskFile(backup)));
       return this.summary(meta);
     });
   }

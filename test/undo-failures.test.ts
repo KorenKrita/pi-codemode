@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtempDisposable, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtempDisposable, readFile, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as crypto from "../src/crypto/index.ts";
 import { UndoStore } from "../src/files/undo.ts";
 import { ABSENT_PREIMAGE, computeContentHash, writeIfLocal } from "../src/files/write-if.ts";
@@ -92,6 +92,81 @@ test("does not publish a pending undo record when a late hash check rejects the 
   }
 });
 
+test.each(["memory", "encrypted-disk"] as const)("preserves full %s history on a late write conflict", async (mode) => {
+  const { directory, filePath, options, store: encrypted } = await fixture();
+  const store = mode === "memory" ? new UndoStore() : encrypted;
+  const contents = Array.from({ length: 101 }, (_, i) => Buffer.from(`version ${i}`));
+  const hashes = contents.map(computeContentHash);
+  const entries = await Promise.all(contents.slice(0, -1).map((preBytes, i) => store.recordMutation({
+    branchId: "main", filePath, preBytes, preHash: hashes[i]!, postHash: hashes[i + 1]!,
+  })));
+  const currentHash = hashes.at(-1)!;
+  const request = { sessionId: "session", branchId: "main", filePath, steps: entries.length, currentHash };
+  const token = await store.prepareUndo(request);
+  const external = Buffer.from("external mutation");
+  await writeFile(filePath, contents.at(-1)!);
+
+  await expect(writeIfLocal({
+    filePath, bytes: after, expectedHash: currentHash,
+    aroundCommit: (result, commit) => store.recordMutationAround({ ...result, branchId: "main", filePath }, async () => {
+      await writeFile(filePath, external);
+      await commit();
+    }),
+  })).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+
+  expect(await readFile(filePath)).toEqual(external);
+  expect(await store.list()).toEqual(entries);
+  expect(store.consumeUndoToken({ ...request, token })).toMatchObject({
+    targetBytes: contents[0], undoEntryIds: entries.map(({ id }) => id),
+  });
+  expect((await readdir(dirname(filePath))).sort()).toEqual(mode === "memory" ? ["file"] : ["file", "undo"]);
+  if (mode === "encrypted-disk") {
+    expect((await readdir(directory)).sort()).toEqual(entries.map(({ id }) => `${id}.undo`).sort());
+    expect(await new UndoStore(options).list()).toEqual(entries);
+  }
+
+  const evictedToken = await store.prepareUndo(request);
+  await writeFile(filePath, contents.at(-1)!);
+  await expect(trackedWrite(store, filePath, after, currentHash)).resolves.toMatchObject({ postHash });
+  expect(await readFile(filePath)).toEqual(after);
+  const updated = await store.list();
+  expect(updated.slice(0, -1)).toEqual(entries.slice(1));
+  expect(updated.at(-1)).toMatchObject({ preHash: currentHash, postHash });
+  expect(() => store.consumeUndoToken({ ...request, token: evictedToken })).toThrow(/expired/);
+  if (mode === "encrypted-disk") {
+    expect((await readdir(directory)).sort()).toEqual(updated.map(({ id }) => `${id}.undo`).sort());
+    expect(await new UndoStore(options).list()).toEqual(updated);
+  }
+});
+
+test("rolls back earlier encrypted FIFO evictions when a later eviction fails", async () => {
+  const { directory, filePath, options, store } = await fixture();
+  const large = Buffer.alloc(26 * 1024 * 1024, 1);
+  const largeHash = computeContentHash(large);
+  const oldest = await store.recordMutation({ branchId: "main", filePath, preBytes: null, preHash: ABSENT_PREIMAGE, postHash: largeHash });
+  const blocked = await store.recordMutation({ branchId: "main", filePath, preBytes: large, preHash: largeHash, postHash: largeHash });
+  const request = { sessionId: "session", branchId: "main", filePath, steps: 2, currentHash: largeHash };
+  const token = await store.prepareUndo(request);
+  const blockedPath = join(directory, `${blocked.id}.undo`);
+  const saved = join(dirname(filePath), "saved");
+  await rename(blockedPath, saved);
+  await mkdir(blockedPath);
+  await writeFile(filePath, large);
+
+  // The new preimage exceeds the byte quota unless both old entries are evicted.
+  const err = await trackedWrite(store, filePath, after, largeHash).catch((err: unknown) => err);
+  expect(err).toBeInstanceOf(Error);
+  expect(err).not.toMatchObject({ code: "POST_COMMIT_FAILED" });
+  expect(computeContentHash(await readFile(filePath))).toBe(largeHash);
+  expect(await store.list()).toEqual([oldest, blocked]);
+  expect(store.consumeUndoToken({ ...request, token }).undoEntryIds).toEqual([oldest.id, blocked.id]);
+  expect((await readdir(directory)).sort()).toEqual([oldest, blocked].map(({ id }) => `${id}.undo`).sort());
+  expect((await readdir(dirname(filePath))).sort()).toEqual(["file", "saved", "undo"]);
+  await rmdir(blockedPath);
+  await rename(saved, blockedPath);
+  expect(await new UndoStore(options).list()).toEqual([oldest, blocked]);
+});
+
 test("records ordinary mutations and permits undo in memory and encrypted modes", async () => {
   const { filePath, store: encrypted, options } = await fixture();
   for (const store of [new UndoStore(), encrypted]) {
@@ -109,6 +184,7 @@ test("purges unreadable and pending encrypted records without opening the Keycha
   const { id } = await store.recordMutation({ branchId: "main", filePath, preHash, postHash, preBytes: before });
   const record = join(directory, `${id}.undo`);
   await writeFile(`${record}.pending`, await readFile(record));
+  await writeFile(`${record}.evicted`, await readFile(record));
   await writeFile(join(directory, "unrelated"), "keep");
   const wrongKey = { ...keyStore, async getOrCreateKey() { return Buffer.alloc(32, 9); } };
   const unreadable = new UndoStore({ ...options, keyStore: wrongKey });
