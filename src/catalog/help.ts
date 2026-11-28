@@ -75,6 +75,7 @@ const TOPICS = {
     "- await advisor(): forwards cell outputs + effect ledger to advisor and returns its reply as the cell result",
     "- await new_context(opts?): schedules context rollover and appends live vars when accepted",
     "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
+    "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, or process.",
   ].join("\n"),
   mcp: 'Use mcp(name) or tools.mcp__<server>__<method>. Obtaining the namespace proxy `const ns = mcp(name)` is synchronous (no await), while all proxy methods are async: await ns.<method>(args), await ns.$tools(), await ns.$help(method?), await ns.$schema(method), or await ns.$call("exactName", args) for reserved names and exact lookup. MCP tools return unwrapped structuredContent objects or plain text strings directly (no .structuredContent or .content[0].text wrapper). Call describeNamespace() with no args to list all live namespaces.',
   output: [
@@ -554,9 +555,6 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   const ns = namespaceOf(tool.name, snapshot);
   const sName = scriptToolName(tool.name);
   const nsScript = ns ? scriptToolName(ns) : undefined;
-  const shortNs = ns ? ns.replace(/^mcp__/, "").replace(/-/g, "_") : undefined;
-  const shortMethod =
-    nsScript && sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`) ? sName.slice(nsScript.length + 2) : sName;
   const resolvedCall = ffindFallback ? { call: "ffind" } : resolveToolCallExpr(tool.name, ns);
   const guidelines = snapshot.getPromptGuidelines?.(tool.name);
   return {
@@ -565,7 +563,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
     name: ffindFallback ? "ffind" : tool.name,
     scriptName: ffindFallback ? "ffind" : sName,
     description: tool.description ?? "",
-    ...(ns ? { namespace: ns } : {}),
+    ...(nsScript ? { namespace: nsScript } : {}),
     ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
     ...(tool.outputSchema !== undefined ? { outputSchema: unwrapMcpOutputSchemaForInfo(tool.outputSchema) } : {}),
     ...(guidelines?.length ? { promptGuidelines: [...new Set(guidelines)] } : {}),

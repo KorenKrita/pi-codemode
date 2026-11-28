@@ -7,6 +7,7 @@ import {
   buildCodemodeLoadout,
   describeNamespace,
   describeTool,
+  describeToolSchema,
   formatJsonSchemaAsTs,
   help,
   resolveMcpServerTools,
@@ -474,5 +475,27 @@ declare const tools: {
     expect(help("files", snap)).toContain("strips leading UTF-8 BOM on line 1");
     expect(help("files", snap)).toContain("context lines appear in plain output");
     expect(help("files", snap)).toContain("context >= 1");
+  });
+
+  test("describeToolSchema normalizes hyphenated MCP namespace and help('state') documents sandbox runtime bounds", () => {
+    const hyphenSnap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "mcp__t3-code__t3_theme_read",
+          description: "Read themes.",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+      getNamespace: (n: string) => (n.startsWith("mcp__t3-code__") ? "mcp__t3-code" : undefined),
+    };
+    const schema = describeToolSchema("t3_code.t3_theme_read", hyphenSnap);
+    const searchHit = searchTools("t3_theme_read", hyphenSnap)[0];
+    expect(schema?.namespace).toBe("mcp__t3_code");
+    expect(schema?.namespace).toBe(searchHit?.namespace);
+
+    const stateHelp = help("state", hyphenSnap);
+    expect(stateHelp).toContain("Sandbox runtime:");
+    expect(stateHelp).toContain("await sleep(ms)");
+    expect(stateHelp).toContain("Uint8Array/TextEncoder");
   });
 });

@@ -1465,7 +1465,21 @@ export const PRELUDE_SOURCE = `
       classify: (args) => callHost("models_classify", [args]),
       generateImages: (args) => callHost("models_generate_images", [args]),
     }),
-    help: (topic) => callHost("help", [topic]),
+    help: (topic) => {
+      if (topic === undefined || topic === null) return callHost("help", []);
+      if (typeof topic === "string") return callHost("help", [topic]);
+      if (typeof topic === "function" || typeof topic === "object") {
+        const mapped = helpTargetNames.get(topic);
+        if (mapped) return callHost("help", [mapped]);
+        for (const k of nativeObjectKeys(ns)) {
+          if (ns[k] === topic) return callHost("help", [k]);
+        }
+        if (typeof topic === "function" && topic.name) {
+          return callHost("help", [topic.name]);
+        }
+      }
+      return callHost("help", [String(topic)]);
+    },
     raw: rawProxy,
     console: consoleObj,
     sleep: (ms) => callHost("sleep", [ms]),
@@ -1484,7 +1498,20 @@ export const PRELUDE_SOURCE = `
     history: (args) => callHost("history", [args]),
   };
 
+  const helpTargetNames = new WeakMap();
+  const proxyGlobals = { raw: true, tools: true, personal: true };
   for (const [k, v] of Object.entries(globalsMap)) {
+    if (v && (typeof v === "function" || typeof v === "object")) {
+      helpTargetNames.set(v, k);
+      if (!proxyGlobals[k]) {
+        for (const sk of nativeObjectKeys(v)) {
+          const sv = v[sk];
+          if (sv && typeof sv === "function") {
+            helpTargetNames.set(sv, k + "." + sk);
+          }
+        }
+      }
+    }
     defineLocked(globalThis, k, v, true);
   }
 

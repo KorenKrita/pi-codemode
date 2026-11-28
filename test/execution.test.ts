@@ -931,4 +931,99 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("help(fn/object) resolves built-in and kept helpers, and read immediate validation error surfaces codemode signature & INVALID_ARGUMENTS", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-help-val-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const activeKeep = new Map<string, { name: string; source: string; sha256: string; revision: number }>();
+    try {
+      const runner = new CellRunner({
+        sessionId: "sess-hv",
+        branchId: "branch-hv",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => activeKeep,
+        appendKeepEntry: (entry) => {
+          if (entry.type === "keep_set" && entry.source && entry.sha256) {
+            activeKeep.set(entry.name, { name: entry.name, source: entry.source, sha256: entry.sha256, revision: entry.revision });
+          } else if (entry.type === "keep_delete") {
+            activeKeep.delete(entry.name);
+          }
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: (name) =>
+            name === "read"
+              ? { description: "Raw backend read.", parameters: { type: "object", properties: { path: { type: "string" }, offset: { type: "integer", minimum: 1 } }, required: ["path"] } }
+              : undefined,
+          getValidationHooks: (name) => ({
+            exists: name === "read",
+            validateArguments: (rawArgs) => {
+              const offset = (rawArgs as Record<string, unknown>)?.offset;
+              if (typeof offset === "number" && offset < 1) {
+                return { valid: false, error: "offset: expected >= 1" };
+              }
+              return { valid: true };
+            },
+          }),
+          executeTool: async (name, args) => {
+            if (name === "read" && typeof (args as Record<string, unknown>)?.offset === "number" && ((args as Record<string, unknown>).offset as number) < 1) {
+              return {
+                isError: true,
+                immediate: true,
+                text: 'Validation failed for tool "read":\n  - offset: expected >= 1',
+              };
+            }
+            return { isError: false, text: "ok" };
+          },
+        },
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-hv-1",
+        assistantEntryId: "a-hv-1",
+        source: `
+          await keep("doubleMe", (x) => x * 2);
+          const hRead = await help(read);
+          const hReadJson = await help(read.json);
+          const hDollarRaw = await help($.raw);
+          const hModels = await help(models);
+          const hKept = await help(doubleMe);
+          const hNum = await help(123);
+
+          let readValErr;
+          try {
+            await read("demo.txt", { offset: 0, limit: 2 });
+          } catch (e) {
+            readValErr = { code: e.code, toolName: e.toolName, msg: e.message };
+          }
+          return { hRead, hReadJson, hDollarRaw, hModels, hKept, hNum, readValErr };
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      const val = JSON.parse(res.text) as Record<string, any>;
+      expect(val.hRead).toContain("read(path: string, opts?:");
+      expect(val.hRead).not.toContain("Topics: files, jobs");
+      expect(val.hReadJson).toContain("read.json(path: string)");
+      expect(val.hDollarRaw).toContain("$.raw(val: unknown)");
+      expect(val.hModels).toContain("models.classify");
+      expect(val.hKept).toContain("(x) => x * 2");
+      expect(val.hNum).toContain('No help for "123"');
+      expect(val.readValErr).toMatchObject({ code: "INVALID_ARGUMENTS", toolName: "read" });
+      expect(val.readValErr.msg).toContain("read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean");
+      expect(val.readValErr.msg).not.toContain("declare const tools:");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
