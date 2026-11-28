@@ -834,16 +834,15 @@ export class SessionController {
       this.cachedVarsInventoryLine = formatVarsInventoryLine(req.vars);
     }
 
-    try {
-      const outcome = await ctx.executeTool(adapter.tool, payload, { signal });
-      const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
-      const text = (resultObj?.content ?? [])
-        .filter((c) => c.type === "text" && typeof c.text === "string")
-        .map((c) => c.text)
-        .join("\n");
-      const isErr = Boolean((outcome as { isError?: boolean }).isError);
-
-      if (adapter.responseFormat === "dialogEnvelope") {
+    if (adapter.responseFormat === "dialogEnvelope") {
+      try {
+        const outcome = await ctx.executeTool(adapter.tool, payload, { signal });
+        const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
+        const text = (resultObj?.content ?? [])
+          .filter((c) => c.type === "text" && typeof c.text === "string")
+          .map((c) => c.text)
+          .join("\n");
+        const isErr = Boolean((outcome as { isError?: boolean }).isError);
         const status = signal?.aborted
           ? "interrupted"
           : (resultObj?.details?.status as string | undefined) ??
@@ -853,38 +852,40 @@ export class SessionController {
           details: { status, dialogId, processEpoch: this.processEpoch },
           isError: false,
         };
-      }
-
-      if (adapter.responseFormat === "appendVars") {
-        const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
-        const varInventory = formatVarsInventoryList(req.vars, false) || "none";
-        return {
-          text: refused
-            ? text
-            : `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
-          isError: isErr,
-        };
-      }
-
-      return {
-        text: text || `(${adapter.global ?? adapter.tool} returned no text)`,
-        isError: isErr,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (adapter.responseFormat === "dialogEnvelope") {
+      } catch (err) {
         const status = signal?.aborted ? "interrupted" : "not_displayed";
+        const msg = err instanceof Error ? err.message : String(err);
         return {
           text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: msg }, null, 2),
           details: { status, dialogId, processEpoch: this.processEpoch },
           isError: false,
         };
       }
+    }
+
+    const outcome = await ctx.executeTool(adapter.tool, payload, { signal });
+    const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
+    const text = (resultObj?.content ?? [])
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("\n");
+    const isErr = Boolean((outcome as { isError?: boolean }).isError);
+
+    if (adapter.responseFormat === "appendVars") {
+      const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
+      const varInventory = formatVarsInventoryList(req.vars, false) || "none";
       return {
-        text: `${adapter.global ?? adapter.tool} failed: ${msg}`,
-        isError: true,
+        text: refused
+          ? text
+          : `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
+        isError: isErr,
       };
     }
+
+    return {
+      text: text || `(${adapter.global ?? adapter.tool} returned no text)`,
+      isError: isErr,
+    };
   }
 
   /**

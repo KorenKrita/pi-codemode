@@ -67,6 +67,42 @@ export const DEFAULT_TOOL_ADAPTERS: readonly ToolAdapterSpec[] = [
   },
 ];
 
+import { HOST_GLOBAL_NAMES } from "../source/reserved.ts";
+
+const DEFAULT_ADAPTER_GLOBALS = new Set(
+  DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])),
+);
+
+const JS_RESERVED_AND_BUILTIN_GLOBALS = new Set([
+  "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
+  "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if",
+  "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw",
+  "true", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static",
+  "implements", "interface", "package", "private", "protected", "public", "await", "async",
+  "eval", "arguments", "globalThis", "Object", "Array", "Function", "Promise", "JSON",
+  "Math", "Date", "RegExp", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError",
+  "Map", "Set", "WeakMap", "WeakSet", "Symbol", "Proxy", "Reflect", "URL", "URLSearchParams",
+  "TextEncoder", "TextDecoder", "crypto", "structuredClone", "performance", "atob", "btoa",
+  "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array",
+  "Float32Array", "Float64Array", "ArrayBuffer", "DataView", "Buffer", "Number", "String",
+  "Boolean", "BigInt", "undefined", "NaN", "Infinity", "parseInt", "parseFloat", "isNaN",
+  "isFinite", "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent",
+]);
+
+const CORE_NON_ADAPTER_HOST_GLOBALS: ReadonlySet<string> = new Set<string>(
+  HOST_GLOBAL_NAMES.filter((n) => !DEFAULT_ADAPTER_GLOBALS.has(n)),
+);
+
+const VALID_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+export function isValidAdapterGlobal(name: string): boolean {
+  if (!VALID_IDENTIFIER_RE.test(name)) return false;
+  if (name.startsWith("__")) return false;
+  if (JS_RESERVED_AND_BUILTIN_GLOBALS.has(name)) return false;
+  if (CORE_NON_ADAPTER_HOST_GLOBALS.has(name)) return false;
+  return true;
+}
+
 function normName(name: string): string {
   return name.replace(/-/g, "_");
 }
@@ -119,16 +155,34 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
     const prev = byTool.get(tool);
     const kind = rec.kind === "direct" || rec.kind === "terminal" ? rec.kind : prev?.kind;
     if (!kind) continue;
-    const global = typeof rec.global === "string" && rec.global.trim() ? rec.global.trim() : prev?.global;
+    const rawGlobal = typeof rec.global === "string" ? rec.global.trim() : "";
+    const globalClaimedByOther =
+      rawGlobal.length > 0 &&
+      [...byTool.values()].some((existing) => existing.tool !== tool && existing.global === rawGlobal);
+    const global =
+      rawGlobal.length > 0 && isValidAdapterGlobal(rawGlobal) && !globalClaimedByOther
+        ? rawGlobal
+        : prev?.global;
     const positionalArgKey =
       typeof rec.positionalArgKey === "string" && rec.positionalArgKey.trim()
         ? rec.positionalArgKey.trim()
         : prev?.positionalArgKey;
-    const inject = isValidInject(rec.inject) ? rec.inject : prev?.inject;
-    const responseFormat = isValidResponseFormat(rec.responseFormat) ? rec.responseFormat : prev?.responseFormat;
-    const fallbackKey = isValidFallbackKey(rec.fallbackKey) ? rec.fallbackKey : prev?.fallbackKey;
+    const inject = kind === "terminal" ? (isValidInject(rec.inject) ? rec.inject : prev?.inject) : undefined;
+    const responseFormat =
+      kind === "terminal"
+        ? (isValidResponseFormat(rec.responseFormat) ? rec.responseFormat : prev?.responseFormat)
+        : undefined;
+    const fallbackKey =
+      kind === "terminal"
+        ? (isValidFallbackKey(rec.fallbackKey) ? rec.fallbackKey : prev?.fallbackKey)
+        : undefined;
     const readOnly = parseReadOnlyRule(rec.readOnly) ?? prev?.readOnly;
-    const stateDoc = typeof rec.stateDoc === "string" && rec.stateDoc.trim() ? rec.stateDoc.trim() : prev?.stateDoc;
+    const explicitStateDoc = typeof rec.stateDoc === "string" && rec.stateDoc.trim() ? rec.stateDoc.trim() : undefined;
+    const globalRenamed = Boolean(prev?.global && global && global !== prev.global);
+    const stateDoc =
+      kind === "terminal"
+        ? (explicitStateDoc ?? (globalRenamed ? undefined : prev?.stateDoc))
+        : undefined;
     byTool.set(tool, {
       tool,
       ...(global ? { global } : {}),

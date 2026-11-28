@@ -301,6 +301,11 @@ export class VmClient {
     await this.sendRequest({ type: "set_all_tools", toolsJson: JSON.stringify(tools) });
   }
 
+  async setAdapterGlobals(names: string[]): Promise<void> {
+    await this.ensureStarted();
+    await this.sendRequest({ type: "set_adapter_globals", namesJson: JSON.stringify(names) });
+  }
+
   cancelCurrentCell(): void {
     if (this.child && this.child.connected) {
       this.child.send({ type: "cancel_cell" } satisfies ParentToHostMessage);

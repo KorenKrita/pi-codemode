@@ -529,14 +529,19 @@ export class CellRunner {
     ): Promise<never> => {
       checkAdmission(kind, kind);
       const adapter = explicitAdapter ?? (kind === "keep_save" ? undefined : findAdapterByGlobal(kind, adapters));
-      // Verify the backing Pi tool is actually registered BEFORE closing admission,
-      // latching siblings, or sealing the cell (so minimal hosts like barepi fail cleanly).
+      // Verify an active terminal adapter AND its backing Pi tool exist BEFORE closing admission,
+      // latching siblings, or sealing the cell (so minimal hosts and disabled adapters fail cleanly).
       if (kind !== "keep_save") {
-        const backingTool = adapter?.tool ?? kind;
-        const hooks = this.deps.nestedTools.getValidationHooks(backingTool);
+        if (!adapter || adapter.kind !== "terminal") {
+          throw Object.assign(
+            new Error(`Terminal control "${kind}" is not configured or has been disabled`),
+            { code: "TOOL_NOT_FOUND", toolName: kind },
+          );
+        }
+        const hooks = this.deps.nestedTools.getValidationHooks(adapter.tool);
         if (!hooks.exists) {
           throw Object.assign(
-            new Error(`Tool "${backingTool}" is not available in this environment`),
+            new Error(`Tool "${adapter.tool}" is not available in this environment`),
             { code: "TOOL_NOT_FOUND", toolName: kind },
           );
         }
@@ -571,14 +576,40 @@ export class CellRunner {
 
     this.deps.vm.setOutputListener(this.deps.onOutput);
     this.deps.vm.setBridge(async (op: string, args: unknown[]) => {
+      const dispatchAdapterGlobal = async (globalName: string, callArgs: unknown[]): Promise<unknown> => {
+        const adapter = findAdapterByGlobal(globalName, adapters);
+        if (!adapter) {
+          throw Object.assign(
+            new Error(`Global "${globalName}" is not configured or has been disabled`),
+            { code: "TOOL_NOT_FOUND", toolName: globalName },
+          );
+        }
+        if (adapter.kind === "terminal") {
+          return triggerTerminalControl(globalName, callArgs, adapter);
+        }
+        let toolArgs: unknown;
+        if (adapter.positionalArgKey) {
+          const first = callArgs[0];
+          const key = adapter.positionalArgKey;
+          toolArgs =
+            first && typeof first === "object" && !Array.isArray(first) && key in (first as Record<string, unknown>)
+              ? first
+              : { [key]: first };
+        } else {
+          toolArgs = callArgs[0] ?? {};
+        }
+        const outcome = await runNestedTool(adapter.tool, globalName, toolArgs);
+        return unwrapToolOutcome(outcome);
+      };
+
       switch (op) {
-        // ---- Terminal Controls ----
+        // ---- Declarative Adapter Globals & Terminal Controls ----
+        case "adapter_call":
+          return dispatchAdapterGlobal(String(args[0] ?? ""), Array.isArray(args[1]) ? args[1] : []);
         case "ask":
-          return triggerTerminalControl("ask", args);
         case "advisor":
-          return triggerTerminalControl("advisor", args);
         case "new_context":
-          return triggerTerminalControl("new_context", args);
+          return dispatchAdapterGlobal(op, args);
         case "keep_save":
           return triggerTerminalControl("keep_save", args);
 
@@ -635,9 +666,6 @@ export class CellRunner {
                   ? (toolArgs as Record<string, unknown>)[key]
                   : toolArgs;
               return triggerTerminalControl(termKind, [unwrapped], terminalAdapter);
-            }
-            if (terminalAdapter.inject === "cellEvidence") {
-              return triggerTerminalControl(termKind, [], terminalAdapter);
             }
             return triggerTerminalControl(termKind, [toolArgs], terminalAdapter);
           }
@@ -1465,10 +1493,8 @@ export class CellRunner {
           return finalizeFind("find", raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
         case "notes":
-        case "history": {
-          const outcome = await runNestedTool(op, op, args[0] ?? {});
-          return outcome.structuredContent ?? outcome.text;
-        }
+        case "history":
+          return dispatchAdapterGlobal(op, args);
 
         case "ffind": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
@@ -1745,6 +1771,7 @@ export class CellRunner {
     let cellExec: CellExecResult;
     try {
       await this.deps.vm.setAllTools(initialAllTools);
+      await this.deps.vm.setAdapterGlobals(adapters.flatMap((a) => (a.global ? [a.global] : [])));
       cellExec = await this.deps.vm.runCell({
         source,
         signal,
@@ -1929,7 +1956,6 @@ const READ_ONLY_LEDGER_TOOLS = new Set([
   "grep",
   "find",
   "ffind",
-  "history",
   "session_search",
   "session_read",
   "session_query",
@@ -1943,8 +1969,9 @@ function isReadOnlyLedgerToolCall(
   args: unknown,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
 ): boolean {
-  if (READ_ONLY_LEDGER_TOOLS.has(toolName)) return true;
-  return isAdapterReadOnly(findAdapterByTool(toolName, adapters), args);
+  const adapter = findAdapterByTool(toolName, adapters);
+  if (adapter) return isAdapterReadOnly(adapter, args);
+  return READ_ONLY_LEDGER_TOOLS.has(toolName);
 }
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 

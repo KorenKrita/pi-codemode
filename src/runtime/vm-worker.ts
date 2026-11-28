@@ -925,6 +925,12 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         respond(cmd.reqId, true, { ok: true });
         return;
       }
+      case "set_adapter_globals": {
+        if (!vm) throw new Error("VM not initialized");
+        vm.evalCode(`globalThis.__cm_sync_adapter_globals(${JSON.stringify(cmd.namesJson || "[]")})`).dispose();
+        respond(cmd.reqId, true, { ok: true });
+        return;
+      }
 
       case "export_snapshot": {
         if (!vm) throw new Error("VM not initialized");

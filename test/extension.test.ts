@@ -945,4 +945,176 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("review regressions: dynamic custom adapter globals, cellEvidence args, disabled terminal pre-seal, history readOnly:false, and advisor throw propagation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-adapters-reg-"));
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "advisor", disabled: true },
+          { tool: "history", readOnly: false },
+          {
+            tool: "custom_gate",
+            kind: "terminal",
+            global: "gate",
+            inject: "cellEvidence",
+            responseFormat: "raw",
+          },
+          {
+            tool: "approve_gate",
+            kind: "terminal",
+            global: "approveGate",
+            positionalArgKey: "item",
+            inject: "callMeta",
+            responseFormat: "dialogEnvelope",
+          },
+          {
+            tool: "local-query",
+            kind: "direct",
+            global: "lq",
+          },
+        ],
+      },
+    };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const baseCtx = mock.makeCtx() as any;
+
+    const seen: Array<{ name: string; args: unknown }> = [];
+    const customCtx = {
+      ...baseCtx,
+      tools: [
+        ...baseCtx.tools,
+        { name: "advisor", description: "Advisor tool" },
+        { name: "history", description: "History tool" },
+        { name: "custom_gate", description: "Custom gate" },
+        { name: "approve_gate", description: "Approve gate" },
+        { name: "local-query", description: "Local query" },
+      ],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        seen.push({ name, args });
+        if (name === "advisor") {
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ADV_NORMAL" }] } };
+        }
+        if (name === "history") {
+          return { isError: true, durationMs: 1, result: { content: [{ type: "text", text: "boom" }] } };
+        }
+        if (name === "custom_gate") {
+          const rec = args as Record<string, unknown>;
+          return {
+            isError: false,
+            durationMs: 1,
+            result: { content: [{ type: "text", text: `GATE:${String(rec.reason ?? "missing")}` }] },
+          };
+        }
+        if (name === "approve_gate") {
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "APPROVED" }] } };
+        }
+        if (name === "local-query") {
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "41" }], details: { uniq: 41 } } };
+        }
+        return baseCtx.executeTool(name, args, options);
+      },
+    };
+
+    try {
+      // 1. Disabled advisor adapter: tools.advisor works normally, advisor() fails pre-seal without sealing
+      const rDisabled = await controller.executeCodemodeCall(
+        "reg-1",
+        `
+          const normal = await tools.advisor({});
+          let errCode = null;
+          try { await advisor(); } catch (e) { errCode = e.code; }
+          return { normal, errCode, ranAfter: true };
+        `,
+        undefined,
+        customCtx,
+      );
+      expect(rDisabled.ok, rDisabled.text).toBe(true);
+      expect(JSON.parse(rDisabled.text)).toEqual({
+        normal: "ADV_NORMAL",
+        errCode: "TOOL_NOT_FOUND",
+        ranAfter: true,
+      });
+
+      // 2. Direct custom global `lq` works identically to tools.local_query
+      const rDirect = await controller.executeCodemodeCall(
+        "reg-2",
+        `return { g: await lq({ q: 1 }), t: await tools.local_query({ q: 2 }) };`,
+        undefined,
+        customCtx,
+      );
+      expect(rDirect.ok, rDirect.text).toBe(true);
+      expect(JSON.parse(rDirect.text)).toEqual({ g: "41", t: "41" });
+
+      // 3. Custom terminal global `gate` & tools.custom_gate both preserve user args AND inject __cmCellEvidence
+      const rGateGlobal = await controller.executeCodemodeCall(
+        "reg-3",
+        `text("evidence-note"); await gate({ reason: "review" }); return "NEVER";`,
+        undefined,
+        customCtx,
+      );
+      expect(rGateGlobal.ok, rGateGlobal.text).toBe(true);
+      expect(rGateGlobal.text).toContain("GATE:review");
+      expect(rGateGlobal.text).not.toContain("NEVER");
+      const gateCall = seen.find((s) => s.name === "custom_gate")?.args as Record<string, unknown>;
+      expect(gateCall.reason).toBe("review");
+      expect((gateCall.__cmCellEvidence as { outputs?: string })?.outputs).toContain("evidence-note");
+
+      // 4. Custom terminal global `approveGate` with positionalArgKey + callMeta + dialogEnvelope
+      const rApprove = await controller.executeCodemodeCall(
+        "reg-4",
+        `await approveGate("V1"); return "NEVER";`,
+        undefined,
+        customCtx,
+      );
+      expect(rApprove.ok, rApprove.text).toBe(true);
+      const env = JSON.parse(rApprove.text);
+      expect(env.status).toBe("answered");
+      expect(env.response).toBe("APPROVED");
+      const approveCall = seen.find((s) => s.name === "approve_gate")?.args as Record<string, unknown>;
+      expect(approveCall.item).toBe("V1");
+      expect((approveCall.__cmMeta as { dialogId?: string })?.dialogId).toBe(env.dialogId);
+
+      // 5. Overriding history readOnly: false produces verify_before_retry instead of safe_retry
+      const rHist = await controller.executeCodemodeCall(
+        "reg-5",
+        `try { await history({}); } catch {} throw new Error("FORCE_LEDGER");`,
+        undefined,
+        customCtx,
+      );
+      expect(rHist.ok).toBe(false);
+      expect(rHist.text).toContain("[failed] history");
+      expect(rHist.text).toContain("verify_before_retry");
+      expect(rHist.text).not.toContain("safe_retry");
+
+      // 6. Default advisor host-level rejection propagates (does not get swallowed into "advisor failed: ...")
+      const mock2 = createMockPi(dir, { codemode: { snapshots: "off", baseDir: join(dir, "cm2"), jobRunDir: join(dir, "run2") } });
+      const { controller: c2 } = createPiCodemodeExtension({
+        settings: { codemode: { snapshots: "off", baseDir: join(dir, "cm2"), jobRunDir: join(dir, "run2") } },
+      })(mock2.pi);
+      try {
+        const ctx2 = mock2.makeCtx() as any;
+        const throwingCtx = {
+          ...ctx2,
+          tools: [...ctx2.tools, { name: "advisor", description: "Advisor" }],
+          async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+            if (name === "advisor") throw new Error("UI listener stopped");
+            return ctx2.executeTool(name, args, options);
+          },
+        };
+        await expect(
+          c2.executeCodemodeCall("reg-6", `await advisor();`, undefined, throwingCtx),
+        ).rejects.toThrow("UI listener stopped");
+      } finally {
+        await c2.shutdown();
+      }
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

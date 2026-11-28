@@ -545,5 +545,39 @@ declare const tools: {
       inject: "cellEvidence",
       responseFormat: "raw",
     });
+
+    // Invalid global names & collisions are ignored while preserving defaults;
+    // renaming a default adapter clears stale stateDoc and updates help("<newGlobal>") + help("<oldGlobal>").
+    const invalidGlobal = parseToolAdapters([
+      { tool: "ask_user_question", global: "not a function" },
+      { tool: "advisor", global: "read" },
+      { tool: "new_context", global: "ask" },
+    ]);
+    expect(invalidGlobal.find((a) => a.tool === "ask_user_question")?.global).toBe("ask");
+    expect(invalidGlobal.find((a) => a.tool === "advisor")?.global).toBe("advisor");
+    expect(invalidGlobal.find((a) => a.tool === "new_context")?.global).toBe("new_context");
+
+    const renamed = parseToolAdapters([
+      { tool: "ask_user_question", global: "prompt" },
+      { tool: "advisor", disabled: true },
+    ]);
+    expect(renamed.find((a) => a.tool === "ask_user_question")?.stateDoc).toBeUndefined();
+    const renamedSnap: CatalogSnapshot = {
+      callable: [
+        { name: "ask_user_question", description: "Ask user." },
+        { name: "advisor", description: "Advisor stub." },
+      ],
+      getPromptGuidelines: (n) => (n === "ask_user_question" ? ["G1-ask_user_question"] : []),
+      toolAdapters: renamed,
+    };
+    expect(help("state", renamedSnap)).toContain("- await prompt(questions):");
+    expect(help("state", renamedSnap)).not.toContain("- await ask(");
+    const promptDoc = help("prompt", renamedSnap);
+    expect(promptDoc).toContain("// Call directly as prompt(questions)");
+    expect(promptDoc).toContain("G1-ask_user_question");
+    expect(help("ask", renamedSnap)).toContain('No help for "ask"');
+    const disabledAdvDoc = help("advisor", renamedSnap);
+    expect(disabledAdvDoc).not.toContain("end this cell");
+    expect(disabledAdvDoc).toContain("advisor(");
   });
 });

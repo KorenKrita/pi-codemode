@@ -104,6 +104,7 @@ export const PRELUDE_SOURCE = `
   let lastResult = undefined;
 
   const nativeStringify = JSON.stringify;
+  const nativeParse = JSON.parse;
   const safeErrMsg = (e) => {
     try {
       if (e && typeof e === "object" && typeof e.message === "string" && e.message) return e.message;
@@ -1367,7 +1368,7 @@ export const PRELUDE_SOURCE = `
     ),
     recycle: () => callHost("recycle", []),
     ask: (questions) => callHost("ask", [questions]),
-    advisor: () => callHost("advisor", []),
+    advisor: (...args) => callHost("advisor", args),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
     jobs: (opts) =>
@@ -1553,6 +1554,35 @@ export const PRELUDE_SOURCE = `
     enumerable: true,
     configurable: false,
   });
+
+  const dynamicAdapterGlobals = new Set();
+  defineLocked(
+    globalThis,
+    "__cm_sync_adapter_globals",
+    (namesJson) => {
+      const parsed = nativeParse(namesJson || "[]");
+      const next = new Set(Array.isArray(parsed) ? parsed : []);
+      for (const oldName of dynamicAdapterGlobals) {
+        if (!next.has(oldName)) {
+          delete globalThis[oldName];
+          dynamicAdapterGlobals.delete(oldName);
+        }
+      }
+      for (const name of next) {
+        if (typeof name !== "string" || !name || nativeHasOwn(globalThis, name)) continue;
+        const fn = (...args) => callHost("adapter_call", [name, args]);
+        helpTargetNames.set(fn, name);
+        nativeDefProp(globalThis, name, {
+          value: fn,
+          writable: false,
+          enumerable: true,
+          configurable: true,
+        });
+        dynamicAdapterGlobals.add(name);
+      }
+    },
+    false,
+  );
 })();
 `;
 

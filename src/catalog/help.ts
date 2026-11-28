@@ -182,9 +182,11 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
   const adapters = adaptersOf(snapshot);
   const activeTerminals = adapters.filter((a) => a.kind === "terminal" && isAdapterPresent(a, liveNames));
   const terminalLines = [
-    ...activeTerminals.map((a) =>
-      a.stateDoc ?? `- await ${a.global ? `${a.global}(args)` : `tools.${scriptToolName(a.tool)}(args)`}: terminal control for ${a.tool}`,
-    ),
+    ...activeTerminals.map((a) => {
+      if (a.stateDoc) return a.stateDoc;
+      const paramHint = a.positionalArgKey ?? (a.inject === "cellEvidence" ? "" : "args");
+      return `- await ${a.global ? `${a.global}(${paramHint})` : `tools.${scriptToolName(a.tool)}(args)`}: terminal control for ${a.tool}`;
+    }),
     "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
   ];
   return [
@@ -829,12 +831,25 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     return buildStateTopic(snapshot);
   }
   if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
+  const defaultAdapterGlobalNames = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
   const adapterForTopic = findAdapterByGlobal(topic, adapters);
-  if (adapterForTopic && !isAdapterPresent(adapterForTopic, liveNames)) {
-    return `${topic} is not available in this environment (backing tool ${JSON.stringify(adapterForTopic.tool)} is not registered).`;
+  if (adapterForTopic) {
+    if (!isAdapterPresent(adapterForTopic, liveNames)) {
+      return `${topic} is not available in this environment (backing tool ${JSON.stringify(adapterForTopic.tool)} is not registered).`;
+    }
+    const defaultOwner = findAdapterByGlobal(topic, DEFAULT_TOOL_ADAPTERS);
+    const sameDefaultOwner =
+      defaultOwner !== undefined &&
+      defaultOwner.tool === adapterForTopic.tool &&
+      defaultOwner.kind === adapterForTopic.kind;
+    const global = sameDefaultOwner ? globalDocs.get(topic) : undefined;
+    if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
+    const backingTool = toolByName(adapterForTopic.tool, snapshot);
+    if (backingTool) return toolDoc(backingTool, snapshot);
+  } else if (!defaultAdapterGlobalNames.has(topic)) {
+    const global = globalDocs.get(topic);
+    if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(topic));
   }
-  const global = globalDocs.get(topic);
-  if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic?.tool ?? topic));
   const kept = snapshot.keptHelpers?.find(({ name }) => name === topic);
   if (kept) {
     return withGuidelines([kept.signature, kept.description].filter(Boolean).join("\n"), kept.promptGuidelines);
