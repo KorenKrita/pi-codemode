@@ -685,11 +685,11 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   const pushLine = (line: string): void => {
     if (opts.patch) {
       if (out.length >= maxLines) {
-        throw Object.assign(new Error(`Patch exceeds maxLines (${maxLines}).`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
+        throw Object.assign(new Error(`Patch exceeds maxLines (${maxLines}); pass { maxLines } (hard cap 4000).`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
       }
       patchChars += line.length + 1;
       if (patchChars > maxTotal) {
-        throw Object.assign(new Error(`Patch exceeds maxTotalChars (${maxTotal}).`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
+        throw Object.assign(new Error(`Patch exceeds maxTotalChars (${maxTotal}); pass { maxTotalChars }.`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
       }
     }
     if (out.length < maxLines) out.push(line);

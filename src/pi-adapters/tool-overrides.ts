@@ -194,7 +194,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             };
           }
         }
-        const encodedBytes = resizedInfo?.wasResized ? Buffer.from(finalData, "base64").byteLength : bytes.byteLength;
+        const encodedBytes = (resizedInfo?.wasResized || finalMime !== imageMime) ? Buffer.from(finalData, "base64").byteLength : bytes.byteLength;
         const scale = resizedInfo?.wasResized && resizedInfo.width > 0 ? Number((resizedInfo.originalWidth / resizedInfo.width).toFixed(4)) : undefined;
         const imageMeta: Record<string, unknown> = {
           mimeType: finalMime,

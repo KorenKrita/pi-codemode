@@ -353,12 +353,14 @@ export class UndoStore {
         .slice(-steps);
       if (chain.length !== steps) throw Object.assign(new Error("Not enough undo history for this branch and file"), { code: "UNDO_NO_HISTORY", toolName: "undo" });
       if (currentHash !== ABSENT_PREIMAGE && currentTargetPath) {
-        const latestMeta = chain[chain.length - 1]!.meta;
-        if (latestMeta.targetPath && latestMeta.targetPath !== currentTargetPath) {
-          throw Object.assign(
-            new Error(`Cannot undo "${opts.filePath}": symlink target changed since write (recorded "${latestMeta.targetPath}", now "${currentTargetPath}")`),
-            { code: "SYMLINK_RETARGETED", toolName: "undo" },
-          );
+        for (let i = chain.length - 1; i >= 0; i--) {
+          const entryMeta = chain[i]!.meta;
+          if (entryMeta.targetPath && entryMeta.targetPath !== currentTargetPath) {
+            throw Object.assign(
+              new Error(`Cannot undo "${opts.filePath}": symlink target changed since write (recorded "${entryMeta.targetPath}", now "${currentTargetPath}")`),
+              { code: "SYMLINK_RETARGETED", toolName: "undo" },
+            );
+          }
         }
       }
       let expected = currentHash;

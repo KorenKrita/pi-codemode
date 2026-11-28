@@ -2484,6 +2484,86 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       );
       expect(rRev2Loc.ok).toBe(false);
       expect(rRev2Loc.text).toContain("Error: got (cell line 99) failed (cell line 2:");
+
+      // 20. Round-15 regressions: multi-step undo across retargeted symlink rejects atomically,
+      //     BMP read() reports converted PNG bytes + originalBytes, EXIT_NONZERO err.output carries TAIL,
+      //     error text honors max_output_tokens, un-optioned $ ignores Object.prototype.quiet,
+      //     Map store error cites [...map], and overlong unknown jobId is truncated with jobs() hint
+      await writeFile(join(dir, "u-a.txt"), "origA");
+      await writeFile(join(dir, "u-b.txt"), "s1");
+      const rR15 = await controller.executeCodemodeCall(
+        "r15-fixes",
+        `
+          const out = {};
+          // Multi-step retargeted symlink undo: link -> u-a.txt, write s1, retarget link -> u-b.txt, write s2, undo(link, 2)
+          await $("ln -s u-a.txt u-link");
+          await write("u-link", "s1");
+          await $("ln -sf u-b.txt u-link");
+          await write("u-link", "s2");
+          try { await undo("u-link", 2); out.multiUndo = { ok: true }; }
+          catch (e) { out.multiUndo = { code: e.code, toolName: e.toolName }; }
+          out.afterUndoB = await read("u-b.txt");
+          out.afterUndoA = await read("u-a.txt");
+
+          // BMP read() converted PNG bytes vs originalBytes
+          const bmpMeta = await read("normal.bmp", { attach: false, includeData: true });
+          const bmpImg = bmpMeta.images[0];
+          out.bmp = { mimeType: bmpImg.mimeType, bytes: bmpImg.bytes, originalBytes: bmpImg.originalBytes, actualDecodedLen: atob(bmpImg.data).length };
+
+          // EXIT_NONZERO err.output carries the TAIL of output (includes 20000, not just head)
+          try { await $("seq 1 20000; exit 3"); }
+          catch (e) { out.tailOut = { hasEnd: e.output.includes("20000"), startsTrunc: e.output.startsWith("… (truncated)") }; }
+
+          // Un-optioned $ ignores inherited Object.prototype.quiet
+          Object.prototype.quiet = true;
+          try {
+            const plain = await $("printf VISIBLE_PROTO");
+            const tagged = await $\`printf VISIBLE_TAG\`;
+            out.protoShell = { plain: plain.output, tagged: tagged.output };
+          } finally {
+            delete Object.prototype.quiet;
+          }
+
+          // Map store error suggests [...map] instead of [...set]
+          try { await store("m15", new Map([["k", 1]])); }
+          catch (e) { out.mapHint = String(e.message); }
+
+          // Overlong jobId error is truncated and points to jobs()
+          try { await job("z".repeat(200)).status(); }
+          catch (e) { out.jobErr = { code: e.code, len: String(e.message).length, hasHint: String(e.message).includes("Call jobs()") }; }
+
+          return out;
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR15.ok, rR15.text).toBe(true);
+      const parsedR15 = JSON.parse(rR15.text);
+      expect(parsedR15.multiUndo).toEqual({ code: "SYMLINK_RETARGETED", toolName: "undo" });
+      expect(parsedR15.afterUndoB).toBe("s2");
+      expect(parsedR15.afterUndoA).toBe("s1");
+      expect(["image/bmp", "image/png"]).toContain(parsedR15.bmp.mimeType);
+      expect(parsedR15.bmp.bytes).toBe(parsedR15.bmp.actualDecodedLen);
+      if (parsedR15.bmp.bytes !== validBmp.byteLength) {
+        expect(parsedR15.bmp.originalBytes).toBe(validBmp.byteLength);
+      }
+      expect(parsedR15.tailOut).toEqual({ hasEnd: true, startsTrunc: true });
+      expect(parsedR15.protoShell).toEqual({ plain: "VISIBLE_PROTO", tagged: "VISIBLE_TAG" });
+      expect(parsedR15.mapHint).toContain("[...map]");
+      expect(parsedR15.mapHint).not.toContain("[...set]");
+      expect(parsedR15.jobErr).toMatchObject({ code: "JOB_NOT_FOUND", hasHint: true });
+      expect(parsedR15.jobErr.len).toBeLessThan(150);
+
+      // Error output honors // @options: {"max_output_tokens": 100}
+      const rR15ErrCap = await controller.executeCodemodeCall(
+        "r15-err-cap",
+        `// @options: {"max_output_tokens": 100}\nthrow new Error("E".repeat(4000));`,
+        undefined,
+        ctx,
+      );
+      expect(rR15ErrCap.ok).toBe(false);
+      expect(rR15ErrCap.text.length).toBeLessThan(900);
+      expect(rR15ErrCap.text).toContain("output truncated to max_output_tokens=100");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

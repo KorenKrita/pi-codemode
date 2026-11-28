@@ -584,7 +584,30 @@ export const PRELUDE_SOURCE = `
         if (typeof prop !== "string") return undefined;
         if (MCP_RESERVED.has(prop)) return undefined;
         if (prop === "$tools") return () => callHost("mcp_tools", [serverName]);
-        if (prop === "$help") return (toolName) => callHost("help", [toolName ? serverName + "." + toolName : serverName]);
+        if (prop === "$help") return async (toolName, opts) => {
+          if (!toolName) return callHost("help", [serverName]);
+          if (opts === undefined) return callHost("help", [serverName + "." + toolName]);
+          if (!opts || typeof opts !== "object" || nativeArrayIsArray(opts)) {
+            throw invalidOptionError("describeTool", "$help(toolName, opts?) options must be an object ({ signatureOnly?, argsOnly? })");
+          }
+          const cleanOpts = Object.create(null);
+          for (const k of nativeObjectKeys(opts)) {
+            if (k !== "signatureOnly" && k !== "argsOnly") {
+              throw invalidOptionError("describeTool", '$help(toolName, opts): unknown option "' + k + '" (allowed: signatureOnly, argsOnly)');
+            }
+            const bv = ownOpt(opts, k);
+            if (bv !== undefined) {
+              if (typeof bv !== "boolean") {
+                throw invalidOptionError("describeTool", "$help(toolName, opts): " + k + " must be a boolean");
+              }
+              cleanOpts[k] = bv;
+            }
+          }
+          if (cleanOpts.signatureOnly && cleanOpts.argsOnly) {
+            throw invalidOptionError("describeTool", "$help(toolName, opts): specify either signatureOnly or argsOnly, not both");
+          }
+          return callHost("describeTool", [serverName + "." + toolName, cleanOpts]);
+        };
         if (prop === "$schema") return (toolName) => callHost("describeToolSchema", [serverName + "." + toolName]);
         if (prop === "$call") return (exactName, args, extra) => callHost("mcp_call", extra === undefined ? [serverName, exactName, args ?? {}, true] : [serverName, exactName, args, true, extra]);
         return (args, extra) => callHost("mcp_call", extra === undefined ? [serverName, prop, args ?? {}] : [serverName, prop, args, false, extra]);
@@ -600,19 +623,22 @@ export const PRELUDE_SOURCE = `
     return "'" + nativeStrReplace.call(s, /'/g, "'\\\\''") + "'";
   };
 
-  const makeShellBuilder = (command, opts = {}, capturedStack = "", capturedGen = activeCellGen) => {
+  const makeShellBuilder = (command, opts = Object.create(null), capturedStack = "", capturedGen = activeCellGen) => {
     const isSameCell = capturedGen === activeCellGen;
     const callStack = (isSameCell && capturedStack) ? capturedStack : (new Error().stack || "");
     const cellGen = activeCellGen;
     const cfg = Object.create(null);
     cfg.command = command;
-    if (opts.cwd !== undefined) cfg.cwd = opts.cwd;
-    if (opts.timeoutMs !== undefined) cfg.timeoutMs = opts.timeoutMs;
-    if (opts.waitForMs !== undefined) cfg.waitForMs = opts.waitForMs;
-    cfg.nothrow = Boolean(opts.nothrow);
-    cfg.quiet = Boolean(opts.quiet);
-    cfg.survive = Boolean(opts.survive);
-    cfg.mode = opts.mode || "full";
+    const optCwd = ownOpt(opts, "cwd");
+    const optTimeoutMs = ownOpt(opts, "timeoutMs");
+    const optWaitForMs = ownOpt(opts, "waitForMs");
+    if (optCwd !== undefined) cfg.cwd = optCwd;
+    if (optTimeoutMs !== undefined) cfg.timeoutMs = optTimeoutMs;
+    if (optWaitForMs !== undefined) cfg.waitForMs = optWaitForMs;
+    cfg.nothrow = Boolean(ownOpt(opts, "nothrow"));
+    cfg.quiet = Boolean(ownOpt(opts, "quiet"));
+    cfg.survive = Boolean(ownOpt(opts, "survive"));
+    cfg.mode = ownOpt(opts, "mode") || "full";
     const attachJobMethods = (val) => {
       if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
       const id = val.jobId;
@@ -1564,7 +1590,7 @@ export const PRELUDE_SOURCE = `
       throw invalidOptionError("write", "write(path, content, opts?) takes at most 3 arguments");
     }
     if (typeof content !== "string") {
-      throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.bytes or write.base64 for binary data)");
+      throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.json for JSON, or write.bytes / write.base64 for binary data)");
     }
     const clean = validateWriteOpts("write", opts, false);
     return callHost("write", [p, content, makeHostWriteOpts(clean)]);
@@ -2251,7 +2277,8 @@ export const PRELUDE_SOURCE = `
         serialized = nativeStringify(v, (_k, val) => {
           if (val instanceof Map || val instanceof Set) {
             const kind = val instanceof Map ? "Map" : "Set";
-            const err = new Error("store(" + nativeStringify(keyStr) + "): " + kind + " does not serialize to JSON — convert via [...set] or Object.fromEntries(map) first");
+            const convHint = kind === "Map" ? "[...map] or Object.fromEntries(map)" : "[...set]";
+            const err = new Error("store(" + nativeStringify(keyStr) + "): " + kind + " does not serialize to JSON — convert via " + convHint + " first");
             err.code = "UNSERIALIZABLE"; err.toolName = "store";
             throw err;
           }

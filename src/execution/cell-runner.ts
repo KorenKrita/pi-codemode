@@ -752,7 +752,7 @@ export class CellRunner {
           );
           if (!resolved) {
             throw Object.assign(
-              new Error(`MCP server "${serverName}" not found in live callable catalog`),
+              new Error(`MCP server "${serverName}" not found in live callable catalog (call describeNamespace() to list live namespaces)`),
               { code: "MCP_NOT_FOUND", toolName: "mcp" },
             );
           }
@@ -773,7 +773,7 @@ export class CellRunner {
           );
           if (!resolved) {
             throw Object.assign(
-              new Error(`MCP server "${serverName}" not found in live callable catalog`),
+              new Error(`MCP server "${serverName}" not found in live callable catalog (call describeNamespace() to list live namespaces)`),
               { code: "MCP_NOT_FOUND", toolName: "mcp" },
             );
           }
@@ -1258,7 +1258,7 @@ export class CellRunner {
               return { trashed: false, path: filePath, resolvedPath: abs, existedBefore: false };
             }
             ledger.finish(eff, { status: "failed", detail: `Path not found: ${filePath}` });
-            throw Object.assign(new Error(`Path not found: ${filePath}`), { code: "ENOENT", toolName: "trash" });
+            throw Object.assign(new Error(`Path not found: ${filePath} (pass { ignoreMissing: true } to ignore missing paths)`), { code: "ENOENT", toolName: "trash" });
           }
           try {
             const execFileAsync = promisify(execFile);
@@ -1861,7 +1861,7 @@ export class CellRunner {
             rawMime = (rec.mimeType as string).trim().toLowerCase();
             rawData = rec.data as string;
           } else {
-            failImage("invalid image argument", "image() expects a base64 data URL or { data, mimeType } block");
+            failImage("invalid image argument", "image() expects a base64 data URL or { data, mimeType } block (use await read(path) for local image files)");
           }
           const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
           if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mimeType)) {
@@ -2232,11 +2232,12 @@ export class CellRunner {
         );
       }
     } else {
-      const errMsg = cellExec.error ?? "unknown error";
-      const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:\)|;)/.exec(errMsg);
+      const rawErrMsg = cellExec.error ?? "unknown error";
+      const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:\)|;)/.exec(rawErrMsg);
       const sourceSnippet = lineMatch
         ? formatSourceSnippet(Number(lineMatch[1]), lineMatch[2] ? Number(lineMatch[2]) : undefined)
         : "";
+      const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens);
       const discarded =
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`

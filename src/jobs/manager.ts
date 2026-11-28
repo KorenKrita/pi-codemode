@@ -213,7 +213,10 @@ export class JobManager {
 
   private requireJob(jobId: string): Entry {
     const entry = this.lookup(jobId);
-    if (!entry) throw Object.assign(new Error(`Unknown job: ${jobId}`), { code: "JOB_NOT_FOUND", toolName: "job" });
+    if (!entry) {
+      const displayId = jobId.length > 80 ? `${jobId.slice(0, 77)}...` : jobId;
+      throw Object.assign(new Error(`Unknown job: ${displayId}. Call jobs() to list jobs.`), { code: "JOB_NOT_FOUND", toolName: "job" });
+    }
     return entry;
   }
 

@@ -453,7 +453,7 @@ export class VmClient {
                 if (rec[key] !== undefined) errorProps[key] = rec[key];
               }
               if (typeof rec.output === "string") {
-                errorProps.output = rec.output.length > 8192 ? `${rec.output.slice(0, 8192)}\n… (truncated)` : rec.output;
+                errorProps.output = rec.output.length > 8192 ? `… (truncated)\n${rec.output.slice(-8192)}` : rec.output;
               }
             }
             const hasProps = Object.keys(errorProps).length > 0;
