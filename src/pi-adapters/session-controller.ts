@@ -111,6 +111,7 @@ export class SessionController {
   private hasSeenToolExecutionStart = false;
   private startedNestedCallCounts = new Map<string, number>();
   private watchedWakeupJobs = new Set<string>();
+  private watchedWakeupAborts = new Map<string, AbortController>();
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
   private disposed = false;
@@ -258,6 +259,7 @@ export class SessionController {
     const watchedJobManager = this.jobManager;
     const sessionSignal = this.sessionWakeupAbort.signal;
     const combined = new AbortController();
+    this.watchedWakeupAborts.set(jobId, combined);
     const onStop = () => combined.abort();
     this.shutdownAbort.signal.addEventListener("abort", onStop, { once: true });
     sessionSignal.addEventListener("abort", onStop, { once: true });
@@ -298,8 +300,23 @@ export class SessionController {
         this.shutdownAbort.signal.removeEventListener("abort", onStop);
         sessionSignal.removeEventListener("abort", onStop);
         this.watchedWakeupJobs.delete(jobId);
+        if (this.watchedWakeupAborts.get(jobId) === combined) {
+          this.watchedWakeupAborts.delete(jobId);
+        }
       }
     })();
+  }
+
+  cancelJobWakeup(jobId: string): void {
+    const ac = this.watchedWakeupAborts.get(jobId);
+    if (ac) {
+      this.watchedWakeupAborts.delete(jobId);
+      ac.abort();
+    }
+    this.watchedWakeupJobs.delete(jobId);
+    if (this.pendingWakeups.length > 0) {
+      this.pendingWakeups = this.pendingWakeups.filter((n) => n.jobId !== jobId);
+    }
   }
 
   setNoteContextBusy(busy: boolean): void {
@@ -602,6 +619,7 @@ export class SessionController {
       branchAncestorIds: this.getBranchAncestorIds(),
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId) => this.watchJobForWakeup(jobId),
+      onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
       registerActiveJobLaunchListener: (cb) => {
         this.activeJobLaunchListener = cb;
       },

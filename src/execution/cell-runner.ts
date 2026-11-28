@@ -88,6 +88,7 @@ export interface CellRunnerDeps {
   branchAncestorIds?: ReadonlySet<string>;
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string) => void;
+  onJobCancelWakeup?: (jobId: string) => void;
   registerActiveJobLaunchListener?: (cb: ((jobId: string) => void) | null) => void;
   cwd: string;
   vm: VmClient;
@@ -723,9 +724,12 @@ export class CellRunner {
           );
           if (waitRes.outcome !== "finished") {
             this.deps.onJobWatchForWakeup?.(jobId);
-          } else if (waitRes.status === "killed") {
-            const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId });
-            ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
+          } else {
+            this.deps.onJobCancelWakeup?.(jobId);
+            if (waitRes.status === "killed") {
+              const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId });
+              ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
+            }
           }
           return waitRes;
         }
@@ -747,6 +751,7 @@ export class CellRunner {
           const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId });
           try {
             const res = await this.deps.jobManager.kill(jobId, this.deps.branchId, this.deps.branchAncestorIds);
+            this.deps.onJobCancelWakeup?.(jobId);
             const actuallyKilled = Boolean(res.killedBy) || Boolean(res.signal);
             const alreadyExited = !actuallyKilled && res.exitCode !== null && res.exitCode !== undefined;
             ledger.finish(eff, {
@@ -798,6 +803,8 @@ export class CellRunner {
         // ---- Search & Data Plane Helpers ----
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
+          const wantStructured = Boolean(raw.structured);
+          if ("structured" in raw) delete raw.structured;
           const schema = this.deps.nestedTools.getToolSchema("grep");
           const paramsSchema =
             schema && typeof schema === "object"
@@ -813,9 +820,8 @@ export class CellRunner {
               ? (paramsSchema.properties as Record<string, unknown>)
               : undefined;
           if (props) {
-            // Bridge literal <-> regex and ignoreCase <-> caseSensitive transparently so both
-            // Pi built-in grep (literal/ignoreCase) and opensec-pi-fff grep (regex/caseSensitive)
-            // honor the caller's intent.
+            // Bridge literal <-> regex, ignoreCase <-> caseSensitive, and glob -> path transparently
+            // so both Pi built-in grep and opensec-pi-fff grep honor the caller's intent.
             if ("literal" in raw && !("literal" in props) && "regex" in props && !("regex" in raw)) {
               raw.regex = !Boolean(raw.literal);
               delete raw.literal;
@@ -836,8 +842,25 @@ export class CellRunner {
               raw.ignoreCase = !Boolean(raw.caseSensitive);
               delete raw.caseSensitive;
             }
+            if ("glob" in raw && !("glob" in props) && "path" in props) {
+              const globStr = typeof raw.glob === "string" ? raw.glob.trim() : "";
+              if (globStr) {
+                const cleanGlob = globStr.replace(/^\.?\//, "");
+                const existingPath = typeof raw.path === "string" ? raw.path.trim() : "";
+                if (!existingPath) {
+                  raw.path = globStr;
+                } else {
+                  const base = existingPath.replace(/\/+$/, "");
+                  raw.path = cleanGlob.includes("/") ? `${base}/${cleanGlob}` : `${base}/**/${cleanGlob}`;
+                }
+              }
+              delete raw.glob;
+            }
           }
           const outcome = await runNestedTool("grep", "grep", raw);
+          if (wantStructured) {
+            return parseStructuredGrepOutput(outcome.text);
+          }
           return outcome.structuredContent ?? outcome.text;
         }
 
@@ -1220,5 +1243,78 @@ function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(
     ...(liftedSignal !== undefined ? { signal: liftedSignal } : {}),
     ...(liftedKilledBy !== undefined ? { killedBy: liftedKilledBy } : {}),
     ...(compactReceipt ? { receipt: compactReceipt } : {}),
+  };
+}
+
+function parseStructuredGrepOutput(raw: string): {
+  matches: Array<{ file: string; line: number; text: string }>;
+  cursor?: string;
+  truncated: boolean;
+  raw: string;
+} {
+  const matches: Array<{ file: string; line: number; text: string }> = [];
+  let cursor: string | undefined;
+  let truncated = false;
+  let currentFile = "";
+
+  const cursorMatch = /cursor="([^"]+)"/.exec(raw);
+  if (cursorMatch) {
+    cursor = cursorMatch[1];
+    truncated = true;
+  }
+  if (/truncated|limit reached|more matches|Continue with cursor=/i.test(raw)) {
+    truncated = true;
+  }
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === "No matches found") continue;
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) continue;
+    if (/^Continue with cursor=/.test(trimmed)) continue;
+
+    // Hashline header: === path ===
+    const hashHeader = /^===\s+(.+?)\s+===$/.exec(trimmed);
+    if (hashHeader) {
+      currentFile = hashHeader[1]!;
+      continue;
+    }
+
+    // Hashline hit: 12:│ abcde│content
+    const hashHit = /^(\d+):│\s*[a-z]{5}│(.*)$/.exec(trimmed);
+    if (hashHit && currentFile) {
+      matches.push({ file: currentFile, line: Number(hashHit[1]), text: hashHit[2]! });
+      continue;
+    }
+    if (/^\d+-│/.test(trimmed)) continue;
+
+    // opensec-pi-fff hit: " 12: content" (indented under currentFile)
+    const fffHit = /^\s+(\d+):\s?(.*)$/.exec(line);
+    if (fffHit && currentFile) {
+      matches.push({ file: currentFile, line: Number(fffHit[1]), text: fffHit[2]! });
+      continue;
+    }
+    if (/^\s+\d+-\s?/.test(line)) continue;
+
+    // Standard ripgrep single-line hit: path/to/file.ts:12:content
+    const rgHit = /^([^:\s][^:]*):(\d+):(.*)$/.exec(line);
+    if (rgHit) {
+      matches.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
+      continue;
+    }
+
+    // opensec-pi-fff file header: "src/foo.ts" or "src/foo.ts  [often touched file]"
+    if (!line.startsWith(" ") && !line.startsWith("\t")) {
+      const cleaned = trimmed.replace(/\s+\[(?:VERY )?often touched file\]$/, "");
+      if (cleaned && !cleaned.includes(": ")) {
+        currentFile = cleaned;
+      }
+    }
+  }
+
+  return {
+    matches,
+    ...(cursor ? { cursor } : {}),
+    truncated,
+    raw,
   };
 }

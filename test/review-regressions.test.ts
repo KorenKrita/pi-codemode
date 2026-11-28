@@ -473,18 +473,32 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       await emit("tool_execution_start", { toolName: "codemode", toolCallId: "cm-job" }, makeCtx());
       const jobCell = await controller.executeCodemodeCall(
         "cm-job",
-        `const j = await $\`sleep 0.15; echo done-wake\`.waitFor(30); const waited = await j.waitFor(500); waited`,
+        `const j = await $\`sleep 0.15; echo done-wake\`.waitFor(30); j`,
         undefined,
         makeCtx("cm-job") as any,
       );
       expect(jobCell.ok).toBe(true);
       // Wait briefly for background watcher to observe exit.json and enqueue wakeup while busy
-      await Bun.sleep(250);
+      await Bun.sleep(350);
       expect(sentMessages.length).toBe(0);
       eventsBus.emit("pi-note-context:idle");
       expect(sentMessages.length).toBe(1);
       expect(sentMessages[0]!.msg.content).toContain("finished");
       // Duplicate idle/settled must NOT re-deliver
+      eventsBus.emit("pi-note-context:idle");
+      expect(sentMessages.length).toBe(1);
+
+      // Observed completion via handle.waitFor() suppresses duplicate background wakeup
+      eventsBus.emit("pi-note-context:busy");
+      await emit("tool_execution_start", { toolName: "codemode", toolCallId: "cm-job-obs" }, makeCtx());
+      const obsCell = await controller.executeCodemodeCall(
+        "cm-job-obs",
+        `const j2 = await $\`sleep 0.12; echo done-obs\`.waitFor(30); const waited = await j2.waitFor(800); waited`,
+        undefined,
+        makeCtx("cm-job-obs") as any,
+      );
+      expect(obsCell.ok).toBe(true);
+      await Bun.sleep(250);
       eventsBus.emit("pi-note-context:idle");
       expect(sentMessages.length).toBe(1);
 

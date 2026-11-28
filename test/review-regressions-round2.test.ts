@@ -1281,6 +1281,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
                     type: "object",
                     properties: {
                       pattern: { type: "string" },
+                      path: { type: "string" },
                       regex: { type: "boolean" },
                       caseSensitive: { type: "boolean" },
                     },
@@ -1296,7 +1297,10 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
             }
             if (name === "grep") {
               seenGrepArgs.push(a);
-              return { isError: false, text: "matched" };
+              return {
+                isError: false,
+                text: 'src/help.ts  [often touched file]\n 69: e.g. demo line\n 79- context line\n\nContinue with cursor="fff_c1"',
+              };
             }
             if (name === "find") {
               seenFindArgs.push(a);
@@ -1740,6 +1744,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         source: [
           "await grep({ pattern: 'e.g.', literal: true, ignoreCase: true });",
           "await grep({ pattern: 'FORMATUNIFIEDDIFF', literal: true, ignoreCase: true });",
+          "const gStruct = await grep({ pattern: 'e.g.', path: 'src', glob: '*.ts', literal: true, structured: true });",
+          "const ffindHits = await searchTools('ffind', { matchNameOnly: true });",
           "const d5 = await diff('a\\nb\\nc\\nd\\ne\\n', 'a\\nB\\nc\\nd\\nE\\n', { context: 1 });",
           "const dEof = await diff('a', 'a\\n');",
           "const ffindDoc = await describeTool('ffind');",
@@ -1753,6 +1759,9 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "  diffEofNotice: dEof.includes('No newline at end of file'),",
           "  ffindResolved: ffindDoc.includes('Global ffind(args) aliases find(args)') && ffindDoc.includes('ffind(args:') && ffindDoc.includes('pattern?: string'),",
           "  ffindSchemaName: ffindSchema?.name,",
+          "  ffindSchemaCall: ffindSchema?.call,",
+          "  ffindSearchCall: ffindHits[0]?.call,",
+          "  grepStructOk: gStruct.matches.length === 1 && gStruct.matches[0].file === 'src/help.ts' && gStruct.matches[0].line === 69 && gStruct.cursor === 'fff_c1' && gStruct.truncated === true,",
           "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('/bin/sh') && jobsHelp.includes(\"'pending', jobId, state,\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
           "};",
         ].join("\n"),
@@ -1764,11 +1773,15 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         diffEofNotice: true,
         ffindResolved: true,
         ffindSchemaName: "find",
+        ffindSchemaCall: "ffind",
+        ffindSearchCall: "ffind",
+        grepStructOk: true,
         helpDocsUpdated: true,
       });
       expect(seenGrepArgs).toEqual([
         { pattern: "e.g.", regex: false, caseSensitive: false },
         { pattern: "formatunifieddiff", regex: false, caseSensitive: false },
+        { pattern: "e.g.", path: "src/**/*.ts", regex: false },
       ]);
 
       // Loadout firstSentence must not truncate at `e.g.` inside session_read description

@@ -45,7 +45,7 @@ const TOPICS = {
     "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (UTF-8 text; QuickJS sandbox has no Node Buffer/process — use $ for binary file writes); write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
     "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
-    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string> (bridges literal<->regex and ignoreCase<->caseSensitive to the active grep backend)",
+    "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase?, structured? }): Promise<string | { matches: Array<{ file, line, text }>, cursor?, truncated, raw }> (bridges literal<->regex, ignoreCase<->caseSensitive, and glob->path to the active grep backend)",
     "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (returns paths relative to cwd); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
@@ -301,6 +301,44 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     });
   }
 
+  // Expose global `ffind` alias in explicit searches even when only `find` is registered.
+  if (tokens.length > 0 && opts.namespace === undefined && !seen.has("ffind")) {
+    const findTool = tools.find((t) => t.name === "find");
+    if (findTool) {
+      const ffindDesc = "Fuzzy frecency path search (global alias for find when no separate ffind tool is registered).";
+      const nameHay = "ffind";
+      const fullHay = `ffind ${ffindDesc.toLowerCase()}`;
+      const matched =
+        opts.nameOnly || opts.matchNameOnly
+          ? wordPrefixRes.every((re) => re.test(nameHay))
+          : tokens.every((token) => fullHay.includes(token));
+      if (matched) {
+        let rank = 4;
+        if (qNorm === "ffind") rank = 0;
+        else if (wordBoundaryRe?.test(nameHay)) rank = 1;
+        else if (wordPrefixRes.every((re) => re.test(nameHay))) rank = 2;
+        else if (tokens.every((token) => nameHay.includes(token))) rank = 3;
+        const lean = Boolean(opts.namesOnly || opts.compact);
+        const params = compact || lean ? summarizeParamsInline(findTool.parameters) : undefined;
+        ranked.push({
+          rank,
+          result: lean
+            ? {
+                call: "ffind",
+                ...(params ? { params } : {}),
+              }
+            : {
+                call: "ffind",
+                name: "ffind",
+                scriptName: "ffind",
+                description: compact ? compactFirstSentence(ffindDesc) : ffindDesc,
+                ...(params ? { params } : {}),
+              },
+        });
+      }
+    }
+  }
+
   ranked.sort((a, b) => {
     if (a.rank !== b.rank) return a.rank - b.rank;
     const ak = a.result.name ?? a.result.call;
@@ -378,7 +416,9 @@ function unwrapMcpOutputSchemaForInfo(schema: unknown): unknown {
 }
 
 export function describeToolSchema(name: string, snapshot: CatalogSnapshot): ToolSchemaInfo | null {
-  const tool = toolByName(name, snapshot) ?? (name === "ffind" ? toolByName("find", snapshot) : undefined);
+  const directTool = toolByName(name, snapshot);
+  const ffindFallback = !directTool && name === "ffind" ? toolByName("find", snapshot) : undefined;
+  const tool = directTool ?? ffindFallback;
   if (!tool) return null;
   const ns = namespaceOf(tool.name, snapshot);
   const sName = scriptToolName(tool.name);
@@ -386,7 +426,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   const shortNs = ns ? ns.replace(/^mcp__/, "").replace(/-/g, "_") : undefined;
   const shortMethod =
     nsScript && sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`) ? sName.slice(nsScript.length + 2) : sName;
-  const callExpr = shortNs ? `mcp("${shortNs}").${shortMethod}` : `tools.${sName}`;
+  const callExpr = ffindFallback ? "ffind" : shortNs ? `mcp("${shortNs}").${shortMethod}` : `tools.${sName}`;
   const guidelines = snapshot.getPromptGuidelines?.(tool.name);
   return {
     call: callExpr,
