@@ -232,6 +232,25 @@ export class JobManager {
     return this.snapshot(entry, receipt.killedBy ? "killed" : "exited", false, receipt.elapsedMs, owned);
   }
 
+  private finished(
+    entry: Entry,
+    receipt: ExitReceipt,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): WaitResult {
+    const owned = this.isBranchOwned(receipt.ownerBranchId, branchId, branchAncestorIds);
+    const result: WaitResult = { outcome: "finished", ...this.terminal(entry, receipt, owned) };
+    if (owned) {
+      result.receipt = receipt;
+      try {
+        result.tail = this.readOutputLog(entry);
+      } catch {
+        // A missing or unreadable log must not hide the exit receipt.
+      }
+    }
+    return result;
+  }
+
   private control(entry: Entry, command: ControlCommand, timeoutMs = 2000, signal?: AbortSignal): Promise<Extract<ControlResponse, { ok: true }>> {
     const { ready, token } = entry;
     if (!ready || !token) return Promise.reject(new ControlUnavailable("Job control is unreachable"));
@@ -317,9 +336,8 @@ export class JobManager {
     });
     child.stdin.write(encodeJsonLine(init));
 
-    const terminalHandle = () => {
-      const receipt = this.exit(entry);
-      if (receipt) return handle({ outcome: "finished", ...this.terminal(entry, receipt, true), receipt });
+    const terminalHandle = (receipt = this.exit(entry)) => {
+      if (receipt) return handle(this.finished(entry, receipt, opts.branchId));
       throw new Error(`Supervisor closed without an exit receipt${diagnostic ? `: ${diagnostic.trim()}` : ""}`);
     };
     const cancel = async (duringCommit: boolean) => {
@@ -353,7 +371,8 @@ export class JobManager {
       entry.launching = false;
       launchSettled.resolve();
     }
-    if (this.exit(entry)) return terminalHandle();
+    const exit = this.exit(entry);
+    if (exit) return terminalHandle(exit);
     if (waitForMs === 0) return handle({ outcome: "pending", ...this.snapshot(entry, "running", true) });
     const observed = await this.waitFor(jobId, waitForMs, opts.signal, opts.branchId);
     return handle(observed);
@@ -402,6 +421,18 @@ export class JobManager {
       : this.snapshot(entry, "unknown", false, undefined, this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds));
   }
 
+  private readOutputLog(entry: Entry, opts?: TailOptions): string {
+    const fd = openSync(join(entry.receiptDir, "output.log"), "r");
+    try {
+      const size = fstatSync(fd).size;
+      const bytes = Buffer.alloc(Math.min(size, MAX_TAIL_BYTES));
+      const count = readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+      return sliceTail(bytes.subarray(0, count), opts);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
   async tail(
     jobId: string,
     opts?: TailOptions & { branchId?: string; branchAncestorIds?: ReadonlySet<string> },
@@ -414,16 +445,7 @@ export class JobManager {
       if (!this.isBranchOwned(receipt.ownerBranchId, branchId, branchAncestorIds)) {
         throw new Error("Job belongs to another branch");
       }
-      const path = join(entry.receiptDir, "output.log");
-      const fd = openSync(path, "r");
-      try {
-        const size = fstatSync(fd).size;
-        const bytes = Buffer.alloc(Math.min(size, MAX_TAIL_BYTES));
-        const count = readSync(fd, bytes, 0, bytes.length, size - bytes.length);
-        return sliceTail(bytes.subarray(0, count), opts);
-      } finally {
-        closeSync(fd);
-      }
+      return this.readOutputLog(entry, opts);
     };
     const exit = this.exit(entry);
     if (exit) return terminalTail(exit);
@@ -473,13 +495,7 @@ export class JobManager {
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
       const exit = this.exit(entry);
-      if (exit) {
-        const owned = this.isBranchOwned(exit.ownerBranchId, branchId, branchAncestorIds);
-        const tail = owned
-          ? await this.tail(jobId, { branchId, branchAncestorIds }).catch(() => undefined)
-          : undefined;
-        return { outcome: "finished", ...this.terminal(entry, exit, owned), ...(owned ? { receipt: exit, tail } : {}) };
-      }
+      if (exit) return this.finished(entry, exit, branchId, branchAncestorIds);
       const remaining = deadline - performance.now();
       if (remaining <= 0) return { outcome: "pending", ...snapshot };
       try {
