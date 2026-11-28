@@ -3,6 +3,8 @@ import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+type KeychainCommand = (args: string[]) => Promise<{ stdout: string }>;
+const runSecurity: KeychainCommand = (args) => execFileAsync("/usr/bin/security", args, { timeout: 10_000, windowsHide: true });
 
 export class KeyStoreUnavailableError extends Error {
   readonly platform: NodeJS.Platform;
@@ -31,13 +33,21 @@ const DEFAULT_SERVICE = "pi-codemode-vault";
 const DEFAULT_ACCOUNT = "master-aes-256-gcm-v1";
 const HEX_KEY_RE = /^[0-9a-fA-F]{64}$/;
 
+function keychainFailure(err: unknown): string {
+  const { code, killed } = (err ?? {}) as { code?: unknown; killed?: boolean };
+  if (code === "ENOENT") return "utility unavailable";
+  if (code === "EACCES" || code === "EPERM") return "permission denied";
+  if (killed) return "command interrupted";
+  return "command failed";
+}
+
 class MacOsKeychainStore implements KeyStore {
   readonly backendName = "macos-keychain";
   readonly available = true;
   private readonly service: string;
   private readonly account: string;
 
-  constructor(service: string, account: string) {
+  constructor(service: string, account: string, private readonly run: KeychainCommand) {
     this.service = service;
     this.account = account;
   }
@@ -49,23 +59,15 @@ class MacOsKeychainStore implements KeyStore {
     const freshKey = randomBytes(32);
     const hex = freshKey.toString("hex");
     try {
-      await execFileAsync(
-        "/usr/bin/security",
-        ["add-generic-password", "-U", "-s", this.service, "-a", this.account, "-w", hex],
-        { timeout: 10_000, windowsHide: true },
-      );
+      await this.run(["add-generic-password", "-U", "-s", this.service, "-a", this.account, "-w", hex]);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new KeyStoreUnavailableError(
-        `macOS Keychain refused to store key for service "${this.service}": ${detail}`,
-        "darwin",
-      );
+      throw new KeyStoreUnavailableError(`macOS Keychain could not store key (${keychainFailure(err)})`, "darwin");
     }
 
     const verified = await this.findKey();
     if (!verified || !verified.equals(freshKey)) {
       throw new KeyStoreUnavailableError(
-        `macOS Keychain verification readback failed for service "${this.service}"`,
+        "macOS Keychain verification readback failed",
         "darwin",
       );
     }
@@ -74,36 +76,24 @@ class MacOsKeychainStore implements KeyStore {
 
   async deleteKey(): Promise<void> {
     try {
-      await execFileAsync(
-        "/usr/bin/security",
-        ["delete-generic-password", "-s", this.service, "-a", this.account],
-        { timeout: 10_000, windowsHide: true },
-      );
+      await this.run(["delete-generic-password", "-s", this.service, "-a", this.account]);
     } catch (err) {
       const e = err as { code?: unknown; stderr?: string };
       // exit code 44 = errSecItemNotFound -> idempotent delete.
       if (e.code === 44 || (typeof e.stderr === "string" && e.stderr.includes("could not be found"))) {
         return;
       }
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new KeyStoreUnavailableError(
-        `macOS Keychain failed to delete key for service "${this.service}": ${detail}`,
-        "darwin",
-      );
+      throw new KeyStoreUnavailableError(`macOS Keychain could not delete key (${keychainFailure(err)})`, "darwin");
     }
   }
 
   private async findKey(): Promise<Buffer | null> {
     try {
-      const { stdout } = await execFileAsync(
-        "/usr/bin/security",
-        ["find-generic-password", "-s", this.service, "-a", this.account, "-w"],
-        { timeout: 10_000, windowsHide: true },
-      );
+      const { stdout } = await this.run(["find-generic-password", "-s", this.service, "-a", this.account, "-w"]);
       const trimmed = stdout.trim();
       if (!HEX_KEY_RE.test(trimmed)) {
         throw new KeyStoreUnavailableError(
-          `macOS Keychain entry for "${this.service}" is corrupted (expected 64 hex chars)`,
+          "macOS Keychain entry is corrupted (expected 64 hex chars)",
           "darwin",
         );
       }
@@ -114,11 +104,7 @@ class MacOsKeychainStore implements KeyStore {
       if (e.code === 44 || (typeof e.stderr === "string" && e.stderr.includes("could not be found"))) {
         return null;
       }
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new KeyStoreUnavailableError(
-        `macOS Keychain is locked or unavailable for service "${this.service}": ${detail}`,
-        "darwin",
-      );
+      throw new KeyStoreUnavailableError(`macOS Keychain could not read key (${keychainFailure(err)})`, "darwin");
     }
   }
 }
@@ -147,12 +133,13 @@ class UnsupportedKeyStore implements KeyStore {
   }
 }
 
-export function createSystemKeyStore(options: KeyStoreOptions = {}): KeyStore {
+export function createSystemKeyStore(options: KeyStoreOptions = {}, run: KeychainCommand = runSecurity): KeyStore {
   const platform = options.platform ?? process.platform;
   if (platform === "darwin") {
     return new MacOsKeychainStore(
       options.service ?? DEFAULT_SERVICE,
       options.account ?? DEFAULT_ACCOUNT,
+      run,
     );
   }
   return new UnsupportedKeyStore(platform);

@@ -66,6 +66,30 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
     }
   });
 
+  test("reports only safe Keychain failure categories", async () => {
+    const synthetic = "synthetic-command-argument";
+    for (const action of ["add", "find", "delete"] as const) {
+      const calls: string[] = [];
+      let mockedCommand = "";
+      const store = createSystemKeyStore({ platform: "darwin", service: synthetic, account: synthetic }, async ([command, ...args]) => {
+        calls.push(command!);
+        if (action === "add" && command === "find-generic-password") throw { code: 44 };
+        if (command === "add-generic-password") expect(args.at(-1)).toMatch(/^[0-9a-f]{64}$/);
+        mockedCommand = [command, ...args].join(" ");
+        throw Object.assign(new Error(`command failed: ${mockedCommand}`), {
+          code: 1, stdout: synthetic, stderr: synthetic, cmd: mockedCommand,
+        });
+      });
+      const error = await (action === "delete" ? store.deleteKey() : store.getOrCreateKey()).catch((err: unknown) => err);
+      expect(calls).toEqual(action === "add" ? ["find-generic-password", "add-generic-password"] : [`${action}-generic-password`]);
+      expect(error).toBeInstanceOf(KeyStoreUnavailableError);
+      expect(String(error)).toContain("command failed");
+      expect(String(error)).not.toContain(synthetic);
+      expect(String(error)).not.toContain(mockedCommand);
+      expect((error as Error).cause).toBeUndefined();
+    }
+  });
+
   test("fails closed without plaintext fallback on unsupported platforms", async () => {
     const winStore = createSystemKeyStore({ platform: "win32" });
     expect(winStore.available).toBe(false);
