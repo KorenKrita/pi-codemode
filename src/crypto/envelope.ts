@@ -1,0 +1,136 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { chmod, mkdir, open, rename, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+
+const MAGIC = Buffer.from("PCM1", "ascii");
+const FLAGS_GZIP1_AES256GCM = 0x01;
+const IV_LENGTH = 12;
+const AUTH_TAG_LENGTH = 16;
+const HEADER_LENGTH = MAGIC.length + 1 + IV_LENGTH; // 17 bytes
+const MIN_ENVELOPE_LENGTH = HEADER_LENGTH + AUTH_TAG_LENGTH; // 33 bytes
+
+export class EnvelopeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EnvelopeError";
+  }
+}
+
+function assertAes256Key(key: Buffer): void {
+  if (!Buffer.isBuffer(key) || key.length !== 32) {
+    throw new EnvelopeError(`Expected 32-byte AES-256 key, got ${Buffer.isBuffer(key) ? key.length : typeof key}`);
+  }
+}
+
+function buildAad(header: Buffer, callerAad?: Buffer | string): Buffer {
+  if (callerAad === undefined) return header;
+  const extra = typeof callerAad === "string" ? Buffer.from(callerAad, "utf8") : callerAad;
+  return Buffer.concat([header, extra]);
+}
+
+/**
+ * Compresses with gzip (level 1) and encrypts with AES-256-GCM before any disk write.
+ * Header (`PCM1` + flags + IV) and optional caller AAD are authenticated.
+ */
+export function sealEncryptedGzip(
+  plaintext: Buffer | Uint8Array,
+  key: Buffer,
+  aad?: Buffer | string,
+): Buffer {
+  assertAes256Key(key);
+  const compressed = gzipSync(plaintext, { level: 1 });
+  const iv = randomBytes(IV_LENGTH);
+  const header = Buffer.allocUnsafe(HEADER_LENGTH);
+  MAGIC.copy(header, 0);
+  header[4] = FLAGS_GZIP1_AES256GCM;
+  iv.copy(header, 5);
+
+  const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_LENGTH });
+  cipher.setAAD(buildAad(header, aad));
+  const ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+
+  return Buffer.concat([header, authTag, ciphertext]);
+}
+
+/**
+ * Authenticates, decrypts, and decompresses a sealed envelope produced by `sealEncryptedGzip`.
+ */
+export function openEncryptedGzip(
+  sealed: Buffer | Uint8Array,
+  key: Buffer,
+  aad?: Buffer | string,
+): Buffer {
+  assertAes256Key(key);
+  const buf = Buffer.isBuffer(sealed) ? sealed : Buffer.from(sealed.buffer, sealed.byteOffset, sealed.byteLength);
+  if (buf.length < MIN_ENVELOPE_LENGTH) {
+    throw new EnvelopeError(`Sealed envelope too short (${buf.length} bytes)`);
+  }
+  if (!buf.subarray(0, 4).equals(MAGIC)) {
+    throw new EnvelopeError("Invalid encrypted envelope magic header");
+  }
+  if (buf[4] !== FLAGS_GZIP1_AES256GCM) {
+    throw new EnvelopeError(`Unsupported encrypted envelope flags: 0x${buf[4]!.toString(16)}`);
+  }
+
+  const header = buf.subarray(0, HEADER_LENGTH);
+  const iv = buf.subarray(5, HEADER_LENGTH);
+  const authTag = buf.subarray(HEADER_LENGTH, MIN_ENVELOPE_LENGTH);
+  const ciphertext = buf.subarray(MIN_ENVELOPE_LENGTH);
+
+  let compressed: Buffer;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_LENGTH });
+    decipher.setAAD(buildAad(header, aad));
+    decipher.setAuthTag(authTag);
+    compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new EnvelopeError(`Encrypted envelope authentication failed: ${detail}`);
+  }
+
+  try {
+    return gunzipSync(compressed);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new EnvelopeError(`Encrypted envelope decompression failed: ${detail}`);
+  }
+}
+
+/**
+ * Ensures a private directory exists with `0700` permissions.
+ */
+export async function ensurePrivateDir(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    await chmod(dirPath, 0o700);
+  }
+}
+
+/**
+ * Atomically writes a private file with `0600` permissions inside a `0700` parent directory.
+ */
+export async function writePrivateFileAtomic(filePath: string, data: Buffer | Uint8Array): Promise<void> {
+  const dir = dirname(filePath);
+  await ensurePrivateDir(dir);
+  const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}`);
+  let handle;
+  try {
+    handle = await open(tmpPath, "wx", 0o600);
+    await handle.writeFile(data);
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    if (process.platform !== "win32") {
+      await chmod(tmpPath, 0o600);
+    }
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}

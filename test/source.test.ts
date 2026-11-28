@@ -1,0 +1,344 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { QuickJS, EvalFlags } from "quickjs-wasi";
+import {
+  CellOptionsError,
+  CellWrapError,
+  RawBlockError,
+  extractReachesTools,
+  isReservedHostName,
+  normalizeMcpReachPrefix,
+  parseCellOptions,
+  stripPostludeRawBlocks,
+  wrapCellSource,
+  type BindingKind,
+} from "../src/source/index.ts";
+
+const QJS_WASM = readFileSync(
+  join(import.meta.dir, "../node_modules/quickjs-wasi/quickjs.wasm"),
+);
+
+async function createTestHarness() {
+  const vm = await QuickJS.create({ wasm: QJS_WASM });
+  vm.evalCode(`
+    (() => {
+      const ns = Object.create(null);
+      const meta = Object.create(null);
+      Object.defineProperty(globalThis, "__cm_get", {
+        value: (k) => ns[k],
+        writable: false, configurable: false, enumerable: false,
+      });
+      Object.defineProperty(globalThis, "__cm_set", {
+        value: (k, v, kind) => { ns[k] = v; meta[k] = kind; },
+        writable: false, configurable: false, enumerable: false,
+      });
+      Object.defineProperty(globalThis, "__cm_meta_snapshot", {
+        value: () => JSON.stringify(meta),
+        writable: false, configurable: false, enumerable: false,
+      });
+    })();
+  `).dispose();
+
+  const runCell = async (
+    rawSource: string,
+  ): Promise<{ ok: true; value: unknown; meta: Record<string, BindingKind>; lintWarnings: number } | { ok: false; error: string }> => {
+    const stripped = stripPostludeRawBlocks(rawSource);
+    parseCellOptions(stripped.jsSource);
+    const meta = JSON.parse(
+      vm.evalCode("globalThis.__cm_meta_snapshot()").consume((h) => h.toString()),
+    ) as Record<string, BindingKind>;
+    const wrapped = wrapCellSource(stripped.jsSource, meta);
+    const pHandle = vm.evalCode(wrapped.wrappedSource, "cell.js", EvalFlags.TYPE_GLOBAL);
+    const settledP = vm.resolvePromise(pHandle);
+    pHandle.dispose();
+    vm.executePendingJobs();
+    const settled = await settledP;
+    if ("value" in settled) {
+      vm.evalCode(`if (typeof globalThis.__cellPublish === "function") { globalThis.__cellPublish(); delete globalThis.__cellPublish; }`).dispose();
+      const val = vm.dump(settled.value);
+      settled.value.dispose();
+      const nextMeta = JSON.parse(
+        vm.evalCode("globalThis.__cm_meta_snapshot()").consume((h) => h.toString()),
+      ) as Record<string, BindingKind>;
+      return { ok: true, value: val, meta: nextMeta, lintWarnings: wrapped.lintWarnings.length };
+    }
+    vm.evalCode(`delete globalThis.__cellPublish;`).dispose();
+    const err = settled.error.toString();
+    settled.error.dispose();
+    return { ok: false, error: err };
+  };
+
+  return { vm, runCell };
+}
+
+describe("DP1 src/source: postlude raw blocks", () => {
+  test("passes through plain JS unchanged", () => {
+    const src = "const x = 1;\nx + 2;\n";
+    const res = stripPostludeRawBlocks(src);
+    expect(res.hasRawBlocks).toBe(false);
+    expect(res.jsSource).toBe(src);
+    expect(Object.keys(res.rawBlocks)).toEqual([]);
+  });
+
+  test("strips multiple raw blocks preserving backslashes, backticks, $, quotes, CRLF, and exact trailing newline rules", () => {
+    const src = [
+      "const a = raw.PATCH_1;",
+      "const b = raw.EMPTY;",
+      "const c = raw.WITH_NL;",
+      "=== raw:PATCH_1 ===",
+      "const s = `hello ${name} \\n \\\\ \"'`;",
+      "// @options: {\"invalid\": true}",
+      "=== end:PATCH_1 ===",
+      "",
+      "=== raw:EMPTY ===",
+      "=== end:EMPTY ===",
+      "=== raw:WITH_NL ===",
+      "line1",
+      "",
+      "=== end:WITH_NL ===",
+    ].join("\n");
+
+    const res = stripPostludeRawBlocks(src);
+    expect(res.hasRawBlocks).toBe(true);
+    expect(res.jsSource).toBe("const a = raw.PATCH_1;\nconst b = raw.EMPTY;\nconst c = raw.WITH_NL;\n");
+    expect(res.rawBlocks.PATCH_1).toBe("const s = `hello ${name} \\n \\\\ \"'`;\n// @options: {\"invalid\": true}");
+    expect(res.rawBlocks.EMPTY).toBe("");
+    expect(res.rawBlocks.WITH_NL).toBe("line1\n");
+    // Ensure // @options: inside raw block does NOT interfere with JS directive parsing!
+    expect(parseCellOptions(res.jsSource).found).toBe(false);
+  });
+
+  test("ignores marker-shaped lines inside template literals, strings, comments, and regexes", () => {
+    const src = [
+      "const t = `",
+      "=== raw:FAKE_TPL ===",
+      "body",
+      "=== end:FAKE_TPL ===",
+      "${`nested",
+      "=== raw:FAKE_NESTED ===",
+      "`}`;",
+      "/*",
+      "=== raw:FAKE_COMMENT ===",
+      "*/",
+      "// === raw:FAKE_LINE ===",
+      "const r = /foo/;",
+      "const out = t.length + (r.test('foo') ? 1 : 0);",
+      "=== raw:REAL ===",
+      "actual payload",
+      "=== end:REAL ===",
+    ].join("\n");
+
+    const res = stripPostludeRawBlocks(src);
+    expect(res.hasRawBlocks).toBe(true);
+    expect(Object.keys(res.rawBlocks)).toEqual(["REAL"]);
+    expect(res.rawBlocks.REAL).toBe("actual payload");
+    expect(res.jsSource).toContain("=== raw:FAKE_TPL ===");
+    expect(res.jsSource).toContain("=== raw:FAKE_NESTED ===");
+  });
+
+  test("supports unique suffix names when payload contains literal delimiter text", () => {
+    const src = [
+      "write('a.md', raw.DOC_7f2a);",
+      "=== raw:DOC_7f2a ===",
+      "=== raw:INNER ===",
+      "=== end:INNER ===",
+      "=== end:DOC_7f2a ===",
+    ].join("\n");
+    const res = stripPostludeRawBlocks(src);
+    expect(res.rawBlocks.DOC_7f2a).toBe("=== raw:INNER ===\n=== end:INNER ===");
+  });
+
+  test("rejects unclosed block, duplicate block name, and trailing JS after postlude", () => {
+    expect(() => stripPostludeRawBlocks("const x = 1;\n=== raw:A ===\nhello")).toThrow(RawBlockError);
+    expect(() =>
+      stripPostludeRawBlocks("const x = 1;\n=== raw:A ===\n1\n=== end:A ===\n=== raw:A ===\n2\n=== end:A ==="),
+    ).toThrow(RawBlockError);
+    expect(() =>
+      stripPostludeRawBlocks("const x = 1;\n=== raw:A ===\n1\n=== end:A ===\nconst after = 2;"),
+    ).toThrow(RawBlockError);
+  });
+
+  test("ignores indented marker-shaped lines", () => {
+    const src = "const x = 1;\n  // comment\n";
+    expect(stripPostludeRawBlocks(src).hasRawBlocks).toBe(false);
+  });
+});
+
+describe("DP1 src/source: options directive", () => {
+  test("parses valid first-line options and ignores later lines", () => {
+    const res = parseCellOptions('// @options: {"timeout_ms": 30000, "max_output_tokens": 8000}\nconst x = 1;');
+    expect(res.found).toBe(true);
+    expect(res.options).toEqual({ timeout_ms: 30000, max_output_tokens: 8000 });
+
+    const later = parseCellOptions('const x = 1;\n// @options: {"timeout_ms": 100}');
+    expect(later.found).toBe(false);
+  });
+
+  test("rejects malformed or unknown option directives", () => {
+    expect(() => parseCellOptions("// @options: {bad")).toThrow(CellOptionsError);
+    expect(() => parseCellOptions('// @options: {"unknown": 1}')).toThrow(CellOptionsError);
+    expect(() => parseCellOptions('// @options: {"timeout_ms": -5}')).toThrow(CellOptionsError);
+    expect(() => parseCellOptions('// @options: {"max_output_tokens": 1.5}')).toThrow(CellOptionsError);
+  });
+});
+
+describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () => {
+  test("preserves strict mode, exact line offset -1, and single-line header", () => {
+    const wrapped = wrapCellSource("const a = 1;\nthrow new Error('boom');", { prev: "let", k: "const" });
+    const lines = wrapped.wrappedSource.split("\n");
+    expect(lines[0]).toContain('"use strict";');
+    expect(lines[1]).toBe("const a = 1;");
+    expect(lines[2]).toBe("throw new Error('boom');");
+  });
+
+  test("rejects reserved host globals and __-prefixed identifiers at compile time", () => {
+    expect(isReservedHostName("read")).toBe(true);
+    expect(isReservedHostName("__internal")).toBe(true);
+    expect(isReservedHostName("myVar")).toBe(false);
+
+    expect(() => wrapCellSource("const text = 123;")).toThrow(CellWrapError);
+    expect(() => wrapCellSource("let __secret = 1;")).toThrow(CellWrapError);
+    expect(() => wrapCellSource("for (var read = 0; read < 1; read++) {}")).toThrow(CellWrapError);
+    expect(() => wrapCellSource("const { a: edit } = obj;")).toThrow(CellWrapError);
+  });
+
+  test("emits advisory lint warning when edit/write/modify receives escaped template literal", () => {
+    const clean = wrapCellSource("edit('a.ts', `plain text`, `other`);");
+    expect(clean.lintWarnings).toHaveLength(0);
+
+    const escaped = wrapCellSource("edit('a.ts', [[`line1\\nline2`, `ok`]]);");
+    expect(escaped.lintWarnings).toHaveLength(1);
+    expect(escaped.lintWarnings[0]!.callee).toBe("edit");
+    expect(escaped.lintWarnings[0]!.line).toBe(1);
+  });
+
+  test("executes full adversarial lexical scope corpus on real quickjs-wasi@3.7.0", async () => {
+    const { vm, runCell } = await createTestHarness();
+    try {
+      // 1. Tail expression captured as return value + destructuring + nested var/function/class
+      const c1 = await runCell(`
+        const { a, b: [c, ...rest] } = { a: 10, b: [20, 30, 40] };
+        let count = 1;
+        function bump() { return ++count; }
+        class Box { constructor(v) { this.v = v; } }
+        const closed = () => count;
+        count + a + c
+      `);
+      expect(c1.ok).toBe(true);
+      if (c1.ok) expect(c1.value).toBe(31);
+
+      // 2. Cross-cell const read-only, let/function/class re-assignable, old closure keeps value semantics
+      const c2 = await runCell(`
+        count += 5;
+        bump = () => 99;
+        Box = class { constructor(v) { this.v = v * 2; } };
+        [count, bump(), new Box(3).v, closed(), rest.length]
+      `);
+      expect(c2.ok).toBe(true);
+      if (c2.ok) expect(c2.value).toEqual([6, 99, 6, 1, 2]);
+
+      // 3. Writing to imported const fails and does NOT publish mutations
+      const c3 = await runCell(`
+        count = 999;
+        a = 123;
+      `);
+      expect(c3.ok).toBe(false);
+
+      // Verify count stayed 6 (not poisoned to 999)
+      const c3Check = await runCell("count");
+      expect(c3Check.ok && c3Check.value).toBe(6);
+
+      // 4. Genuine TDZ when reading redeclared binding before declaration (must NOT read old value)
+      const c4 = await runCell(`
+        const seen = (() => count)();
+        const count = 42;
+        seen
+      `);
+      expect(c4.ok).toBe(false);
+      if (!c4.ok) expect(c4.error).toContain("is not initialized");
+
+      // 5. Strict mode Annex B block function does NOT leak over imported binding
+      const c5 = await runCell(`
+        { function count() { return 777; } }
+        count
+      `);
+      expect(c5.ok && c5.value).toBe(6);
+
+      // 6. Early return skips later uninitialized const without TDZ crash
+      const c6 = await runCell(`
+        const early = 55;
+        if (early > 0) return early;
+        const neverReached = 88;
+      `);
+      expect(c6.ok).toBe(true);
+      if (c6.ok) {
+        expect(c6.value).toBe(55);
+        expect(c6.meta.early).toBe("const");
+        expect(c6.meta.neverReached).toBeUndefined();
+      }
+
+      // 7. finally { throw } and return Promise.reject() MUST NOT publish
+      const c7a = await runCell(`
+        const badFin = 1;
+        try { return badFin; } finally { throw new Error("fin-boom"); }
+      `);
+      expect(c7a.ok).toBe(false);
+
+      const c7b = await runCell(`
+        const badRej = 2;
+        return Promise.reject(new Error("rej-boom"));
+      `);
+      expect(c7b.ok).toBe(false);
+
+      const c7Check = await runCell(`[typeof globalThis.__cm_get("badFin"), typeof globalThis.__cm_get("badRej")]`);
+      expect(c7Check.ok && c7Check.value).toEqual(["undefined", "undefined"]);
+
+      // 8. Hoisted var inside for / labeled block / for-await does NOT collide with imported binding
+      const c8 = await runCell(`
+        for (var count = 0; count < 3; count++) {}
+        lbl: { var lblVar = 12; }
+        async function* gen() { yield 10; yield 7; }
+        let acc = 0;
+        for await (var item of gen()) { acc += item; }
+        [count, lblVar, item, acc]
+      `);
+      expect(c8.ok).toBe(true);
+      if (c8.ok) expect(c8.value).toEqual([3, 12, 7, 17]);
+
+      // 9. Trailing single-line comment after expression + parenthesized object literal
+      const c9 = await runCell("lblVar + item // trailing comment");
+      expect(c9.ok && c9.value).toBe(19);
+
+      const c10 = await runCell("({ ok: true, sum: lblVar + item }); // obj literal");
+      expect(c10.ok).toBe(true);
+      if (c10.ok) expect(c10.value).toEqual({ ok: true, sum: 19 });
+    } finally {
+      vm.dispose();
+    }
+  });
+});
+
+describe("DP1 src/source: reachesTools static analysis", () => {
+  test("extracts static tools.* and normalizes mcp('server-name') without falling back to 'all'", () => {
+    expect(extractReachesTools("const x = await read('a.ts'); return x;")).toEqual([]);
+    expect(
+      extractReachesTools(`
+        const t3 = mcp("t3-code");
+        const exa = mcp(\`exa\`);
+        await tools.read_audio({ path: "a.mp3" });
+        await tools["mcp__cua__snapshot"]({});
+      `),
+    ).toEqual(["mcp__cua__snapshot", "mcp__exa", "mcp__t3_code", "read_audio"]);
+    expect(normalizeMcpReachPrefix("t3-code")).toBe("mcp__t3_code");
+  });
+
+  test("falls back to 'all' only for dynamic discovery or computed tool names", () => {
+    expect(extractReachesTools("await searchTools('web');")).toBe("all");
+    expect(extractReachesTools("return ALL_TOOLS.length;")).toBe("all");
+    expect(extractReachesTools("const n = 'exa'; mcp(n);")).toBe("all");
+    expect(extractReachesTools("const k = 'foo'; tools[k]();")).toBe("all");
+    // Property key named ALL_TOOLS must NOT trigger fallback
+    expect(extractReachesTools("const o = { ALL_TOOLS: 1 }; return o.ALL_TOOLS;")).toEqual([]);
+  });
+});
