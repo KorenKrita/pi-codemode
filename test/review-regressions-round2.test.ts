@@ -1543,6 +1543,45 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         killAlreadyExited: true,
         killReceiptHasDupJobId: false,
       });
+
+      // 11. Round 6 V9 polish: describeTool preferred call hints (direct global & mcp("ns").method),
+      // unified job.kill() snapshot shape with boolean alreadyExited and no ownerBranchId leak
+      const v9Check = await runner.run({
+        toolCallId: "tc-v9-1",
+        assistantEntryId: "a-v9-1",
+        source: [
+          "const notesDoc = await describeTool('notes', { argsOnly: true });",
+          "const mcpDoc = await describeTool('t3_code.t3_project_read', { argsOnly: true });",
+          "const sleeper = await $('sleep 10').waitFor(0);",
+          "const killedSnap = await sleeper.kill();",
+          "const exitedSnap = await (await $('echo v9-done').nothrow()).status();",
+          "return {",
+          "  notesHasDirectCall: notesDoc.includes('Call directly as notes(args)'),",
+          "  mcpHasCall: mcpDoc.includes('Call via mcp(\"t3_code\").t3_project_read(args)'),",
+          "  sleeperHasDetachedFalse: 'detached' in sleeper,",
+          "  killedFlag: killedSnap.killed,",
+          "  killedAlreadyExited: killedSnap.alreadyExited,",
+          "  killedHasOwnerBranch: 'ownerBranchId' in killedSnap,",
+          "  killedHasReceipt: Boolean(killedSnap.receipt && typeof killedSnap.receipt === 'object'),",
+          "  statusHasTopExitCode: exitedSnap.exitCode === 0,",
+          "  statusReceiptHasDupExitCode: exitedSnap.receipt ? ('exitCode' in exitedSnap.receipt) : false,",
+          "};",
+        ].join("\n"),
+      });
+      expect(v9Check.cellExec?.error).toBeUndefined();
+      expect(v9Check.ok).toBe(true);
+      expect(v9Check.cellExec?.value).toEqual({
+        notesHasDirectCall: true,
+        mcpHasCall: true,
+        sleeperHasDetachedFalse: false,
+        killedFlag: true,
+        killedAlreadyExited: false,
+        killedHasOwnerBranch: false,
+        killedHasReceipt: true,
+        statusHasTopExitCode: true,
+        statusReceiptHasDupExitCode: false,
+      });
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

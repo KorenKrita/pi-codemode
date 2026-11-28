@@ -43,10 +43,10 @@ const TOPICS = {
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, default max 65536)",
     "- write(path, content, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>; write.json(path, val, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
     "- edit(path, oldStr, newStr) | edit(path, [oldStr, newStr][]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }>",
-    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }>",
+    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM & per-line EOL even on mixed CRLF/LF files)",
     "- grep(pattern, pathOrOpts?) | grep({ pattern, path?, glob?, context?, limit?, literal?, ignoreCase? }): Promise<string>",
-    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]>",
-    "- undo(path, steps = 1): Promise<{ undone, path, restoredHash, hash, deleted, bytes, hasBom?, lineEndings?, detail }>; undo.list(path?): Promise<UndoEntry[]>",
+    "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (returns paths relative to cwd)",
+    "- undo(path, steps = 1): Promise<{ undone, path, restoredHash, hash, deleted, bytes, hasBom?, lineEndings?, detail }> (hasBom/lineEndings omitted when deleted: true); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
     '- Delete files/dirs via await $("trash <path>") (trash is a shell command, not a global)',
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
@@ -128,7 +128,7 @@ const SUBHELPERS = {
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
   "read.lines": ["read.lines(path: string, opts?: ReadOptions)", "Read text and split it into lines."],
   "read.hex": ["read.hex(path: string, opts?: { offsetBytes?: number; maxBytes?: number })", "Read raw bytes as lowercase hex."],
-  "find.paths": ["find.paths(pattern: string | FindArgs, pathOrOpts?)", "Find paths and return a string[] array."],
+  "find.paths": ["find.paths(pattern: string | FindArgs, pathOrOpts?)", "Find paths and return a string[] array relative to cwd."],
   "forget.all": ["forget.all(): string[]", "Remove all VM bindings and branch-kept helpers in one call without creating new top-level bindings."],
   "store.delete": ["store.delete(key: string): Promise<boolean>", "Delete a key from session storage."],
   "store.keys": ["store.keys(): Promise<string[]>", "List all keys in session storage."],
@@ -151,11 +151,29 @@ function resolveNamespace(name: string, snapshot: CatalogSnapshot, tools = calla
   return resolveMcpServerTools(name, tools, (tool) => snapshot.getNamespace?.(tool));
 }
 
+const DIRECT_GLOBAL_TOOLS = new Set(["notes", "history", "advisor", "new_context"]);
+
+function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string | undefined {
+  const sName = scriptToolName(tool.name);
+  const ns = namespaceOf(tool.name, snapshot);
+  if (ns) {
+    const nsScript = scriptToolName(ns);
+    const shortNs = ns.replace(/^mcp__/, "").replace(/-/g, "_");
+    const shortMethod = sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
+      ? sName.slice(nsScript.length + 2)
+      : sName;
+    return `// Call via mcp("${shortNs}").${shortMethod}(args) (or tools.${sName}(args))`;
+  }
+  if (DIRECT_GLOBAL_TOOLS.has(sName)) {
+    return `// Call directly as ${sName}(args) (or tools.${sName}(args))`;
+  }
+  return undefined;
+}
+
 function toolDoc(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string {
-  return withGuidelines(
-    formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema),
-    snapshot.getPromptGuidelines?.(tool.name),
-  );
+  const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema);
+  const hint = preferredCallHint(tool, snapshot);
+  return withGuidelines(hint ? `${hint}\n${body}` : body, snapshot.getPromptGuidelines?.(tool.name));
 }
 
 function withGuidelines(doc: string, guidelines?: readonly string[]): string {
@@ -300,10 +318,12 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
   const tool = toolByName(name, snapshot);
   if (!tool) return `No callable tool named ${JSON.stringify(name)}.`;
   if (opts?.signatureOnly || opts?.argsOnly) {
-    return formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema, {
+    const body = formatJsonSchemaAsTs(scriptToolName(tool.name), tool.description ?? "", tool.parameters, tool.outputSchema, {
       signatureOnly: opts.signatureOnly,
       argsOnly: opts.argsOnly,
     });
+    const hint = preferredCallHint(tool, snapshot);
+    return hint ? `${hint}\n${body}` : body;
   }
   return toolDoc(tool, snapshot);
 }

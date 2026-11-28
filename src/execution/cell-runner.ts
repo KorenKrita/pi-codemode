@@ -754,9 +754,22 @@ export class CellRunner {
               detail: actuallyKilled ? `killed job ${jobId}` : `job ${jobId} already exited (code ${res.exitCode})`,
             });
             return {
-              ...res,
+              jobId: res.jobId,
+              commandSummary: res.commandSummary,
+              state: actuallyKilled ? "killed" : "exited",
+              exitCode: res.exitCode,
+              elapsedMs: res.elapsedMs,
               killed: actuallyKilled,
               alreadyExited,
+              signal: res.signal ?? null,
+              killedBy: res.killedBy ?? null,
+              receipt: {
+                startedAt: res.startedAt,
+                finishedAt: res.finishedAt,
+                signal: res.signal,
+                killedBy: res.killedBy,
+                adoptions: res.adoptions,
+              },
             };
           } catch (err) {
             ledger.finish(eff, {
