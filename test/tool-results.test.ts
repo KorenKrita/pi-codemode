@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { UndoStore } from "../src/files/undo.ts";
 import { createPiCodemodeExtension } from "../src/index.ts";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { registerToolOverrides, type OverrideRuntimeRefs } from "../src/pi-adapters/tool-overrides.ts";
@@ -45,4 +47,21 @@ test("undo-purge distinguishes an incomplete purge from a successful one", async
     await run("undo-purge", ctx);
     expect(events).toEqual(["error", "info"]);
   } finally { await controller.shutdown(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("session purge in memory mode also removes its earlier disk records", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cm-old-undo-"));
+  // Memory mode must not create a directory, load a key or persist normal mutations.
+  const history = join(dir, "session");
+  const store = new UndoStore({ storageMode: "memory", purgeDirectory: history });
+  try {
+    await store.recordMutation({ filePath: join(dir, "f"), branchId: "a", preBytes: null, preHash: "absent", postHash: "updated" });
+    expect(await readdir(dir)).toEqual([]);
+    await mkdir(history);
+    const id = randomUUID();
+    for (const name of [id + ".undo", id + ".undo.pending", id + ".undo.evicted", "unrelated"]) await writeFile(join(history, name), "fixture");
+    await store.purge();
+    expect(await readdir(history)).toEqual(["unrelated"]);
+    expect(await store.list()).toEqual([]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

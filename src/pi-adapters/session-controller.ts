@@ -154,14 +154,15 @@ export class SessionController {
   }
 
   private createUndoStore(sessionId: string, keyStore = this.keyStore): UndoStore {
+    const directory = join(this.config.baseDir, "undo", sanitizeSessionSegment(sessionId));
     if (this.config.undoStorage === "encrypted-disk") {
       return new UndoStore({
         storageMode: "encrypted-disk",
-        directory: join(this.config.baseDir, "undo", sanitizeSessionSegment(sessionId)),
+        directory,
         keyStore,
       });
     }
-    return new UndoStore({ storageMode: "memory" });
+    return new UndoStore({ storageMode: "memory", purgeDirectory: directory });
   }
 
   private createJobManager(sessionId: string): JobManager {

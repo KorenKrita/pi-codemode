@@ -80,7 +80,7 @@ export class UndoTokenVault {
 }
 
 export type UndoStoreOptions =
-  | { storageMode?: "memory" }
+  | { storageMode?: "memory"; purgeDirectory?: string }
   | { storageMode: "encrypted-disk"; directory: string; keyStore?: KeyStore };
 
 type DiskMetadata = UndoEntry & { sequence: number };
@@ -90,6 +90,8 @@ export class UndoStore {
   private readonly entries = new Map<string, StoredEntry>();
   private readonly vault = new UndoTokenVault();
   private readonly disk?: { directory: string; keyStore: KeyStore };
+  // A memory store touches prior on-disk history only on an explicit session purge.
+  private readonly purgeDirectory?: string;
   private key?: Buffer;
   private tail = Promise.resolve();
   private nextSequence = 0;
@@ -102,6 +104,9 @@ export class UndoStore {
         throw new KeyStoreUnavailableError("Encrypted undo requires a verified key store", process.platform);
       }
       this.disk = { directory: resolve(options.directory), keyStore };
+      this.purgeDirectory = this.disk.directory;
+    } else if (options.purgeDirectory) {
+      this.purgeDirectory = resolve(options.purgeDirectory);
     }
   }
 
@@ -241,7 +246,8 @@ export class UndoStore {
   }
 
   purge(branchId?: string): Promise<void> {
-    if (!this.disk || branchId !== undefined) {
+    const directory = this.purgeDirectory;
+    if (!directory || branchId !== undefined) {
       return this.run(async () => {
         await this.removeEntries([...this.entries.values()]
           .filter(({ meta }) => branchId === undefined || meta.branchId === branchId)
@@ -254,14 +260,17 @@ export class UndoStore {
         }
       });
     }
-    const { directory } = this.disk;
     return this.run(async () => {
       this.vault.revokeEntries(new Set(this.entries.keys()));
       let incomplete = false;
       const files = await this.readDiskDirectory(directory);
       const records = new Set(files.filter((name) => DISK_HISTORY_FILE.test(name)));
       // Records may have been skipped during load, and clearing them doesn't require decrypting them.
-      for (const id of this.entries.keys()) records.add(`${id}.undo`);
+      if (this.disk) {
+        for (const id of this.entries.keys()) records.add(`${id}.undo`);
+      } else {
+        for (const id of this.entries.keys()) this.forgetEntry(id);
+      }
       for (const name of records) {
         try {
           await this.unlinkDiskFile(join(directory, name));
