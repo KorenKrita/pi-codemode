@@ -1,0 +1,229 @@
+/**
+ * 7-Status Effect Ledger (SPEC §6.5).
+ *
+ * Strictly separates effect status from retryAdvice (never auto-marking
+ * `abandoned` as safely replayable based on unverified readOnlyHint).
+ */
+export type EffectStatus =
+  | "ok"
+  | "failed"
+  | "blocked"
+  | "not_started"
+  | "detached"
+  | "killed"
+  | "abandoned";
+
+export type RetryAdvice =
+  | "none"
+  | "safe_retry"
+  | "verify_before_retry"
+  | "do_not_retry";
+
+export interface SourceLocation {
+  filename: string;
+  line: number;
+  column: number;
+}
+
+export interface EffectLedgerEntry {
+  id: string;
+  toolName: string;
+  op: string;
+  status: EffectStatus;
+  retryAdvice: RetryAdvice;
+  location?: SourceLocation;
+  elapsedMs: number;
+  detail: string;
+  jobId?: string;
+}
+
+const MAX_DETAIL_CHARS = 300;
+const SECRET_PATTERNS = [
+  /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  /(sk-[A-Za-z0-9_-]{12,})/g,
+  /(ghp_[A-Za-z0-9]{16,})/g,
+  /((?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?)([^\s"',}]{6,})/gi,
+];
+
+export function redactLedgerDetail(raw: string): string {
+  let out = raw;
+  for (const pat of SECRET_PATTERNS) {
+    out = out.replace(pat, (...args) => {
+      if (args.length >= 4 && typeof args[1] === "string" && typeof args[2] === "string") {
+        return `${args[1]}[REDACTED]`;
+      }
+      return "[REDACTED]";
+    });
+  }
+  if (out.length > MAX_DETAIL_CHARS) {
+    return `${out.slice(0, MAX_DETAIL_CHARS - 3)}...`;
+  }
+  return out;
+}
+
+export interface StartEffectInput {
+  toolName: string;
+  op: string;
+  location?: SourceLocation;
+  detail?: string;
+  jobId?: string;
+}
+
+export interface FinishEffectInput {
+  status: EffectStatus;
+  retryAdvice?: RetryAdvice;
+  detail?: string;
+  jobId?: string;
+}
+
+export class EffectLedger {
+  private entries: EffectLedgerEntry[] = [];
+  private inFlight = new Map<string, { entry: EffectLedgerEntry; startedAt: number }>();
+  private seq = 1;
+
+  recordNotStarted(input: StartEffectInput & { detail: string }): EffectLedgerEntry {
+    const entry: EffectLedgerEntry = {
+      id: `e${this.seq++}`,
+      toolName: input.toolName,
+      op: input.op,
+      status: "not_started",
+      retryAdvice: "safe_retry",
+      location: input.location,
+      elapsedMs: 0,
+      detail: redactLedgerDetail(input.detail),
+      jobId: input.jobId,
+    };
+    this.entries.push(entry);
+    return entry;
+  }
+
+  start(input: StartEffectInput): string {
+    const id = `e${this.seq++}`;
+    const entry: EffectLedgerEntry = {
+      id,
+      toolName: input.toolName,
+      op: input.op,
+      status: "abandoned",
+      retryAdvice: "verify_before_retry",
+      location: input.location,
+      elapsedMs: 0,
+      detail: redactLedgerDetail(input.detail ?? ""),
+      jobId: input.jobId,
+    };
+    this.entries.push(entry);
+    this.inFlight.set(id, { entry, startedAt: performance.now() });
+    return id;
+  }
+
+  finish(id: string, outcome: FinishEffectInput): EffectLedgerEntry | undefined {
+    const tracked = this.inFlight.get(id);
+    if (!tracked) return undefined;
+    this.inFlight.delete(id);
+
+    tracked.entry.status = outcome.status;
+    tracked.entry.elapsedMs = Math.max(0, Math.round(performance.now() - tracked.startedAt));
+    if (outcome.detail !== undefined) {
+      tracked.entry.detail = redactLedgerDetail(outcome.detail);
+    }
+    if (outcome.jobId !== undefined) {
+      tracked.entry.jobId = outcome.jobId;
+    }
+    tracked.entry.retryAdvice = outcome.retryAdvice ?? defaultRetryAdvice(outcome.status);
+    return tracked.entry;
+  }
+
+  /**
+   * Marks every remaining in-flight effect as `abandoned` with `verify_before_retry`
+   * (SPEC §6.5: never auto-marks abandoned calls as safe_retry even if readOnlyHint was set).
+   */
+  abandonAllInFlight(reason: string): EffectLedgerEntry[] {
+    const abandoned: EffectLedgerEntry[] = [];
+    const now = performance.now();
+    for (const [id, tracked] of this.inFlight.entries()) {
+      tracked.entry.status = "abandoned";
+      tracked.entry.retryAdvice = "verify_before_retry";
+      tracked.entry.elapsedMs = Math.max(0, Math.round(now - tracked.startedAt));
+      tracked.entry.detail = redactLedgerDetail(
+        tracked.entry.detail ? `${tracked.entry.detail} (${reason})` : reason,
+      );
+      abandoned.push(tracked.entry);
+      this.inFlight.delete(id);
+    }
+    return abandoned;
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight.size;
+  }
+
+  snapshot(): EffectLedgerEntry[] {
+    return this.entries.map((e) => ({ ...e }));
+  }
+
+  formatSummary(): string {
+    if (this.entries.length === 0) return "";
+    return this.entries
+      .map((e) => {
+        const loc = e.location ? ` ${e.location.filename}:${e.location.line}:${e.location.column}` : "";
+        const job = e.jobId ? ` job=${e.jobId}` : "";
+        const advice = e.retryAdvice !== "none" ? ` retry=${e.retryAdvice}` : "";
+        const detail = e.detail ? ` — ${e.detail}` : "";
+        return `[${e.status}] ${e.toolName}${loc} (${e.elapsedMs}ms${job}${advice})${detail}`;
+      })
+      .join("\n");
+  }
+}
+
+function defaultRetryAdvice(status: EffectStatus): RetryAdvice {
+  switch (status) {
+    case "ok":
+    case "detached":
+      return "none";
+    case "not_started":
+      return "safe_retry";
+    case "blocked":
+      return "do_not_retry";
+    case "abandoned":
+    case "failed":
+    case "killed":
+      return "verify_before_retry";
+  }
+}
+
+/**
+ * Classifies an immediate Pi nested tool error (where tool body never ran and
+ * signal was not aborted) using the target tool's real `prepareArguments` and
+ * official `validateToolArguments` so `failed` and `blocked` never drift (SPEC §6.5).
+ */
+export interface ToolValidationHooks {
+  exists: boolean;
+  prepareArguments?: (args: unknown) => unknown;
+  validateArguments: (preparedArgs: unknown) => { valid: boolean; error?: string };
+}
+
+export function classifyImmediateToolError(
+  rawArgs: unknown,
+  hooks: ToolValidationHooks,
+  signalAborted: boolean,
+): { status: "failed" | "blocked" | "killed"; reason?: string } {
+  if (signalAborted) {
+    return { status: "killed", reason: "Operation aborted" };
+  }
+  if (!hooks.exists) {
+    return { status: "failed", reason: "Tool not found" };
+  }
+  let prepared = rawArgs;
+  try {
+    if (hooks.prepareArguments) {
+      prepared = hooks.prepareArguments(rawArgs);
+    }
+  } catch (err) {
+    return { status: "failed", reason: err instanceof Error ? err.message : String(err) };
+  }
+  const validation = hooks.validateArguments(prepared);
+  if (!validation.valid) {
+    return { status: "failed", reason: validation.error ?? "Invalid arguments" };
+  }
+  // Arguments were valid after Pi's own prepare + validate -> blocked by tool_call policy/permission hook.
+  return { status: "blocked" };
+}

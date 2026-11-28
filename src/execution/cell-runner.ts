@@ -1,0 +1,768 @@
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import {
+  describeNamespace,
+  describeTool,
+  formatJsonSchemaAsTs,
+  help,
+  resolveMcpServerTools,
+  searchTools,
+  type CatalogSnapshot,
+  type KeptHelperInfo,
+} from "../catalog/index.ts";
+import {
+  validateKeepHelper,
+  type ActiveKeepHelper,
+  type KeepBranchEntry,
+} from "../continuity/index.ts";
+import {
+  ABSENT_PREIMAGE,
+  UndoStore,
+  applyEdits,
+  computeContentHash,
+  modify,
+  readLocalFileWithHash,
+} from "../files/index.ts";
+import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
+import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
+import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
+import {
+  AssistantBatchLatch,
+  BATCH_LATCH_SKIPPED_TEXT,
+  CellAdmissionController,
+  type TerminalControlKind,
+} from "./latch.ts";
+import {
+  EffectLedger,
+  classifyImmediateToolError,
+  type EffectLedgerEntry,
+  type ToolValidationHooks,
+} from "./ledger.ts";
+
+export interface NestedToolOutcome {
+  isError: boolean;
+  text: string;
+  structuredContent?: Record<string, unknown>;
+  details?: Record<string, unknown>;
+  /** True when the tool body itself never executed (immediate validation/policy/abort error). */
+  immediate?: boolean;
+  images?: Array<{ data: string; mimeType: string }>;
+}
+
+export interface NestedToolExecutor {
+  executeTool(name: string, args: unknown, signal?: AbortSignal): Promise<NestedToolOutcome>;
+  getValidationHooks(name: string): ToolValidationHooks;
+  getToolSchema(name: string): { description: string; parameters?: unknown } | undefined;
+  isOwnFileOverrideActive(toolName: "write" | "edit"): boolean;
+}
+
+export interface TerminalControlRequest {
+  kind: TerminalControlKind;
+  args: unknown[];
+  publishedOutputs: CellOutputEvent[];
+  ledgerEntries: EffectLedgerEntry[];
+  vars: VarSummary[];
+}
+
+export interface TerminalControlOutcome {
+  text: string;
+  details?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+export type TerminalControlHandler = (
+  req: TerminalControlRequest,
+  signal?: AbortSignal,
+) => Promise<TerminalControlOutcome>;
+
+export interface CellRunnerDeps {
+  sessionId: string;
+  branchId: string;
+  cwd: string;
+  vm: VmClient;
+  undoStore: UndoStore;
+  jobManager: JobManager;
+  batchLatch: AssistantBatchLatch;
+  sessionKvStore: Map<string, unknown>;
+  getCatalogSnapshot: () => CatalogSnapshot;
+  getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
+  appendKeepEntry: (entry: KeepBranchEntry) => void;
+  nestedTools: NestedToolExecutor;
+  onTerminalControl: TerminalControlHandler;
+  onOutput?: (event: CellOutputEvent) => void;
+}
+
+export interface RunCodemodeCellInput {
+  toolCallId: string;
+  assistantEntryId: string | null;
+  source: string;
+  signal?: AbortSignal;
+  defaultWaitForMs?: number;
+}
+
+export interface RunCodemodeCellResult {
+  ok: boolean;
+  skippedByLatch?: boolean;
+  text: string;
+  images: Array<{ data: string; mimeType: string }>;
+  ledger: EffectLedgerEntry[];
+  outputs: CellOutputEvent[];
+  terminalControl?: { kind: TerminalControlKind; outcome: TerminalControlOutcome };
+  jobPending?: { jobIds: string[] };
+  recycleRequested: boolean;
+  cellExec?: CellExecResult;
+}
+
+interface PreparedModify {
+  filePath: string;
+  preBytes: Buffer;
+  preHash: string;
+}
+
+interface ShellBuilderConfig {
+  command: string;
+  cwd?: string;
+  timeoutMs?: number;
+  waitForMs?: number;
+  nothrow?: boolean;
+  quiet?: boolean;
+  survive?: boolean;
+  mode?: "full" | "text" | "json" | "lines";
+}
+
+export class CellRunner {
+  private readonly deps: CellRunnerDeps;
+
+  constructor(deps: CellRunnerDeps) {
+    this.deps = deps;
+  }
+
+  async run(input: RunCodemodeCellInput): Promise<RunCodemodeCellResult> {
+    const { toolCallId, assistantEntryId, source, signal } = input;
+    const defaultWaitForMs = input.defaultWaitForMs ?? DEFAULT_WAIT_FOR_MS;
+
+    // 1. Check sibling Batch Latch BEFORE touching VM or emitting any effect (SPEC §1.2.2)
+    if (assistantEntryId) {
+      const latched = this.deps.batchLatch.checkSibling(assistantEntryId, toolCallId);
+      if (latched) {
+        return {
+          ok: true,
+          skippedByLatch: true,
+          text: BATCH_LATCH_SKIPPED_TEXT,
+          images: [],
+          ledger: [],
+          outputs: [],
+          recycleRequested: false,
+        };
+      }
+    }
+
+    const admission = new CellAdmissionController();
+    const ledger = new EffectLedger();
+    const images: Array<{ data: string; mimeType: string }> = [];
+    const preparedModifies = new Map<string, PreparedModify>();
+    const launchedJobIds: string[] = [];
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+    let pendingTerminal: { kind: TerminalControlKind; args: unknown[] } | null = null;
+    let jobPendingSeal = false;
+    let recycleRequested = false;
+
+    const resolvePath = (p: string): string => resolve(this.deps.cwd, p);
+
+    const checkAdmission = (toolName: string, op: string): void => {
+      if (!admission.isOpen) {
+        const reason = `skipped: cell admission closed (${admission.closeDetail ?? admission.closeReason})`;
+        ledger.recordNotStarted({ toolName, op, detail: reason });
+        throw new Error(reason);
+      }
+    };
+
+    const runNestedTool = async (
+      toolName: string,
+      op: string,
+      args: unknown,
+      overrideSignal?: AbortSignal,
+    ): Promise<NestedToolOutcome> => {
+      checkAdmission(toolName, op);
+      const effectId = ledger.start({ toolName, op });
+      const effectiveSignal = overrideSignal ?? signal;
+      let outcome: NestedToolOutcome;
+      try {
+        outcome = await this.deps.nestedTools.executeTool(toolName, args, effectiveSignal);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ledger.finish(effectId, { status: effectiveSignal?.aborted ? "killed" : "failed", detail: msg });
+        throw err;
+      }
+
+      if (outcome.images?.length) {
+        images.push(...outcome.images);
+      }
+
+      if (!outcome.isError) {
+        ledger.finish(effectId, {
+          status: "ok",
+          detail: outcome.text.slice(0, 120),
+        });
+        return outcome;
+      }
+
+      // Classify error precisely (SPEC §6.5): use Pi's real prepareArguments + validateArguments
+      // whenever the tool body never executed (immediate error).
+      if (outcome.immediate) {
+        const hooks = this.deps.nestedTools.getValidationHooks(toolName);
+        const cls = classifyImmediateToolError(args, hooks, Boolean(effectiveSignal?.aborted));
+        ledger.finish(effectId, {
+          status: cls.status,
+          detail: cls.reason ?? outcome.text,
+        });
+        if (cls.status === "failed") {
+          const schema = this.deps.nestedTools.getToolSchema(toolName);
+          if (schema) {
+            const decl = formatJsonSchemaAsTs(toolName, schema.description, schema.parameters);
+            throw new Error(`${outcome.text}\n\nExpected signature:\n${decl}`);
+          }
+        }
+        throw new Error(outcome.text);
+      }
+
+      ledger.finish(effectId, {
+        status: effectiveSignal?.aborted ? "killed" : "failed",
+        detail: outcome.text,
+      });
+      throw new Error(outcome.text);
+    };
+
+    const buildKeptHelperInfos = (): KeptHelperInfo[] => {
+      const out: KeptHelperInfo[] = [];
+      for (const h of this.deps.getActiveKeepHelpers().values()) {
+        const firstLine = h.source.split(/\r?\n/, 1)[0] ?? h.name;
+        out.push({ name: h.name, signature: firstLine.slice(0, 120) });
+      }
+      return out;
+    };
+
+    const liveCatalog = (): CatalogSnapshot => ({
+      ...this.deps.getCatalogSnapshot(),
+      keptHelpers: buildKeptHelperInfos(),
+    });
+
+    const triggerTerminalControl = async (kind: TerminalControlKind, args: unknown[]): Promise<never> => {
+      checkAdmission(kind, kind);
+      // 1. Close admission BEFORE awaiting UI/external call (SPEC §1.2.1)
+      admission.close("terminal_control", kind);
+      // 2. Latch issuing assistant message (SPEC §1.2.2)
+      if (assistantEntryId) {
+        this.deps.batchLatch.latch(assistantEntryId, kind, toolCallId);
+      }
+      // 3. Mark any in-flight sibling calls as abandoned
+      ledger.abandonAllInFlight(`terminal control ${kind}()`);
+      pendingTerminal = { kind, args };
+      // 4. Seal guest cell so initialized bindings are published via __cellPublish()
+      await this.deps.vm.sealCurrentCell(`terminal:${kind}`);
+      // Promise never resumes inside guest because cell is sealed.
+      return new Promise<never>(() => {});
+    };
+
+    const cancelAllTimers = (): void => {
+      for (const t of activeTimers) clearTimeout(t);
+      activeTimers.clear();
+    };
+
+    const onAbort = (): void => {
+      admission.close("cancelled", "abort");
+      cancelAllTimers();
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    this.deps.vm.setOutputListener(this.deps.onOutput);
+    this.deps.vm.setBridge(async (op: string, args: unknown[]) => {
+      switch (op) {
+        // ---- Terminal Controls ----
+        case "ask":
+          return triggerTerminalControl("ask", args);
+        case "advisor":
+          return triggerTerminalControl("advisor", args);
+        case "new_context":
+          return triggerTerminalControl("new_context", args);
+        case "keep_save":
+          return triggerTerminalControl("keep_save", args);
+
+        // ---- Cancellable Timer ----
+        case "sleep": {
+          checkAdmission("sleep", "sleep");
+          const ms = Math.max(0, Number(args[0] ?? 0));
+          return new Promise<void>((resolveSleep, rejectSleep) => {
+            if (!admission.isOpen || signal?.aborted) {
+              rejectSleep(new Error("sleep cancelled"));
+              return;
+            }
+            const timer = setTimeout(() => {
+              activeTimers.delete(timer);
+              resolveSleep();
+            }, ms);
+            activeTimers.add(timer);
+            const off = admission.onClose(() => {
+              clearTimeout(timer);
+              activeTimers.delete(timer);
+              off();
+              rejectSleep(new Error("sleep cancelled"));
+            });
+          });
+        }
+
+        // ---- Direct & MCP Tools ----
+        case "tool": {
+          const toolName = String(args[0] ?? "");
+          const toolArgs = args[1] ?? {};
+          const outcome = await runNestedTool(toolName, "tool", toolArgs);
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        case "mcp_tools": {
+          const serverName = String(args[0] ?? "");
+          const snap = liveCatalog();
+          const resolved = resolveMcpServerTools(
+            serverName,
+            snap.callable,
+            (n) => snap.getNamespace?.(n),
+          );
+          if (!resolved) {
+            throw new Error(`MCP server "${serverName}" not found in live callable catalog`);
+          }
+          return resolved.$tools();
+        }
+
+        case "mcp_call": {
+          const serverName = String(args[0] ?? "");
+          const methodName = String(args[1] ?? "");
+          const toolArgs = args[2] ?? {};
+          const snap = liveCatalog();
+          const resolved = resolveMcpServerTools(
+            serverName,
+            snap.callable,
+            (n) => snap.getNamespace?.(n),
+          );
+          if (!resolved) {
+            throw new Error(`MCP server "${serverName}" not found in live callable catalog`);
+          }
+          const tool = resolved.resolveMethod(methodName) ?? resolved.$call(methodName);
+          if (!tool) {
+            throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}"`);
+          }
+          const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs);
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        // ---- File Primitives ----
+        case "read": {
+          const filePath = String(args[0] ?? "");
+          const opts = (args[1] as Record<string, unknown> | undefined) ?? {};
+          const outcome = await runNestedTool("read", "read", { path: filePath, ...opts });
+          if (outcome.images?.length) {
+            return { images: outcome.images, text: outcome.text };
+          }
+          // Fail-closed: raw-read MUST return structuredContent.content (SPEC §5.2).
+          if (!outcome.structuredContent || typeof outcome.structuredContent.content !== "string") {
+            throw new Error(
+              `Fail-closed read("${filePath}"): structuredContent.content was stripped or missing; refusing to parse decorated text.`,
+            );
+          }
+          return outcome.structuredContent.content;
+        }
+
+        case "write": {
+          const filePath = String(args[0] ?? "");
+          const content = String(args[1] ?? "");
+          const opts = (args[2] as { expectedHash?: string } | undefined) ?? {};
+          if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
+            throw new Error(
+              `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
+            );
+          }
+          const abs = resolvePath(filePath);
+          const pre = await readLocalFileWithHash(abs);
+          const expectedHash = opts.expectedHash ?? pre.hash;
+          const outcome = await runNestedTool("write", "write", {
+            path: filePath,
+            content,
+            expectedHash,
+          });
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        case "edit":
+        case "edit_batch": {
+          const filePath = String(args[0] ?? "");
+          if (!this.deps.nestedTools.isOwnFileOverrideActive("edit")) {
+            throw new Error(
+              `Refusing conditional edit("${filePath}"): active edit tool is not pi-codemode's override.`,
+            );
+          }
+          const edits: Array<[string, string]> =
+            op === "edit_batch"
+              ? (args[1] as Array<[string, string]>)
+              : [[String(args[1] ?? ""), String(args[2] ?? "")]];
+          const abs = resolvePath(filePath);
+          const pre = await readLocalFileWithHash(abs);
+          if (!pre.exists || pre.bytes === null) {
+            throw new Error(`Cannot edit "${filePath}": file does not exist`);
+          }
+          const original = new TextDecoder("utf-8", { fatal: true }).decode(pre.bytes);
+          const nextContent = applyEdits(original, edits);
+          const outcome = await runNestedTool("edit", "edit", {
+            path: filePath,
+            content: nextContent,
+            expectedHash: pre.hash,
+          });
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        case "modify_prepare": {
+          checkAdmission("modify", "modify_prepare");
+          const filePath = String(args[0] ?? "");
+          if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
+            throw new Error(
+              `Refusing modify("${filePath}"): active write tool is not pi-codemode's override.`,
+            );
+          }
+          const abs = resolvePath(filePath);
+          const pre = await readLocalFileWithHash(abs);
+          if (!pre.exists || pre.bytes === null) {
+            throw new Error(`Cannot modify "${filePath}": file does not exist`);
+          }
+          // Extract strict UTF-8 LF view without altering original bytes.
+          let lfView = "";
+          modify(pre.bytes, (lf) => {
+            lfView = lf;
+            return lf;
+          });
+          const prepareId = randomUUID();
+          preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash });
+          return { prepareId, lfText: lfView };
+        }
+
+        case "modify_commit": {
+          const filePath = String(args[0] ?? "");
+          const prepareId = String(args[1] ?? "");
+          const nextLf = String(args[2] ?? "");
+          const prep = preparedModifies.get(prepareId);
+          preparedModifies.delete(prepareId);
+          if (!prep) {
+            throw new Error(`Invalid or expired modify prepareId for "${filePath}"`);
+          }
+          const nextBytes = modify(prep.preBytes, () => nextLf);
+          const nextText = nextBytes.toString("utf8");
+          const outcome = await runNestedTool("write", "modify", {
+            path: filePath,
+            content: nextText,
+            expectedHash: prep.preHash,
+          });
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        // ---- Privacy-Aligned Multi-Step Undo (undoToken zero-leak) ----
+        case "undo": {
+          const filePath = String(args[0] ?? "");
+          const steps = Number(args[1] ?? 1);
+          if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
+            throw new Error(
+              `Refusing undo("${filePath}"): active write tool is not pi-codemode's override.`,
+            );
+          }
+          const abs = resolvePath(filePath);
+          const cur = await readLocalFileWithHash(abs);
+          const undoToken = await this.deps.undoStore.prepareUndo({
+            sessionId: this.deps.sessionId,
+            branchId: this.deps.branchId,
+            filePath: abs,
+            steps,
+            currentHash: cur.hash,
+          });
+          // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
+          const outcome = await runNestedTool("write", "undo", {
+            path: filePath,
+            undoToken,
+            expectedHash: cur.hash,
+          });
+          const sc = outcome.structuredContent ?? {};
+          return {
+            undone: steps,
+            path: filePath,
+            restoredHash: typeof sc.hash === "string" ? sc.hash : undefined,
+            deleted: sc.hash === ABSENT_PREIMAGE,
+            detail: outcome.text,
+          };
+        }
+
+        case "undo_list": {
+          const filePath = args[0] ? resolvePath(String(args[0])) : undefined;
+          return this.deps.undoStore.list(this.deps.branchId, filePath);
+        }
+
+        // ---- Shell & Unified Jobs ----
+        case "shell": {
+          const cfg = (args[0] ?? {}) as ShellBuilderConfig;
+          const explicitWaitFor = cfg.waitForMs !== undefined;
+          const waitForMs = cfg.waitForMs ?? defaultWaitForMs;
+          const outcome = await runNestedTool("bash", "shell", {
+            command: cfg.command,
+            cwd: cfg.cwd ? resolvePath(cfg.cwd) : this.deps.cwd,
+            mode: "job",
+            timeoutMs: cfg.timeoutMs,
+            waitForMs,
+            survive: Boolean(cfg.survive),
+            nothrow: Boolean(cfg.nothrow),
+          });
+          const sc = outcome.structuredContent ?? {};
+          const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
+          if (jobId) launchedJobIds.push(jobId);
+
+          const status = sc.status as string | undefined;
+          if (status === "running" || status === "detached") {
+            if (explicitWaitFor && waitForMs === 0) {
+              // Explicit .waitFor(0) returns job handle WITHOUT sealing the cell (SPEC §6.2.2)
+              return sc;
+            }
+            if (!explicitWaitFor) {
+              // Implicit default observation budget expired -> fail-closed seal + job_pending
+              admission.close("wait_for_seal", `job_pending:${jobId ?? "unknown"}`);
+              ledger.abandonAllInFlight("implicit waitFor budget expired");
+              jobPendingSeal = true;
+              await this.deps.vm.sealCurrentCell("wait_for_seal");
+              return new Promise<never>(() => {});
+            }
+            return sc;
+          }
+
+          const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
+          if (cfg.mode === "text") return stdout.trimEnd();
+          if (cfg.mode === "json") return JSON.parse(stdout);
+          if (cfg.mode === "lines") return stdout.split(/\r?\n/);
+          return sc;
+        }
+
+        case "jobs": {
+          const ids = this.deps.jobManager.scanReceipts();
+          return Promise.all(ids.map((id) => this.deps.jobManager.status(id, this.deps.branchId)));
+        }
+
+        case "job": {
+          const jobId = String(args[0] ?? "");
+          return this.deps.jobManager.status(jobId, this.deps.branchId);
+        }
+
+        // ---- Search & Data Plane Helpers ----
+        case "grep":
+        case "find":
+        case "ffind":
+        case "notes":
+        case "history": {
+          const outcome = await runNestedTool(op, op, args[0] ?? {});
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        case "image": {
+          const item = args[0];
+          if (typeof item === "string" && item.startsWith("data:")) {
+            const m = /^data:([^;]+);base64,(.+)$/.exec(item);
+            if (!m) throw new Error("image() data URL must be base64-encoded");
+            images.push({ mimeType: m[1]!, data: m[2]! });
+            return { attached: true, mimeType: m[1]! };
+          }
+          if (item && typeof item === "object" && "data" in item && "mimeType" in item) {
+            const rec = item as { data: string; mimeType: string };
+            images.push({ data: rec.data, mimeType: rec.mimeType });
+            return { attached: true, mimeType: rec.mimeType };
+          }
+          throw new Error("image() expects a base64 data URL or { data, mimeType } block");
+        }
+
+        case "preview":
+          return formatPreview(args[0], args[1] as Record<string, unknown> | undefined);
+        case "table":
+          return formatTable(args[0], args[1] as Record<string, unknown> | undefined);
+        case "diff":
+          return formatUnifiedDiff(String(args[0] ?? ""), String(args[1] ?? ""), args[2] as Record<string, unknown> | undefined);
+
+        case "store": {
+          const key = String(args[0] ?? "");
+          this.deps.sessionKvStore.set(key, args[1]);
+          return { stored: key };
+        }
+        case "load": {
+          const key = String(args[0] ?? "");
+          return this.deps.sessionKvStore.get(key);
+        }
+
+        // ---- Track A Branch Keep ----
+        case "keep": {
+          checkAdmission("keep", "keep");
+          const name = String(args[0] ?? "");
+          const fnSource = String(args[1] ?? "");
+          const existingNames = new Set(this.deps.getActiveKeepHelpers().keys());
+          const validation = validateKeepHelper(name, fnSource, existingNames);
+          if (!validation.ok) {
+            throw new Error(validation.error);
+          }
+          const prev = this.deps.getActiveKeepHelpers().get(name);
+          const nextRev = (prev?.revision ?? 0) + 1;
+          this.deps.appendKeepEntry({
+            type: "keep_set",
+            name,
+            source: validation.canonicalSource,
+            sha256: validation.sha256,
+            revision: nextRev,
+            createdAt: new Date().toISOString(),
+          });
+          return { kept: name, revision: nextRev, sha256: validation.sha256 };
+        }
+
+        case "recycle": {
+          recycleRequested = true;
+          return { scheduled: true, note: "VM will be recycled after this cell completes." };
+        }
+
+        // ---- Unified Discovery & Help ----
+        case "help":
+          return help(args[0] === undefined ? undefined : String(args[0]), liveCatalog());
+        case "searchTools":
+          return searchTools(String(args[0] ?? ""), liveCatalog(), args[1] as { namespace?: string; limit?: number } | undefined);
+        case "describeTool":
+          return describeTool(String(args[0] ?? ""), liveCatalog());
+        case "describeNamespace":
+          return describeNamespace(String(args[0] ?? ""), liveCatalog());
+
+        case "models_classify":
+        case "models_generate_images": {
+          const targetTool = op === "models_classify" ? "models_classify" : "models_generate_images";
+          const outcome = await runNestedTool(targetTool, op, args[0] ?? {});
+          return outcome.structuredContent ?? outcome.text;
+        }
+
+        default:
+          throw new Error(`Unknown codemode host operation "${op}"`);
+      }
+    });
+
+    let cellExec: CellExecResult;
+    try {
+      cellExec = await this.deps.vm.runCell({ source, signal });
+    } finally {
+      cancelAllTimers();
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
+
+    if (!cellExec.ok && ledger.inFlightCount > 0) {
+      ledger.abandonAllInFlight(cellExec.error ?? cellExec.errorKind ?? "cell failed");
+    }
+
+    const ledgerEntries = ledger.snapshot();
+
+    // Execute terminal control AFTER guest cell ends (still within outer codemode call, SPEC §1.2.3)
+    if (pendingTerminal) {
+      const { kind, args } = pendingTerminal as { kind: TerminalControlKind; args: unknown[] };
+      const vars = await this.deps.vm.getVars().catch(() => []);
+      const termOutcome = await this.deps.onTerminalControl(
+        {
+          kind,
+          args,
+          publishedOutputs: cellExec.outputs,
+          ledgerEntries,
+          vars,
+        },
+        signal,
+      );
+      const sections: string[] = [];
+      const outText = formatCellOutputs(cellExec.outputs);
+      if (outText) sections.push(outText);
+      sections.push(termOutcome.text);
+      const ledgerSummary = ledger.formatSummary();
+      if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
+      return {
+        ok: !termOutcome.isError,
+        text: sections.join("\n\n"),
+        images,
+        ledger: ledgerEntries,
+        outputs: cellExec.outputs,
+        terminalControl: { kind, outcome: termOutcome },
+        recycleRequested,
+        cellExec,
+      };
+    }
+
+    if (jobPendingSeal) {
+      const sections: string[] = [];
+      const outText = formatCellOutputs(cellExec.outputs);
+      if (outText) sections.push(outText);
+      sections.push(`job_pending: implicit observation budget (${defaultWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
+      const ledgerSummary = ledger.formatSummary();
+      if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
+      return {
+        ok: true,
+        text: sections.join("\n\n"),
+        images,
+        ledger: ledgerEntries,
+        outputs: cellExec.outputs,
+        jobPending: { jobIds: launchedJobIds },
+        recycleRequested,
+        cellExec,
+      };
+    }
+
+    const sections: string[] = [];
+    const outText = formatCellOutputs(cellExec.outputs);
+    if (outText) sections.push(outText);
+
+    if (cellExec.ok) {
+      if (cellExec.value !== undefined) {
+        sections.push(
+          typeof cellExec.value === "string" ? cellExec.value : JSON.stringify(cellExec.value, null, 2),
+        );
+      }
+      if (cellExec.lintWarnings.length > 0) {
+        sections.push(
+          `Lint hints:\n${cellExec.lintWarnings.map((w) => `- ${w.message}`).join("\n")}`,
+        );
+      }
+    } else {
+      const discarded =
+        cellExec.discardedBindings.length > 0
+          ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
+          : "";
+      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${cellExec.error ?? "unknown error"}${discarded}`);
+      const ledgerSummary = ledger.formatSummary();
+      if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
+    }
+
+    return {
+      ok: cellExec.ok,
+      text: sections.join("\n\n") || "(no output)",
+      images,
+      ledger: ledgerEntries,
+      outputs: cellExec.outputs,
+      recycleRequested,
+      cellExec,
+    };
+  }
+}
+
+function formatCellOutputs(outputs: CellOutputEvent[]): string {
+  const texts = outputs.filter((o) => o.kind === "text").map((o) => o.text);
+  const consoles = outputs
+    .filter((o) => o.kind === "console")
+    .map((o) => (o.level && o.level !== "log" ? `[${o.level}] ${o.text}` : o.text));
+  const parts: string[] = [];
+  if (texts.length === 1) {
+    parts.push(texts[0]!);
+  } else if (texts.length > 1) {
+    parts.push(texts.map((t, i) => `==> text ${i + 1}/${texts.length} <==\n${t}`).join("\n"));
+  }
+  if (consoles.length > 0) {
+    parts.push(`<console_output>\n${consoles.join("\n")}\n</console_output>`);
+  }
+  return parts.join("\n");
+}

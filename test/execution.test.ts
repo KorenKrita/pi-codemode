@@ -1,0 +1,188 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ActiveKeepHelper, KeepBranchEntry } from "../src/continuity/index.ts";
+import {
+  AssistantBatchLatch,
+  BATCH_LATCH_SKIPPED_TEXT,
+  CellRunner,
+  type NestedToolExecutor,
+} from "../src/execution/index.ts";
+import {
+  FileMutationQueue,
+  UndoStore,
+  readLocalFileWithHash,
+  writeIfLocal,
+} from "../src/files/index.ts";
+import { JobManager } from "../src/jobs/index.ts";
+import { VmClient } from "../src/runtime/index.ts";
+
+describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
+  test("wires read/edit/modify/undoToken zero-leak, terminal ask latch, and keep() on real VmClient", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-exec-"));
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const queue = new FileMutationQueue();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "rcpt") });
+    const batchLatch = new AssistantBatchLatch();
+    const sessionKv = new Map<string, unknown>();
+    const keepMap = new Map<string, ActiveKeepHelper>();
+    const recordedNestedCalls: Array<{ name: string; args: unknown }> = [];
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: () => true,
+      getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+      getToolSchema: () => undefined,
+      async executeTool(name, args) {
+        recordedNestedCalls.push({ name, args });
+        const rec = (args ?? {}) as Record<string, unknown>;
+        if (name === "read") {
+          const abs = join(dir, String(rec.path));
+          const info = await readLocalFileWithHash(abs);
+          if (!info.exists || !info.bytes) return { isError: true, text: "ENOENT" };
+          const text = info.bytes.toString("utf8");
+          return { isError: false, text, structuredContent: { content: text, hash: info.hash } };
+        }
+        if (name === "write" || name === "edit") {
+          const abs = join(dir, String(rec.path));
+          const expectedHash = String(rec.expectedHash ?? "");
+          if (typeof rec.undoToken === "string") {
+            const target = undoStore.consumeUndoToken({
+              token: rec.undoToken,
+              sessionId: "sess-1",
+              filePath: abs,
+            });
+            await writeIfLocal({
+              filePath: abs,
+              bytes: target.targetBytes,
+              expectedHash: target.expectedHash,
+              queue,
+            });
+            await undoStore.commitUndo(target.undoEntryIds);
+            return { isError: false, text: "undone", structuredContent: { hash: target.targetHash } };
+          }
+          const bytes = Buffer.from(String(rec.content ?? ""), "utf8");
+          const res = await writeIfLocal({ filePath: abs, bytes, expectedHash, queue });
+          await undoStore.recordMutation({
+            branchId: "br-1",
+            filePath: abs,
+            preHash: res.preHash,
+            postHash: res.postHash,
+            preBytes: res.preBytes,
+          });
+          return { isError: false, text: "wrote", structuredContent: { hash: res.postHash } };
+        }
+        return { isError: true, text: `unknown tool ${name}`, immediate: true };
+      },
+    };
+
+    try {
+      const sampleFile = join(dir, "sample.txt");
+      await writeFile(sampleFile, "SECRET_PREIMAGE_ALPHA\r\nline2\n");
+
+      const runner = new CellRunner({
+        sessionId: "sess-1",
+        branchId: "br-1",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch,
+        sessionKvStore: sessionKv,
+        getCatalogSnapshot: () => ({ callable: [] }),
+        getActiveKeepHelpers: () => keepMap,
+        appendKeepEntry: (entry: KeepBranchEntry) => {
+          if (entry.type === "keep_set" && entry.source && entry.sha256) {
+            keepMap.set(entry.name, {
+              name: entry.name,
+              source: entry.source,
+              sha256: entry.sha256,
+              revision: entry.revision,
+            });
+          }
+        },
+        nestedTools,
+        onTerminalControl: async (req) => ({
+          text: `TERMINAL:${req.kind}:vars=${req.vars.map((v) => v.name).join(",")}`,
+        }),
+      });
+
+      // 1. modify preserving CRLF + LF, then undo via undoToken with ZERO plaintext in nestedCalls
+      const r1 = await runner.run({
+        toolCallId: "tc-1",
+        assistantEntryId: "asst-1",
+        source: `
+          await modify("sample.txt", (s) => s.replace("SECRET_PREIMAGE_ALPHA", "UPDATED"));
+          const afterMod = await read("sample.txt");
+          const u = await undo("sample.txt", 1);
+          const afterUndo = await read("sample.txt");
+          ({ afterMod, afterUndo, undone: u.undone })
+        `,
+      });
+      expect(r1.ok).toBe(true);
+      const diskAfterUndo = await readFile(sampleFile, "utf8");
+      expect(diskAfterUndo).toBe("SECRET_PREIMAGE_ALPHA\r\nline2\n");
+
+      // CRITICAL PRIVACY ASSERTION: undo call to nested `write` MUST NOT contain plaintext preimage!
+      const undoWriteCall = recordedNestedCalls.find(
+        (c) => c.name === "write" && typeof (c.args as Record<string, unknown>).undoToken === "string",
+      );
+      expect(undoWriteCall).toBeDefined();
+      expect(JSON.stringify(undoWriteCall)).not.toContain("SECRET_PREIMAGE_ALPHA");
+
+      // 2. keep() pure helper registration
+      // 2. keep() pure helper registration & cross-cell invocation
+      const rKeep = await runner.run({
+        toolCallId: "tc-keep",
+        assistantEntryId: "asst-keep",
+        source: `await keep("double", (n) => n * 2);`,
+      });
+      expect(rKeep.ok).toBe(true);
+      expect(keepMap.has("double")).toBe(true);
+
+      const rKeepUse = await runner.run({
+        toolCallId: "tc-keep-use",
+        assistantEntryId: "asst-keep-use",
+        source: `double(21)`,
+      });
+      expect(rKeepUse.ok).toBe(true);
+      expect(rKeepUse.text).toBe("42");
+      // 3. Terminal ask() publishes prior binding, seals cell, latches assistant batch
+      const rAsk = await runner.run({
+        toolCallId: "tc-ask-1",
+        assistantEntryId: "asst-batch",
+        source: `
+          const computedBeforeAsk = 777;
+          await ask([{ question: "Ship?" }]);
+          const neverReached = 888;
+        `,
+      });
+      expect(rAsk.ok).toBe(true);
+      expect(rAsk.text).toContain("TERMINAL:ask:");
+      expect(rAsk.text).toContain("computedBeforeAsk");
+
+      // Pre-queued sibling in same assistant batch is skipped by Batch Latch
+      const rSibling = await runner.run({
+        toolCallId: "tc-ask-2",
+        assistantEntryId: "asst-batch",
+        source: `1 + 1`,
+      });
+      expect(rSibling.skippedByLatch).toBe(true);
+      expect(rSibling.text).toBe(BATCH_LATCH_SKIPPED_TEXT);
+
+      // Next assistant turn works and retains computedBeforeAsk (published on seal!)
+      const rNext = await runner.run({
+        toolCallId: "tc-next",
+        assistantEntryId: "asst-next",
+        source: `[computedBeforeAsk, typeof globalThis.__cm_get("neverReached")]`,
+      });
+      expect(rNext.ok).toBe(true);
+      expect(JSON.parse(rNext.text)).toEqual([777, "undefined"]);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
