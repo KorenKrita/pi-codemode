@@ -834,7 +834,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
               h.dispose();
             }
           } else {
-            const errHandle = vm.newError(new Error(cmd.error ?? "Host call failed"));
+            const errHandle = vm.newError(cmd.error ?? "Host call failed");
             try {
               if (cmd.errorPropsJson) {
                 try {

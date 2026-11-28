@@ -2296,6 +2296,85 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR12.res.interpNul.msg).toContain("Interpolated value");
       expect(parsedR12.res.bgChain).toMatchObject({ code: "INVALID_OPTION", toolName: "bash" });
       expect(parsedR12.res.bgChain.msg).toContain("background() is terminal");
+
+      // 17. Round-13 regressions: lazy .background() does NOT launch orphan on chained .quiet(),
+      //     job('x'.repeat(256)) -> JOB_NOT_FOUND without path leak, handle.adopt(5) -> INVALID_OPTION,
+      //     text/console render Map/Set entries instead of {}, table duplicate columns read getter once,
+      //     searchTools({ namesOnly: true, compact: true }) -> INVALID_OPTION, async kept helper preserves
+      //     BOTH cell line & kept helper frame across await AND host rejections hide vm-worker.ts paths
+      const rR13 = await controller.executeCodemodeCall(
+        "df13-all",
+        `
+          const res = {};
+          const capAsync = async (k, makePromise) => {
+            try { await makePromise(); res[k] = { ok: true }; }
+            catch (e) { res[k] = { code: e.code || null, toolName: e.toolName || null, msg: String(e.message || ""), stack: String(e.stack || "") }; }
+          };
+
+          // Chaining after .background() throws BEFORE launching any job (no marker file created!)
+          try {
+            $("touch r13-should-not-exist.txt").background({ wake: false }).timeout(50);
+            res.bgLazy = { ok: true };
+          } catch (e) {
+            res.bgLazy = { code: e.code, toolName: e.toolName, msg: String(e.message || "") };
+          }
+          await sleep(60);
+          let orphanFileExists = false;
+          try { await read("r13-should-not-exist.txt"); orphanFileExists = true; } catch {}
+
+          // Long jobId (256+ chars) rejects with JOB_NOT_FOUND without leaking filesystem path
+          await capAsync("longJob", () => job("x".repeat(300)).status());
+
+          // handle.adopt(5) -> INVALID_OPTION
+          const okJob = await $("true");
+          await capAsync("badAdopt", () => okJob.adopt(5));
+
+          // searchTools conflicting namesOnly + compact -> INVALID_OPTION
+          await capAsync("searchConflict", () => searchTools("read", { namesOnly: true, compact: true }));
+
+          // table duplicate explicit columns read getter once
+          let dupReads = 0;
+          const dupTbl = await table([{ v: { get y() { return ++dupReads; } } }], { columns: ["v", "v"] });
+
+          // text(Map) and console.log(Set) preserve entries
+          text(new Map([["mapKey", 123]]));
+          console.log(new Set(["setVal456"]));
+
+          // Async kept helper calling host read() that fails: verify no vm-worker.ts path in caught stack
+          await keep("r13AsyncHost", async (p) => await read(p));
+          await capAsync("keptHostErr", () => r13AsyncHost("r13-nonexistent-file.txt"));
+
+          return { res, orphanFileExists, dupReads, dupTbl };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR13.ok, rR13.text).toBe(true);
+      expect(rR13.text).toContain("mapKey");
+      expect(rR13.text).toContain("setVal456");
+      const jsonTail13 = rR13.text.slice(rR13.text.indexOf("</console_output>") + "</console_output>".length).trim();
+      const parsedR13 = JSON.parse(jsonTail13);
+      expect(parsedR13.orphanFileExists).toBe(false);
+      expect(parsedR13.dupReads).toBe(1);
+      expect(parsedR13.dupTbl).toContain('"y":1');
+      expect(parsedR13.res.bgLazy).toMatchObject({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsedR13.res.longJob).toMatchObject({ code: "JOB_NOT_FOUND", toolName: "job" });
+      expect(parsedR13.res.longJob.msg).not.toContain("/codemode/jobs/");
+      expect(parsedR13.res.badAdopt).toMatchObject({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsedR13.res.searchConflict).toMatchObject({ code: "INVALID_OPTION", toolName: "searchTools" });
+      expect(parsedR13.res.keptHostErr.stack).not.toContain("vm-worker.ts");
+      expect(parsedR13.res.keptHostErr.stack).toContain("kept:r13AsyncHost.js");
+
+      // Post-await async kept helper uncaught throw now preserves BOTH caller cell line AND kept helper line!
+      const rR13Dual = await controller.executeCodemodeCall(
+        "df13-dual-async",
+        `const a = 1;\nconst b = await r10AsyncBoom();\nreturn b;`,
+        undefined,
+        ctx,
+      );
+      expect(rR13Dual.ok).toBe(false);
+      expect(rR13Dual.text).toContain("(cell line 2:");
+      expect(rR13Dual.text).toContain("in kept helper r10AsyncBoom line");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

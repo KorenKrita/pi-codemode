@@ -358,7 +358,9 @@ export class CellRunner {
         } else {
           const baseDetail = runOpts?.ledgerDetailOverride ?? redactLedgerDetail(outcome.text, 120);
           if (toolName === "bash" && exitCode !== undefined && exitCode !== 0 && !baseDetail.includes(`exited ${exitCode}`)) {
-            detail = baseDetail ? `(exited ${exitCode}) ${baseDetail}` : `(exited ${exitCode})`;
+            detail = baseDetail.trim() ? `(exited ${exitCode}) ${baseDetail}` : `(exited ${exitCode})`;
+          } else if (toolName === "bash" && okStatus === "ok" && exitCode === 0 && !baseDetail.trim()) {
+            detail = "(exited 0)";
           } else {
             detail = baseDetail;
           }

@@ -196,7 +196,7 @@ export class JobManager {
   }
 
   private lookup(jobId: string): Entry | undefined {
-    if (!/^[a-zA-Z0-9_-]+$/.test(jobId)) return undefined;
+    if (jobId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(jobId)) return undefined;
     const known = this.jobs.get(jobId);
     if (known) return known;
     const receiptDir = join(this.receiptDir, jobId);

@@ -431,12 +431,16 @@ export const PRELUDE_SOURCE = `
     }
     return false;
   };
-  const extractCellFrames = (stack) => {
+  const hasKeptFrame = (str) => {
+    if (typeof str !== "string") return false;
+    return nativeStrIndexOf.call(str, "kept:") !== -1 && nativeStrIndexOf.call(str, ".js:") !== -1;
+  };
+  const extractUserFrames = (stack) => {
     if (typeof stack !== "string") return "";
     const lines = nativeStrSplit.call(stack, "\\n");
     let out = "";
     for (let i = 0; i < lines.length; i++) {
-      if (hasCellFrame(lines[i])) {
+      if (hasCellFrame(lines[i]) || hasKeptFrame(lines[i])) {
         out = out ? out + "\\n" + lines[i] : lines[i];
       }
     }
@@ -445,10 +449,21 @@ export const PRELUDE_SOURCE = `
   const attachCallSiteStack = (err, callStack) => {
     if (!err || typeof err !== "object" || !callStack) return err;
     const existing = typeof err.stack === "string" ? err.stack : "";
-    if (hasCellFrame(existing)) return err;
-    const cellFrames = extractCellFrames(callStack);
-    if (!cellFrames) return err;
-    const nextStack = existing ? existing + "\\n" + cellFrames : cellFrames;
+    const needCell = !hasCellFrame(existing);
+    const needKept = !hasKeptFrame(existing);
+    if (!needCell && !needKept) return err;
+    const userFrames = extractUserFrames(callStack);
+    if (!userFrames) return err;
+    const lines = nativeStrSplit.call(userFrames, "\\n");
+    let add = "";
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if ((needCell && hasCellFrame(ln)) || (needKept && hasKeptFrame(ln))) {
+        add = add ? add + "\\n" + ln : ln;
+      }
+    }
+    if (!add) return err;
+    const nextStack = existing ? existing + "\\n" + add : add;
     try {
       nativeDefProp(err, "stack", { value: nextStack, writable: true, configurable: true, enumerable: false });
     } catch {
@@ -656,7 +671,12 @@ export const PRELUDE_SOURCE = `
         },
         kill: () => callHost("job_kill", [id]),
         status: () => callHost("job_status", [id]).then(attachJobMethods),
-        adopt: (reason) => callHost("job_adopt", [id, reason]),
+        adopt: async (reason) => {
+          if (reason !== undefined && typeof reason !== "string") {
+            throw invalidOptionError("bash", "handle.adopt(reason?) requires a string reason when provided");
+          }
+          return callHost("job_adopt", [id, reason]);
+        },
       };
       for (const [mk, mv] of Object.entries(methods)) {
         nativeDefProp(val, mk, { value: mv, enumerable: false, writable: true, configurable: true });
@@ -752,11 +772,23 @@ export const PRELUDE_SOURCE = `
           throw e;
         }
         const bgCfg = Object.assign(Object.create(null), cfg, { waitForMs: 0, backgroundWake: wake });
-        const p = callHost("shell", [bgCfg], activeStack()).then(attachJobMethods);
+        const stackAtCall = activeStack();
+        let started = null;
+        const start = () => {
+          if (!started) started = callHost("shell", [bgCfg], stackAtCall).then(attachJobMethods);
+          return started;
+        };
+        const lazyHandle = {
+          then(onFulfilled, onRejected) { return start().then(onFulfilled, onRejected); },
+          catch(onRejected) { return start().catch(onRejected); },
+          finally(onFinally) { return start().finally(onFinally); },
+        };
         for (const m of ["cwd", "timeout", "waitFor", "nothrow", "quiet", "survive", "text", "lines", "json", "background"]) {
-          nativeDefProp(p, m, {
+          nativeDefProp(lazyHandle, m, {
             value: () => {
-              const e = new TypeError("background() is terminal; chain ." + m + "() before .background({ wake })");
+              const e = new TypeError(
+                "background() is terminal: no modifiers can be chained after it. Put .cwd()/.timeout()/.nothrow()/.survive() before it; .quiet(true), .waitFor(), .text(), .lines(), and .json() cannot be combined with background().",
+              );
               e.code = "INVALID_OPTION";
               e.toolName = "bash";
               throw e;
@@ -765,7 +797,7 @@ export const PRELUDE_SOURCE = `
             configurable: true,
           });
         }
-        return p;
+        return lazyHandle;
       },
       nothrow(flag = true) {
         if (typeof flag !== "boolean") {
@@ -1697,7 +1729,20 @@ export const PRELUDE_SOURCE = `
           compiledFn = fn;
         }
       }
-      ns[name] = compiledFn;
+      const wrappedKept = function (...callArgs) {
+        const callStack = new Error().stack || "";
+        const resVal = compiledFn.apply(this, callArgs);
+        if (resVal && typeof resVal === "object" && typeof resVal.then === "function") {
+          return resVal.catch((err) => {
+            throw attachCallSiteStack(err, callStack);
+          });
+        }
+        return resVal;
+      };
+      try {
+        nativeDefProp(wrappedKept, "name", { value: name, configurable: true });
+      } catch {}
+      ns[name] = wrappedKept;
       meta[name] = "const";
       if (!nativeHasOwn(globalThis, name) || nativeHasOwn(keptGlobals, name)) {
         keptGlobals[name] = true;
@@ -1715,7 +1760,16 @@ export const PRELUDE_SOURCE = `
   const safeFormatDiagValue = (val, pretty) => {
     if (typeof val === "string") return val;
     if (val === undefined) return "undefined";
-    if (val && typeof val === "object" && nativeHasOwn(Object.prototype, "toJSON")) {
+    if (
+      val &&
+      typeof val === "object" &&
+      (nativeHasOwn(Object.prototype, "toJSON") ||
+        val instanceof Map ||
+        val instanceof Set ||
+        val instanceof RegExp ||
+        val instanceof Error ||
+        nativeIsView(val))
+    ) {
       try {
         return formatPreviewVm(val, { maxDepth: 4, maxItems: 50, maxStringChars: 500 });
       } catch {
@@ -1943,6 +1997,7 @@ export const PRELUDE_SOURCE = `
           }
         }
         for (const k of keys) {
+          if (nativeHasOwn(out, k)) continue;
           let v;
           try {
             v = nativeHasOwn(row, k) ? row[k] : undefined;
@@ -2133,7 +2188,12 @@ export const PRELUDE_SOURCE = `
           },
           kill: () => callHost("job_kill", [val.jobId]),
           status: () => callHost("job_status", [val.jobId]).then(attach),
-          adopt: (reason) => callHost("job_adopt", [val.jobId, reason]),
+          adopt: async (reason) => {
+            if (reason !== undefined && typeof reason !== "string") {
+              throw invalidOptionError("bash", "handle.adopt(reason?) requires a string reason when provided");
+            }
+            return callHost("job_adopt", [val.jobId, reason]);
+          },
         };
         for (const [mk, mv] of Object.entries(methods)) {
           nativeDefProp(val, mk, { value: mv, enumerable: false, writable: true, configurable: true });
@@ -2317,6 +2377,9 @@ export const PRELUDE_SOURCE = `
             }
             cleanOpts[bk] = bv;
           }
+        }
+        if (cleanOpts.namesOnly && cleanOpts.compact) {
+          throw invalidOptionError("searchTools", "searchTools(query, opts): specify either namesOnly or compact, not both");
         }
       }
       return callHost("searchTools", cleanOpts === undefined ? [q] : [q, cleanOpts]);

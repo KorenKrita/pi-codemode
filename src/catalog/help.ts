@@ -59,8 +59,8 @@ const TOPICS = {
   output: [
     "Direct emitters (append to cell output immediately): text(val), console.log/info/warn/error(...args), await image(dataUrl | { data: base64, mimeType }). Cell output order: text() blocks, then <console_output>, then return value.",
     "Formatters (RETURN a formatted string — they do NOT print automatically; pass the result to text(...), console.log(...), or return it):",
-    "- await table(rows: object[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 100 for <=3 cols / 60 for >3 cols; e.g. `text(await table(rows))`)",
-    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; returns '(no differences)', or '' with patch: true, when equal; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1, rejects with DIFF_TOO_LARGE if patch exceeds maxLines/maxTotalChars)",
+    "- await table(rows: unknown[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>  (defaults: maxRows 50, maxCellChars 100 for <=3 cols / 60 for >3 cols; e.g. `text(await table(rows))`)",
+    "- await diff(a: string, b: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>  (standard unified diff with @@ -a,b +c,d @@ hunks; default context: 3; equal inputs return '' in patch mode, a format header with showFormat: true, and '(no differences)' otherwise; emits # format headers on BOM/EOL diff or always with showFormat: true; for git-applicable patches pass { patch: true, labelA: 'a/path', labelB: 'b/path' } — default maxLines 400 [hard cap 4000], min context 1, rejects with DIFF_TOO_LARGE if patch exceeds maxLines/maxTotalChars)",
     "- await preview(val, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>  (multi-line bounded preview; handles circular refs, BigInt, Map/Set/Error/RegExp/Date/TypedArray; defaults: maxDepth 3, maxItems 20, maxStringChars 200 [depth-0 800], maxTotalChars 16000)",
   ].join("\n"),
   options: [
@@ -89,7 +89,7 @@ const GLOBALS = {
   grep: ["grep(args: GrepArgs)", "Search file contents. With FFF, limit is a page target, not a hard row limit; follow cursor until absent."],
   help: ["help(topic?: string)", "List the directory or inspect an exact topic, tool, namespace, or helper."],
   history: ["history(args: HistoryArgs)", "Query session history."],
-  image: ["image(dataUrlOrBlock: string | ImageBlock)", "Attach an image to the result."],
+  image: ["await image(base64DataUrl: string | { mimeType: string; data: string }): Promise<{ attached: true; mimeType: string }>", "Attach a complete PNG, JPEG, GIF, or WebP image to the cell result. Rejects asynchronously with code: 'INVALID_IMAGE', toolName: 'image' on invalid input (input getter errors also reject asynchronously)."],
   job: ["job(id: string)", "Look up a job. An explicit job.waitFor(ms) observes it without applying a new kill deadline."],
   jobs: ["jobs(opts?: { running?: boolean; status?: string })", "List jobs and their state (pass { running: true } for active jobs only)."],
   keep: ["keep(name: string, fn: Function): Promise<{ kept, revision, sha256 }>", "Retain a pure helper on this branch. Registers `name` directly — call `name(...)`, not the return value. See also keep.save(name)."],
