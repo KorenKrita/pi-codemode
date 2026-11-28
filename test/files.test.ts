@@ -248,6 +248,31 @@ describe("line-preserving modify", () => {
     expect(modify(input, (s) => s)).toEqual(input);
   });
 
+  test.each([
+    ["under budget", 1600, 750, 4, 0],
+    ["asymmetric", 1600, 1500, 4, 0],
+    ["both flanks shrink", 1600, 1500, 1100, 100],
+    ["balanced but saturated", 1600, 1500, 1100, 2600],
+    ["flank longer than the middle", 12500, 1500, 1100, 2600],
+  ] as const)("retains an unanchored repeated middle (%s)", (_label, recordCount, removed, footerCount, nextFooterCount) => {
+    const middle = "section\r\nvalue\r".repeat(5000);
+    const lfMiddle = "section\nvalue\n".repeat(5000);
+    const records = "record\n".repeat(recordCount);
+    const input = b(`\ufeff${records}${middle}${"footer\n".repeat(footerCount)}old`);
+    const prefix = `intro\n${"record\n".repeat(recordCount - removed)}`;
+    const suffix = `${"footer\n".repeat(nextFooterCount)}end`;
+    const output = modify(input, (view) => {
+      expect(view).toBe(`${records}${lfMiddle}${"footer\n".repeat(footerCount)}old`);
+      return `${prefix}${lfMiddle}${suffix}\n`;
+    });
+    expect(output.subarray(0, 3)).toEqual(b("\ufeff"));
+    const body = output.subarray(3).toString();
+    expect(body.replace(/\r\n|\r/g, "\n")).toBe(`${prefix}${lfMiddle}${suffix}`);
+    const start = body.indexOf("section");
+    const end = body.indexOf(nextFooterCount ? "footer" : "end", start);
+    expect(body.slice(start, end) === middle).toBe(true);
+  });
+
   test("uses deterministic Myers anchors around repetitions and distant hunks", () => {
     const input = b("A\r\ndup\rdup\nB\r\ndup\rC\r\n");
     const next = () => "A\ndup\nB\ndup\nnew\nC\n";

@@ -25,10 +25,10 @@ function dominantEol(lines: Line[]): Eol {
   return "\n";
 }
 
-// Myers with bounded edit distance (MAX_MYERS_D) + prefix/suffix stripping to avoid O(D^2) memory blowups.
+// Cap the O(D^2) Myers trace; strip equal edges before working on the middle.
 const MAX_MYERS_D = 800;
 
-function myers(before: Line[], after: Line[]): Step[] {
+function diffWithEdges(before: Line[], after: Line[], diffMiddle: (before: Line[], after: Line[]) => Step[]): Step[] {
   let prefix = 0;
   const minLen = Math.min(before.length, after.length);
   while (prefix < minLen && before[prefix]!.text === after[prefix]!.text) {
@@ -44,7 +44,7 @@ function myers(before: Line[], after: Line[]): Step[] {
 
   const midBefore = before.slice(prefix, before.length - suffix);
   const midAfter = after.slice(prefix, after.length - suffix);
-  const midSteps = myersCore(midBefore, midAfter) ?? patienceFallback(midBefore, midAfter);
+  const midSteps = diffMiddle(midBefore, midAfter);
 
   const steps: Step[] = [];
   for (let i = 0; i < prefix; i++) steps.push("keep");
@@ -102,6 +102,73 @@ function myersCore(before: Line[], after: Line[]): Step[] | undefined {
   return undefined;
 }
 
+// When even the shared lines exhaust Myers, keep the longest exact block of that
+// reduced sequence. A suffix automaton uses linear space and time instead of
+// enumerating pairs of repeated lines.
+function matchLongestBlock(before: Line[], after: Line[]): Step[] {
+  if (before.length === 0 || after.length === 0) return myersCore(before, after)!;
+
+  type State = { length: number; link: number; end: number; next: Map<string, number> };
+  const states: State[] = [{ length: 0, link: -1, end: -1, next: new Map() }];
+  let last = 0;
+  for (let i = 0; i < before.length; i++) {
+    const text = before[i]!.text;
+    const current = states.length;
+    const node: State = { length: states[last]!.length + 1, link: 0, end: i, next: new Map() };
+    states.push(node);
+    let p = last;
+    while (p !== -1 && !states[p]!.next.has(text)) {
+      states[p]!.next.set(text, current);
+      p = states[p]!.link;
+    }
+    if (p !== -1) {
+      const q = states[p]!.next.get(text)!;
+      const target = states[q]!;
+      if (states[p]!.length + 1 === target.length) {
+        node.link = q;
+      } else {
+        const clone = states.length;
+        states.push({ ...target, length: states[p]!.length + 1, next: new Map(target.next) });
+        while (p !== -1 && states[p]!.next.get(text) === q) {
+          states[p]!.next.set(text, clone);
+          p = states[p]!.link;
+        }
+        target.link = node.link = clone;
+      }
+    }
+    last = current;
+  }
+
+  let state = 0;
+  let length = 0;
+  let best = 0;
+  let bEnd = 0;
+  let aEnd = 0;
+  for (let i = 0; i < after.length; i++) {
+    const text = after[i]!.text;
+    while (state !== 0 && !states[state]!.next.has(text)) {
+      state = states[state]!.link;
+      length = states[state]!.length;
+    }
+    const next = states[state]!.next.get(text);
+    if (next === undefined) continue;
+    state = next;
+    if (++length > best) {
+      best = length;
+      bEnd = states[state]!.end + 1;
+      aEnd = i + 1;
+    }
+  }
+
+  const steps: Step[] = [];
+  for (let i = 0; i < bEnd - best; i++) steps.push("delete");
+  for (let j = 0; j < aEnd - best; j++) steps.push("insert");
+  for (let k = 0; k < best; k++) steps.push("keep");
+  for (let i = bEnd; i < before.length; i++) steps.push("delete");
+  for (let j = aEnd; j < after.length; j++) steps.push("insert");
+  return steps;
+}
+
 // Lines absent on the other side cannot be keeps. Remove them from the Myers search
 // so that large replacement hunks do not exhaust the budget before matching repeated lines.
 function matchSharedLines(before: Line[], after: Line[], bStart: number, bEnd: number, aStart: number, aEnd: number): Step[] | undefined {
@@ -117,11 +184,11 @@ function matchSharedLines(before: Line[], after: Line[], bStart: number, bEnd: n
     }
   }
   if (sharedA.length === 0) return undefined;
-  if (sharedA.length === aEnd - aStart && sharedTexts.size === beforeTexts.size) return undefined;
   const sharedB: Line[] = [];
   for (let i = bStart; i < bEnd; i++) if (sharedTexts.has(before[i]!.text)) sharedB.push(before[i]!);
-  const sharedSteps = myersCore(sharedB, sharedA);
-  if (!sharedSteps) return undefined;
+  const filtered = sharedB.length < bEnd - bStart || sharedA.length < aEnd - aStart;
+  const sharedSteps = (filtered ? myersCore(sharedB, sharedA) : undefined)
+    ?? diffWithEdges(sharedB, sharedA, matchLongestBlock);
 
   const steps: Step[] = [];
   let b = 0;
@@ -239,7 +306,7 @@ export function modify(bytes: Buffer | Uint8Array, fn: (lfText: string) => strin
   const after = splitLines(nextText);
   const dominant = dominantEol(before);
   const result: Array<Line & { kept: boolean }> = [];
-  const steps = myers(before, after);
+  const steps = diffWithEdges(before, after, (b, a) => myersCore(b, a) ?? patienceFallback(b, a));
   let x = 0;
   let y = 0;
   let i = 0;
