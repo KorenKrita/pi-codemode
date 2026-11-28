@@ -494,7 +494,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const statusInfo = wasKilled
           ? `, status=${initial.status}${killedBy ? `, killedBy=${killedBy}` : ""}`
           : "";
-        const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : "";
+        const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : (!wasKilled ? ", exit_code=unknown" : "");
         const safeOutput = output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
         throw makeCodedError(
           `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${safeOutput ? `:\n${safeOutput}` : ""}`,

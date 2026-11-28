@@ -26,7 +26,7 @@ test("silent bash jobs show the actual signal, kill reason, unknown code or nume
     expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(message) });
     if (exitCode === null) expect(JSON.stringify(result.content)).not.toContain("exited 0");
     expect(result.structuredContent).toMatchObject({ status, exitCode });
-    if (killedBy) await expect(run("bash", { command: "true" })).rejects.toThrow(/exit_code=unknown, status=killed/);
+    if (killedBy) await expect(run("bash", { command: "true" })).rejects.toThrow(/status=killed, killedBy=timeout, signal=SIGTERM/);
   }
 });
 
