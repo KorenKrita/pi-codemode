@@ -620,7 +620,7 @@ export class CellRunner {
         case "job_wait_for": {
           checkAdmission("job_wait_for", "job_wait_for");
           const jobId = String(args[0] ?? "");
-          const ms = args[1] === undefined ? defaultWaitForMs : Math.max(0, Number(args[1]));
+          const ms = args[1] == null ? defaultWaitForMs : Math.max(0, Number(args[1]));
           const waitRes = await this.deps.jobManager.waitFor(jobId, ms, signal, this.deps.branchId);
           if (waitRes.outcome !== "finished") {
             this.deps.onJobWatchForWakeup?.(jobId);
@@ -695,11 +695,15 @@ export class CellRunner {
         }
 
         case "preview":
-          return formatPreview(args[0], args[1] as Record<string, unknown> | undefined);
+          return formatPreview(args[0], args[1] != null && typeof args[1] === "object" ? (args[1] as Record<string, unknown>) : undefined);
         case "table":
-          return formatTable(args[0], args[1] as Record<string, unknown> | undefined);
+          return formatTable(args[0], args[1] != null && typeof args[1] === "object" ? (args[1] as Record<string, unknown>) : undefined);
         case "diff":
-          return formatUnifiedDiff(String(args[0] ?? ""), String(args[1] ?? ""), args[2] as Record<string, unknown> | undefined);
+          return formatUnifiedDiff(
+            String(args[0] ?? ""),
+            String(args[1] ?? ""),
+            args[2] != null && typeof args[2] === "object" ? (args[2] as Record<string, unknown>) : undefined,
+          );
 
         case "store": {
           const key = String(args[0] ?? "");
@@ -752,9 +756,15 @@ export class CellRunner {
 
         // ---- Unified Discovery & Help ----
         case "help":
-          return help(args[0] === undefined ? undefined : String(args[0]), liveCatalog());
+          return help(args[0] == null ? undefined : String(args[0]), liveCatalog());
         case "searchTools":
-          return searchTools(String(args[0] ?? ""), liveCatalog(), args[1] as { namespace?: string; limit?: number } | undefined);
+          return searchTools(
+            String(args[0] ?? ""),
+            liveCatalog(),
+            args[1] != null && typeof args[1] === "object"
+              ? (args[1] as { namespace?: string; limit?: number })
+              : undefined,
+          );
         case "describeTool":
           return describeTool(String(args[0] ?? ""), liveCatalog());
         case "describeNamespace":

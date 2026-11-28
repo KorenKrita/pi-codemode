@@ -185,4 +185,72 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves omitted optional arguments across JSON bridge (help(), searchTools(), preview/table/diff)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-optargs-"));
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "rcpt") });
+    const batchLatch = new AssistantBatchLatch();
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: () => true,
+      getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+      getToolSchema: () => undefined,
+      async executeTool(name) {
+        return { isError: true, text: `unexpected tool ${name}`, immediate: true };
+      },
+    };
+
+    try {
+      const runner = new CellRunner({
+        sessionId: "sess-opt",
+        branchId: "br-opt",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch,
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({
+          callable: [{ name: "advisor", description: "Ask advisor for a second opinion." }],
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools,
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-opt-1",
+        assistantEntryId: "asst-opt-1",
+        source: `
+          const h = await help();
+          const s = await searchTools("advisor");
+          const p = await preview({ hello: "world" });
+          const t = await table([{ a: 1, b: 2 }]);
+          const d = await diff("line1\\n", "line2\\n");
+          return { h, s, p, t, d };
+        `,
+      });
+      expect(res.ok).toBe(true);
+      const parsed = JSON.parse(res.text) as {
+        h: string;
+        s: Array<{ name: string }>;
+        p: string;
+        t: string;
+        d: string;
+      };
+      expect(parsed.h).not.toContain('No help for "null"');
+      expect(parsed.h).toContain("files");
+      expect(parsed.s.some((item) => item.name === "advisor")).toBe(true);
+      expect(typeof parsed.p).toBe("string");
+      expect(typeof parsed.t).toBe("string");
+      expect(typeof parsed.d).toBe("string");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

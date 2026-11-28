@@ -165,6 +165,9 @@ export const PRELUDE_SOURCE = `
   // nativeStringify & nativeDefProp captured above before any user code runs
   const callHost = (op, args) => {
     const safeArgs = Array.isArray(args) ? [...args] : [];
+    while (safeArgs.length > 0 && safeArgs[safeArgs.length - 1] === undefined) {
+      safeArgs.pop();
+    }
     nativeDefProp(safeArgs, "toJSON", { value: undefined, enumerable: false, configurable: true });
     return globalThis.__cm_host_call(op, nativeStringify(safeArgs));
   };
