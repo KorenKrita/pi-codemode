@@ -581,7 +581,7 @@ export const PRELUDE_SOURCE = `
   });
 
   const parseFindPaths = (rawOut) => {
-    // FFF's result details aren't exposed here; recognize only its exact, standalone no-hit response.
+    if (Array.isArray(rawOut)) return rawOut;
     if (rawOut === "No files found matching pattern") return [];
     return String(rawOut)
       .split(/\\r?\\n/)
@@ -644,7 +644,7 @@ export const PRELUDE_SOURCE = `
       };
       return Object.assign(
         (first, second) => callHost("find", [normalizeFindArgs(first, second)]),
-        { paths: async (first, second) => parseFindPaths(await callHost("find", [normalizeFindArgs(first, second)])) },
+        { paths: async (first, second) => parseFindPaths(await callHost("find", [normalizeFindArgs(first, second), true])) },
       );
     })(),
     ffind: (() => {
@@ -679,7 +679,7 @@ export const PRELUDE_SOURCE = `
       };
       return Object.assign(
         (first, second) => callHost("ffind", [normalizeFindArgs(first, second)]),
-        { paths: async (first, second) => parseFindPaths(await callHost("ffind", [normalizeFindArgs(first, second)])) },
+        { paths: async (first, second) => parseFindPaths(await callHost("ffind", [normalizeFindArgs(first, second), true])) },
       );
     })(),
     preview: (val, opts) => callHost("preview", [val, opts]),

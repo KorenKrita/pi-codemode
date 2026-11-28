@@ -36,6 +36,7 @@ import {
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
+import { concreteSearchFile, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation } from "./search-scope.ts";
 import {
   AssistantBatchLatch,
   BATCH_LATCH_SKIPPED_TEXT,
@@ -322,6 +323,41 @@ export class CellRunner {
         jobId: errJobId,
       });
       throw makeStructuredOutcomeError(toolName, outcome, outcome.text);
+    };
+
+    const readSearchText = async (path: string): Promise<string> => {
+      const outcome = await runNestedTool("read", "grep_read", { path }, undefined, undefined, {
+        suppressImageAttach: true,
+        ledgerDetailOverride: `read ${path} for grep`,
+      });
+      const content = outcome.structuredContent?.content;
+      if (typeof content !== "string" || outcome.structuredContent?.truncated || outcome.details?.truncated || outcome.details?.truncation) {
+        throw new Error(`Grep needs the complete structured text from read(${JSON.stringify(path)})`);
+      }
+      return content;
+    };
+
+    const finalizeFind = (toolName: string, path: unknown, outcome: NestedToolOutcome, wantPaths: boolean): unknown => {
+      if (outcome.structuredContent !== undefined) return outcome.structuredContent;
+      const parameters = this.deps.nestedTools.getToolSchema(toolName)?.parameters as { properties?: Record<string, unknown> } | undefined;
+      const props = parameters?.properties;
+      if (!props || !("cursor" in props) || !("exclude" in props)) return outcome.text;
+      // Keep backend cursors opaque. External continuations must repeat path:
+      // FFF resumes the index internally but does not return its auxiliary root.
+      const scoped = externalFffScope(path, this.deps.cwd);
+      const empty = "No files found matching pattern";
+      if (outcome.text === empty) {
+        const count = outcome.details?.totalMatched;
+        if (typeof count === "number" && count > 0) {
+          const file = scoped ? scoped(empty) : empty;
+          return wantPaths ? [file] : file;
+        }
+        return outcome.text;
+      }
+      if (!scoped) return outcome.text;
+      return outcome.text.split(/\r?\n/).map((line) =>
+        !line || /^\[(?:\d+ more match|Query ")/.test(line) ? line : scoped(line)
+      ).join("\n");
     };
 
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
@@ -1005,6 +1041,9 @@ export class CellRunner {
             typeof paramsSchema.properties === "object"
               ? (paramsSchema.properties as Record<string, unknown>)
               : undefined;
+          const isFff = props && "regex" in props && "caseSensitive" in props && !("literal" in props);
+          const exactFile = isFff ? concreteSearchFile(raw.path, this.deps.cwd) : undefined;
+          const exactArgs = exactFile ? { ...raw } : undefined;
           let bridgedGlob = false;
           if (props) {
             // Bridge literal <-> regex, ignoreCase <-> caseSensitive, and glob -> path transparently
@@ -1032,7 +1071,7 @@ export class CellRunner {
             if ("glob" in raw && !("glob" in props) && "path" in props) {
               bridgedGlob = true;
               const globStr = requestedGlob ?? "";
-              if (globStr) {
+              if (globStr && !exactFile) {
                 const cleanGlob = globStr.replace(/^\.?\//, "");
                 const existingPath = typeof raw.path === "string" ? raw.path.trim() : "";
                 if (!existingPath) {
@@ -1045,9 +1084,35 @@ export class CellRunner {
               delete raw.glob;
             }
           }
+          // Local paging tokens are not meaningful to FFF's index cursor cache.
+          if (exactFile && typeof raw.cursor === "string" && raw.cursor.startsWith("codemode-file:")) delete raw.cursor;
           const outcome = await runNestedTool("grep", "grep", raw);
-          const parsed = wantStructured || (bridgedGlob && requestedGlob) ? parseStructuredGrepOutput(outcome.text, { includeRaw }) : null;
-          if (parsed && bridgedGlob && requestedGlob) {
+          if (exactFile && exactArgs && typeof exactArgs.pattern === "string") {
+            if (!fileMatchesSearchFilters(exactFile, this.deps.cwd, requestedGlob, exactArgs.exclude)) {
+              return wantStructured ? { matches: [], truncated: false, ...(includeRaw ? { raw: "No matches found" } : {}) } : "No matches found";
+            }
+            const pattern = exactArgs.pattern;
+            const literal = typeof exactArgs.literal === "boolean" ? exactArgs.literal
+              : typeof exactArgs.regex === "boolean" ? !exactArgs.regex
+              : outcome.details?.mode === "plain" || (outcome.details?.mode !== "regex" && !/[.*+?^${}()|[\]\\]/.test(pattern));
+            const ignoreCase = typeof exactArgs.ignoreCase === "boolean" ? exactArgs.ignoreCase
+              : exactArgs.caseSensitive !== true && outcome.details?.caseSensitive !== true && pattern === pattern.toLowerCase();
+            const content = await readSearchText(exactFile);
+            checkAdmission("grep", "grep");
+            const { raw: exactText, ...exact } = await grepAuthorizedFile(searchResultPath(exactFile, this.deps.cwd), content, {
+              pattern, literal, ignoreCase, cursor: exactArgs.cursor,
+              limit: Math.max(1, Math.min(50, Math.floor(Number(exactArgs.limit ?? 20)))),
+              context: Math.max(0, Math.min(20, Math.floor(Number(exactArgs.context ?? 0)))),
+            }, signal);
+            return wantStructured ? { ...exact, ...(includeRaw ? { raw: exactText } : {}) } : exactText;
+          }
+          const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
+          const parsed = wantStructured || (bridgedGlob && requestedGlob)
+            ? parseStructuredGrepOutput(outcome.text, { includeRaw, preserveFffHeader: Boolean(external) }) : null;
+          if (parsed && external) {
+            for (const match of [...parsed.matches, ...(parsed.suggestions ?? [])]) match.file = external(match.file);
+          }
+          if (parsed && bridgedGlob && requestedGlob && !external) {
             const globRe = compileGlobPattern(requestedGlob);
             parsed.matches = parsed.matches.filter((m) => globRe.test(m.file));
             if (parsed.suggestions) {
@@ -1066,7 +1131,9 @@ export class CellRunner {
               const lineCache = new Map<string, string[] | null>();
               for (const m of parsed.matches) {
                 if (!lineCache.has(m.file)) {
-                  try {
+                  if (external) {
+                    lineCache.set(m.file, (await readSearchText(m.file)).split(/\r?\n/));
+                  } else try {
                     const absFile = await resolvePathSymlinkSafe(m.file, this.deps.cwd);
                     const textBytes = await readFile(absFile);
                     const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(textBytes);
@@ -1078,7 +1145,8 @@ export class CellRunner {
                 const fileLines = lineCache.get(m.file);
                 if (fileLines && m.line >= 1 && m.line <= fileLines.length) {
                   const exactLine = fileLines[m.line - 1]!;
-                  if (exactLine.trimStart() === m.text.trimStart() || exactLine.trim() === m.text.trim()) {
+                  const trimmed = exactLine.trim();
+                  if (trimmed === m.text.trim() || (isFff && trimmed.length > 500 && `${trimmed.slice(0, 500)}...` === m.text)) {
                     m.text = exactLine;
                   }
                 }
@@ -1099,7 +1167,7 @@ export class CellRunner {
             }
           }
           const outcome = await runNestedTool("find", "find", raw);
-          return outcome.structuredContent ?? outcome.text;
+          return finalizeFind("find", raw.path, outcome, args[1] === true);
         }
         case "notes":
         case "history": {
@@ -1119,7 +1187,7 @@ export class CellRunner {
           const snap = liveCatalog();
           const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
           const outcome = await runNestedTool(target, "ffind", raw);
-          return outcome.structuredContent ?? outcome.text;
+          return finalizeFind(target, raw.path, outcome, args[1] === true);
         }
 
         case "image": {
@@ -1593,7 +1661,7 @@ function formatFilteredGrepText(
 
 function parseStructuredGrepOutput(
   raw: string,
-  opts: { includeRaw?: boolean } = {},
+  opts: { includeRaw?: boolean; preserveFffHeader?: boolean } = {},
 ): {
   matches: Array<{ file: string; line: number; text: string }>;
   suggestions?: Array<{ file: string; line: number; text: string }>;
@@ -1671,15 +1739,15 @@ function parseStructuredGrepOutput(
 
     // Standard ripgrep single-line hit: path/to/file.ts:12:content
     const rgHit = /^([^:\s][^:]*):(\d+):(.*)$/.exec(line);
-    if (rgHit) {
+    if (rgHit && !opts.preserveFffHeader) {
       bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
       continue;
     }
 
     // opensec-pi-fff file header: "src/foo.ts" or "src/foo.ts  [often touched file]"
-    if (!line.startsWith(" ") && !line.startsWith("\t")) {
-      const cleaned = trimmed.replace(/\s+\[(?:VERY )?often touched file\]$/, "");
-      if (cleaned && !cleaned.includes(": ")) {
+    if (opts.preserveFffHeader || (!line.startsWith(" ") && !line.startsWith("\t"))) {
+      const cleaned = opts.preserveFffHeader ? line : stripFffAnnotation(trimmed);
+      if (cleaned && (opts.preserveFffHeader || !cleaned.includes(": "))) {
         currentFile = cleaned;
       }
     }

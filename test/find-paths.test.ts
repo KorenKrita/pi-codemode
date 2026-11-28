@@ -33,7 +33,7 @@ async function runSearchCell(source: string, executeTool: NestedToolExecutor["ex
       appendKeepEntry: () => {},
       nestedTools: {
         isOwnFileOverrideActive: () => true,
-        getToolSchema: () => undefined,
+        getToolSchema: () => ({ description: "FFF find", parameters: { type: "object", properties: { pattern: {}, path: {}, cursor: {}, exclude: {} } } }),
         getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
         executeTool,
       },
@@ -96,4 +96,11 @@ test("paths helpers keep sentinel-like filenames when the response is not the st
       : `${noMatch}\n\n[1 more match available. cursor="next" to continue]`,
   }));
   expect(value).toEqual([[noMatch, `src/${noMatch}`], [noMatch]]);
+});
+
+test("a sole filename identical to the FFF no-hit notice is still a match", async () => {
+  const result = await runSearchCell(`return [await find.paths('pattern'), await ffind.paths('pattern')];`, async () => ({
+    isError: false, text: noMatch, details: { totalMatched: 1, totalFiles: 1, pageIndex: 0, hasMore: false },
+  }));
+  expect(result).toEqual([[noMatch], [noMatch]]);
 });
