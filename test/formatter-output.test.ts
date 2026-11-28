@@ -21,7 +21,8 @@ function expectPatchToApply(a: string, b: string, opts: DiffOptions = {}): void 
     }
     if (opts.labelB === "/dev/null") expect(existsSync(path)).toBe(false);
     else expect(readFileSync(path)).toEqual(Buffer.from(b));
-    expect(patch.startsWith(`--- ${opts.labelA ?? labels.labelA}\n+++ ${opts.labelB ?? labels.labelB}\n`)).toBe(true);
+    const expectedHeader = (label: string) => label === "/dev/null" ? label : `${label}\t`;
+    expect(patch.split("\n", 2)).toEqual([`--- ${expectedHeader(opts.labelA ?? labels.labelA)}`, `+++ ${expectedHeader(opts.labelB ?? labels.labelB)}`]);
     expect(patch.endsWith("\n")).toBe(true);
     expect(patch).not.toContain("# format:");
   } finally {
@@ -49,6 +50,20 @@ describe("strict unified diff output", () => {
     ["empty postimage", "\uFEFF", ""],
   ])("round-trips %s", (_name, a, b) => expectPatchToApply(a, b, { showFormat: true }));
 
+  test.each(["report 2026-01-02", "report   "])("does not strip a timestamp or trailing spaces from %j", (name) => {
+    const cwd = mkdtempSync(join(tmpdir(), "codemode-patch-label-"));
+    try {
+      for (const file of ["report", name]) writeFileSync(join(cwd, file), "old\n");
+      const patch = formatUnifiedDiff("old\n", "new\n", { patch: true, labelA: `a/${name}`, labelB: `b/${name}` });
+      const result = spawnSync("git", ["apply", "-"], { cwd, input: patch, encoding: "utf8" });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(join(cwd, "report"), "utf8")).toBe("old\n");
+      expect(readFileSync(join(cwd, name), "utf8")).toBe("new\n");
+    } finally {
+      for (const file of ["report", name]) unlinkSync(join(cwd, file));
+      rmdirSync(cwd);
+    }
+  });
   test("creates and deletes files with /dev/null labels", () => {
     expectPatchToApply("", "\uFEFFnew\r\nlast", { labelA: "/dev/null" });
     expectPatchToApply("\uFEFFold\r\nlast", "", { labelB: "/dev/null" });

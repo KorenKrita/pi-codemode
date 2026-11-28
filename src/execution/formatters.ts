@@ -384,7 +384,9 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     }
   }
 
-  const out: string[] = [`--- ${labelA}`, `+++ ${labelB}`, ...formatNotes];
+  // Git may parse a date-like filename suffix as the start of a timestamp.
+  const header = (label: string) => opts.patch && label.includes(" ") ? `${label}\t` : label;
+  const out: string[] = [`--- ${header(labelA)}`, `+++ ${header(labelB)}`, ...formatNotes];
   let truncatedLines = 0;
   let patchChars = out[0]!.length + out[1]!.length + 2;
   const pushLine = (line: string): void => {
