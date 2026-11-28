@@ -188,6 +188,7 @@ export interface DiffOptions {
   labelB?: string;
   maxLines?: number;
   maxTotalChars?: number;
+  showFormat?: boolean;
 }
 
 /**
@@ -246,6 +247,9 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   }
   if (splitA.lineEndings !== splitB.lineEndings) {
     formatNotes.push(`# format: line endings changed (${splitA.lineEndings} -> ${splitB.lineEndings})`);
+  }
+  if (opts.showFormat && formatNotes.length === 0) {
+    formatNotes.push(`# format: bom=${splitA.hasBom ? "yes" : "no"} eol=${splitA.lineEndings} eof_nl=${splitA.trailingNewline ? "yes" : "no"} (unchanged)`);
   }
 
   // Compute LCS table for moderate inputs; fall back to linear prefix/suffix diff on huge texts.

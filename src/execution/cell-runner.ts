@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -936,6 +937,13 @@ export class CellRunner {
         // ---- Search & Data Plane Helpers ----
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
+          if (typeof raw.path === "string") {
+            const p = raw.path.trim();
+            const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
+            if (isConcretePath && !existsSync(resolvePath(p))) {
+              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "grep" });
+            }
+          }
           const wantStructured = Boolean(raw.structured);
           const includeRaw = Boolean(raw.includeRaw);
           if ("structured" in raw) delete raw.structured;
@@ -1047,7 +1055,18 @@ export class CellRunner {
           return outcome.structuredContent ?? outcome.text;
         }
 
-        case "find":
+        case "find": {
+          const raw = (args[0] && typeof args[0] === "object" ? (args[0] as Record<string, unknown>) : {}) ?? {};
+          if (typeof raw.path === "string") {
+            const p = raw.path.trim();
+            const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
+            if (isConcretePath && !existsSync(resolvePath(p))) {
+              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "find" });
+            }
+          }
+          const outcome = await runNestedTool("find", "find", raw);
+          return outcome.structuredContent ?? outcome.text;
+        }
         case "notes":
         case "history": {
           const outcome = await runNestedTool(op, op, args[0] ?? {});
@@ -1055,9 +1074,17 @@ export class CellRunner {
         }
 
         case "ffind": {
+          const raw = (args[0] && typeof args[0] === "object" ? (args[0] as Record<string, unknown>) : {}) ?? {};
+          if (typeof raw.path === "string") {
+            const p = raw.path.trim();
+            const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
+            if (isConcretePath && !existsSync(resolvePath(p))) {
+              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "ffind" });
+            }
+          }
           const snap = liveCatalog();
           const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
-          const outcome = await runNestedTool(target, "ffind", args[0] ?? {});
+          const outcome = await runNestedTool(target, "ffind", raw);
           return outcome.structuredContent ?? outcome.text;
         }
 

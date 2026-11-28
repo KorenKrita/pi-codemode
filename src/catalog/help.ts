@@ -68,6 +68,7 @@ const TOPICS = {
     "- handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (`outcome` is this wait call, `state` is the job lifecycle, `reachable` is true while supervisor IPC is live and false once exited); handle.tail(opts?: { bytes?: number; lines?: number }): Promise<string>; handle.kill(): Promise<{ jobId, commandSummary, state, exitCode, signal, killedBy, elapsedMs, reachable, killed, alreadyExited, receipt }>; handle.status(): Promise<JobSnapshot>; handle.adopt(reason?): Promise<Adoption>",
   ].join("\n"),
   state: [
+    "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name) / forget.all() clears VM state.",
     "Sync VM helpers: vars(): VarSummary[] (prior cells' bindings + any keep() registered in the current cell; top-level const/let persist across cells while declarations inside `{ ... }` block scope do not), forget(name): boolean, forget.all(): string[] (immediately clears vars() and branch-kept helpers AND suppresses publishing new top-level bindings from that cleanup cell; in-scope names in the current cell stay lexically bound until the next cell). Async helpers: await keep(name, fn) -> { kept, revision, sha256 } (registers `name` directly — call `name(...)`, NOT the return value; survives later cell errors, e.g. `await keep(\"sum\", (a, b) => a + b); sum(1, 2);`), await store(key, val), await store.delete(key), await store.keys(), await store.clear(), await load(key), await recycle() (schedules VM reset after the current cell completes).",
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
     "- await ask(questions): prompts the user and returns structured { status, dialogId, response } as the cell result",
@@ -330,8 +331,15 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     }
     const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
     if (tokens.length > 0) {
+      const subjectPrefixRe = tokens.length === 1 ? new RegExp(`(?:^|_)${escapeRegExp(qNorm)}_`) : null;
+      const verbBeforeSubjectRe = tokens.length === 1
+        ? new RegExp(`^(?:list|get|read|find|search|create|update|delete|set|watch|unwatch|link|unlink|comment|run)_${escapeRegExp(qNorm)}_`)
+        : null;
+      const isSubjectPrefix = Boolean(subjectPrefixRe && subjectPrefixRe.test(shortMethodLower) && !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(shortMethodLower)));
       if (lowerName === qNorm || shortMethodLower === qNorm) {
         rank = 0;
+      } else if (isSubjectPrefix) {
+        rank = 0.5;
       } else if (wordBoundaryRe && wordBoundaryRe.test(shortMethodLower)) {
         rank = 1;
       } else if (methodMatchesPrefix) {

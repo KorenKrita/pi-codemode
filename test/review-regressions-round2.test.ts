@@ -2264,6 +2264,18 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect((v23Find.cellExec?.value as { len: number; topPrev: number }).len).toBe(2);
       expect((v23Find.cellExec?.value as { len: number; topPrev: number }).topPrev).toBeGreaterThan(450);
       expect(nsV22).toContain("showing 1 of 2 matching (3 total)");
+      // V24: grep/find concrete missing path fails fast with ENOENT (no silent fallback to cwd), diff({ showFormat: true }) emits format header, searchTools ranks subject-prefix above verb-subject
+      const v24Grep = await runner.run({
+        toolCallId: "tc-v24-grep",
+        assistantEntryId: "a-v24-grep",
+        source: "try { await grep({ pattern: 'x', path: 'no-such-dir/sub/' }); return { ok: true }; } catch (e) { return { code: e.code, toolName: e.toolName }; }",
+      });
+      expect(v24Grep.ok).toBe(true);
+      expect(v24Grep.cellExec?.value).toEqual({ code: "ENOENT", toolName: "grep" });
+      const fmtDiff = formatUnifiedDiff("\uFEFFa\r\nb\r\n", "\uFEFFa\r\nc\r\n", { showFormat: true });
+      expect(fmtDiff).toContain("# format: bom=yes eol=CRLF eof_nl=yes (unchanged)");
+      const threadSearch = searchTools("thread", v22Cat, { namespace: "t3_code", compact: true });
+      expect(threadSearch[0]?.call).toContain("t3_thread_list");
 
     } finally {
       await vm.dispose();
