@@ -471,7 +471,10 @@ export class SessionController {
     });
   }
 
-  async ensureVmInitialized(ctx: ExtensionContext): Promise<VmClient> {
+  async ensureVmInitialized(
+    ctx: ExtensionContext,
+    opts: { skipSnapshotRestore?: boolean } = {},
+  ): Promise<VmClient> {
     this.syncSessionMeta(ctx);
     if (this.vm && this.vm.isRunning) {
       return this.vm;
@@ -485,6 +488,7 @@ export class SessionController {
       branchEntries: branchRefs,
       rewriterHash: REWRITER_HASH,
       trustContext: { cwd: ctx.cwd, mode: this.config.snapshots },
+      skipSnapshotRestore: opts.skipSnapshotRestore,
       createVm: () =>
         new VmClient({
           defaultCpuBudgetMs: this.config.defaultCpuBudgetMs,
@@ -705,6 +709,7 @@ export class SessionController {
         vars,
         bridgeSealed: true,
         guestQuiescent: !result.jobPending && result.cellExec.ok,
+        nonQuiescentReason: result.jobPending ? "job_pending" : !result.cellExec.ok ? "cell_error" : undefined,
         heapUnchanged: false,
         previousCheckpoint: this.lastCheckpoint,
       });
@@ -963,7 +968,8 @@ export class SessionController {
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
-    await this.ensureVmInitialized(ctx);
+    this.initBannerPending = null;
+    await this.ensureVmInitialized(ctx, { skipSnapshotRestore: true });
   }
 
   async resetForBranchOrSession(ctx: ExtensionContext): Promise<void> {

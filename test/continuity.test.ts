@@ -316,6 +316,8 @@ describe("Track B", () => {
         expect(skipped.banner).toContain("recycle()");
       }
       expect(await coordinator.prepareCheckpoint({ ...next, bridgeSealed: false })).toMatchObject({ kind: "gap", reason: "not_quiescent" });
+      expect(await coordinator.prepareCheckpoint({ ...next, guestQuiescent: false, nonQuiescentReason: "cell_error" }))
+        .toMatchObject({ kind: "gap", reason: "cell_error", banner: expect.stringContaining("checkpoint skipped (cell_error)") });
       const gapBranch = [assistant("A", "B"), result("A"), result("B")];
       expect(await store.findExactRestorableCheckpoint(expected(gapBranch, { ...staged.metadata })))
         .toMatchObject({ ok: false, reason: "mapping_missing" });
@@ -333,6 +335,10 @@ describe("Track B", () => {
         .toMatchObject({ ok: true, value: [4, 22, "current:read"] });
       await personalLibrary.save("factor", "() => 3");
       const fresh = await coordinator.initialize({ ...startup, branchEntries, createVm: createVm(() => {}, "fresh") });
+      if (fresh.kind === "fresh") {
+        expect(fresh.lostVarNames).toContain("tick");
+        expect(fresh.lostVarNames).not.toContain("doublePlus");
+      }
       expect(fresh).toMatchObject({ kind: "fresh", reason: "personalLibHash_mismatch", lostVarNames: expect.arrayContaining(["tick"]) });
       expect(await fresh.vm.runCell({ source: "[typeof tick, doublePlus(7)]" })).toMatchObject({ ok: true, value: ["undefined", 33] });
     } finally { await Promise.all(vms.map((vm) => vm.dispose())); }

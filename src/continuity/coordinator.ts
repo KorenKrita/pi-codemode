@@ -38,6 +38,8 @@ export interface InitializeContinuityOptions {
   rewriterHash: string;
   trustContext: unknown;
   createVm?: () => VmClient;
+  /** Skip snapshot restoration (used by explicit recycle() to start a clean heap with Track A helpers). */
+  skipSnapshotRestore?: boolean;
 }
 
 export interface ReusableCheckpoint {
@@ -67,6 +69,8 @@ export interface PrepareCheckpointOptions extends CellQuiescence {
   vars: readonly VarSummary[];
   /** The checkpoint for the VM state immediately before this cell, not an earlier checkpoint across a gap. */
   previousCheckpoint?: ReusableCheckpoint;
+  /** Optional specific reason when bridgeSealed or guestQuiescent is false (defaults to "not_quiescent"). */
+  nonQuiescentReason?: string;
 }
 
 export interface PreparedCheckpoint {
@@ -120,10 +124,10 @@ export class ContinuityCoordinator {
         branchHelpersHash: computeBranchHelpersHash(branch),
         // An unknown index must never look like a verified empty library.
         personalLibHash: personal.hash ?? personalLibraryIntegrityFailed };
-      let reason = "snapshots_off";
+      let reason = options.skipSnapshotRestore ? "recycled" : "snapshots_off";
       let lostVarNames: string[] = [];
       let unknownLoss = false;
-      if (this.snapshotMode === "on") {
+      if (!options.skipSnapshotRestore && this.snapshotMode === "on") {
         if (!this.store) reason = "snapshot_store_unavailable";
         else if (personal.quarantined.length > 0) {
           reason = personalLibraryIntegrityFailed;
@@ -159,6 +163,15 @@ export class ContinuityCoordinator {
       }
       const installed = await installTrackAIntoVm(vm, branch, personal.helpers);
       const quarantined: ContinuityQuarantine[] = [...personal.quarantined, ...installed.quarantined];
+      const quarantinedBranchNames = new Set(
+        installed.quarantined.filter((item) => item.track === "branch").map((item) => item.name),
+      );
+      const preservedBranchNames = new Set(
+        [...branch.keys()].filter((name) => !quarantinedBranchNames.has(name)),
+      );
+      if (preservedBranchNames.size > 0 && lostVarNames.length > 0) {
+        lostVarNames = lostVarNames.filter((name) => !preservedBranchNames.has(name));
+      }
       const skipped = quarantined.map((item) => "scope" in item
         ? "personal library index (all personal helpers unavailable)"
         : `${item.track} helper ${JSON.stringify(item.name)}`);
@@ -179,7 +192,7 @@ export class ContinuityCoordinator {
     if (context.personalLibHash === personalLibraryIntegrityFailed) return gap(cellCallId, vars, personalLibraryIntegrityFailed);
     const oversized = bloatReason(memoryStats);
     if (oversized) return gap(cellCallId, vars, oversized, " Use recycle() to reclaim memory.");
-    if (!options.bridgeSealed || !options.guestQuiescent) return gap(cellCallId, vars, "not_quiescent");
+    if (!options.bridgeSealed || !options.guestQuiescent) return gap(cellCallId, vars, options.nonQuiescentReason ?? "not_quiescent");
     if (cleanCellCheck(options) && previousCheckpoint) {
       return { kind: "reuse", sessionId, invocationNonce, cleanReuseOfNonce: previousCheckpoint.invocationNonce,
         metadata: { ...context, cellCallId, memoryStats, vars: previousCheckpoint.vars } };

@@ -524,4 +524,83 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("recycle() with snapshots on does not trigger unpaired_codemode_call or misreport kept helpers as lost, and cell errors report cell_error gap", async () => {
+    const { SessionController } = await import("../src/pi-adapters/session-controller.ts");
+    const { resolveCodemodeConfig } = await import("../src/pi-adapters/config.ts");
+    const { randomBytes } = await import("node:crypto");
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-rec-snap-"));
+    const memKey = randomBytes(32);
+    const keyStore = {
+      available: true,
+      backendName: "memory-test",
+      async getOrCreateKey() { return memKey; },
+      async readKey() { return memKey; },
+      async deleteKey() {},
+    };
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const config = resolveCodemodeConfig(settings);
+    const controller = new SessionController(mock.pi, config, { keyStore });
+    const ctx = mock.makeCtx() as any;
+
+    try {
+      // Cell 1: create regular var + keep helper, then commit checkpoint at turn_end
+      mock.setBranch([
+        { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } },
+      ]);
+      const r1 = await controller.executeCodemodeCall(
+        "c1",
+        `const scratch = 7; await keep("triple", (x) => x * 3); return triple(scratch);`,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.text).toContain("21");
+      mock.setBranch([
+        ...ctx.sessionManager.getBranch(),
+        { id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } },
+      ]);
+      await controller.handleTurnEnd(["tr1"], ctx);
+
+      // Cell 2: call recycle() while c2 is still in-flight (not yet paired with a toolResult)
+      mock.setBranch([
+        ...ctx.sessionManager.getBranch(),
+        { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } },
+      ]);
+      const r2 = await controller.executeCodemodeCall("c2", `await recycle(); return "recycled";`, undefined, ctx);
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.text).toContain("[VM recycled; branch-kept helpers preserved.]");
+      mock.setBranch([
+        ...ctx.sessionManager.getBranch(),
+        { id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } },
+      ]);
+      await controller.handleTurnEnd(["tr2"], ctx);
+
+      // Cell 3: must NOT emit false unpaired_codemode_call / lost variables banner; kept helper triple works
+      mock.setBranch([
+        ...ctx.sessionManager.getBranch(),
+        { id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } },
+      ]);
+      const r3 = await controller.executeCodemodeCall(
+        "c3",
+        `return { t: triple(10), scratchType: typeof scratch };`,
+        undefined,
+        ctx,
+      );
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.text).not.toContain("unpaired_codemode_call");
+      expect(r3.text).not.toContain("lost variables");
+      expect(JSON.parse(r3.text)).toEqual({ t: 30, scratchType: "undefined" });
+
+      // Cell 4: runtime error reports checkpoint skipped (cell_error), not opaque not_quiescent
+      const r4 = await controller.executeCodemodeCall("c4", `throw new Error("boom");`, undefined, ctx);
+      expect(r4.ok).toBe(false);
+      expect(r4.text).toContain("checkpoint skipped (cell_error)");
+      expect(r4.text).not.toContain("not_quiescent");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
