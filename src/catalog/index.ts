@@ -1,6 +1,7 @@
 export {
   CORE_CODEMODE_DESCRIPTION,
   buildCodemodeLoadout,
+  scriptToolName,
   type CatalogNamespace,
   type CatalogNamespaceLookup,
   type CodemodeLoadout,

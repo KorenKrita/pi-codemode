@@ -34,25 +34,37 @@ export function resolveMcpServerTools(
   getNamespace: CatalogNamespaceLookup,
 ): McpServerResolution | undefined {
   const wanted = scriptToolName(serverName(serverQuery));
-  const matches = new Map<string, { tools: LoadoutToolInfo[]; description?: string; instructions?: string }>();
+  const allByNamespace = new Map<string, { tools: LoadoutToolInfo[]; description?: string; instructions?: string }>();
+  const matchedNamespaces = new Set<string>();
   for (const tool of callableTools) {
     const info = getNamespace(tool.name);
     const namespace = namespaceName(info);
     if (!namespace) continue;
+    let group = allByNamespace.get(namespace);
+    if (!group) {
+      group = {
+        tools: [tool],
+        ...(typeof info === "object" ? { description: info.description, instructions: info.instructions } : {}),
+      };
+      allByNamespace.set(namespace, group);
+    } else {
+      group.tools.push(tool);
+      if (typeof info === "object") {
+        if (!group.description && info.description) group.description = info.description;
+        if (!group.instructions && info.instructions) group.instructions = info.instructions;
+      }
+    }
     const aliases = typeof info === "object" ? (info.aliases ?? []) : [];
-    if (![namespace, ...aliases].some((name) => scriptToolName(serverName(name)) === wanted)) continue;
-    const group = matches.get(namespace);
-    if (group) group.tools.push(tool);
-    else matches.set(namespace, {
-      tools: [tool],
-      ...(typeof info === "object" ? { description: info.description, instructions: info.instructions } : {}),
-    });
+    if ([namespace, ...aliases].some((name) => scriptToolName(serverName(name)) === wanted)) {
+      matchedNamespaces.add(namespace);
+    }
   }
-  if (matches.size > 1) throw new McpAmbiguousServerError(serverQuery, [...matches.keys()].sort());
-  const match = matches.entries().next().value;
-  if (!match) return undefined;
+  if (matchedNamespaces.size > 1) throw new McpAmbiguousServerError(serverQuery, [...matchedNamespaces].sort());
+  const firstNamespace = matchedNamespaces.values().next().value;
+  if (!firstNamespace) return undefined;
+  const namespace: string = firstNamespace;
 
-  const [namespace, { tools, description, instructions }] = match;
+  const { tools, description, instructions } = allByNamespace.get(namespace)!;
   const prefix = `mcp__${serverName(namespace)}__`;
   const methods = new Map<string, LoadoutToolInfo[]>();
   for (const tool of tools) {

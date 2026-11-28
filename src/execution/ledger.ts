@@ -40,9 +40,10 @@ export interface EffectLedgerEntry {
 const MAX_DETAIL_CHARS = 300;
 const SECRET_PATTERNS = [
   /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  /(basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   /(sk-[A-Za-z0-9_-]{12,})/g,
   /(ghp_[A-Za-z0-9]{16,})/g,
-  /((?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?)([^\s"',}]{6,})/gi,
+  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*["']?)([^\s"',}]{4,})/gi,
 ];
 
 export function redactLedgerDetail(raw: string): string {
@@ -128,7 +129,11 @@ export class EffectLedger {
     if (outcome.jobId !== undefined) {
       tracked.entry.jobId = outcome.jobId;
     }
-    tracked.entry.retryAdvice = outcome.retryAdvice ?? defaultRetryAdvice(outcome.status);
+    let advice = outcome.retryAdvice ?? defaultRetryAdvice(outcome.status);
+    if (outcome.status === "abandoned" && advice === "safe_retry") {
+      advice = "verify_before_retry";
+    }
+    tracked.entry.retryAdvice = advice;
     return tracked.entry;
   }
 

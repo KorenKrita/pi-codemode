@@ -37,6 +37,8 @@ export interface WrapCellResult {
   hasTailReturnRewrite: boolean;
   /** 1-indexed user line where `return (...)` was injected, if any (column shifts by +8). */
   tailReturnUserLine: number | null;
+  /** All identifier names declared anywhere in the cell (including nested blocks/functions), used to detect shadowed builtins in keep(). */
+  allLocalDeclaredNames: string[];
 }
 
 const PARSE_PREFIX = '(async () => { "use strict";\n';
@@ -276,6 +278,59 @@ export function wrapCellSource(
   }
 
   const declaredBindings = Array.from(declaredMap.values());
+  const allLocalDeclaredSet = new Set<string>(declaredMap.keys());
+  const collectAnyDecls = (node: AcornNode | null | undefined): void => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "VariableDeclaration") {
+      for (const decl of (node.declarations as AcornNode[]) ?? []) {
+        const ids: AcornNode[] = [];
+        collectPatternIdentifiers(decl.id as AcornNode, ids);
+        for (const id of ids) {
+          if (typeof id.name === "string") allLocalDeclaredSet.add(id.name);
+        }
+      }
+    } else if (
+      (node.type === "FunctionDeclaration" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ClassDeclaration" ||
+        node.type === "ClassExpression") &&
+      node.id &&
+      typeof (node.id as AcornNode).name === "string"
+    ) {
+      allLocalDeclaredSet.add((node.id as AcornNode).name as string);
+    } else if (node.type === "CatchClause" && node.param) {
+      const ids: AcornNode[] = [];
+      collectPatternIdentifiers(node.param as AcornNode, ids);
+      for (const id of ids) {
+        if (typeof id.name === "string") allLocalDeclaredSet.add(id.name);
+      }
+    }
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression"
+    ) {
+      for (const p of (node.params as AcornNode[]) ?? []) {
+        const ids: AcornNode[] = [];
+        collectPatternIdentifiers(p, ids);
+        for (const id of ids) {
+          if (typeof id.name === "string") allLocalDeclaredSet.add(id.name);
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "loc" || k === "start" || k === "end") continue;
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          if (item && typeof item === "object" && "type" in item) collectAnyDecls(item as AcornNode);
+        }
+      } else if (v && typeof v === "object" && "type" in v) {
+        collectAnyDecls(v as AcornNode);
+      }
+    }
+  };
+  for (const stmt of userStmts) collectAnyDecls(stmt);
+  const allLocalDeclaredNames = Array.from(allLocalDeclaredSet).sort();
   const skipImport = new Set(declaredMap.keys());
 
   // 3. Advisory escape lint on edit/write/modify template literals.
@@ -334,26 +389,26 @@ export function wrapCellSource(
 
   const importStmts = importedEntries.map(([name, kind]) => {
     const declKw = kind === "const" ? "const" : "let";
-    return `${declKw} ${name} = globalThis.__cm_get(${JSON.stringify(name)});`;
+    return `${declKw} ${name} = __cm_get(${JSON.stringify(name)});`;
   });
 
   const writeBackStmts = importedEntries
     .filter(([, kind]) => kind !== "const")
-    .map(([name, kind]) => `globalThis.__cm_set(${JSON.stringify(name)}, ${name}, ${JSON.stringify(kind)});`);
+    .map(([name, kind]) => `__cm_set(${JSON.stringify(name)}, ${name}, ${JSON.stringify(kind)});`);
 
   const publishNewStmts = declaredBindings.map(
-    (d) => `try { globalThis.__cm_set(${JSON.stringify(d.name)}, ${d.name}, ${JSON.stringify(d.kind)}); } catch {}`,
+    (d) => `try { __cm_set(${JSON.stringify(d.name)}, ${d.name}, ${JSON.stringify(d.kind)}); __cm_pub.push(${JSON.stringify(d.name)}); } catch {}`,
   );
 
-  const publishBody = [...writeBackStmts, ...publishNewStmts].join(" ");
+  const publishBody = `const __cm_pub = []; ${[...writeBackStmts, ...publishNewStmts].join(" ")} return __cm_pub;`;
   const headerParts = [
-    '(async () => { "use strict";',
+    '((__cm_g, __cm_def, __cm_get, __cm_set) => (async () => { "use strict";',
     ...importStmts,
-    `Object.defineProperty(globalThis, "__cellPublish", { value: () => { ${publishBody} }, configurable: true, writable: true, enumerable: false });`,
+    `__cm_def(__cm_g, "__cellPublish", { value: () => { ${publishBody} }, configurable: true, writable: true, enumerable: false });`,
   ];
   const singleLineHeader = headerParts.join(" ");
 
-  const wrappedSource = `${singleLineHeader}\n${bodySource}\n;})()`;
+  const wrappedSource = `${singleLineHeader}\n${bodySource}\n;})())(globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set)`;
 
   return {
     wrappedSource,
@@ -362,5 +417,6 @@ export function wrapCellSource(
     lintWarnings,
     hasTailReturnRewrite,
     tailReturnUserLine,
+    allLocalDeclaredNames,
   };
 }

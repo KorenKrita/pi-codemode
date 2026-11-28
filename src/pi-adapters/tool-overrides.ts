@@ -156,7 +156,11 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           );
         }
 
-        const expectedHash = params.expectedHash ?? target.expectedHash;
+        // NEVER allow caller params.expectedHash to override the chain-validated target.expectedHash!
+        if (params.expectedHash !== undefined && params.expectedHash !== target.expectedHash) {
+          throw new Error(`Undo write failed for ${params.path} (HASH_MISMATCH)`);
+        }
+        const expectedHash = target.expectedHash;
         try {
           const res = await writeIfLocal({
             filePath: absPath,
@@ -184,6 +188,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
 
       const preInfo = await readLocalFileWithHash(absPath);
+      // Pre-mutation undo quota check (SPEC §5.4): refuse oversize preimage BEFORE mutating disk!
+      undoStore.assertCanRecord(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = Buffer.from(params.content, "utf8");
       const res = await writeIfLocal({
@@ -254,6 +260,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw new Error(`edit("${params.path}") requires either content or oldText + newText`);
       }
 
+      // Pre-mutation undo quota check (SPEC §5.4): refuse oversize preimage BEFORE mutating disk!
+      undoStore.assertCanRecord(preInfo.bytes);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = Buffer.from(nextContent, "utf8");
       const res = await writeIfLocal({
@@ -332,11 +340,16 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
 
       const exitCode = initial.receipt?.exitCode ?? null;
       const output = initial.tail ?? "";
-      const nonZero = exitCode !== 0 && !params.nothrow;
+      const killedBy = initial.receipt?.killedBy;
+      const wasKilled = initial.status === "killed" || Boolean(killedBy);
+      const nonZero = (exitCode !== 0 || wasKilled) && !params.nothrow;
 
       if (nonZero) {
+        const statusInfo = wasKilled
+          ? `, status=${initial.status}${killedBy ? `, killedBy=${killedBy}` : ""}`
+          : "";
         throw new Error(
-          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "signal"})${output ? `:\n${output}` : ""}`,
+          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "signal"}${statusInfo})${output ? `:\n${output}` : ""}`,
         );
       }
 

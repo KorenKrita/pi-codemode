@@ -47,12 +47,23 @@ export async function writeIfLocal(opts: {
   );
   const alreadyExists = () => new WriteIfError("ALREADY_EXISTS", `File already exists: ${filePath}`);
 
+  // Capture referent BEFORE queuing so a symlink retargeted while waiting in queue is rejected.
+  let submittedRealPath: string | undefined;
+  try {
+    submittedRealPath = await realpath(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
   return queue.run(filePath, async () => {
     let existingPath: string | undefined;
     try {
       existingPath = await realpath(filePath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    if (submittedRealPath !== undefined && existingPath !== submittedRealPath) {
+      throw new WriteIfError("HASH_MISMATCH", `Path resolved to a different target while queued: ${filePath}`);
     }
     // Replace the referent, not the symlink used to reach it.
     const target = existingPath ?? filePath;
@@ -120,7 +131,14 @@ export async function writeIfLocal(opts: {
 }
 
 export function applyEdits(original: string, edits: Array<[string, string]>): string {
-  const matches = edits.map(([oldStr, replacement], i) => {
+  if (!Array.isArray(edits)) {
+    throw new TypeError("edits must be an array of [oldStr, newStr] tuples");
+  }
+  const matches = edits.map((tuple, i) => {
+    if (!Array.isArray(tuple) || tuple.length !== 2 || typeof tuple[0] !== "string" || typeof tuple[1] !== "string") {
+      throw new TypeError(`Edit ${i + 1}: expected a [string, string] tuple`);
+    }
+    const [oldStr, replacement] = tuple;
     if (oldStr === "") throw new Error(`Edit ${i + 1}: empty match is not allowed`);
     const start = original.indexOf(oldStr);
     if (start === -1) throw new Error(`Edit ${i + 1}: no match in original text`);

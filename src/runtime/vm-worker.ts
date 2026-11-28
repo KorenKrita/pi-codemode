@@ -126,6 +126,29 @@ function createInterruptHandler(): () => boolean {
   };
 }
 
+function invokeCellPublish(
+  targetVm: QuickJSType,
+  declaredNames: readonly string[],
+): { publishedBindings: string[]; discardedBindings: string[] } {
+  try {
+    const raw = targetVm
+      .evalCode(
+        '(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; return typeof fn === "function" ? JSON.stringify(fn() ?? []) : "[]"; })()',
+      )
+      .consume((h) => h.toString());
+    const parsed = JSON.parse(raw);
+    const published = Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string")
+      : [];
+    const pubSet = new Set(published);
+    const discarded = declaredNames.filter((n) => !pubSet.has(n));
+    return { publishedBindings: published, discardedBindings: discarded };
+  } catch {
+    safeDeletePublish(targetVm);
+    return { publishedBindings: [], discardedBindings: [...declaredNames] };
+  }
+}
+
 function sampleMemoryStats(targetVm: QuickJSType): VmMemoryStats {
   const preGc = targetVm.getAllocatedSize();
   if (preGc > peakAllocatedBytes) peakAllocatedBytes = preGc;
@@ -381,11 +404,13 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
 
   if ("value" in settled) {
     let val: unknown;
+    let pubResult: { publishedBindings: string[]; discardedBindings: string[] } = {
+      publishedBindings: [],
+      discardedBindings: [...cell.declaredNames],
+    };
     try {
       // Commit __cellPublish ONLY on fulfillment with zero pump errors (SPEC §2.4).
-      targetVm
-        .evalCode('if (typeof globalThis.__cellPublish === "function") { globalThis.__cellPublish(); delete globalThis.__cellPublish; }')
-        .dispose();
+      pubResult = invokeCellPublish(targetVm, cell.declaredNames);
       // Store last result into `_` inside VM.
       targetVm.setProp(targetVm.global, "__cm_tmp_res", settled.value);
       targetVm.evalCode("globalThis.__cm_set_last_result(globalThis.__cm_tmp_res); delete globalThis.__cm_tmp_res;").dispose();
@@ -396,8 +421,8 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     respond(cell.reqId, true, {
       ok: true,
       value: val,
-      publishedBindings: cell.declaredNames,
-      discardedBindings: [],
+      publishedBindings: pubResult.publishedBindings,
+      discardedBindings: pubResult.discardedBindings,
       outputs: cell.outputs,
       lintWarnings: [],
       memoryStats: sampleMemoryStats(targetVm),
@@ -423,14 +448,12 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   }
 
   if (isExit) {
-    targetVm
-      .evalCode('if (typeof globalThis.__cellPublish === "function") { globalThis.__cellPublish(); delete globalThis.__cellPublish; }')
-      .dispose();
+    const pubResult = invokeCellPublish(targetVm, cell.declaredNames);
     respond(cell.reqId, true, {
       ok: true,
       value: undefined,
-      publishedBindings: cell.declaredNames,
-      discardedBindings: [],
+      publishedBindings: pubResult.publishedBindings,
+      discardedBindings: pubResult.discardedBindings,
       outputs: cell.outputs,
       lintWarnings: [],
       memoryStats: sampleMemoryStats(targetVm),
@@ -634,18 +657,14 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         clearPendingCellHandles(cell);
 
         // Terminal control & waitFor seal: explicitly publish initialized bindings (SPEC §1.2.3 & §6.2.2)
-        try {
-          vm.evalCode('if (typeof globalThis.__cellPublish === "function") { globalThis.__cellPublish(); delete globalThis.__cellPublish; }').dispose();
-        } catch {
-          safeDeletePublish(vm);
-        }
+        const pubResult = invokeCellPublish(vm, cell.declaredNames);
 
         const stats = sampleMemoryStats(vm);
         respond(cell.reqId, true, {
           ok: true,
           value: undefined,
-          publishedBindings: cell.declaredNames,
-          discardedBindings: [],
+          publishedBindings: pubResult.publishedBindings,
+          discardedBindings: pubResult.discardedBindings,
           outputs: cell.outputs,
           lintWarnings: [],
           memoryStats: stats,

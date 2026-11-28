@@ -5,6 +5,7 @@ import {
   describeTool,
   formatJsonSchemaAsTs,
   help,
+  scriptToolName,
   resolveMcpServerTools,
   searchTools,
   type CatalogSnapshot,
@@ -78,6 +79,8 @@ export type TerminalControlHandler = (
 export interface CellRunnerDeps {
   sessionId: string;
   branchId: string;
+  branchAncestorIds?: ReadonlySet<string>;
+  onJobWatchForWakeup?: (jobId: string) => void;
   cwd: string;
   vm: VmClient;
   undoStore: UndoStore;
@@ -201,9 +204,20 @@ export class CellRunner {
       }
 
       if (!outcome.isError) {
+        const sc = outcome.structuredContent;
+        const jobId = typeof sc?.jobId === "string" ? sc.jobId : undefined;
+        let okStatus: "ok" | "detached" | "killed" = "ok";
+        if (toolName === "bash" && sc) {
+          if (sc.status === "killed" || sc.status === "timed_out") {
+            okStatus = "killed";
+          } else if (sc.detached === true || sc.status === "detached" || sc.status === "running") {
+            okStatus = "detached";
+          }
+        }
         ledger.finish(effectId, {
-          status: "ok",
+          status: okStatus,
           detail: outcome.text.slice(0, 120),
+          jobId,
         });
         return outcome;
       }
@@ -227,9 +241,19 @@ export class CellRunner {
         throw new Error(outcome.text);
       }
 
+      const errSc = outcome.structuredContent;
+      const errDetails = outcome.details;
+      const errJobId = typeof errSc?.jobId === "string" ? errSc.jobId : typeof errDetails?.jobId === "string" ? errDetails.jobId : undefined;
+      const wasKilled =
+        Boolean(effectiveSignal?.aborted) ||
+        errSc?.status === "killed" ||
+        errSc?.status === "timed_out" ||
+        Boolean(errDetails?.killedBy) ||
+        /\bstatus=(?:killed|timed_out)\b|\bkilledBy=/i.test(outcome.text);
       ledger.finish(effectId, {
-        status: effectiveSignal?.aborted ? "killed" : "failed",
+        status: wasKilled ? "killed" : "failed",
         detail: outcome.text,
+        jobId: errJobId,
       });
       throw new Error(outcome.text);
     };
@@ -316,8 +340,33 @@ export class CellRunner {
 
         // ---- Direct & MCP Tools ----
         case "tool": {
-          const toolName = String(args[0] ?? "");
+          const requestedName = String(args[0] ?? "");
           const toolArgs = args[1] ?? {};
+          const snap = liveCatalog();
+          let toolName = requestedName;
+          if (!snap.callable.some((t) => t.name === requestedName)) {
+            const norm = scriptToolName(requestedName);
+            const aliasMatches = snap.callable.filter((t) => scriptToolName(t.name) === norm);
+            if (aliasMatches.length === 1) {
+              toolName = aliasMatches[0]!.name;
+            } else if (aliasMatches.length > 1) {
+              throw new Error(
+                `Ambiguous tool name "${requestedName}": matches ${aliasMatches.map((t) => t.name).sort().join(", ")}`,
+              );
+            }
+          }
+          // Generic tools.<terminal> calls MUST still latch sibling codemode calls in the same assistant turn.
+          const terminalKind: TerminalControlKind | null =
+            toolName === "ask_user_question"
+              ? "ask"
+              : toolName === "advisor"
+                ? "advisor"
+                : toolName === "new_context"
+                  ? "new_context"
+                  : null;
+          if (terminalKind && assistantEntryId) {
+            this.deps.batchLatch.latch(assistantEntryId, terminalKind, toolCallId);
+          }
           const outcome = await runNestedTool(toolName, "tool", toolArgs);
           return outcome.structuredContent ?? outcome.text;
         }
@@ -340,6 +389,7 @@ export class CellRunner {
           const serverName = String(args[0] ?? "");
           const methodName = String(args[1] ?? "");
           const toolArgs = args[2] ?? {};
+          const exactOnly = Boolean(args[3]);
           const snap = liveCatalog();
           const resolved = resolveMcpServerTools(
             serverName,
@@ -349,7 +399,8 @@ export class CellRunner {
           if (!resolved) {
             throw new Error(`MCP server "${serverName}" not found in live callable catalog`);
           }
-          const tool = resolved.resolveMethod(methodName) ?? resolved.$call(methodName);
+          const tool = exactOnly ? resolved.$call(methodName) : resolved.resolveMethod(methodName);
+          // resolved above with exactOnly handling
           if (!tool) {
             throw new Error(`Tool "${methodName}" not found on MCP server "${serverName}"`);
           }
@@ -478,6 +529,7 @@ export class CellRunner {
           const undoToken = await this.deps.undoStore.prepareUndo({
             sessionId: this.deps.sessionId,
             branchId: this.deps.branchId,
+            branchAncestorIds: this.deps.branchAncestorIds,
             filePath: abs,
             steps,
             currentHash: cur.hash,
@@ -500,7 +552,7 @@ export class CellRunner {
 
         case "undo_list": {
           const filePath = args[0] ? resolvePath(String(args[0])) : undefined;
-          return this.deps.undoStore.list(this.deps.branchId, filePath);
+          return this.deps.undoStore.list(this.deps.branchId, filePath, this.deps.branchAncestorIds);
         }
 
         // ---- Shell & Unified Jobs ----
@@ -526,6 +578,9 @@ export class CellRunner {
             if (explicitWaitFor && waitForMs === 0) {
               // Explicit .waitFor(0) returns job handle WITHOUT sealing the cell (SPEC §6.2.2)
               return sc;
+            }
+            if (jobId) {
+              this.deps.onJobWatchForWakeup?.(jobId);
             }
             if (!explicitWaitFor) {
               // Implicit default observation budget expired -> fail-closed seal + job_pending
@@ -553,6 +608,57 @@ export class CellRunner {
         case "job": {
           const jobId = String(args[0] ?? "");
           return this.deps.jobManager.status(jobId, this.deps.branchId);
+        }
+
+        case "job_wait_for": {
+          checkAdmission("job_wait_for", "job_wait_for");
+          const jobId = String(args[0] ?? "");
+          const ms = args[1] === undefined ? defaultWaitForMs : Math.max(0, Number(args[1]));
+          const waitRes = await this.deps.jobManager.waitFor(jobId, ms, signal, this.deps.branchId);
+          if (waitRes.outcome !== "finished") {
+            this.deps.onJobWatchForWakeup?.(jobId);
+          } else if (waitRes.status === "killed") {
+            const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId });
+            ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
+          }
+          return waitRes;
+        }
+
+        case "job_tail": {
+          checkAdmission("job_tail", "job_tail");
+          const jobId = String(args[0] ?? "");
+          const opts = (args[1] as { bytes?: number } | undefined) ?? {};
+          return this.deps.jobManager.tail(jobId, { ...opts, branchId: this.deps.branchId });
+        }
+
+        case "job_kill": {
+          checkAdmission("job_kill", "job_kill");
+          const jobId = String(args[0] ?? "");
+          const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId });
+          try {
+            const res = await this.deps.jobManager.kill(jobId, this.deps.branchId);
+            ledger.finish(eff, { status: "killed", jobId, detail: `killed job ${jobId}` });
+            return res;
+          } catch (err) {
+            ledger.finish(eff, {
+              status: "failed",
+              jobId,
+              detail: err instanceof Error ? err.message : String(err),
+            });
+            throw err;
+          }
+        }
+
+        case "job_status": {
+          const jobId = String(args[0] ?? "");
+          return this.deps.jobManager.status(jobId, this.deps.branchId);
+        }
+
+        case "job_adopt": {
+          checkAdmission("job_adopt", "job_adopt");
+          const jobId = String(args[0] ?? "");
+          const reason = typeof args[1] === "string" && args[1].trim() ? args[1] : "explicit adopt";
+          return this.deps.jobManager.adopt(jobId, this.deps.branchId, reason);
         }
 
         // ---- Search & Data Plane Helpers ----
@@ -604,7 +710,10 @@ export class CellRunner {
           const name = String(args[0] ?? "");
           const fnSource = String(args[1] ?? "");
           const existingNames = new Set(this.deps.getActiveKeepHelpers().keys());
-          const validation = validateKeepHelper(name, fnSource, existingNames);
+          const shadowedNames = new Set(
+            this.deps.vm.getCurrentCellLocalDeclaredNames().filter((n) => !existingNames.has(n)),
+          );
+          const validation = validateKeepHelper(name, fnSource, existingNames, shadowedNames);
           if (!validation.ok) {
             throw new Error(validation.error);
           }

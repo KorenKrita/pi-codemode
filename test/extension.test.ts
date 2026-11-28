@@ -11,9 +11,9 @@ const { NestedCallRecorder } = (await import(
   join(import.meta.dir, "../node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js")
 )) as {
   NestedCallRecorder: new () => {
-    start(id: string, name: string, args: unknown): void;
-    end(id: string, isError: boolean, resultText?: string): void;
-    finish(): unknown[];
+    start(toolCall: { id: string; name: string; arguments?: unknown }): unknown;
+    finish(record: unknown, isError: boolean, errorText?: string): void;
+    snapshot(): { calls: Array<Record<string, unknown>>; complete: boolean } | undefined;
   };
 };
 
@@ -78,29 +78,25 @@ function createMockPi(cwd: string, settings: Record<string, unknown> = {}) {
     tools: [...tools.values()],
     async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
       const callId = `nested-${Math.random().toString(36).slice(2, 8)}`;
-      recorder?.start(callId, name, args);
+      const rec = recorder?.start({ id: callId, name, arguments: args });
       if (blockWrite && name === "write") {
         const msg = "Blocked by policy hook";
-        recorder?.end(callId, true, msg);
-        return { isError: true, durationMs: 0, result: { content: [{ type: "text", text: msg }] } };
+        recorder?.finish(rec, true, msg);
+        return { isError: true, durationMs: 0, immediate: true, result: { content: [{ type: "text", text: msg }] } };
       }
       const def = tools.get(name);
       if (!def) {
         const msg = `Tool ${name} not found`;
-        recorder?.end(callId, true, msg);
-        return { isError: true, durationMs: 0, result: { content: [{ type: "text", text: msg }] } };
+        recorder?.finish(rec, true, msg);
+        return { isError: true, durationMs: 0, immediate: true, result: { content: [{ type: "text", text: msg }] } };
       }
       try {
         const res = await def.execute(callId, args as any, options?.signal, undefined, makeCtx(recorder, blockWrite) as any);
-        const text = (res.content ?? [])
-          .filter((c: any) => c.type === "text")
-          .map((c: any) => c.text)
-          .join("\n");
-        recorder?.end(callId, false, text);
+        recorder?.finish(rec, false);
         return { isError: false, durationMs: 2, result: res };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        recorder?.end(callId, true, msg);
+        recorder?.finish(rec, true, msg);
         return { isError: true, durationMs: 2, result: { content: [{ type: "text", text: msg }] } };
       }
     },
@@ -159,10 +155,14 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         undefined,
         mock.makeCtx(recBlocked, true) as any,
       );
-      const blockedJson = JSON.stringify({ nestedCalls: recBlocked.finish(), outer: resBlocked });
+      const blockedSnap = recBlocked.snapshot();
+      expect(blockedSnap).toBeDefined();
+      expect(blockedSnap!.calls.length).toBeGreaterThan(0);
+      expect((blockedSnap!.calls[0]!.arguments as Record<string, unknown>).undoToken).toBeString();
+      const blockedJson = JSON.stringify({ nestedCalls: blockedSnap, outer: resBlocked });
       expect(blockedJson).not.toContain(secretPreimage);
 
-      // Step 2b: undo succeeds -> verify real NestedCallRecorder has ZERO plaintext and file restored!
+      // Step 2b: undo succeeds -> verify real NestedCallRecorder captured call args AND has ZERO plaintext!
       const recOk = new NestedCallRecorder();
       const resOk = await codemodeTool.execute(
         "tc-undo-ok",
@@ -171,10 +171,40 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         undefined,
         mock.makeCtx(recOk, false) as any,
       );
-      const okJson = JSON.stringify({ nestedCalls: recOk.finish(), outer: resOk });
+      const okSnap = recOk.snapshot();
+      expect(okSnap).toBeDefined();
+      expect(okSnap!.calls.length).toBeGreaterThan(0);
+      expect((okSnap!.calls[0]!.arguments as Record<string, unknown>).undoToken).toBeString();
+      const okJson = JSON.stringify({ nestedCalls: okSnap, outer: resOk });
       expect(okJson).not.toContain(secretPreimage);
       expect(await readFile(filePath, "utf8")).toBe(secretPreimage);
 
+      // Step 2b2: undo backend error (HASH_MISMATCH after token issued) -> ZERO plaintext leak
+      await codemodeTool.execute(
+        "tc-edit-2",
+        { code: `await edit("secret.txt", "TOP_SECRET_SENTINEL_XYZ_987654321", "CLEAN_V2");` },
+        undefined,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      const recErr = new NestedCallRecorder();
+      const tokenForMismatch = await controller.getUndoStore().prepareUndo({
+        sessionId: "sess-ext-1",
+        branchId: "branch-1",
+        filePath,
+        steps: 1,
+        currentHash: (await import("../src/files/index.ts")).computeContentHash(Buffer.from("CLEAN_V2")),
+      });
+      await writeFile(filePath, "EXTERNAL_TAMPER", "utf8");
+      const errCtx = mock.makeCtx(recErr, false);
+      const errOutcome = await errCtx.executeTool("write", { path: "secret.txt", undoToken: tokenForMismatch });
+      expect(errOutcome.isError).toBe(true);
+      const errSnap = recErr.snapshot();
+      expect(errSnap).toBeDefined();
+      expect(errSnap!.calls.length).toBe(1);
+      const errJson = JSON.stringify({ nestedCalls: errSnap, outcome: errOutcome });
+      expect(errJson).not.toContain(secretPreimage);
+      expect(errJson).toContain("HASH_MISMATCH");
       // Step 2c: forged/replayed undoToken directly against write override -> rejected with ZERO plaintext
       const writeTool = mock.tools.get("write")!;
       await expect(

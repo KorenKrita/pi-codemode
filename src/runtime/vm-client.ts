@@ -77,6 +77,11 @@ export class VmClient {
 
   private child: ChildProcess | null = null;
   private initInfo: VmInitInfo | null = null;
+  private currentCellLocalDeclaredNames: string[] = [];
+
+  getCurrentCellLocalDeclaredNames(): readonly string[] {
+    return this.currentCellLocalDeclaredNames;
+  }
   private pendingReqs = new Map<string, PendingReq>();
   private reqSeq = 1;
   private disposed = false;
@@ -175,7 +180,7 @@ export class VmClient {
     // 2. Fetch existing bindings meta & wrap cell
     const meta = (await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>;
     const wrapped = wrapCellSource(stripped.jsSource, meta);
-
+    this.currentCellLocalDeclaredNames = wrapped.allLocalDeclaredNames;
     const cpuBudgetMs = options.cpuBudgetMs ?? this.defaultCpuBudgetMs;
     const wallTimeoutMs = options.wallTimeoutMs ?? parsedOpts.options.timeout_ms ?? this.defaultWallTimeoutMs;
 
@@ -221,6 +226,7 @@ export class VmClient {
       if (wallTimer) clearTimeout(wallTimer);
       if (killTimer) clearTimeout(killTimer);
       if (options.signal) options.signal.removeEventListener("abort", onAbort);
+      this.currentCellLocalDeclaredNames = [];
     }
   }
 

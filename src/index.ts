@@ -86,6 +86,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
 
     // 3. Lifecycle hooks
     pi.on("tool_execution_start", (event, ctx) => {
+      controller.markToolExecutionStarted(event.parentToolCallId, event.toolName);
       if (!event.parentToolCallId) {
         controller.handleTopLevelTerminalStart(event.toolName, event.toolCallId, ctx);
       }

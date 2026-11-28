@@ -116,6 +116,12 @@ export function modify(bytes: Buffer | Uint8Array, fn: (lfText: string) => strin
   for (let j = 0; j < result.length - 1; j++) {
     if (result[j]!.eol === "") result[j]!.eol = dominant;
   }
+  // Prevent an isolated CR followed by an empty LF line from coalescing into a single CRLF.
+  for (let j = 1; j < result.length; j++) {
+    if (result[j - 1]!.eol === "\r" && result[j]!.text === "" && result[j]!.eol === "\n") {
+      result[j]!.eol = "\r";
+    }
+  }
   const body = Buffer.from(result.map(({ text, eol }) => text + eol).join(""), "utf8");
   return hasBom ? Buffer.concat([BOM, body]) : body;
 }

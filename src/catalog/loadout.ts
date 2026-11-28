@@ -84,7 +84,7 @@ export function scriptToolName(name: string): string {
 }
 
 export function isCallableExposure(exposure: string | undefined): boolean {
-  return exposure !== "hidden" && exposure !== "model-only";
+  return exposure !== "hidden" && exposure !== "model-only" && exposure !== "deferred";
 }
 
 function firstSentence(description = ""): string {
@@ -118,8 +118,12 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
 
     if ((declared.has(name) && !hidden.has(name)) || WRAPPED_TOOLS.has(name) || TERMINAL_CONTROLS.has(scriptToolName(name))) continue;
     const namespace = namespaceName(loadout.getNamespace(name));
-    if (opts.hasMcpServersSection !== false && namespace &&
-        (name.startsWith("mcp__") || namespace.startsWith("mcp__"))) continue;
+    if (
+      opts.hasMcpServersSection !== false &&
+      exposure !== "direct" &&
+      namespace &&
+      (name.startsWith("mcp__") || namespace.startsWith("mcp__"))
+    ) continue;
     if (t3Prefixes.some((prefix) => name.startsWith(prefix))) continue;
     indexedExternalTools.push({
       name,

@@ -42,7 +42,12 @@ export function isKeepIdentifier(name: string): boolean {
   }
 }
 
-export function analyzeKeepHelper(name: string, fnSource: string, existingKeepNames: ReadonlySet<string>) {
+export function analyzeKeepHelper(
+  name: string,
+  fnSource: string,
+  existingKeepNames: ReadonlySet<string>,
+  shadowedNames?: ReadonlySet<string>,
+) {
   if (!isKeepIdentifier(name)) return { ok: false, error: `Invalid or reserved keep helper name: ${name}` } as const;
 
   let fn: Ast;
@@ -162,6 +167,12 @@ export function analyzeKeepHelper(name: string, fnSource: string, existingKeepNa
     let binding: Scope | undefined = at;
     while (binding && !binding.names.has(ref)) binding = binding.parent;
     if (binding || ref === name) continue;
+    if (shadowedNames?.has(ref)) {
+      return {
+        ok: false,
+        error: `keep helper ${name} references locally shadowed identifier ${ref}; pass it as a parameter`,
+      } as const;
+    }
     if (existingKeepNames.has(ref)) dependencies.add(ref);
     else if (!BUILTINS.has(ref) && !HOST_GLOBAL_NAME_SET.has(ref)) {
       return { ok: false, error: `keep helper ${name} references free identifier ${ref}; pass it as a parameter` } as const;
@@ -171,9 +182,13 @@ export function analyzeKeepHelper(name: string, fnSource: string, existingKeepNa
   return { ok: true, canonicalSource, sha256: createHash("sha256").update(canonicalSource).digest("hex"), dependencies } as const;
 }
 
-export function validateKeepHelper(name: string, fnSource: string, existingKeepNames: ReadonlySet<string>):
-  { ok: true; canonicalSource: string; sha256: string } | { ok: false; error: string } {
-  const result = analyzeKeepHelper(name, fnSource, existingKeepNames);
+export function validateKeepHelper(
+  name: string,
+  fnSource: string,
+  existingKeepNames: ReadonlySet<string>,
+  shadowedNames?: ReadonlySet<string>,
+): { ok: true; canonicalSource: string; sha256: string } | { ok: false; error: string } {
+  const result = analyzeKeepHelper(name, fnSource, existingKeepNames, shadowedNames);
   if (!result.ok) return result;
   return { ok: true, canonicalSource: result.canonicalSource, sha256: result.sha256 };
 }

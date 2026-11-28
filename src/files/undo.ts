@@ -101,6 +101,13 @@ export class UndoStore {
     }
   }
 
+  assertCanRecord(preBytes: Buffer | Uint8Array | null): void {
+    const byteLength = preBytes?.byteLength ?? 0;
+    if (byteLength > MAX_BYTES) {
+      throw new Error("Undo preimage exceeds the 50 MiB quota");
+    }
+  }
+
   recordMutation(mutation: UndoMutation): Promise<UndoEntry> {
     const byteLength = mutation.preBytes?.byteLength ?? 0;
     if (byteLength > MAX_BYTES) return Promise.reject(new Error("Undo preimage exceeds the 50 MiB quota"));
@@ -126,10 +133,15 @@ export class UndoStore {
     });
   }
 
-  list(branchId?: string, filePath?: string): Promise<UndoEntry[]> {
+  list(branchId?: string, filePath?: string, branchAncestorIds?: ReadonlySet<string>): Promise<UndoEntry[]> {
     const path = filePath === undefined ? undefined : resolve(filePath);
     return this.run(() => [...this.entries.values()]
-      .filter(({ meta }) => (branchId === undefined || meta.branchId === branchId) && (path === undefined || meta.filePath === path))
+      .filter(({ meta }) => {
+        const branchOk = branchAncestorIds
+          ? branchAncestorIds.has(meta.branchId)
+          : branchId === undefined || meta.branchId === branchId;
+        return branchOk && (path === undefined || meta.filePath === path);
+      })
       .map(({ meta }) => this.summary(meta)));
   }
 
@@ -142,16 +154,20 @@ export class UndoStore {
   prepareUndo(opts: {
     sessionId: string;
     branchId: string;
+    branchAncestorIds?: ReadonlySet<string>;
     filePath: string;
     steps: number;
     currentHash: string;
   }): Promise<string> {
-    const { sessionId, branchId, steps, currentHash } = opts;
+    const { sessionId, branchId, branchAncestorIds, steps, currentHash } = opts;
     const filePath = resolve(opts.filePath);
     if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(new Error("Undo steps must be a positive integer"));
     return this.run(async () => {
       const chain = [...this.entries.values()]
-        .filter(({ meta }) => meta.branchId === branchId && meta.filePath === filePath)
+        .filter(({ meta }) => {
+          const branchOk = branchAncestorIds ? branchAncestorIds.has(meta.branchId) : meta.branchId === branchId;
+          return branchOk && meta.filePath === filePath;
+        })
         .slice(-steps);
       if (chain.length !== steps) throw new Error("Not enough undo history for this branch and file");
       let expected = currentHash;

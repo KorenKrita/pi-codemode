@@ -150,6 +150,14 @@ export const PRELUDE_SOURCE = `
   defineLocked(globalThis, "__cm_get_last_result", () => lastResult, false);
   defineLocked(globalThis, "__cm_set_personal", (name, fn) => { personalLib[name] = fn; }, false);
   defineLocked(globalThis, "__cm_delete_personal", (name) => { delete personalLib[name]; }, false);
+  defineLocked(globalThis, "__cm_def_pub", (fn) => {
+    Object.defineProperty(globalThis, "__cellPublish", {
+      value: fn,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    });
+  }, false);
 
   const callHost = (op, args) => {
     return globalThis.__cm_host_call(op, JSON.stringify(args ?? []));
@@ -201,7 +209,7 @@ export const PRELUDE_SOURCE = `
         if (MCP_RESERVED.has(prop)) return undefined;
         if (prop === "$tools") return () => callHost("mcp_tools", [serverName]);
         if (prop === "$help") return (toolName) => callHost("help", [toolName ? serverName + "." + toolName : serverName]);
-        if (prop === "$call") return (exactName, args) => callHost("mcp_call", [serverName, exactName, args ?? {}]);
+        if (prop === "$call") return (exactName, args) => callHost("mcp_call", [serverName, exactName, args ?? {}, true]);
         return (args) => callHost("mcp_call", [serverName, prop, args ?? {}]);
       },
     });
@@ -225,7 +233,18 @@ export const PRELUDE_SOURCE = `
       survive: Boolean(opts.survive),
       mode: opts.mode || "full",
     };
-    const run = () => callHost("shell", [cfg]);
+    const attachJobMethods = (val) => {
+      if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
+      const id = val.jobId;
+      return Object.assign(val, {
+        waitFor: (ms) => callHost("job_wait_for", [id, ms]).then(attachJobMethods),
+        tail: (opts) => callHost("job_tail", [id, opts]),
+        kill: () => callHost("job_kill", [id]),
+        status: () => callHost("job_status", [id]).then(attachJobMethods),
+        adopt: (reason) => callHost("job_adopt", [id, reason]),
+      });
+    };
+    const run = () => callHost("shell", [cfg]).then(attachJobMethods);
     const builder = {
       cwd(dir) { return makeShellBuilder(command, { ...cfg, cwd: dir }); },
       timeout(ms) { return makeShellBuilder(command, { ...cfg, timeoutMs: ms }); },
@@ -351,7 +370,17 @@ export const PRELUDE_SOURCE = `
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
     jobs: () => callHost("jobs", []),
-    job: (id) => callHost("job", [id]),
+    job: (id) => callHost("job", [id]).then((val) => {
+      if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
+      const jid = val.jobId;
+      return Object.assign(val, {
+        waitFor: (ms) => callHost("job_wait_for", [jid, ms]),
+        tail: (opts) => callHost("job_tail", [jid, opts]),
+        kill: () => callHost("job_kill", [jid]),
+        status: () => callHost("job_status", [jid]),
+        adopt: (reason) => callHost("job_adopt", [jid, reason]),
+      });
+    }),
     undo: undoFn,
     store: (k, v) => callHost("store", [k, v]),
     load: (k) => callHost("load", [k]),

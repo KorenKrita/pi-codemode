@@ -202,7 +202,7 @@ export class JobManager {
     const entry: Entry = {
       jobId, commandSummary: "Shell command", ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
     };
-    const handle = (initial: WaitResult, detached = false) => new JobHandle(this, jobId, opts.branchId, detached, initial);
+    const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial);
     if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false) });
     resolveControlEndpoint(this.runDir, jobId);
     mkdirSync(receiptDir, { mode: 0o700 });
@@ -280,7 +280,7 @@ export class JobManager {
     if (this.exit(entry)) return terminalHandle();
     if (waitForMs === 0) return handle({ outcome: "pending", ...this.snapshot(entry, "running", true) });
     const observed = await this.waitFor(jobId, waitForMs, opts.signal, opts.branchId);
-    return handle(observed, observed.outcome !== "finished");
+    return handle(observed);
   }
 
   async status(jobId: string, branchId?: string): Promise<JobSnapshot & { receipt?: ExitReceipt }> {

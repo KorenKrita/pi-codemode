@@ -33,16 +33,49 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "do",
 ]);
 
+const CONTROL_COND_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const UNICODE_ID_START_RE = /^[\p{ID_Start}$_]$/u;
+const UNICODE_ID_PART_RE = /^[\p{ID_Continue}$\u200C\u200D]$/u;
+
+function readCharAt(source: string, index: number): { ch: string; width: number } {
+  const code = source.codePointAt(index)!;
+  if (code <= 0xffff) {
+    return { ch: source[index]!, width: 1 };
+  }
+  return { ch: String.fromCodePoint(code), width: 2 };
+}
+
 function isIdentStart(ch: string): boolean {
-  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+  if (ch.length === 1) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x80) {
+      return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95 || code === 36;
+    }
+  }
+  return UNICODE_ID_START_RE.test(ch);
 }
 
 function isIdentPart(ch: string): boolean {
-  return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+  if (ch.length === 1) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x80) {
+      return (
+        (code >= 97 && code <= 122) ||
+        (code >= 65 && code <= 90) ||
+        (code >= 48 && code <= 57) ||
+        code === 95 ||
+        code === 36
+      );
+    }
+  }
+  return UNICODE_ID_PART_RE.test(ch);
 }
 
-function isRegexAllowedAfter(lastTokenKind: "none" | "punct" | "value" | "keyword", lastToken: string): boolean {
-  if (lastTokenKind === "none") return true;
+function isRegexAllowedAfter(
+  lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_paren",
+  lastToken: string,
+): boolean {
+  if (lastTokenKind === "none" || lastTokenKind === "control_paren") return true;
   if (lastTokenKind === "keyword") return REGEX_PRECEDING_KEYWORDS.has(lastToken);
   if (lastTokenKind === "value") return false;
   // After punctuation: ')' and ']' and '++'/'--' usually precede division, not regex.
@@ -110,7 +143,9 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
   let inRegexCharClass = false;
   // Stack of remaining brace depths for nested `${ ... }` inside template literals.
   const templateExprBraceDepths: number[] = [];
-  let lastTokenKind: "none" | "punct" | "value" | "keyword" = "none";
+  // Track whether each open '(' belongs to an if/while/for/with condition header.
+  const parenControlStack: boolean[] = [];
+  let lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_paren" = "none";
   let lastToken = "";
 
   while (i < len) {
@@ -207,10 +242,30 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
         continue;
       }
 
-      if (isIdentStart(ch)) {
-        const start = i;
+      if (ch === "(") {
+        parenControlStack.push(lastTokenKind === "value" && CONTROL_COND_KEYWORDS.has(lastToken));
+        lastTokenKind = "punct";
+        lastToken = "(";
         i++;
-        while (i < len && isIdentPart(source[i]!)) i++;
+        continue;
+      }
+      if (ch === ")") {
+        const wasControlCond = parenControlStack.pop() ?? false;
+        lastTokenKind = wasControlCond ? "control_paren" : "punct";
+        lastToken = ")";
+        i++;
+        continue;
+      }
+
+      const firstChar = readCharAt(source, i);
+      if (isIdentStart(firstChar.ch)) {
+        const start = i;
+        i += firstChar.width;
+        while (i < len) {
+          const cur = readCharAt(source, i);
+          if (!isIdentPart(cur.ch)) break;
+          i += cur.width;
+        }
         const word = source.slice(start, i);
         if (REGEX_PRECEDING_KEYWORDS.has(word)) {
           lastTokenKind = "keyword";
@@ -223,7 +278,11 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
 
       if (ch >= "0" && ch <= "9") {
         i++;
-        while (i < len && (isIdentPart(source[i]!) || source[i] === ".")) i++;
+        while (i < len) {
+          const cur = readCharAt(source, i);
+          if (!isIdentPart(cur.ch) && cur.ch !== ".") break;
+          i += cur.width;
+        }
         lastTokenKind = "value";
         lastToken = "0";
         continue;

@@ -107,8 +107,16 @@ export function checkSurviveSupport({ platform, cgroupContent, allowUnsafeLinuxS
     try {
       const lines = (cgroupContent === undefined ? readFileSync("/proc/self/cgroup", "utf8") : cgroupContent ?? "")
         .trim().split("\n");
-      if (lines.every(line => /^\d+:[\w,=-]*:\/[^\r\n]*$/.test(line)) &&
-        !lines.some(line => /(?:\.scope|\.service|\.slice)(?:\/|$)/.test(line) || /^\d+:name=systemd:/.test(line))) {
+      const hasVisibleHierarchy = lines.some((line) => {
+        const idx = line.indexOf(":/");
+        return idx !== -1 && line.slice(idx + 2).length > 0;
+      });
+      if (
+        lines.length > 0 &&
+        lines.every((line) => /^\d+:[\w,=-]*:\/[^\r\n]*$/.test(line)) &&
+        hasVisibleHierarchy &&
+        !lines.some((line) => /(?:\.scope|\.service|\.slice)(?:\/|$)/.test(line) || /^\d+:name=systemd:/.test(line))
+      ) {
         return { supported: true };
       }
     } catch {

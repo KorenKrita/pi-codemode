@@ -17,6 +17,7 @@ import {
   PersonalLibraryStore,
   SnapshotStore,
   projectActiveKeepHelpers,
+  computeBranchHelpersHash,
   type ActiveKeepHelper,
   type BranchMessageRef,
   type KeepBranchEntry,
@@ -87,6 +88,15 @@ export class SessionController {
   private jobManager: JobManager;
   private lastLoadout: ToolLoadout | null = null;
   private latestBranchEntries: RawBranchEntry[] = [];
+  private sessionManagerRef: {
+    getSessionId?: () => string;
+    getLeafId?: () => string | null;
+    getBranch?: () => RawBranchEntry[];
+  } | null = null;
+  private hasSeenToolExecutionStart = false;
+  private startedNestedCallCounts = new Map<string, number>();
+  private watchedWakeupJobs = new Set<string>();
+  private shutdownAbort = new AbortController();
   private initBannerPending: string | null = null;
 
   // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
@@ -148,6 +158,53 @@ export class SessionController {
     return this.jobManager;
   }
 
+  markToolExecutionStarted(parentToolCallId: string | undefined, toolName: string): void {
+    this.hasSeenToolExecutionStart = true;
+    if (parentToolCallId) {
+      const key = `${parentToolCallId}:${toolName}`;
+      this.startedNestedCallCounts.set(key, (this.startedNestedCallCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  getBranchAncestorIds(): ReadonlySet<string> {
+    const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    const set = new Set<string>(["root"]);
+    for (const entry of liveEntries) {
+      if (entry && typeof entry.id === "string") set.add(entry.id);
+    }
+    set.add(this.branchId);
+    return set;
+  }
+
+  watchJobForWakeup(jobId: string): void {
+    if (this.watchedWakeupJobs.has(jobId) || this.shutdownAbort.signal.aborted) return;
+    this.watchedWakeupJobs.add(jobId);
+    const branchId = this.branchId;
+    void (async () => {
+      try {
+        while (!this.shutdownAbort.signal.aborted) {
+          const res = await this.jobManager.waitFor(jobId, 30_000, this.shutdownAbort.signal, branchId);
+          if (res.outcome === "finished") {
+            const exitCode = res.receipt?.exitCode;
+            const summary = `Background job ${jobId} finished (status=${res.status}${
+              exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
+            }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
+            this.enqueueJobWakeup({ jobId, text: summary });
+            return;
+          }
+          if (res.status === "unknown") {
+            // Poll gently while receipt hasn't landed yet
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
+      } catch {
+        // Shutdown or unreachable job: do not fabricate completion
+      } finally {
+        this.watchedWakeupJobs.delete(jobId);
+      }
+    })();
+  }
+
   setNoteContextBusy(busy: boolean): void {
     this.noteContextBusy = busy;
   }
@@ -186,6 +243,7 @@ export class SessionController {
       getLeafId?: () => string | null;
       getBranch?: () => RawBranchEntry[];
     };
+    this.sessionManagerRef = sm;
     const nextSessionId = sm.getSessionId?.() ?? this.sessionId;
     if (nextSessionId !== this.sessionId) {
       this.sessionId = nextSessionId;
@@ -251,12 +309,20 @@ export class SessionController {
 
   prepareLoadout(loadout: ToolLoadout): CodemodeLoadout {
     this.lastLoadout = loadout;
-    const historicalTools = this.extractBranchHistoricalTools(this.latestBranchEntries);
+    // Read live branch entries directly from sessionManager so AgentSession.navigateTree
+    // (which refreshes loadout BEFORE emitting session_tree) immediately sees the new branch.
+    const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    if (this.sessionManagerRef?.getBranch) {
+      this.latestBranchEntries = liveEntries;
+      this.branchId = this.sessionManagerRef.getLeafId?.() ?? this.branchId;
+    }
+    const historicalTools = this.extractBranchHistoricalTools(liveEntries);
+    const t3IndexPrefixes = process.env.T3_MCP_URL ? ["mcp__t3-code__"] : [];
     return buildCodemodeLoadout(loadout, {
       fallback: this.config.fallback,
       branchHistoricalToolNames: historicalTools,
       hasMcpServersSection: true,
-      t3IndexPrefixes: ["mcp__t3-code__"],
+      t3IndexPrefixes,
     });
   }
 
@@ -347,8 +413,12 @@ export class SessionController {
           },
         };
       },
-      async executeTool(name, args, callSignal): Promise<NestedToolOutcome> {
+      executeTool: async (name, args, callSignal): Promise<NestedToolOutcome> => {
+        const startKey = `${toolCallId}:${name}`;
+        const countBefore = this.startedNestedCallCounts.get(startKey) ?? 0;
         const outcome = await ctx.executeTool(name, args, { signal: callSignal });
+        const countAfter = this.startedNestedCallCounts.get(startKey) ?? 0;
+        const bodyStarted = countAfter > countBefore;
         const resultObj = (outcome as { result?: { content?: unknown[]; structuredContent?: Record<string, unknown>; details?: Record<string, unknown> } }).result;
         const content = Array.isArray(resultObj?.content) ? resultObj.content : [];
         const textParts: string[] = [];
@@ -363,13 +433,21 @@ export class SessionController {
           }
         }
         const isError = Boolean((outcome as { isError?: boolean }).isError);
-        const durationMs = (outcome as { durationMs?: number }).durationMs;
+        const explicitImmediate = (outcome as { immediate?: boolean }).immediate;
+        // Use real tool_execution_start observation when Pi events are wired; NEVER guess from durationMs === 0!
+        const immediate =
+          isError &&
+          (explicitImmediate !== undefined
+            ? explicitImmediate
+            : this.hasSeenToolExecutionStart
+              ? !bodyStarted
+              : false);
         return {
           isError,
           text: textParts.join("\n"),
           structuredContent: resultObj?.structuredContent,
           details: resultObj?.details,
-          immediate: isError && (durationMs === undefined || durationMs === 0),
+          immediate,
           images: imgParts.length > 0 ? imgParts : undefined,
         };
       },
@@ -390,6 +468,8 @@ export class SessionController {
     const runner = new CellRunner({
       sessionId: this.sessionId,
       branchId: this.branchId,
+      branchAncestorIds: this.getBranchAncestorIds(),
+      onJobWatchForWakeup: (jobId) => this.watchJobForWakeup(jobId),
       cwd: ctx.cwd,
       vm,
       undoStore: this.undoStore,
@@ -407,6 +487,12 @@ export class SessionController {
             sha256: entry.sha256,
             revision: entry.revision,
           });
+        }
+        if (this.activeContextHash.context) {
+          this.activeContextHash.context = {
+            ...this.activeContextHash.context,
+            branchHelpersHash: computeBranchHelpersHash(activeKeepMap),
+          };
         }
       },
       nestedTools,
@@ -582,6 +668,11 @@ export class SessionController {
       const committed = await this.coordinator.commitCheckpoint(staged, entryId);
       if (committed.kind === "committed") {
         this.lastCheckpoint = committed.checkpoint;
+      } else if (committed.kind === "gap") {
+        ctx.ui?.notify?.(
+          `pi-codemode checkpoint commit skipped (${committed.reason}): ${committed.banner}`,
+          "warning",
+        );
       }
     }
   }
@@ -634,6 +725,8 @@ export class SessionController {
   }
 
   async shutdown(): Promise<void> {
+    this.shutdownAbort.abort();
+    this.watchedWakeupJobs.clear();
     if (this.vm) {
       await this.vm.dispose();
       this.vm = null;
