@@ -128,14 +128,31 @@ function escapeTablePipes(text: string): string {
     const close = fences.findIndex((m, n) => n > i && m[0] === fence);
     if (close === -1) continue;
     const end = fences[close]!.index!;
-    let body = text.slice(start + fence.length, end);
-    // GFM consumes one backslash before a table pipe. Within code spans the
-    // remaining backslashes are literal, not Markdown escapes. Split the span
-    // for odd runs so both the table separator and the visible text survive.
-    if (/(?:^|[^\\])(?:\\\\)*\\\|/.test(body) && body.startsWith(" ") && body.endsWith(" ")) body = body.slice(1, -1);
-    body = body.replace(/(\\*)\|/g, (_, slashes: string) => slashes.length % 2
-      ? `${slashes}${fence}<!-- -->${fence}\\|` : `${slashes}\\|`);
-    out += plain(text.slice(offset, start)) + fence + body + fence;
+    const body = text.slice(start + fence.length, end);
+    out += plain(text.slice(offset, start));
+    // Only re-serialize split spans. A span with an odd run cannot be all spaces,
+    // so Markdown removes one guard space from each end if both are present.
+    const content = body.startsWith(" ") && body.endsWith(" ") ? body.slice(1, -1) : body;
+    const fragments: string[] = [];
+    let from = 0;
+    // GFM consumes one backslash before each escaped pipe. Split odd runs
+    // from their pipe so the table escape does not become part of the run.
+    for (const match of content.matchAll(/(?<!\\)(?:\\\\)*\\\|/g)) {
+      const pipe = match.index! + match[0].length - 1;
+      fragments.push(content.slice(from, pipe));
+      from = pipe;
+    }
+    if (fragments.length === 0) {
+      out += fence + body.replaceAll("|", "\\|") + fence;
+    } else {
+      fragments.push(content.slice(from));
+      out += fragments.map((fragment) => {
+        // Each fragment starts with a pipe or ends with a backslash. It needs
+        // guards only where literal backticks would merge with the fence.
+        const pad = fragment.startsWith("`") || fragment.endsWith("`") ? " " : "";
+        return fence + pad + fragment.replaceAll("|", "\\|") + pad + fence;
+      }).join("<!-- -->");
+    }
     offset = end + fence.length;
     i = close;
   }

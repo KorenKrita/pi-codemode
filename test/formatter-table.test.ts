@@ -1,3 +1,4 @@
+import { Markdown } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "bun:test";
 import { marked } from "marked";
 import { formatTable } from "../src/execution/formatters.ts";
@@ -29,6 +30,25 @@ describe("Markdown table output", () => {
       const cells = Array.from(html.matchAll(/<td>(.*?)<\/td>/g), ([, body]) => body!.replace(/<!--.*?-->|<\/?code>/g, ""));
       expect(cells).toEqual([literal, "OK"]);
     }
+  });
+
+  test.each([
+    ["guarded literal backticks", "`` `a\\|b` ``", "`a\\|b`", undefined],
+    ["guarded backticks with mixed slash runs", "``` ``a\\| b\\\\| c\\\\\\|d`` ```", "``a\\| b\\\\| c\\\\\\|d``", undefined],
+    ["significant surrounding and interior spaces", "`  a  \\|  b  `", " a  \\|  b ", undefined],
+    ["leading slash and final pipe", "`\\|`", "\\|", undefined],
+    ["neighboring all-space and literal-backtick spans", "`   `/`` `a\\|b` ``/`` ` ``", "   /`a\\|b`/`", undefined],
+    ["unmatched fence", "`a\\|b", "`a\\|b", undefined],
+    ["clipped closing fence", "`a\\|b12345`", "`a\\|b…", 6],
+  ] as const)("preserves %s in both renderers", (_, source, literal, maxCellChars) => {
+    const markdown = formatTable([{ a: source, b: "OK" }], { maxCellChars });
+    const html = marked.parse(markdown, { async: false, gfm: true });
+    const cells = Array.from(html.matchAll(/<td>(.*?)<\/td>/g), ([, body]) => body!.replace(/<!--.*?-->|<\/?code>/g, ""));
+    const theme = new Proxy({} as ConstructorParameters<typeof Markdown>[3], { get: () => (value: string) => value });
+    const row = new Markdown(markdown, 0, 0, theme).render(100).find((line) => line.includes("OK"));
+    expect({ gfm: cells, tui: row?.trimEnd() }).toEqual({
+      gfm: [literal, "OK"], tui: `│ ${literal} │ OK │`,
+    });
   });
 
   test("applies cell truncation before escaping and retains row and column limits", () => {
