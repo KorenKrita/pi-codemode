@@ -335,7 +335,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           preHash: commitRes.preHash,
           postHash: commitRes.postHash,
           preBytes: commitRes.preBytes,
-          op: params.mutationOp === "modify" ? "modify" : (hasBase64 ? "write_bytes" : "write"),
+          op: hasBase64 ? "write_bytes" : (params.mutationOp === "modify" ? "modify" : "write"),
         }, commit),
       });
 

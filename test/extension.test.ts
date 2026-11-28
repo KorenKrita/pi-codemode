@@ -734,4 +734,89 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("review round-1 regressions: reversed read.lines on >16MB single line, write_bytes precedence, CR/redacted syntax caret, table __proto__ key, aliased keep & null-proto help()", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-rev1-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const ctx = mock.makeCtx() as any;
+
+    try {
+      // B5: >16 MiB single-line ASCII file + reversed read.lines ranges return [] without EFBIG
+      await writeFile(join(dir, "huge-1line.txt"), Buffer.alloc(17 * 1024 * 1024, 0x61));
+
+      // B10: CR-delimited source & redacted line caret alignment
+      let crMsg = "";
+      try {
+        await controller.executeCodemodeCall("rev1-cr", "const a = 1;\rconst b = ;\rconst c = 3;", undefined, ctx);
+      } catch (e) {
+        crMsg = e instanceof Error ? e.message : String(e);
+      }
+      expect(crMsg).toContain("> 2 | const b = ;");
+      const crLines = crMsg.split("\n");
+      const crErrLine = crLines.find((l) => l.startsWith("> 2 |"))!;
+      const crCaretLine = crLines[crLines.indexOf(crErrLine) + 1]!;
+      expect(crCaretLine.indexOf("^")).toBe(crErrLine.indexOf(";"));
+
+      let redactMsg = "";
+      try {
+        await controller.executeCodemodeCall(
+          "rev1-redact",
+          'const a = 1;\nconst password = "super-secret-value-123456"; const b = ;\nreturn a;',
+          undefined,
+          ctx,
+        );
+      } catch (e) {
+        redactMsg = e instanceof Error ? e.message : String(e);
+      }
+      const rLines = redactMsg.split("\n");
+      const rErrLine = rLines.find((l) => l.startsWith("> 2 |"))!;
+      const rCaretLine = rLines[rLines.indexOf(rErrLine) + 1]!;
+      expect(rCaretLine.indexOf("^")).toBe(rErrLine.lastIndexOf(";"));
+
+      // B15 setup: regular binding with same function reference before keep()
+      const setupRes = await controller.executeCodemodeCall("rev1-setup", "const original = (x) => x * 8;", undefined, ctx);
+      expect(setupRes.ok, setupRes.text).toBe(true);
+
+      const res = await controller.executeCodemodeCall(
+        "rev1-all",
+        `
+          const revFar = await read.lines("huge-1line.txt", 9999, 1);
+          const revStart = await read.lines("huge-1line.txt", 1, 0);
+
+          // B7: contentBase64 always records write_bytes even if mutationOp: "modify" is passed
+          await tools.write({ path: "bin.dat", contentBase64: "/w==", mutationOp: "modify" });
+          const binOps = (await undo.list("bin.dat")).map((e) => e.op);
+
+          // B11/A9: table preserves own __proto__ keys (both undefined and defined)
+          const tblProto = await table([
+            Object.fromEntries([["a", 1], ["__proto__", undefined]]),
+            JSON.parse('{"a":2,"__proto__":"metadata"}'),
+          ]);
+
+          // B15: aliased keep helper resolves by kept name; null-proto object does not throw
+          await keep("oct", original);
+          const helpOct = await help(oct);
+          const helpNullProto = await help(Object.create(null));
+
+          return { revFar, revStart, binOps, tblProto, helpOct, helpNullProto };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(res.ok, res.text).toBe(true);
+      const data = JSON.parse(res.text);
+      expect(data.revFar).toEqual([]);
+      expect(data.revStart).toEqual([]);
+      expect(data.binOps).toEqual(["write_bytes"]);
+      expect(data.tblProto).toContain("__proto__");
+      expect(data.tblProto).toContain("metadata");
+      expect(data.helpOct).toContain("(x) => x * 8");
+      expect(data.helpNullProto).toContain("No help for");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

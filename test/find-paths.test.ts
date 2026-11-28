@@ -201,3 +201,30 @@ test("find and ffind support structured pagination with cursor, truncated, and o
     expect("includeRaw" in args).toBe(false);
   }
 });
+
+test("structured find and find.paths handle Pi builtin limit notices without dropping Showing.txt", async () => {
+  const value = await runSearchCell(
+    `
+      const lim = await find("*.ts", { limit: 1, structured: true });
+      const showStruct = await find("Showing.txt", { structured: true });
+      const showPaths = await find.paths("Showing.txt");
+      return { lim, showStruct, showPaths };
+    `,
+    async (_name, rawArgs) => {
+      const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Record<string, unknown>;
+      if (args.pattern === "Showing.txt") {
+        return { isError: false, text: "Showing.txt" };
+      }
+      return {
+        isError: false,
+        text: "a.ts\n\n[1 results limit reached. Use limit=2 for more, or refine pattern]",
+        details: { resultLimitReached: 1 },
+      };
+    },
+  );
+  expect(value).toEqual({
+    lim: { paths: ["a.ts"], truncated: true },
+    showStruct: { paths: ["Showing.txt"], truncated: false },
+    showPaths: ["Showing.txt"],
+  });
+});

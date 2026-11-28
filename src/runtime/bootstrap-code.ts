@@ -1021,7 +1021,7 @@ export const PRELUDE_SOURCE = `
         const end = Math.trunc(endLine);
         if (end < offset) {
           emptyRange = true;
-          readOpts = { offset: 1, limit: 1, attach: false };
+          readOpts = { offset, limit: 1, attach: false };
         } else {
           readOpts = { offset, limit: end - offset + 1, attach: false };
         }
@@ -1029,7 +1029,17 @@ export const PRELUDE_SOURCE = `
         readOpts = { offset, attach: false };
       }
     }
-    const content = await callHost("read", [p, readOpts]);
+    let content;
+    try {
+      content = await callHost("read", [p, readOpts]);
+    } catch (err) {
+      // EFBIG is thrown only after existence, readability, non-image, and UTF-8 checks pass;
+      // an empty reversed range asks for zero lines and should still succeed.
+      if (emptyRange && err && typeof err === "object" && err.code === "EFBIG") {
+        return [];
+      }
+      throw err;
+    }
     if (typeof content !== "string") {
       const e = new TypeError("Cannot read " + nativeStringify(p) + " as text lines (file is an image or binary)");
       e.code = "INVALID_ENCODING";
@@ -1212,7 +1222,7 @@ export const PRELUDE_SOURCE = `
     return String(rawOut)
       .split(/\\r?\\n/)
       .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\b|^Truncated\\b/i.test(line));
+      .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\s|^Truncated\\s/i.test(line));
   };
 
   const globalsMap = {
@@ -1316,10 +1326,15 @@ export const PRELUDE_SOURCE = `
       // Preserve own keys whose value is undefined across the JSON host bridge (JSON.stringify omits undefined values).
       const normalizedRows = rows.map((row) => {
         if (!row || typeof row !== "object" || nativeArrayIsArray(row)) return row;
-        const out = {};
+        const out = Object.create(null);
         for (const k of nativeObjectKeys(row)) {
           const v = row[k];
-          out[k] = v === undefined ? null : v;
+          nativeDefProp(out, k, {
+            value: v === undefined ? null : v,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
         return out;
       });
@@ -1471,6 +1486,9 @@ export const PRELUDE_SOURCE = `
       if (typeof topic === "function" || typeof topic === "object") {
         const mapped = helpTargetNames.get(topic);
         if (mapped) return callHost("help", [mapped]);
+        for (const k of nativeObjectKeys(keptGlobals)) {
+          if (ns[k] === topic) return callHost("help", [k]);
+        }
         for (const k of nativeObjectKeys(ns)) {
           if (ns[k] === topic) return callHost("help", [k]);
         }
@@ -1478,7 +1496,13 @@ export const PRELUDE_SOURCE = `
           return callHost("help", [topic.name]);
         }
       }
-      return callHost("help", [String(topic)]);
+      let label;
+      try {
+        label = String(topic);
+      } catch {
+        label = Object.prototype.toString.call(topic);
+      }
+      return callHost("help", [label]);
     },
     raw: rawProxy,
     console: consoleObj,

@@ -406,6 +406,7 @@ export class CellRunner {
     const parseStructuredFindOutput = (
       text: string,
       includeRaw: boolean,
+      details?: Record<string, unknown>,
       resolvedPathsOverride?: string[],
     ): { paths: string[]; cursor?: string; truncated: boolean; raw?: string } => {
       if (resolvedPathsOverride !== undefined) {
@@ -413,7 +414,8 @@ export class CellRunner {
       }
       const paths: string[] = [];
       let cursor: string | undefined;
-      let truncated = false;
+      const detailsTrunc = details?.truncation as { truncated?: boolean } | undefined;
+      let truncated = typeof details?.resultLimitReached === "number" || Boolean(detailsTrunc?.truncated);
       if (text !== FIND_NO_MATCH) {
         for (const rawLine of text.split(/\r?\n/)) {
           const trimmed = rawLine.trim();
@@ -426,7 +428,10 @@ export class CellRunner {
             truncated = true;
             continue;
           }
-          if (/^\[(?:\d+ more match|Query "|Showing\b|Truncated\b)/i.test(trimmed) || /^(?:Showing|Truncated)\b/i.test(trimmed)) {
+          if (
+            /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)/i.test(trimmed) ||
+            /^(?:Showing|Truncated)\s/i.test(trimmed)
+          ) {
             if (/more match|truncated|limit reached/i.test(trimmed)) truncated = true;
             continue;
           }
@@ -456,12 +461,12 @@ export class CellRunner {
         const normalized = normalizeArgsAgainstSchema(raw, schema.parameters) as Record<string, unknown>;
         const matched = await confirmBuiltinFindSentinel(normalized, this.deps.cwd, signal);
         const resolved = matched ? [FIND_NO_MATCH] : [];
-        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, resolved) : resolved;
+        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, outcome.details, resolved) : resolved;
       }
       // Only a recognized backend can confirm an ambiguous text-only result.
       const props = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
       if (!props || !("cursor" in props) || !("exclude" in props)) {
-        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw) : outcome.text;
+        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, outcome.details) : outcome.text;
       }
       // Keep backend cursors opaque. External continuations must repeat path:
       // FFF resumes the index internally but does not return its auxiliary root.
@@ -470,17 +475,17 @@ export class CellRunner {
         const count = outcome.details?.totalMatched;
         if (typeof count === "number" && count > 0) {
           const file = scoped ? scoped(FIND_NO_MATCH) : FIND_NO_MATCH;
-          if (wantStructured) return parseStructuredFindOutput(file, includeRaw, [file]);
+          if (wantStructured) return parseStructuredFindOutput(file, includeRaw, outcome.details, [file]);
           return wantPaths ? [file] : file;
         }
-        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, []) : outcome.text;
+        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, outcome.details, []) : outcome.text;
       }
       const rebased = !scoped
         ? outcome.text
         : outcome.text.split(/\r?\n/).map((line) =>
             !line || /^\[(?:\d+ more match|Query ")/.test(line) ? line : scoped(line)
           ).join("\n");
-      return wantStructured ? parseStructuredFindOutput(rebased, includeRaw) : rebased;
+      return wantStructured ? parseStructuredFindOutput(rebased, includeRaw, outcome.details) : rebased;
     };
 
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
@@ -1655,7 +1660,7 @@ export class CellRunner {
     });
 
     const formatSourceSnippet = (lineNum: number, colNum?: number, showCaret = false): string => {
-      const srcLines = source.split(/\r?\n/);
+      const srcLines = source.split(/\r\n|\r|\n|\u2028|\u2029/);
       if (lineNum < 1 || lineNum > srcLines.length) return "";
       const startIdx = Math.max(0, lineNum - 2);
       const endIdx = Math.min(srcLines.length - 1, lineNum);
@@ -1663,13 +1668,23 @@ export class CellRunner {
       const snippetLines: string[] = [];
       for (let idx = startIdx; idx <= endIdx; idx++) {
         const num = idx + 1;
-        const rawLineText = redactLedgerDetail(srcLines[idx] ?? "", 4096);
+        const origLine = srcLines[idx] ?? "";
+        const rawLineText = redactLedgerDetail(origLine, 4096);
+        let effectiveCol = colNum;
+        if (num === lineNum && colNum && colNum >= 1 && rawLineText !== origLine) {
+          const suffix = origLine.slice(Math.min(origLine.length, colNum - 1));
+          if (suffix.length > 0 && rawLineText.endsWith(suffix)) {
+            effectiveCol = rawLineText.length - suffix.length + 1;
+          } else {
+            effectiveCol = undefined;
+          }
+        }
         let clipped = rawLineText;
         let clipStart = 0;
         let hasLeadingEllipsis = false;
         if (rawLineText.length > 200) {
-          if (num === lineNum && colNum && colNum > 100) {
-            clipStart = Math.max(0, colNum - 100);
+          if (num === lineNum && effectiveCol && effectiveCol > 100) {
+            clipStart = Math.max(0, effectiveCol - 100);
             const end = Math.min(rawLineText.length, clipStart + 196);
             hasLeadingEllipsis = clipStart > 0;
             clipped = `${hasLeadingEllipsis ? "…" : ""}${sliceCodePointsAtOffsets(rawLineText, clipStart, end)}${end < rawLineText.length ? "…" : ""}`;
@@ -1679,8 +1694,8 @@ export class CellRunner {
         }
         const prefix = `${num === lineNum ? ">" : " "} ${String(num).padStart(width)} | `;
         snippetLines.push(`${prefix}${clipped}`);
-        if (showCaret && num === lineNum && colNum && colNum >= 1) {
-          const offsetInLine = Math.max(0, colNum - 1 - clipStart) + (hasLeadingEllipsis ? 1 : 0);
+        if (showCaret && num === lineNum && effectiveCol && effectiveCol >= 1) {
+          const offsetInLine = Math.max(0, effectiveCol - 1 - clipStart) + (hasLeadingEllipsis ? 1 : 0);
           const caretOffset = Math.min(clipped.length, offsetInLine);
           snippetLines.push(`${" ".repeat(prefix.length + caretOffset)}^`);
         }
