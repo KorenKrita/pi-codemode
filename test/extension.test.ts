@@ -1561,6 +1561,71 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         editDir: "EISDIR",
         modifyDir: "EISDIR",
       });
+
+      // 9. Round-5 regressions: read(corruptImageOnDisk) rejects INVALID_IMAGE instead of attaching,
+      //    $(cmd, opts) strict validation, sleep(2^31) overflow guard, table({columns}) getter/ownKeys isolation,
+      //    NUL path & ELOOP error metadata, write.* sub-helper toolName, read.hex integer & arity guards
+      const rR5 = await controller.executeCodemodeCall(
+        "df5-all",
+        `
+          const res = {};
+          const cap = async (k, fn) => {
+            try { await fn(); res[k] = { ok: true }; }
+            catch (e) { res[k] = { code: e.code || null, toolName: e.toolName || null }; }
+          };
+          // Corrupt GIF on disk (has GIF89a header + 0x2C but 0 LZW sub-blocks) must NOT attach!
+          await write.bytes("bad.gif", [
+            0x47,0x49,0x46,0x38,0x39,0x61, 1,0, 1,0, 0x80,0,0,
+            0,0,0, 255,255,255,
+            0x2c, 0,0,0,0, 1,0, 1,0, 0,
+            2, 0, 0x3b,
+          ]);
+          await cap("readCorruptGif", () => read("bad.gif"));
+          await cap("shellObjNothrow", () => $("exit 7", { nothrow: "false" }));
+          await cap("shellObjUnknown", () => $("echo hi", { timeout: 50 }));
+          await cap("sleepOverflow", () => sleep(2147483648));
+          await cap("readNul", () => read("a\\0b"));
+          await cap("writeNul", () => write("a\\0b", "x"));
+          await cap("writeJsonDir", () => write.json(".", { a: 1 }));
+          await cap("writeBytesDir", () => write.bytes(".", [1]));
+          await cap("writeB64Bad", () => write.base64("b64.bin", "!!!bad!!!"));
+          await cap("readHexFloat", () => read.hex("bad.gif", { offsetBytes: 1.5 }));
+          await cap("readHexExtra", () => read.hex("bad.gif", {}, "extra"));
+          await $("ln -s loop-a loop-b && ln -s loop-b loop-a");
+          await cap("readLoop", () => read("loop-a"));
+          let unusedReads = 0;
+          const throwingProxy = new Proxy({ x: 42 }, { ownKeys() { throw new Error("nope"); } });
+          const tCols = await table([
+            { x: 1, get unused() { unusedReads++; return 2; } },
+            throwingProxy,
+          ], { columns: ["x"] });
+          const tAuto = await table([throwingProxy, { x: 9 }]);
+          return { res, unusedReads, tCols, tAuto };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR5.ok, rR5.text).toBe(true);
+      expect(rR5.images).toHaveLength(0);
+      const parsedR5 = JSON.parse(rR5.text.split("\n\n")[0]!);
+      expect(parsedR5.unusedReads).toBe(0);
+      expect(parsedR5.tCols).toContain("42");
+      expect(parsedR5.tAuto).toContain("[Thrown:");
+      expect(parsedR5.tAuto).toContain("9");
+      expect(parsedR5.res).toEqual({
+        readCorruptGif: { code: "INVALID_IMAGE", toolName: "read" },
+        shellObjNothrow: { code: "INVALID_OPTION", toolName: "bash" },
+        shellObjUnknown: { code: "INVALID_OPTION", toolName: "bash" },
+        sleepOverflow: { code: "INVALID_OPTION", toolName: "sleep" },
+        readNul: { code: "INVALID_OPTION", toolName: "read" },
+        writeNul: { code: "INVALID_OPTION", toolName: "write" },
+        writeJsonDir: { code: "EISDIR", toolName: "write.json" },
+        writeBytesDir: { code: "EISDIR", toolName: "write.bytes" },
+        writeB64Bad: { code: "EINVAL", toolName: "write.base64" },
+        readHexFloat: { code: "INVALID_OPTION", toolName: "read.hex" },
+        readHexExtra: { code: "INVALID_OPTION", toolName: "read.hex" },
+        readLoop: { code: "ELOOP", toolName: "read" },
+      });
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

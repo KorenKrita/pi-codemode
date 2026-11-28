@@ -15,7 +15,9 @@ export interface ParseCellOptionsResult {
   found: boolean;
 }
 
-const OPTIONS_LINE_RE = /^\s*\/\/\s*@options:\s*(.+?)\s*$/;
+const OPTIONS_LINE_RE = /^\s*\/\/\s*@options\s*:\s*(.+?)\s*$/i;
+const BLOCK_OPTIONS_LINE_RE = /^\s*\/\*\s*@options\s*:/i;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const ALLOWED_OPTION_KEYS = new Set(["timeout_ms", "max_output_tokens"]);
 
 /**
@@ -25,7 +27,11 @@ const ALLOWED_OPTION_KEYS = new Set(["timeout_ms", "max_output_tokens"]);
 export function parseCellOptions(jsSource: string): ParseCellOptionsResult {
   const firstNewline = jsSource.search(/\r?\n/);
   const firstLine = firstNewline === -1 ? jsSource : jsSource.slice(0, firstNewline);
-  const match = OPTIONS_LINE_RE.exec(firstLine);
+  const cleanFirstLine = firstLine.charCodeAt(0) === 0xfeff ? firstLine.slice(1) : firstLine;
+  if (BLOCK_OPTIONS_LINE_RE.test(cleanFirstLine)) {
+    throw new CellOptionsError("Use single-line comment syntax // @options: { ... } on line 1 (block /* @options: ... */ is not supported)");
+  }
+  const match = OPTIONS_LINE_RE.exec(cleanFirstLine);
   if (!match) {
     return { options: {}, found: false };
   }
@@ -50,8 +56,8 @@ export function parseCellOptions(jsSource: string): ParseCellOptionsResult {
       throw new CellOptionsError(`Unknown // @options: key "${key}"`);
     }
     if (key === "timeout_ms") {
-      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-        throw new CellOptionsError("// @options: timeout_ms must be a positive finite number");
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {
+        throw new CellOptionsError(`// @options: timeout_ms must be a positive integer from 1 to ${MAX_TIMEOUT_MS}`);
       }
       options.timeout_ms = value;
     } else if (key === "max_output_tokens") {

@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { inflateSync } from "node:zlib";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { existsSync, lstatSync } from "node:fs";
@@ -39,6 +38,7 @@ import {
   expandHomePath,
   resolvePathSymlinkSafe,
   resolveUndoTargetPath,
+  validateImageStructure,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
@@ -266,13 +266,14 @@ export class CellRunner {
       } else if (!props.code) {
         // Check anchored errno and message prefixes first so paths containing unrelated
         // phrases or code tokens (e.g. "ENOTDIR.txt", "exceeds 16 MB cell safety limit") cannot hijack errors.
-        const errnoPrefix = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EINVAL):/.exec(txt);
+        const errnoPrefix = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EINVAL|ELOOP|ENAMETOOLONG|EPERM|EROFS|EMFILE|ENOSPC|EIO):/.exec(txt);
         if (errnoPrefix) props.code = errnoPrefix[1];
         else if (/^Working directory not found:|^File not found:/.test(txt)) props.code = "ENOENT";
         else if (/^Working directory is not a directory:/.test(txt)) props.code = "ENOTDIR";
         else if (/^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
         else if (/^File already exists:/.test(txt)) props.code = "ALREADY_EXISTS";
         else if (/^Cannot read ".*": path is a directory/.test(txt)) props.code = "EISDIR";
+        else if (/^Cannot read image ".*": file has .* corrupt or truncated/.test(txt)) props.code = "INVALID_IMAGE";
         else if (/^Cannot read ".*" as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
         else if (/^File ".*" text slice (?:is [^\n]+ \()?exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
         else if (/images\.blockImages:\s*true/.test(txt)) props.code = "IMAGE_BLOCKED";
@@ -620,7 +621,14 @@ export class CellRunner {
         // ---- Cancellable Timer ----
         case "sleep": {
           checkAdmission("sleep", "sleep");
-          const ms = Math.max(0, Number(args[0] ?? 0));
+          const rawMs = args[0];
+          if (typeof rawMs !== "number" || !Number.isFinite(rawMs) || rawMs < 0 || rawMs > 2_147_483_647) {
+            throw Object.assign(
+              new TypeError("sleep(ms) requires a finite number from 0 to 2147483647"),
+              { code: "INVALID_OPTION", toolName: "sleep" },
+            );
+          }
+          const ms = rawMs;
           return new Promise<void>((resolveSleep, rejectSleep) => {
             if (!admission.isOpen || signal?.aborted) {
               rejectSleep(new Error("sleep cancelled"));
@@ -830,23 +838,23 @@ export class CellRunner {
           }
           let start = 0;
           if (opts.offsetBytes !== undefined) {
-            if (typeof opts.offsetBytes !== "number" || !Number.isFinite(opts.offsetBytes) || opts.offsetBytes < 0) {
-              throw Object.assign(new TypeError("read.hex(): offsetBytes must be a non-negative finite number"), {
+            if (typeof opts.offsetBytes !== "number" || !Number.isInteger(opts.offsetBytes) || opts.offsetBytes < 0) {
+              throw Object.assign(new TypeError("read.hex(): offsetBytes must be a non-negative integer"), {
                 code: "INVALID_OPTION",
                 toolName: "read.hex",
               });
             }
-            start = Math.trunc(opts.offsetBytes);
+            start = opts.offsetBytes;
           }
           let maxBytes = 65536;
           if (opts.maxBytes !== undefined) {
-            if (typeof opts.maxBytes !== "number" || !Number.isFinite(opts.maxBytes) || opts.maxBytes < 0) {
-              throw Object.assign(new TypeError("read.hex(): maxBytes must be a non-negative finite number"), {
+            if (typeof opts.maxBytes !== "number" || !Number.isInteger(opts.maxBytes) || opts.maxBytes < 0) {
+              throw Object.assign(new TypeError("read.hex(): maxBytes must be a non-negative integer"), {
                 code: "INVALID_OPTION",
                 toolName: "read.hex",
               });
             }
-            maxBytes = Math.min(Math.trunc(opts.maxBytes), 1024 * 1024);
+            maxBytes = Math.min(opts.maxBytes, 1024 * 1024);
           }
           const eff = ledger.start({ toolName: "read.hex", op: "read.hex" });
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
@@ -1208,7 +1216,15 @@ export class CellRunner {
             );
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const cur = await readLocalFileWithHash(abs);
+          let cur: Awaited<ReturnType<typeof readLocalFileWithHash>>;
+          try {
+            cur = await readLocalFileWithHash(abs);
+          } catch (err) {
+            if (err && typeof err === "object" && !("toolName" in err)) {
+              Object.assign(err, { toolName: "undo" });
+            }
+            throw err;
+          }
           const currentTargetPath = await resolveUndoTargetPath(abs);
           let undoToken: string;
           try {
@@ -1769,178 +1785,6 @@ export class CellRunner {
             failImage("invalid base64", "image() data is not valid base64");
           }
           const buf = Buffer.from(cleanB64, "base64");
-          const validateImageStructure = (mime: string, data: Buffer): boolean => {
-            if (mime === "image/png") {
-              if (
-                data.length < 33 ||
-                data[0] !== 0x89 || data[1] !== 0x50 || data[2] !== 0x4e || data[3] !== 0x47 ||
-                data[4] !== 0x0d || data[5] !== 0x0a || data[6] !== 0x1a || data[7] !== 0x0a
-              ) return false;
-              let off = 8;
-              let seenIhdr = false;
-              let seenIend = false;
-              const idatChunks: Buffer[] = [];
-              while (off + 12 <= data.length) {
-                const len = data.readUInt32BE(off);
-                const type = data.subarray(off + 4, off + 8).toString("ascii");
-                if (off + 12 + len > data.length) return false;
-                if (!seenIhdr) {
-                  if (type !== "IHDR" || len !== 13) return false;
-                  const w = data.readUInt32BE(off + 8);
-                  const h = data.readUInt32BE(off + 12);
-                  if (w === 0 || h === 0) return false;
-                  seenIhdr = true;
-                } else if (type === "IDAT") {
-                  if (len > 0) idatChunks.push(data.subarray(off + 8, off + 8 + len));
-                } else if (type === "IEND") {
-                  if (len !== 0) return false;
-                  seenIend = true;
-                  off += 12;
-                  break;
-                }
-                off += 12 + len;
-              }
-              if (!seenIhdr || !seenIend || idatChunks.length === 0) return false;
-              try {
-                const raw = inflateSync(Buffer.concat(idatChunks));
-                return raw.length > 0;
-              } catch {
-                return false;
-              }
-            }
-            if (mime === "image/jpeg") {
-              if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return false;
-              let off = 2;
-              let seenSof = false;
-              let seenSos = false;
-              while (off + 1 < data.length) {
-                if (data[off] !== 0xff) return false;
-                while (off < data.length && data[off] === 0xff) off++;
-                if (off >= data.length) return false;
-                const marker = data[off++]!;
-                if (marker === 0xd9) return seenSof && seenSos;
-                if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-                if (off + 2 > data.length) return false;
-                const segLen = data.readUInt16BE(off);
-                if (segLen < 2 || off + segLen > data.length) return false;
-                if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-                  if (segLen < 7) return false;
-                  const h = data.readUInt16BE(off + 3);
-                  const w = data.readUInt16BE(off + 5);
-                  if (w === 0 || h === 0) return false;
-                  seenSof = true;
-                }
-                off += segLen;
-                if (marker === 0xda) {
-                  seenSos = true;
-                  // Scan entropy-coded payload until EOI (0xFF 0xD9)
-                  while (off + 1 < data.length) {
-                    if (data[off] === 0xff) {
-                      const next = data[off + 1]!;
-                      if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
-                        off += 2;
-                        continue;
-                      }
-                      if (next === 0xd9) return seenSof;
-                      if (next === 0xff) { off++; continue; }
-                    }
-                    off++;
-                  }
-                  return false;
-                }
-              }
-              return false;
-            }
-            if (mime === "image/gif") {
-              if (data.length < 26) return false;
-              const hdr = data.subarray(0, 6).toString("ascii");
-              if (hdr !== "GIF87a" && hdr !== "GIF89a") return false;
-              const w = data.readUInt16LE(6);
-              const h = data.readUInt16LE(8);
-              if (w === 0 || h === 0) return false;
-              const packed = data[10]!;
-              let off = 13;
-              if (packed & 0x80) {
-                off += 3 * (1 << ((packed & 0x07) + 1));
-                if (off >= data.length) return false;
-              }
-              let seenImage = false;
-              while (off < data.length) {
-                const intro = data[off++]!;
-                if (intro === 0x3b) {
-                  return seenImage;
-                }
-                if (intro === 0x21) {
-                  if (off >= data.length) return false;
-                  off++; // extension label
-                  while (off < data.length) {
-                    const subLen = data[off++]!;
-                    if (subLen === 0) break;
-                    if (off + subLen > data.length) return false;
-                    off += subLen;
-                  }
-                  continue;
-                }
-                if (intro === 0x2c) {
-                  if (off + 9 > data.length) return false;
-                  const imgW = data.readUInt16LE(off + 4);
-                  const imgH = data.readUInt16LE(off + 6);
-                  const imgPacked = data[off + 8]!;
-                  if (imgW === 0 || imgH === 0) return false;
-                  off += 9;
-                  if (imgPacked & 0x80) {
-                    off += 3 * (1 << ((imgPacked & 0x07) + 1));
-                    if (off >= data.length) return false;
-                  }
-                  if (off >= data.length) return false;
-                  const minCodeSize = data[off++]!;
-                  if (minCodeSize < 2 || minCodeSize > 8) return false;
-                  let lzwSubBlocks = 0;
-                  let closed = false;
-                  while (off < data.length) {
-                    const subLen = data[off++]!;
-                    if (subLen === 0) { closed = true; break; }
-                    if (off + subLen > data.length) return false;
-                    off += subLen;
-                    lzwSubBlocks++;
-                  }
-                  if (!closed || lzwSubBlocks === 0) return false;
-                  seenImage = true;
-                  continue;
-                }
-                return false;
-              }
-              return false;
-            }
-            if (mime === "image/webp") {
-              if (
-                data.length < 20 ||
-                data.subarray(0, 4).toString("ascii") !== "RIFF" ||
-                data.subarray(8, 12).toString("ascii") !== "WEBP"
-              ) return false;
-              const riffSize = data.readUInt32LE(4);
-              if (riffSize < 12 || 8 + riffSize > data.length) return false;
-              const chunkType = data.subarray(12, 16).toString("ascii");
-              const chunkSize = data.readUInt32LE(16);
-              if (chunkSize === 0 || 20 + chunkSize > 8 + riffSize) return false;
-              if (chunkType === "VP8 ") {
-                if (chunkSize < 10) return false;
-                if ((data[20]! & 0x01) !== 0) return false; // must be keyframe
-                if (data[23] !== 0x9d || data[24] !== 0x01 || data[25] !== 0x2a) return false;
-                const w = data.readUInt16LE(26) & 0x3fff;
-                const h = data.readUInt16LE(28) & 0x3fff;
-                return w > 0 && h > 0;
-              }
-              if (chunkType === "VP8L") {
-                return chunkSize >= 5 && data[20] === 0x2f;
-              }
-              if (chunkType === "VP8X") {
-                return chunkSize >= 10;
-              }
-              return false;
-            }
-            return false;
-          };
           if (!validateImageStructure(mimeType, buf)) {
             failImage(
               `invalid or truncated ${mimeType} payload`,

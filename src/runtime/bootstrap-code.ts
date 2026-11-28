@@ -791,7 +791,65 @@ export const PRELUDE_SOURCE = `
       e.code = "INVALID_OPTION"; e.toolName = "bash";
       throw e;
     }
-    return makeShellBuilder(validateShellCmd(first), rest[0] || {});
+    if (rest.length > 1 && rest.slice(1).some((a) => a !== undefined)) {
+      const e = new TypeError("$(cmd, opts?) takes at most 2 arguments");
+      e.code = "INVALID_OPTION"; e.toolName = "bash";
+      throw e;
+    }
+    const rawOpts = rest[0];
+    let normalizedOpts = {};
+    if (rawOpts !== undefined) {
+      if (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts)) {
+        const e = new TypeError("$(cmd, opts?) options must be an object ({ cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? })");
+        e.code = "INVALID_OPTION"; e.toolName = "bash";
+        throw e;
+      }
+      const allowed = new Set(["cwd", "timeoutMs", "waitForMs", "nothrow", "quiet", "survive"]);
+      for (const k of nativeObjectKeys(rawOpts)) {
+        if (!allowed.has(k)) {
+          const e = new TypeError('$(cmd, opts): unknown option "' + k + '" (allowed: cwd, timeoutMs, waitForMs, nothrow, quiet, survive — or chain .cwd()/.timeout()/.waitFor()/.nothrow()/.quiet()/.survive())');
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+      }
+      const o = {};
+      if (rawOpts.cwd !== undefined) {
+        if (typeof rawOpts.cwd !== "string" || !rawOpts.cwd.trim()) {
+          const e = new TypeError("$(cmd, opts): cwd must be a non-empty directory path string");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        o.cwd = rawOpts.cwd;
+      }
+      if (rawOpts.timeoutMs !== undefined) {
+        if (typeof rawOpts.timeoutMs !== "number" || !Number.isFinite(rawOpts.timeoutMs) || rawOpts.timeoutMs < 1 || rawOpts.timeoutMs > 14400000) {
+          const e = new TypeError("$(cmd, opts): timeoutMs must be a finite number from 1 to 14400000");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        o.timeoutMs = Math.trunc(rawOpts.timeoutMs);
+      }
+      if (rawOpts.waitForMs !== undefined) {
+        if (typeof rawOpts.waitForMs !== "number" || !Number.isFinite(rawOpts.waitForMs) || rawOpts.waitForMs < 0 || rawOpts.waitForMs > 2147483647) {
+          const e = new TypeError("$(cmd, opts): waitForMs must be a finite number from 0 to 2147483647");
+          e.code = "INVALID_OPTION"; e.toolName = "bash";
+          throw e;
+        }
+        o.waitForMs = Math.trunc(rawOpts.waitForMs);
+      }
+      for (const bk of ["nothrow", "quiet", "survive"]) {
+        if (rawOpts[bk] !== undefined) {
+          if (typeof rawOpts[bk] !== "boolean") {
+            const e = new TypeError("$(cmd, opts): " + bk + " must be a boolean");
+            e.code = "INVALID_OPTION"; e.toolName = "bash";
+            throw e;
+          }
+          o[bk] = rawOpts[bk];
+        }
+      }
+      normalizedOpts = o;
+    }
+    return makeShellBuilder(validateShellCmd(first), normalizedOpts);
   };
   dollarFn.raw = (val) => {
     const marker = { __cm_raw_shell: true, value: String(val) };
@@ -812,6 +870,12 @@ export const PRELUDE_SOURCE = `
   const requirePathArg = (fnName, path) => {
     if (typeof path !== "string" || !path.trim()) {
       const e = new TypeError(fnName + " requires a non-empty file path string");
+      e.code = "INVALID_OPTION";
+      e.toolName = fnName.split("(")[0];
+      throw e;
+    }
+    if (path.indexOf("\\0") !== -1) {
+      const e = new TypeError(fnName + " path must not contain NUL (\\\\0) bytes");
       e.code = "INVALID_OPTION";
       e.toolName = fnName.split("(")[0];
       throw e;
@@ -1219,7 +1283,13 @@ export const PRELUDE_SOURCE = `
     const trimmed = content.replace(/\\r?\\n$/, "");
     return trimmed === "" ? [] : trimmed.split(/\\r?\\n/);
   };
-  readFn.hex = (path, opts) => callHost("read_hex", [requirePathArg("read.hex(path, opts?)", path), opts]);
+  readFn.hex = (path, opts, ...extra) => {
+    const p = requirePathArg("read.hex(path, opts?)", path);
+    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
+      throw invalidOptionError("read.hex", "read.hex(path, opts?) takes at most 2 arguments");
+    }
+    return callHost("read_hex", [p, opts]);
+  };
 
   const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const encodeBytesToBase64 = (bytes) => {
@@ -1266,12 +1336,19 @@ export const PRELUDE_SOURCE = `
     e.toolName = toolName;
     return e;
   };
+  const remapWriteErr = (subName) => (err) => {
+    if (err && typeof err === "object" && err.toolName === "write") {
+      err.toolName = subName;
+    }
+    throw err;
+  };
   const validateWriteOpts = (toolName, opts, allowIndent) => {
     if (opts === undefined) return undefined;
+    const example = allowIndent ? "{ expectedHash, indent }" : "{ expectedHash: ... }";
     if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
       throw invalidOptionError(
         toolName,
-        toolName + " options must be an object (e.g. { expectedHash: ... }), not " + (opts === null ? "null" : Array.isArray(opts) ? "an array" : typeof opts),
+        toolName + " options must be an object (e.g. " + example + "), not " + (opts === null ? "null" : Array.isArray(opts) ? "an array" : typeof opts),
       );
     }
     const allowed = allowIndent ? ["expectedHash", "indent"] : ["expectedHash"];
@@ -1320,7 +1397,7 @@ export const PRELUDE_SOURCE = `
       throw err;
     }
     const hostOpts = opts?.expectedHash !== undefined ? { expectedHash: opts.expectedHash } : undefined;
-    return callHost("write", [p, serialized + "\\n", hostOpts]);
+    return callHost("write", [p, serialized + "\\n", hostOpts]).catch(remapWriteErr("write.json"));
   };
   writeFn.bytes = (path, data, opts, ...extra) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
@@ -1329,7 +1406,7 @@ export const PRELUDE_SOURCE = `
     }
     validateWriteOpts("write.bytes", opts, false);
     const u8 = toUint8Array(data);
-    return callHost("write_bytes", [p, encodeBytesToBase64(u8), opts]);
+    return callHost("write_bytes", [p, encodeBytesToBase64(u8), opts]).catch(remapWriteErr("write.bytes"));
   };
   writeFn.base64 = (path, b64, opts, ...extra) => {
     const p = requirePathArg("write.base64(path, base64, opts?)", path);
@@ -1340,7 +1417,7 @@ export const PRELUDE_SOURCE = `
       throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) requires a base64 string");
     }
     validateWriteOpts("write.base64", opts, false);
-    return callHost("write_bytes", [p, b64, opts]);
+    return callHost("write_bytes", [p, b64, opts]).catch(remapWriteErr("write.base64"));
   };
 
   const editFn = (path, oldOrBatch, newStr, ...extra) => {
@@ -1592,11 +1669,32 @@ export const PRELUDE_SOURCE = `
           return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
         }
       };
+      const explicitCols =
+        opts && typeof opts === "object" && nativeArrayIsArray(opts.columns)
+          ? opts.columns.map((c) => String(c))
+          : null;
       // Preserve own keys whose value is undefined across the JSON host bridge (JSON.stringify omits undefined values).
+      // When explicit columns are provided, read ONLY those keys without touching unrequested getters or ownKeys.
       const normalizedRows = rows.map((row) => {
         if (!row || typeof row !== "object" || nativeArrayIsArray(row)) return safeCellVal(row);
         const out = Object.create(null);
-        for (const k of nativeObjectKeys(row)) {
+        let keys;
+        if (explicitCols) {
+          keys = explicitCols;
+        } else {
+          try {
+            keys = nativeObjectKeys(row);
+          } catch (e) {
+            nativeDefProp(out, "error", {
+              value: "[Thrown: " + safeErrMsg(e) + "]",
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+            return out;
+          }
+        }
+        for (const k of keys) {
           let v;
           try {
             v = row[k];
@@ -1852,8 +1950,8 @@ export const PRELUDE_SOURCE = `
     raw: rawProxy,
     console: consoleObj,
     sleep: (ms) => {
-      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
-        throw invalidOptionError("sleep", "sleep(ms) requires a finite non-negative number");
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 2147483647) {
+        throw invalidOptionError("sleep", "sleep(ms) requires a finite number from 0 to 2147483647");
       }
       return callHost("sleep", [ms]);
     },

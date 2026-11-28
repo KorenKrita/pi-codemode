@@ -180,6 +180,9 @@ describe("DP1 src/source: options directive", () => {
     expect(() => parseCellOptions('// @options: {"unknown": 1}')).toThrow(CellOptionsError);
     expect(() => parseCellOptions('// @options: {"timeout_ms": -5}')).toThrow(CellOptionsError);
     expect(() => parseCellOptions('// @options: {"max_output_tokens": 1.5}')).toThrow(CellOptionsError);
+    expect(() => parseCellOptions('// @options: {"timeout_ms": 0.5}')).toThrow(CellOptionsError);
+    expect(() => parseCellOptions('// @options: {"timeout_ms": 2147483648}')).toThrow(CellOptionsError);
+    expect(() => parseCellOptions('/* @options: {"timeout_ms": 500} */')).toThrow(CellOptionsError);
   });
 });
 

@@ -18,6 +18,7 @@ import {
   readLocalFileWithHash,
   resolvePathSymlinkSafe,
   resolveUndoTargetPath,
+  validateImageStructure,
   writeIfLocal,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
@@ -136,6 +137,9 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
       const st = await stat(absPath).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT") return null;
+        if (err && typeof err === "object" && !("toolName" in err)) {
+          Object.assign(err, { toolName: "read" });
+        }
         throw err;
       });
       if (st?.isDirectory()) {
@@ -151,6 +155,12 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           throw makeCodedError(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`, { code: "IMAGE_BLOCKED", toolName: "read" });
         }
         const bytes = await readFile(absPath);
+        if (!validateImageStructure(imageMime, bytes)) {
+          throw makeCodedError(
+            `Cannot read image "${params.path}": file has ${imageMime} header but decoded bytes are corrupt or truncated (refusing to attach invalid image data)`,
+            { code: "INVALID_IMAGE", toolName: "read" },
+          );
+        }
         let finalData = bytes.toString("base64");
         let finalMime = imageMime;
         let dimNote: string | undefined;
