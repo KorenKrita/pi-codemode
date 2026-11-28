@@ -1714,11 +1714,16 @@ function inspectTextFormatIfUtf8(bytes: Buffer): ReturnType<typeof inspectTextFo
   return inspectTextFormat(bytes);
 }
 
+function isFffHitOrContextLine(line?: string): boolean {
+  return line !== undefined && (/^\s+\d+: ?/.test(line) || /^\s+\d+- ?/.test(line));
+}
+
 function isFffBracketNotice(trimmed: string, nextLine?: string): boolean {
   if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return false;
-  // A real bracketed filename (e.g. "[draft]" or "[id].tsx") is followed by an FFF hit/context line.
-  if (nextLine !== undefined && (/^\s+\d+: ?/.test(nextLine) || /^\s+\d+- ?/.test(nextLine))) return false;
+  // A real bracketed filename (e.g. "[draft]" or "[No exact matches]") is followed by an FFF hit/context line.
+  if (isFffHitOrContextLine(nextLine)) return false;
   return (
+    /^\[mode:\s/i.test(trimmed) ||
     /Continue with cursor="/i.test(trimmed) ||
     /cursor="[^"]+"\s+to continue/i.test(trimmed) ||
     /truncated|limit reached|more match(?:es)?|matches-per-file cap|no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)
@@ -1731,7 +1736,10 @@ function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => 
   const out = lines.map((line, idx) => {
     const trimmed = line.trim();
     if (!trimmed || trimmed === "No matches found") return line;
-    if (/^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)) {
+    if (
+      !isFffHitOrContextLine(lines[idx + 1]) &&
+      /^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)
+    ) {
       currentFile = "";
       return line;
     }
@@ -1740,7 +1748,7 @@ function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => 
       if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) currentFile = "";
       return line;
     }
-    if (currentFile && (/^\s+\d+: ?/.test(line) || /^\s+\d+- ?/.test(line))) return line;
+    if (currentFile && isFffHitOrContextLine(line)) return line;
     const rebased = rebase(line);
     currentFile = rebased;
     return rebased;
@@ -1808,7 +1816,10 @@ function parseStructuredGrepOutput(
     if (!trimmed || trimmed === "No matches found") continue;
 
     // Detect opensec-pi-fff fuzzy fallback / suggestion banners so suggestions NEVER become exact matches.
-    if (/^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)) {
+    if (
+      !isFffHitOrContextLine(lines[idx + 1]) &&
+      /^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)
+    ) {
       inSuggestionSection = true;
       currentFile = "";
       continue;

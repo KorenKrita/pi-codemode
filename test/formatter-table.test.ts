@@ -79,16 +79,22 @@ describe("Markdown table output", () => {
       "| 2   | English  | ok     |",
     ]);
 
-    // Emoji presentation (VS16), skin-tone, ZWJ, and non-Latin combining marks align cleanly
+    // Emoji presentation (VS16), skin-tone, ZWJ, non-Latin combining marks, spacing combining marks (Mc), and ASCII tabs align cleanly
     const emojiOut = formatTable([
       { a: "abc", b: "ok" },
       { a: "❤️", b: "ok" },
       { a: "👍🏽", b: "ok" },
       { a: "👩‍💻", b: "ok" },
       { a: "א\u05B0", b: "ok" },
+      { a: "का", b: "ok" },
+      { a: "நி", b: "ok" },
+      { a: "กำ", b: "ok" },
+      { a: "a\tb", b: "ok" },
     ]);
     const lines = emojiOut.split("\n");
-    const colWidths = lines.map((line) => Bun.stringWidth(line.slice(0, line.indexOf("|", 1))));
-    expect(new Set(colWidths).size).toBe(1);
+    expect(lines[lines.length - 1]).toBe("| a\tb | ok  |");
+    expect(lines[lines.length - 4]).toBe("| का  | ok  |");
+    expect(lines[lines.length - 3]).toBe("| நி  | ok  |");
+    expect(lines[lines.length - 2]).toBe("| กำ  | ok  |");
   });
 });

@@ -290,13 +290,20 @@ test("external FFF grep rebases both directory and glob hits, not cwd lookalikes
     const exact = value(await f.cell(`await grep("needle", {path:${JSON.stringify(file)}, structured:true})`));
     expect(exact).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });
 
-    // Bracketed filenames like "[draft]" must be rebased as file headers, not skipped as FFF notices
+    // Bracketed filenames like "[draft]" and "[No exact matches]" must be rebased as file headers,
+    // while genuine FFF audit-mode headers like "[mode: literal, case-sensitive]" stay verbatim.
     const bracketFile = join(f.external, "[draft]");
+    const bannerFile = join(f.external, "[No exact matches]");
     await writeFile(bracketFile, "needle special\n");
-    f.reply = (name) => name === "grep" ? fff("[draft]\n 1: needle special") : undefined;
-    expect(value(await f.cell(`await grep("needle", ${JSON.stringify(f.external)})`))).toBe(`${bracketFile}\n 1: needle special`);
+    await writeFile(bannerFile, "ctx\nneedle banner\n");
+    f.reply = (name) => name === "grep" ? fff("[mode: literal, case-sensitive]\n\n[draft]\n 1: needle special") : undefined;
+    expect(value(await f.cell(`await grep("needle", ${JSON.stringify(f.external)})`)))
+      .toBe(`[mode: literal, case-sensitive]\n\n${bracketFile}\n 1: needle special`);
+    f.reply = (name) => name === "grep" ? fff("[No exact matches]\n 1- ctx\n 2: needle banner") : undefined;
+    expect(value(await f.cell(`await grep("needle", ${JSON.stringify(f.external)})`)))
+      .toBe(`${bannerFile}\n 1- ctx\n 2: needle banner`);
     expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:true})`)))
-      .toEqual({ matches: [{ file: bracketFile, line: 1, text: "needle special" }], truncated: false });
+      .toEqual({ matches: [{ file: bannerFile, line: 2, text: "needle banner" }], truncated: false });
   });
 });
 

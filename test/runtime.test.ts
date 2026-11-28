@@ -388,6 +388,14 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
           badArr.length = 1;
           const badProxy = new Proxy({}, { ownKeys() { throw new Error("ownkeys-fail"); } });
           const nullProtoTa = Object.setPrototypeOf(new Uint8Array([9, 8]), null);
+          let fnNameCalls = 0;
+          const flipNameFn = () => {};
+          Object.defineProperty(flipNameFn, "name", {
+            get() { return ++fnNameCalls === 1 ? "" : Symbol("label"); },
+          });
+          const falsyErr = new Error();
+          Object.defineProperty(falsyErr, "message", { get() { throw 0; } });
+          const bigLenArr = new Proxy([], { get(t, k) { return k === "length" ? 5n : Reflect.get(t, k); } });
           const origEntries = Map.prototype.entries;
           Map.prototype.entries = () => { throw new Error("tampered"); };
           try {
@@ -396,6 +404,9 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
               fakeMap: await preview(Object.create(Map.prototype)),
               fakeSet: await preview(Object.create(Set.prototype)),
               badErr: await preview(badErr),
+              falsyErr: await preview(falsyErr),
+              flipNameFn: await preview(flipNameFn),
+              bigLenArr: await preview(bigLenArr),
               badArr: await preview(badArr),
               badProxy: await preview(badProxy),
               nullProtoTa: await preview(nullProtoTa),
@@ -412,6 +423,9 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(val.fakeMap).toBe("{}");
       expect(val.fakeSet).toBe("{}");
       expect(val.badErr).toContain("[Thrown: msg-getter]");
+      expect(val.falsyErr).toBe("Error: [Thrown: 0]");
+      expect(val.flipNameFn).toBe("[Function (anonymous)]");
+      expect(val.bigLenArr).toBe("[]");
       expect(val.badArr).toContain("[Thrown: idx-getter]");
       expect(val.badProxy).toContain("[Thrown: ownkeys-fail]");
       expect(val.nullProtoTa).toBe("TypedArray(2) [9, 8]");

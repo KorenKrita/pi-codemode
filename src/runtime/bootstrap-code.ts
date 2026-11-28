@@ -543,7 +543,8 @@ export const PRELUDE_SOURCE = `
       if (t === "function") {
         let fnName = "";
         try {
-          fnName = typeof v.name === "string" ? v.name : "";
+          const rn = v.name;
+          fnName = typeof rn === "string" ? rn : "";
         } catch {
           fnName = "";
         }
@@ -570,21 +571,24 @@ export const PRELUDE_SOURCE = `
           if (isErr) {
             let eName = "Error";
             let eMsg = "";
+            let hasMsgErr = false;
             let msgErr = null;
             try {
               const rn = v.name;
               if (typeof rn === "string" && rn) eName = rn;
             } catch (err) {
               eName = "Error";
+              hasMsgErr = true;
               msgErr = err;
             }
             try {
               const rm = v.message;
               if (typeof rm === "string") eMsg = rm;
             } catch (err) {
+              hasMsgErr = true;
               msgErr = err;
             }
-            const header = msgErr ? eName + ": " + safeThrown(msgErr) : eName + (eMsg ? ": " + eMsg : "");
+            const header = hasMsgErr ? eName + ": " + safeThrown(msgErr) : eName + (eMsg ? ": " + eMsg : "");
             let extraKeys;
             try {
               extraKeys = nativeObjectKeys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
@@ -688,7 +692,10 @@ export const PRELUDE_SOURCE = `
           try { isArr = nativeArrayIsArray(v); } catch {}
           if (isArr) {
             let arrLen = 0;
-            try { arrLen = v.length; } catch (err) { return safeThrown(err); }
+            try {
+              const rawLen = v.length;
+              arrLen = typeof rawLen === "number" && Number.isFinite(rawLen) && rawLen >= 0 ? Math.trunc(rawLen) : 0;
+            } catch (err) { return safeThrown(err); }
             if (depth >= maxDepth) return consume("Array(" + arrLen + ")");
             const shown = [];
             const limit = Math.min(arrLen, maxItems);

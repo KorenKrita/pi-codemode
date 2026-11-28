@@ -89,7 +89,10 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
     };
     if (typeof v === "function") {
       let fnName = "";
-      try { fnName = typeof v.name === "string" ? v.name : ""; } catch {}
+      try {
+        const rn = v.name;
+        fnName = typeof rn === "string" ? rn : "";
+      } catch {}
       return consume(fnName ? `[Function: ${fnName}]` : "[Function (anonymous)]");
     }
     if (typeof v === "object") {
@@ -110,20 +113,23 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
         if (isErr) {
           let eName = "Error";
           let eMsg = "";
+          let hasMsgErr = false;
           let msgErr: unknown = null;
           try {
             const rn = (v as Error).name;
             if (typeof rn === "string" && rn) eName = rn;
           } catch (err) {
+            hasMsgErr = true;
             msgErr = err;
           }
           try {
             const rm = (v as Error).message;
             if (typeof rm === "string") eMsg = rm;
           } catch (err) {
+            hasMsgErr = true;
             msgErr = err;
           }
-          const header = msgErr ? `${eName}: ${safeThrown(msgErr)}` : `${eName}${eMsg ? `: ${eMsg}` : ""}`;
+          const header = hasMsgErr ? `${eName}: ${safeThrown(msgErr)}` : `${eName}${eMsg ? `: ${eMsg}` : ""}`;
           let extraKeys: string[];
           try {
             extraKeys = Object.keys(v).filter((k) => k !== "name" && k !== "message" && k !== "stack");
@@ -226,7 +232,10 @@ export function formatPreview(value: unknown, opts: PreviewOptions = {}): string
         try { isArr = Array.isArray(v); } catch {}
         if (isArr) {
           let arrLen = 0;
-          try { arrLen = (v as unknown[]).length; } catch (err) { return safeThrown(err); }
+          try {
+            const rawLen = (v as unknown[]).length;
+            arrLen = typeof rawLen === "number" && Number.isFinite(rawLen) && rawLen >= 0 ? Math.trunc(rawLen) : 0;
+          } catch (err) { return safeThrown(err); }
           if (depth >= maxDepth) return consume(`Array(${arrLen})`);
           const shown: string[] = [];
           const limit = Math.min(arrLen, maxItems);
@@ -336,8 +345,9 @@ function escapeTablePipes(text: string): string {
 }
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const ZERO_WIDTH_CLUSTER_RE = /^[\p{Mark}\p{Format}\p{Control}\u200B-\u200F\uFEFF]+$/u;
-const ZERO_WIDTH_CHAR_RE = /^[\p{Mark}\p{Format}\p{Control}\u200B-\u200F\uFEFF]$/u;
+// Only nonspacing/enclosing marks (Mn/Me) and format chars (Cf) are zero-width; spacing combining marks (Mc) occupy 1 column.
+const ZERO_WIDTH_CLUSTER_RE = /^[\p{Mn}\p{Me}\p{Cf}\u200B-\u200F\uFEFF]+$/u;
+const ZERO_WIDTH_CHAR_RE = /^[\p{Mn}\p{Me}\p{Cf}\u200B-\u200F\uFEFF]$/u;
 const WIDE_EMOJI_CLUSTER_RE = /\p{Emoji_Presentation}|\uFE0F|\u200D|\p{Regional_Indicator}{2}|\u20E3/u;
 const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 
@@ -354,13 +364,12 @@ function isWideCodePoint(cp: number): boolean {
     (cp >= 0xfe30 && cp <= 0xfe6f) ||
     (cp >= 0xff00 && cp <= 0xff60) ||
     (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1b000 && cp <= 0x1b0ff) ||
     (cp >= 0x20000 && cp <= 0x3fffd)
   );
 }
 
 function displayWidth(text: string): number {
-  const bunWidth = (globalThis as { Bun?: { stringWidth?: (s: string) => number } }).Bun?.stringWidth;
-  if (typeof bunWidth === "function") return bunWidth(text);
   let width = 0;
   for (const { segment } of graphemeSegmenter.segment(text)) {
     if (ZERO_WIDTH_CLUSTER_RE.test(segment)) continue;
@@ -371,7 +380,6 @@ function displayWidth(text: string): number {
     for (const ch of segment) {
       if (ZERO_WIDTH_CHAR_RE.test(ch)) continue;
       width += isWideCodePoint(ch.codePointAt(0)!) ? 2 : 1;
-      break;
     }
   }
   return width;
