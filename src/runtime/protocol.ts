@@ -60,6 +60,7 @@ export interface RunCellOptions {
   cpuBudgetMs?: number;
   wallTimeoutMs?: number;
   signal?: AbortSignal;
+  protectedKeptNames?: Iterable<string>;
 }
 
 export interface CellExecResult {
@@ -75,6 +76,7 @@ export interface CellExecResult {
   vmDisposed: boolean;
   exitedEarly: boolean;
   sealed: boolean;
+  maxOutputTokens?: number;
 }
 
 export interface SnapshotExportResult {

@@ -112,6 +112,7 @@ export class SessionController {
   private startedNestedCallCounts = new Map<string, number>();
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
+  private observedFinishedJobs = new Set<string>();
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
   private disposed = false;
@@ -252,7 +253,12 @@ export class SessionController {
   }
 
   watchJobForWakeup(jobId: string): void {
-    if (this.disposed || this.watchedWakeupJobs.has(jobId) || this.shutdownAbort.signal.aborted) return;
+    if (
+      this.disposed ||
+      this.watchedWakeupJobs.has(jobId) ||
+      this.observedFinishedJobs.has(jobId) ||
+      this.shutdownAbort.signal.aborted
+    ) return;
     this.watchedWakeupJobs.add(jobId);
     const watchedSessionId = this.sessionId;
     const watchedBranchId = this.branchId;
@@ -309,6 +315,7 @@ export class SessionController {
   }
 
   cancelJobWakeup(jobId: string): void {
+    this.observedFinishedJobs.add(jobId);
     const ac = this.watchedWakeupAborts.get(jobId);
     if (ac) {
       this.watchedWakeupAborts.delete(jobId);
@@ -332,18 +339,26 @@ export class SessionController {
       ownerBranchId: notice.ownerBranchId ?? this.branchId,
     };
     if (tagged.sessionId !== this.sessionId) return;
+    if (this.observedFinishedJobs.has(tagged.jobId)) return;
     this.pendingWakeups.push(tagged);
-    if (!this.noteContextBusy) {
+    if (!this.noteContextBusy && this.activeCodemodeCallId === null) {
       this.flushJobWakeups();
     }
   }
 
   /**
    * Drains queued job completion wakeups ONLY when pi-note-context reports idle
-   * (eliminating load-order deadlock on TIDY_CONTINUE, SPEC §1.5 & §6.4).
+   * AND no codemode cell is actively running (eliminating load-order deadlock on
+   * TIDY_CONTINUE and mid-cell waitFor() observation races, SPEC §1.5 & §6.4).
    */
   flushJobWakeups(): number {
-    if (this.disposed || this.shutdownAbort.signal.aborted || this.noteContextBusy || this.pendingWakeups.length === 0) {
+    if (
+      this.disposed ||
+      this.shutdownAbort.signal.aborted ||
+      this.noteContextBusy ||
+      this.activeCodemodeCallId !== null ||
+      this.pendingWakeups.length === 0
+    ) {
       return 0;
     }
     const batch = this.pendingWakeups.splice(0, this.pendingWakeups.length);
@@ -383,6 +398,8 @@ export class SessionController {
       this.sessionKvStore.clear();
       this.pendingWakeups.length = 0;
       this.watchedWakeupJobs.clear();
+      this.watchedWakeupAborts.clear();
+      this.observedFinishedJobs.clear();
       this.sessionWakeupAbort.abort();
       this.sessionWakeupAbort = new AbortController();
     }
@@ -672,6 +689,9 @@ export class SessionController {
     } finally {
       this.activeCodemodeCallId = prevOuter;
       this.currentActiveKeepMap = prevKeepMap;
+      if (this.activeCodemodeCallId === null && !this.noteContextBusy) {
+        this.flushJobWakeups();
+      }
     }
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
@@ -928,6 +948,8 @@ export class SessionController {
     this.pendingStagedByCallId.clear();
     this.pendingWakeups.length = 0;
     this.watchedWakeupJobs.clear();
+    this.watchedWakeupAborts.clear();
+    this.observedFinishedJobs.clear();
     this.sessionWakeupAbort.abort();
     this.sessionWakeupAbort = new AbortController();
     this.syncSessionMeta(ctx);
@@ -938,6 +960,8 @@ export class SessionController {
     this.shutdownAbort.abort();
     this.sessionWakeupAbort.abort();
     this.watchedWakeupJobs.clear();
+    this.watchedWakeupAborts.clear();
+    this.observedFinishedJobs.clear();
     this.pendingWakeups.length = 0;
     if (this.vm) {
       await this.vm.dispose();

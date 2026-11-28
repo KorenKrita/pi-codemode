@@ -680,11 +680,14 @@ export class CellRunner {
           }
 
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
-          if (cfg.mode === "text") return stdout.trimEnd();
+          if (cfg.mode === "text") return stdout.replace(/\r?\n$/, "");
           if (cfg.mode === "json") return JSON.parse(stdout);
           if (cfg.mode === "lines") {
             const trimmed = stdout.replace(/\r?\n$/, "");
             return trimmed === "" ? [] : trimmed.split(/\r?\n/);
+          }
+          if (cfg.quiet && sc && typeof sc === "object") {
+            return { ...sc, output: "" };
           }
           return sc;
         }
@@ -707,9 +710,11 @@ export class CellRunner {
 
         case "job": {
           const jobId = String(args[0] ?? "");
-          return compactJobSnapshot(
-            await this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds),
-          );
+          const snap = await this.deps.jobManager.status(jobId, this.deps.branchId, this.deps.branchAncestorIds);
+          if (snap.status === "exited" || snap.status === "killed") {
+            this.deps.onJobCancelWakeup?.(jobId);
+          }
+          return compactJobSnapshot(snap);
         }
 
         case "job_wait_for": {
@@ -732,7 +737,7 @@ export class CellRunner {
               ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
             }
           }
-          return waitRes;
+          return compactJobSnapshot(waitRes);
         }
 
         case "job_tail": {
@@ -751,19 +756,26 @@ export class CellRunner {
           const jobId = String(args[0] ?? "");
           const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId });
           try {
-            const res = await this.deps.jobManager.kill(jobId, this.deps.branchId, this.deps.branchAncestorIds);
+            const { receipt: res, disposition } = await this.deps.jobManager.killWithDisposition(
+              jobId,
+              this.deps.branchId,
+              this.deps.branchAncestorIds,
+            );
             this.deps.onJobCancelWakeup?.(jobId);
-            const actuallyKilled = Boolean(res.killedBy) || Boolean(res.signal);
-            const alreadyExited = !actuallyKilled && res.exitCode !== null && res.exitCode !== undefined;
+            const actuallyKilled = disposition === "killed";
+            const alreadyExited = disposition === "already_terminal";
+            const terminalState = res.killedBy || res.signal ? "killed" : "exited";
             ledger.finish(eff, {
               status: actuallyKilled ? "killed" : "ok",
               jobId,
-              detail: actuallyKilled ? `killed job ${jobId}` : `job ${jobId} already exited (code ${res.exitCode})`,
+              detail: actuallyKilled
+                ? `killed job ${jobId}`
+                : `job ${jobId} already ${terminalState} (code ${res.exitCode ?? "signal"})`,
             });
             return {
               jobId: res.jobId,
               commandSummary: res.commandSummary,
-              state: actuallyKilled ? "killed" : "exited",
+              state: terminalState,
               exitCode: res.exitCode,
               signal: res.signal ?? null,
               killedBy: res.killedBy ?? null,
@@ -805,7 +817,18 @@ export class CellRunner {
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
           const wantStructured = Boolean(raw.structured);
+          const includeRaw = Boolean(raw.includeRaw);
           if ("structured" in raw) delete raw.structured;
+          if ("includeRaw" in raw) delete raw.includeRaw;
+          if ("literal" in raw && "regex" in raw && Boolean(raw.literal) === Boolean(raw.regex)) {
+            throw new Error(`grep(): conflicting options literal=${Boolean(raw.literal)} and regex=${Boolean(raw.regex)}`);
+          }
+          if ("ignoreCase" in raw && "caseSensitive" in raw && Boolean(raw.ignoreCase) === Boolean(raw.caseSensitive)) {
+            throw new Error(
+              `grep(): conflicting options ignoreCase=${Boolean(raw.ignoreCase)} and caseSensitive=${Boolean(raw.caseSensitive)}`,
+            );
+          }
+          const requestedGlob = typeof raw.glob === "string" && raw.glob.trim() ? raw.glob.trim() : undefined;
           const schema = this.deps.nestedTools.getToolSchema("grep");
           const paramsSchema =
             schema && typeof schema === "object"
@@ -820,6 +843,7 @@ export class CellRunner {
             typeof paramsSchema.properties === "object"
               ? (paramsSchema.properties as Record<string, unknown>)
               : undefined;
+          let bridgedGlob = false;
           if (props) {
             // Bridge literal <-> regex, ignoreCase <-> caseSensitive, and glob -> path transparently
             // so both Pi built-in grep and opensec-pi-fff grep honor the caller's intent.
@@ -844,7 +868,8 @@ export class CellRunner {
               delete raw.caseSensitive;
             }
             if ("glob" in raw && !("glob" in props) && "path" in props) {
-              const globStr = typeof raw.glob === "string" ? raw.glob.trim() : "";
+              bridgedGlob = true;
+              const globStr = requestedGlob ?? "";
               if (globStr) {
                 const cleanGlob = globStr.replace(/^\.?\//, "");
                 const existingPath = typeof raw.path === "string" ? raw.path.trim() : "";
@@ -859,8 +884,21 @@ export class CellRunner {
             }
           }
           const outcome = await runNestedTool("grep", "grep", raw);
-          if (wantStructured) {
-            return parseStructuredGrepOutput(outcome.text);
+          const parsed = wantStructured || (bridgedGlob && requestedGlob) ? parseStructuredGrepOutput(outcome.text, { includeRaw }) : null;
+          if (parsed && bridgedGlob && requestedGlob) {
+            const globRe = compileGlobPattern(requestedGlob);
+            parsed.matches = parsed.matches.filter((m) => globRe.test(m.file));
+            if (parsed.suggestions) {
+              parsed.suggestions = parsed.suggestions.filter((m) => globRe.test(m.file));
+              if (parsed.suggestions.length === 0) delete parsed.suggestions;
+            }
+            if (!wantStructured) {
+              if (parsed.matches.length === 0) return "No matches found";
+              return formatFilteredGrepText(parsed.matches, parsed.cursor);
+            }
+          }
+          if (wantStructured && parsed) {
+            return parsed;
           }
           return outcome.structuredContent ?? outcome.text;
         }
@@ -917,7 +955,9 @@ export class CellRunner {
         case "store": {
           checkAdmission("store", "store");
           const key = String(args[0] ?? "");
+          const eff = ledger.start({ toolName: "store", op: "store" });
           this.deps.sessionKvStore.set(key, args[1]);
+          ledger.finish(eff, { status: "ok", detail: `set key ${key}` });
           return { stored: key };
         }
         case "load": {
@@ -927,15 +967,20 @@ export class CellRunner {
         case "store_delete": {
           checkAdmission("store", "store_delete");
           const key = String(args[0] ?? "");
-          return this.deps.sessionKvStore.delete(key);
+          const eff = ledger.start({ toolName: "store", op: "store_delete" });
+          const removed = this.deps.sessionKvStore.delete(key);
+          ledger.finish(eff, { status: "ok", detail: removed ? `deleted key ${key}` : `key ${key} absent` });
+          return removed;
         }
         case "store_keys": {
           return [...this.deps.sessionKvStore.keys()].sort();
         }
         case "store_clear": {
           checkAdmission("store", "store_clear");
+          const eff = ledger.start({ toolName: "store", op: "store_clear" });
           const count = this.deps.sessionKvStore.size;
           this.deps.sessionKvStore.clear();
+          ledger.finish(eff, { status: "ok", detail: `cleared ${count} key(s)` });
           return count;
         }
 
@@ -962,6 +1007,7 @@ export class CellRunner {
           }
           const prev = this.deps.getActiveKeepHelpers().get(name);
           const nextRev = (prev?.revision ?? 0) + 1;
+          const eff = ledger.start({ toolName: "keep", op: "keep" });
           this.deps.appendKeepEntry({
             type: "keep_set",
             name,
@@ -970,6 +1016,7 @@ export class CellRunner {
             revision: nextRev,
             createdAt: new Date().toISOString(),
           });
+          ledger.finish(eff, { status: "ok", detail: `kept ${name} (rev ${nextRev})` });
           return { kept: name, revision: nextRev, sha256: validation.sha256 };
         }
 
@@ -1031,19 +1078,25 @@ export class CellRunner {
     this.deps.vm.setForgetListener((name) => {
       const existing = this.deps.getActiveKeepHelpers().get(name);
       if (existing) {
+        const eff = ledger.start({ toolName: "forget", op: "forget" });
         this.deps.appendKeepEntry({
           type: "keep_delete",
           name,
           revision: existing.revision + 1,
           createdAt: new Date().toISOString(),
         });
+        ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${name}` });
       }
     });
 
     let cellExec: CellExecResult;
     try {
       await this.deps.vm.setAllTools(initialAllTools);
-      cellExec = await this.deps.vm.runCell({ source, signal });
+      cellExec = await this.deps.vm.runCell({
+        source,
+        signal,
+        protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
+      });
     } finally {
       this.deps.vm.setForgetListener(undefined);
       this.deps.registerActiveJobLaunchListener?.(null);
@@ -1125,10 +1178,11 @@ export class CellRunner {
       }
     } else {
       const errMsg = cellExec.error ?? "unknown error";
-      const lineMatch = /\(cell line (\d+)(?::\d+)?\)/.exec(errMsg);
+      const lineMatch = /\(cell line (\d+)(?::(\d+))?\)/.exec(errMsg);
       let sourceSnippet = "";
       if (lineMatch) {
         const lineNum = Number(lineMatch[1]);
+        const colNum = lineMatch[2] ? Number(lineMatch[2]) : undefined;
         const srcLines = source.split(/\r?\n/);
         if (lineNum >= 1 && lineNum <= srcLines.length) {
           const startIdx = Math.max(0, lineNum - 2);
@@ -1137,8 +1191,17 @@ export class CellRunner {
           const snippetLines: string[] = [];
           for (let idx = startIdx; idx <= endIdx; idx++) {
             const num = idx + 1;
-            const lineText = srcLines[idx] ?? "";
-            const clipped = lineText.length > 200 ? `${lineText.slice(0, 199)}…` : lineText;
+            const rawLineText = redactLedgerDetail(srcLines[idx] ?? "", 4096);
+            let clipped = rawLineText;
+            if (rawLineText.length > 200) {
+              if (num === lineNum && colNum && colNum > 100) {
+                const start = Math.max(0, colNum - 100);
+                const end = Math.min(rawLineText.length, start + 196);
+                clipped = `${start > 0 ? "…" : ""}${rawLineText.slice(start, end)}${end < rawLineText.length ? "…" : ""}`;
+              } else {
+                clipped = `${rawLineText.slice(0, 199)}…`;
+              }
+            }
             snippetLines.push(`${num === lineNum ? ">" : " "} ${String(num).padStart(width)} | ${clipped}`);
           }
           sourceSnippet = `\n${snippetLines.join("\n")}`;
@@ -1153,9 +1216,19 @@ export class CellRunner {
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
     }
 
+    let finalText = sections.join("\n\n") || "(no output)";
+    if (cellExec.ok && typeof cellExec.maxOutputTokens === "number" && cellExec.maxOutputTokens > 0) {
+      const charBudget = Math.max(128, Math.floor(cellExec.maxOutputTokens * 4));
+      if (finalText.length > charBudget) {
+        const total = finalText.length;
+        const suffix = `\n… [output truncated to max_output_tokens=${cellExec.maxOutputTokens}; showed ${charBudget} of ${total} chars]`;
+        finalText = `${finalText.slice(0, charBudget)}${suffix}`;
+      }
+    }
+
     return {
       ok: cellExec.ok,
-      text: sections.join("\n\n") || "(no output)",
+      text: finalText,
       images,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
@@ -1247,31 +1320,121 @@ function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(
   };
 }
 
-function parseStructuredGrepOutput(raw: string): {
+function compileGlobPattern(glob: string): RegExp {
+  const clean = glob.replace(/^\.?\//, "").trim();
+  const hasSlash = clean.includes("/");
+  const pattern = hasSlash ? clean : `**/${clean}`;
+  let re = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 2;
+        } else {
+          re += ".*";
+          i += 1;
+        }
+      } else {
+        re += "[^/]*";
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if (ch === "{") {
+      const close = pattern.indexOf("}", i + 1);
+      if (close > i) {
+        const alts = pattern
+          .slice(i + 1, close)
+          .split(",")
+          .map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        re += `(?:${alts.join("|")})`;
+        i = close;
+      } else {
+        re += "\\{";
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  re += "$";
+  return new RegExp(re);
+}
+
+function formatFilteredGrepText(
+  matches: Array<{ file: string; line: number; text: string }>,
+  cursor?: string,
+): string {
+  const out: string[] = [];
+  let curFile = "";
+  for (const m of matches) {
+    if (m.file !== curFile) {
+      if (out.length > 0) out.push("");
+      curFile = m.file;
+      out.push(curFile);
+    }
+    out.push(` ${m.line}: ${m.text}`);
+  }
+  if (cursor) {
+    out.push("", `Continue with cursor="${cursor}"`);
+  }
+  return out.join("\n");
+}
+
+function parseStructuredGrepOutput(
+  raw: string,
+  opts: { includeRaw?: boolean } = {},
+): {
   matches: Array<{ file: string; line: number; text: string }>;
+  suggestions?: Array<{ file: string; line: number; text: string }>;
   cursor?: string;
   truncated: boolean;
-  raw: string;
+  raw?: string;
 } {
   const matches: Array<{ file: string; line: number; text: string }> = [];
+  const suggestions: Array<{ file: string; line: number; text: string }> = [];
   let cursor: string | undefined;
   let truncated = false;
   let currentFile = "";
+  let inSuggestionSection = false;
 
-  const cursorMatch = /cursor="([^"]+)"/.exec(raw);
-  if (cursorMatch) {
-    cursor = cursorMatch[1];
-    truncated = true;
-  }
-  if (/truncated|limit reached|more matches|Continue with cursor=/i.test(raw)) {
-    truncated = true;
-  }
-
-  for (const line of raw.split(/\r?\n/)) {
+  const lines = raw.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
     const trimmed = line.trim();
     if (!trimmed || trimmed === "No matches found") continue;
-    if (trimmed.startsWith("[") && trimmed.endsWith("]")) continue;
-    if (/^Continue with cursor=/.test(trimmed)) continue;
+
+    // Detect opensec-pi-fff fuzzy fallback / suggestion banners so suggestions NEVER become exact matches.
+    if (/^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)) {
+      inSuggestionSection = true;
+      currentFile = "";
+      continue;
+    }
+
+    // Only parse cursor/truncation from standalone notice lines (never from matched source code!).
+    const standaloneCursor = /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.exec(trimmed);
+    if (standaloneCursor) {
+      cursor = standaloneCursor[1];
+      truncated = true;
+      continue;
+    }
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      const embeddedCursor = /Continue with cursor="([^"]+)"/.exec(trimmed);
+      if (embeddedCursor) {
+        cursor = embeddedCursor[1];
+        truncated = true;
+      }
+      if (/truncated|limit reached|more matches|matches-per-file cap|Continue with cursor=/i.test(trimmed)) {
+        truncated = true;
+      }
+      if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) {
+        inSuggestionSection = true;
+        currentFile = "";
+      }
+      continue;
+    }
+
+    const bucket = inSuggestionSection ? suggestions : matches;
 
     // Hashline header: === path ===
     const hashHeader = /^===\s+(.+?)\s+===$/.exec(trimmed);
@@ -1280,26 +1443,26 @@ function parseStructuredGrepOutput(raw: string): {
       continue;
     }
 
-    // Hashline hit: 12:│ abcde│content
-    const hashHit = /^(\d+):│\s*[a-z]{5}│(.*)$/.exec(trimmed);
+    // Hashline hit: 12:│ abcde│content (preserve leading spaces inside content!)
+    const hashHit = /^\s*(\d+):│\s*[a-z]{5}│(.*)$/.exec(line);
     if (hashHit && currentFile) {
-      matches.push({ file: currentFile, line: Number(hashHit[1]), text: hashHit[2]! });
+      bucket.push({ file: currentFile, line: Number(hashHit[1]), text: hashHit[2]! });
       continue;
     }
-    if (/^\d+-│/.test(trimmed)) continue;
+    if (/^\s*\d+-│/.test(line)) continue;
 
-    // opensec-pi-fff hit: " 12: content" (indented under currentFile)
-    const fffHit = /^\s+(\d+):\s?(.*)$/.exec(line);
+    // opensec-pi-fff hit: " 12: content" (preserve content indentation after the single delimiter space!)
+    const fffHit = /^\s+(\d+): ?(.*)$/.exec(line);
     if (fffHit && currentFile) {
-      matches.push({ file: currentFile, line: Number(fffHit[1]), text: fffHit[2]! });
+      bucket.push({ file: currentFile, line: Number(fffHit[1]), text: fffHit[2]! });
       continue;
     }
-    if (/^\s+\d+-\s?/.test(line)) continue;
+    if (/^\s+\d+- ?/.test(line)) continue;
 
     // Standard ripgrep single-line hit: path/to/file.ts:12:content
     const rgHit = /^([^:\s][^:]*):(\d+):(.*)$/.exec(line);
     if (rgHit) {
-      matches.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
+      bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
       continue;
     }
 
@@ -1314,8 +1477,9 @@ function parseStructuredGrepOutput(raw: string): {
 
   return {
     matches,
+    ...(suggestions.length > 0 ? { suggestions } : {}),
     ...(cursor ? { cursor } : {}),
     truncated,
-    raw,
+    ...(opts.includeRaw ? { raw } : {}),
   };
 }

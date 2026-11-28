@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
+  CellWrapError,
   parseCellOptions,
   stripPostludeRawBlocks,
   wrapCellSource,
@@ -214,6 +215,18 @@ export class VmClient {
     // 2. Fetch existing bindings meta & wrap cell
     const meta = (await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>;
     const wrapped = wrapCellSource(stripped.jsSource, meta);
+    if (options.protectedKeptNames) {
+      const protectedSet = new Set(options.protectedKeptNames);
+      for (const decl of wrapped.declaredBindings) {
+        if (protectedSet.has(decl.name)) {
+          throw new CellWrapError(
+            `Cannot redeclare active kept helper "${decl.name}" at line ${decl.line}:${decl.column} (call forget("${decl.name}") first or keep("${decl.name}", fn) to update it)`,
+            decl.line,
+            decl.column,
+          );
+        }
+      }
+    }
     if (options.signal?.aborted) {
       return {
         ok: false,
@@ -272,6 +285,7 @@ export class VmClient {
       const result = await execPromise;
       return {
         ...result,
+        ...(parsedOpts.options.max_output_tokens !== undefined ? { maxOutputTokens: parsedOpts.options.max_output_tokens } : {}),
         lintWarnings: wrapped.lintWarnings,
       };
     } finally {

@@ -1911,6 +1911,88 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       }
       expect(imgBlockErr).toContain("images.blockImages: true");
 
+      // 17. Block 1 full-audit regressions (V18):
+      // - repeat kill() after kill reports killed: false, alreadyExited: true, state: "killed"
+      // - $.text() strips only a single trailing newline (preserves trailing spaces)
+      // - $.quiet() suppresses output on returned receipt
+      // - grep strict glob: "*.md" filters out .ts hits; suggestions separated from matches; raw omitted unless includeRaw: true
+      // - // @options: {"max_output_tokens": 64} enforces output budget
+      // - store/keep mutations appear in failed-cell Effect ledger
+      // - active kept helper cannot be overwritten by a top-level declaration
+      const v18Check = await runner.run({
+        toolCallId: "tc-v18-1",
+        assistantEntryId: "a-v18-1",
+        source: [
+          "const sKill = await $('sleep 10').waitFor(0);",
+          "const k1 = await sKill.kill();",
+          "const k2 = await sKill.kill();",
+          "const txtSpaces = await $(\"printf 'abc   \\n'\").text();",
+          "const quietRes = await $('echo hidden-out').quiet();",
+          "const mdEmpty = await grep({ pattern: 'e.g.', path: 'src', glob: '*.md', literal: true, structured: true });",
+          "const tsStruct = await grep({ pattern: 'e.g.', path: 'src', glob: '*.ts', literal: true, structured: true });",
+          "const tsWithRaw = await grep({ pattern: 'e.g.', path: 'src', glob: '*.ts', literal: true, structured: true, includeRaw: true });",
+          "await keep('v18Helper', (n) => n + 1);",
+          "return {",
+          "  k1: { killed: k1.killed, alreadyExited: k1.alreadyExited, state: k1.state },",
+          "  k2: { killed: k2.killed, alreadyExited: k2.alreadyExited, state: k2.state },",
+          "  txtSpaces,",
+          "  quietOut: quietRes.output,",
+          "  mdCount: mdEmpty.matches.length,",
+          "  tsNoRaw: tsStruct.raw === undefined && typeof tsWithRaw.raw === 'string',",
+          "};",
+        ].join("\n"),
+      });
+      expect(v18Check.cellExec?.error).toBeUndefined();
+      expect(v18Check.ok).toBe(true);
+      expect(v18Check.cellExec?.value).toEqual({
+        k1: { killed: true, alreadyExited: false, state: "killed" },
+        k2: { killed: false, alreadyExited: true, state: "killed" },
+        txtSpaces: "abc   ",
+        quietOut: "",
+        mdCount: 0,
+        tsNoRaw: true,
+      });
+
+      // Top-level redeclaration of active kept helper is rejected
+      let keptRedeclErr = "";
+      try {
+        await runner.run({
+          toolCallId: "tc-v18-redecl",
+          assistantEntryId: "a-v18-redecl",
+          source: "const v18Helper = 999; return v18Helper;",
+        });
+      } catch (err) {
+        keptRedeclErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(keptRedeclErr).toContain('Cannot redeclare active kept helper "v18Helper"');
+
+      // max_output_tokens truncates oversized cell output cleanly
+      const truncCell = await runner.run({
+        toolCallId: "tc-v18-trunc",
+        assistantEntryId: "a-v18-trunc",
+        source: '// @options: {"max_output_tokens": 50}\nreturn "Z".repeat(2000);',
+      });
+      expect(truncCell.ok).toBe(true);
+      expect(truncCell.text).toContain("output truncated to max_output_tokens=50");
+      expect(truncCell.text.length).toBeLessThan(400);
+
+      // Failed cell ledger records persisted store/keep effects
+      const ledgerFail = await runner.run({
+        toolCallId: "tc-v18-ledger",
+        assistantEntryId: "a-v18-ledger",
+        source: "await store('v18_k', 123); throw new Error('boom-after-store');",
+      });
+      expect(ledgerFail.ok).toBe(false);
+      expect(ledgerFail.text).toContain("store");
+      expect(ledgerFail.text).toContain("set key v18_k");
+
+      // Clean up v18Helper
+      await runner.run({
+        toolCallId: "tc-v18-clean",
+        assistantEntryId: "a-v18-clean",
+        source: "forget('v18Helper'); await store.delete('v18_k');",
+      });
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

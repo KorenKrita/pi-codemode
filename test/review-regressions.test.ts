@@ -502,6 +502,19 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       eventsBus.emit("pi-note-context:idle");
       expect(sentMessages.length).toBe(1);
 
+      // Idle-mode race (S#84 repro): pi-note-context is IDLE (NOT busy); job finishes while
+      // waitFor(800) is observing inside the cell -> must still emit ZERO duplicate wakeups!
+      await emit("tool_execution_start", { toolName: "codemode", toolCallId: "cm-job-idle-obs" }, makeCtx());
+      const idleObsCell = await controller.executeCodemodeCall(
+        "cm-job-idle-obs",
+        `const j3 = await $\`sleep 0.15; echo done-idle-obs\`.waitFor(0); const p = await j3.waitFor(40); const done = await j3.waitFor(1000); ({ p: p.outcome, d: done.outcome })`,
+        undefined,
+        makeCtx("cm-job-idle-obs") as any,
+      );
+      expect(idleObsCell.ok).toBe(true);
+      await Bun.sleep(250);
+      expect(sentMessages.length).toBe(1);
+
       // A-INC1: keep() updates activeContextHash.context.branchHelpersHash
       await emit("tool_execution_start", { toolName: "codemode", toolCallId: "cm-keep" }, makeCtx());
       const beforeCtx = (controller as any).activeContextHash.context?.branchHelpersHash;

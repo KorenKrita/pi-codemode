@@ -14,7 +14,7 @@ import {
 } from "./protocol.ts";
 
 function summarizeCommand(command: string): string {
-  const flat = command.replace(/\s+/g, " ").trim();
+  const flat = command.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/[ \t]+/g, " ").trim();
   if (!flat) return "Shell command";
   const redacted = flat
     .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, "$1[REDACTED]")
@@ -515,14 +515,18 @@ export class JobManager {
     }
   }
 
-  async kill(jobId: string, branchId: string, branchAncestorIds?: ReadonlySet<string>): Promise<ExitReceipt> {
+  async killWithDisposition(
+    jobId: string,
+    branchId: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): Promise<{ receipt: ExitReceipt; disposition: "killed" | "already_terminal" }> {
     const entry = this.requireJob(jobId);
     const existingExit = this.exit(entry);
     if (existingExit) {
       if (!this.isBranchOwned(existingExit.ownerBranchId, branchId, branchAncestorIds)) {
         throw new Error("Job belongs to another branch");
       }
-      return existingExit;
+      return { receipt: existingExit, disposition: "already_terminal" };
     }
     let effectiveBranchId = branchId;
     if (branchAncestorIds && branchAncestorIds.size > 0) {
@@ -537,17 +541,24 @@ export class JobManager {
     try {
       const response = await this.control(entry, { type: "kill", branchId: effectiveBranchId });
       if (response.type !== "kill") throw new Error("Unexpected kill response");
-      return response.receipt;
+      return {
+        receipt: response.receipt,
+        disposition: response.receipt.killedBy === "requested" ? "killed" : "already_terminal",
+      };
     } catch (error) {
       const racedExit = this.exit(entry);
       if (error instanceof ControlUnavailable && racedExit) {
         if (!this.isBranchOwned(racedExit.ownerBranchId, branchId, branchAncestorIds)) {
           throw new Error("Job belongs to another branch");
         }
-        return racedExit;
+        return { receipt: racedExit, disposition: "already_terminal" };
       }
       throw error;
     }
+  }
+
+  async kill(jobId: string, branchId: string, branchAncestorIds?: ReadonlySet<string>): Promise<ExitReceipt> {
+    return (await this.killWithDisposition(jobId, branchId, branchAncestorIds)).receipt;
   }
 
   async adopt(jobId: string, newBranchId: string, auditNote?: string): Promise<Adoption> {
