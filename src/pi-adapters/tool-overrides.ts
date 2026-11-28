@@ -487,7 +487,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const exitCode = initial.receipt?.exitCode ?? null;
       const output = initial.tail ?? "";
       const killedBy = initial.receipt?.killedBy;
-      const wasKilled = initial.status === "killed" || Boolean(killedBy);
+      const signalName = initial.receipt?.signal;
+      const wasKilled = initial.status === "killed" || Boolean(killedBy) || Boolean(signalName);
       const nonZero = (exitCode !== 0 || wasKilled) && !params.nothrow;
 
       if (nonZero) {
@@ -496,7 +497,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           : "";
         const safeOutput = output ? redactLedgerDetail(output, Math.max(output.length + 64, 4096)) : "";
         throw makeCodedError(
-          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "signal"}${statusInfo})${safeOutput ? `:\n${safeOutput}` : ""}`,
+          `Command failed (job=${handle.jobId}, exit_code=${exitCode ?? "unknown"}${signalName ? `, signal=${signalName}` : ""}${statusInfo})${safeOutput ? `:\n${safeOutput}` : ""}`,
           {
             code: wasKilled ? (killedBy === "timeout" ? "ETIMEDOUT" : "EKILLED") : "EXIT_NONZERO",
             toolName: "bash",
@@ -523,8 +524,11 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           : {}),
         output,
       };
+      const completion = wasKilled
+        ? `(${["terminated", killedBy ?? (initial.status === "killed" ? "killed" : undefined), signalName].filter(Boolean).join(": ")})`
+        : `(exited ${exitCode ?? "unknown"})`;
       return {
-        content: [{ type: "text" as const, text: output || `(exited ${exitCode ?? 0})` }],
+        content: [{ type: "text" as const, text: output || completion }],
         structuredContent: structured,
         details: {
           jobId: handle.jobId,
