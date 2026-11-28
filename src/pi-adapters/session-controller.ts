@@ -769,7 +769,7 @@ export class SessionController {
     ctx: ExtensionToolContext,
     signal?: AbortSignal,
   ): Promise<TerminalControlOutcome> {
-    if (req.kind === "keep_save") {
+    if (req.kind === "keep_save" && !req.adapter) {
       const helperName = String(req.args[0] ?? "");
       const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
       const helper =

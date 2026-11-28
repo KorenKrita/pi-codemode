@@ -3,6 +3,7 @@ export {
   findAdapterByGlobal,
   findAdapterByTool,
   isAdapterReadOnly,
+  isValidAdapterGlobal,
   parseToolAdapters,
   type ToolAdapterSpec,
   type ToolFallbackKey,

@@ -1569,7 +1569,12 @@ export const PRELUDE_SOURCE = `
         }
       }
       for (const name of next) {
-        if (typeof name !== "string" || !name || nativeHasOwn(globalThis, name)) continue;
+        if (typeof name !== "string" || !name) continue;
+        if (nativeHasOwn(meta, name)) {
+          delete ns[name];
+          delete meta[name];
+        }
+        if (nativeHasOwn(globalThis, name)) continue;
         const fn = (...args) => callHost("adapter_call", [name, args]);
         helpTargetNames.set(fn, name);
         nativeDefProp(globalThis, name, {

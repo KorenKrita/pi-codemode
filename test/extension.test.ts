@@ -1117,4 +1117,96 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("round-2 review regressions: reject keep_save & all QuickJS built-in globals, preserve direct structured content blocks, and clear shadowed user vars on dynamic global sync", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-r2-reg-"));
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "ask_user_question", global: "keep_save" },
+          { tool: "local_blocks", kind: "direct", global: "escape" },
+          { tool: "local_blocks", kind: "direct", global: "Uint8ClampedArray" },
+        ],
+      },
+    };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const baseCtx = mock.makeCtx() as any;
+
+    // 1. All QuickJS own globalThis properties (except default adapter globals) and keep_save are rejected by isValidAdapterGlobal
+    const { isValidAdapterGlobal, DEFAULT_TOOL_ADAPTERS } = await import("../src/catalog/index.ts");
+    const defaultGlobals = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
+    const rGlobals = await controller.executeCodemodeCall(
+      "r2-1",
+      `return Object.getOwnPropertyNames(globalThis);`,
+      undefined,
+      baseCtx,
+    );
+    expect(rGlobals.ok, rGlobals.text).toBe(true);
+    const qjsOwnNames = JSON.parse(rGlobals.text) as string[];
+    const leaked = qjsOwnNames.filter((n) => !defaultGlobals.has(n) && isValidAdapterGlobal(n));
+    expect(leaked).toEqual([]);
+    expect(isValidAdapterGlobal("keep_save")).toBe(false);
+
+    // 2. Non-MCP direct global (history) preserves structuredContent object with content blocks
+    const blocksObj = { content: [{ type: "text", text: "first" }, { type: "text", text: "second" }] };
+    const blocksCtx = {
+      ...baseCtx,
+      tools: [...baseCtx.tools, { name: "history", description: "History tool" }],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        if (name === "history") {
+          return { isError: false, durationMs: 1, result: { content: [], structuredContent: blocksObj } };
+        }
+        return baseCtx.executeTool(name, args, options);
+      },
+    };
+    const rHistBlocks = await controller.executeCodemodeCall(
+      "r2-2",
+      `return await history({ id: "u" });`,
+      undefined,
+      blocksCtx,
+    );
+    expect(rHistBlocks.ok, rHistBlocks.text).toBe(true);
+    expect(JSON.parse(rHistBlocks.text)).toEqual(blocksObj);
+
+    // 3. Previously defined user binding `bar` does not shadow newly synced dynamic adapter global `bar`
+    const rDefBar = await controller.executeCodemodeCall(
+      "r2-3a",
+      `function bar() { return "USER_FN"; } return bar();`,
+      undefined,
+      baseCtx,
+    );
+    expect(rDefBar.ok, rDefBar.text).toBe(true);
+    expect(rDefBar.text).toContain("USER_FN");
+
+    // Simulate config update adding dynamic global `bar` for notes on same VM
+    const notesCtx = {
+      ...baseCtx,
+      tools: [...baseCtx.tools, { name: "notes", description: "Notes tool" }],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        if (name === "notes") {
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok:notes" }] } };
+        }
+        return baseCtx.executeTool(name, args, options);
+      },
+    };
+    (controller as unknown as { config: { toolAdapters: unknown } }).config.toolAdapters = [
+      ...DEFAULT_TOOL_ADAPTERS.filter((a) => a.tool !== "notes"),
+      { tool: "notes", kind: "direct", global: "bar" },
+    ];
+    const rCallBar = await controller.executeCodemodeCall(
+      "r2-3b",
+      `return await bar({});`,
+      undefined,
+      notesCtx,
+    );
+    expect(rCallBar.ok, rCallBar.text).toBe(true);
+    expect(rCallBar.text).toContain("ok:notes");
+
+    await controller.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  });
 });

@@ -599,7 +599,7 @@ export class CellRunner {
           toolArgs = callArgs[0] ?? {};
         }
         const outcome = await runNestedTool(adapter.tool, globalName, toolArgs);
-        return unwrapToolOutcome(outcome);
+        return outcome.structuredContent ?? outcome.text;
       };
 
       switch (op) {
