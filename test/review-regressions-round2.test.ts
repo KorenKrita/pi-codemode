@@ -1762,7 +1762,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "  ffindSchemaCall: ffindSchema?.call,",
           "  ffindSearchCall: ffindHits[0]?.call,",
           "  grepStructOk: gStruct.matches.length === 1 && gStruct.matches[0].file === 'src/help.ts' && gStruct.matches[0].line === 69 && gStruct.cursor === 'fff_c1' && gStruct.truncated === true,",
-          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('/bin/sh') && jobsHelp.includes(\"'pending', jobId, state,\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
+          "  helpDocsUpdated: filesHelp.includes('ffind(') && filesHelp.includes('QuickJS sandbox') && jobsHelp.includes('shellPath') && jobsHelp.includes(\"'pending', jobId, state,\") && stateHelp.includes('lexically bound') && outHelp.includes('maxDepth 3'),",
           "};",
         ].join("\n"),
       });
@@ -1837,6 +1837,16 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(bashErr).toContain("Command failed");
       expect(bashErr).toContain("[REDACTED]");
       expect(bashErr).not.toContain("sk-dummy-secret-999999");
+
+      // Shell runs in bash (supporting Bash syntax like <(...) process substitution & $BASH_VERSION)
+      const bashSyntaxRes = await bashOverride.execute(
+        "tc-bash-procsub",
+        { command: `cat <(printf "bash-ok:%s\\n" "$BASH_VERSION")` },
+        undefined,
+        undefined,
+        { cwd: tmpDir },
+      ) as { content: Array<{ text: string }> };
+      expect(bashSyntaxRes.content[0]?.text).toMatch(/^bash-ok:\d+\./);
 
     } finally {
       await vm.dispose();

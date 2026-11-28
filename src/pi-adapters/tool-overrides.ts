@@ -376,6 +376,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         waitForMs,
         survive: Boolean(params.survive),
         allowUnsafeLinuxSurvive: refs.config.allowUnsafeLinuxSurvive,
+        shellPath: refs.config.shellPath,
         signal,
         onJobLaunched: refs.onJobLaunched,
       });

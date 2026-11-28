@@ -169,6 +169,7 @@ export class SessionController {
     return new JobManager({
       runDir: this.config.jobRunDir,
       receiptDir: join(this.config.baseDir, "jobs", sanitizeSessionSegment(sessionId)),
+      shellPath: this.config.shellPath,
     });
   }
 

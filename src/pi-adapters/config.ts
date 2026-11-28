@@ -14,9 +14,11 @@ export interface CodemodeConfig {
   jobRunDir: string;
   defaultWaitForMs: number;
   defaultCpuBudgetMs: number;
+  shellPath?: string;
 }
 
 export interface RawSettingsLike {
+  shellPath?: unknown;
   codemode?: {
     snapshots?: unknown;
     undoStorage?: unknown;
@@ -62,6 +64,12 @@ export function resolveCodemodeConfig(
       ? cm.jobRunDir
       : join(homedir(), ".pi", "agent", "cm", "run");
 
+  const rawShellPath = typeof settings?.shellPath === "string" ? settings.shellPath.trim() : "";
+  const shellPath = rawShellPath
+    ? rawShellPath.startsWith("~/")
+      ? join(homedir(), rawShellPath.slice(2))
+      : rawShellPath
+    : undefined;
   return {
     snapshots,
     undoStorage,
@@ -81,5 +89,6 @@ export function resolveCodemodeConfig(
       typeof cm.defaultCpuBudgetMs === "number" && cm.defaultCpuBudgetMs > 0
         ? cm.defaultCpuBudgetMs
         : 30_000,
+    ...(shellPath ? { shellPath } : {}),
   };
 }

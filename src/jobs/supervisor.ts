@@ -205,7 +205,9 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
       void finish("host_exit");
       return;
     }
-    child = spawn(command, { cwd, env: init.env ?? {}, detached: !windows, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+    child = init.shell
+      ? spawn(init.shell, [...(init.shellArgs ?? ["-c"]), command], { cwd, env: init.env ?? {}, detached: !windows, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn(command, { cwd, env: init.env ?? {}, detached: !windows, shell: true, stdio: ["ignore", "pipe", "pipe"] });
     drained = new Promise(resolve => child!.once("close", () => resolve()));
     result = new Promise(resolve => {
       child!.once("error", () => {

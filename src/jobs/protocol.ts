@@ -29,6 +29,8 @@ export interface Adoption {
 export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {
   jobId: string;
   command: string;
+  shell?: string;
+  shellArgs?: string[];
   cwd: string;
   env?: Record<string, string>;
   token: string;

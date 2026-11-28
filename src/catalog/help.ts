@@ -57,7 +57,7 @@ const TOPICS = {
     "  === end:BODY ===",
   ].join("\n"),
   jobs: [
-    "Use $(command) or the $ tagged template (executes via /bin/sh — wrap Bash-only syntax like <(...) in bash -c). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
+    "Use $(command) or the $ tagged template (runs in the configured bash shell from settings.json shellPath, falling back to bash/sh). .timeout(ms) sets the kill deadline; .waitFor(ms) sets the observation budget. .waitFor(0) returns a job handle. stderr is merged into output. Use jobs() or job(id) to inspect jobs.",
     "Signatures & return shapes:",
     "- $(cmd).cwd(dir).timeout(ms).waitFor(ms).nothrow().quiet().survive(flag?) -> Promise<{ jobId, state, exitCode?, output, signal?, killedBy? }> (exitCode omitted while running; killedBy: 'requested' | 'timeout' | 'parent_eof' | 'abort'; non-enumerable handle methods waitFor/tail/kill/status/adopt and .stdout/.exit_code aliases; do not call .text() on the resolved object)",
     "- $(cmd).text(): Promise<string> (strips trailing newline); $(cmd).json(): Promise<any>; $(cmd).lines(): Promise<string[]> (strips single trailing newline)",

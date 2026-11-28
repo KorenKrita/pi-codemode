@@ -1,6 +1,6 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,9 +23,55 @@ function summarizeCommand(command: string): string {
   return redacted.length > 80 ? `${redacted.slice(0, 77)}...` : redacted;
 }
 
+function fileExists(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(exe: string): string | null {
+  try {
+    const cmd = process.platform === "win32" ? "where" : "which";
+    const res = spawnSync(cmd, [exe], { encoding: "utf8", timeout: 5000, windowsHide: true });
+    if (res.status === 0 && res.stdout) {
+      const first = res.stdout.trim().split(/\r?\n/)[0]?.trim();
+      if (first && (process.platform !== "win32" || fileExists(first))) return first;
+    }
+  } catch {
+    // ignore lookup failure
+  }
+  return null;
+}
+
+function resolveJobShell(customShellPath?: string): { shell?: string; shellArgs?: string[] } {
+  if (customShellPath && fileExists(customShellPath)) {
+    return { shell: customShellPath, shellArgs: ["-c"] };
+  }
+  if (process.platform === "win32") {
+    const candidates = [
+      process.env.ProgramFiles ? `${process.env.ProgramFiles}\\Git\\bin\\bash.exe` : "",
+      process.env["ProgramFiles(x86)"] ? `${process.env["ProgramFiles(x86)"]}\\Git\\bin\\bash.exe` : "",
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      if (fileExists(candidate)) return { shell: candidate, shellArgs: ["-c"] };
+    }
+    const bashOnPath = findOnPath("bash.exe");
+    if (bashOnPath) return { shell: bashOnPath, shellArgs: ["-c"] };
+    return {};
+  }
+  if (fileExists("/bin/bash")) return { shell: "/bin/bash", shellArgs: ["-c"] };
+  const bashOnPath = findOnPath("bash");
+  if (bashOnPath) return { shell: bashOnPath, shellArgs: ["-c"] };
+  return { shell: "/bin/sh", shellArgs: ["-c"] };
+}
+
 export interface JobManagerOptions {
   runDir?: string;
   receiptDir?: string;
+  shellPath?: string;
 }
 
 export interface LaunchOptions {
@@ -38,6 +84,7 @@ export interface LaunchOptions {
   survive?: boolean;
   signal?: AbortSignal;
   allowUnsafeLinuxSurvive?: boolean;
+  shellPath?: string;
   onJobLaunched?: (jobId: string) => void;
 }
 
@@ -118,10 +165,12 @@ export class JobHandle {
 export class JobManager {
   readonly runDir: string;
   readonly receiptDir: string;
+  readonly defaultShellPath?: string;
   private readonly jobs = new Map<string, Entry>();
 
   constructor(opts: JobManagerOptions = {}) {
     this.runDir = resolve(opts.runDir ?? join(homedir(), ".pi", "agent", "cm", "run"));
+    this.defaultShellPath = opts.shellPath;
     this.receiptDir = resolve(opts.receiptDir ?? join(this.runDir, "receipts"));
     for (const dir of [this.runDir, this.receiptDir]) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -231,9 +280,11 @@ export class JobManager {
     resolveControlEndpoint(this.runDir, jobId);
     mkdirSync(receiptDir, { mode: 0o700 });
     const token = randomBytes(32).toString("hex");
+    const { shell, shellArgs } = resolveJobShell(opts.shellPath ?? this.defaultShellPath);
     const init: SupervisorInit = {
       jobId, commandSummary: entry.commandSummary, ownerBranchId: opts.branchId, startedAt: entry.startedAt,
-      command: opts.command, cwd: opts.cwd, env: { ...process.env, ...opts.env } as Record<string, string>, token,
+      command: opts.command, ...(shell ? { shell, shellArgs } : {}), cwd: opts.cwd,
+      env: { ...process.env, ...opts.env } as Record<string, string>, token,
       killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
       requestSurvive: opts.survive === true, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive,
     };
