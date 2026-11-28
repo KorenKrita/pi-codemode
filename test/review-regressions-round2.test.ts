@@ -2276,6 +2276,35 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(fmtDiff).toContain("# format: bom=yes eol=CRLF eof_nl=yes (unchanged)");
       const threadSearch = searchTools("thread", v22Cat, { namespace: "t3_code", compact: true });
       expect(threadSearch[0]?.call).toContain("t3_thread_list");
+      // V26: trash(path) built-in (real file + ENOENT), describeNamespace({ structured: true }), diff({ patch: true })
+      const v26TrashRes = await runner.run({
+        toolCallId: "tc-v26-trash",
+        assistantEntryId: "a-v26-trash",
+        source: [
+          "await write('trash me.txt', 'bye');",
+          "const ok = await trash('trash me.txt');",
+          "let miss = null;",
+          "try { await trash('trash me.txt'); } catch (e) { miss = { code: e.code, toolName: e.toolName }; }",
+          "return { ok, miss };",
+        ].join("\n"),
+      });
+      expect(v26TrashRes.ok).toBe(true);
+      const v26TrashVal = v26TrashRes.cellExec?.value as { ok: { trashed: boolean; existedBefore: boolean; path: string }; miss: { code: string; toolName: string } };
+      expect(v26TrashVal.ok.trashed).toBe(true);
+      expect(v26TrashVal.ok.existedBefore).toBe(true);
+      expect(v26TrashVal.ok.path).toBe("trash me.txt");
+      expect(v26TrashVal.miss).toEqual({ code: "ENOENT", toolName: "trash" });
+      const nsStruct = describeNamespace("t3_code", v22Cat, { filter: "thread", limit: 1, structured: true });
+      expect("found" in nsStruct && nsStruct.found).toBe(true);
+      if ("found" in nsStruct && nsStruct.found) {
+        expect(nsStruct.total).toBe(3);
+        expect(nsStruct.matched).toBe(2);
+        expect(nsStruct.shown).toBe(1);
+        expect(nsStruct.tools?.[0]?.name).toBe("t3_thread_list");
+      }
+      const patchDiff = formatUnifiedDiff("\uFEFFa\r\nb\r\n", "a\nc\n", { patch: true });
+      expect(patchDiff).not.toContain("# format:");
+      expect(patchDiff).toContain("@@ -1,2 +1,2 @@");
 
     } finally {
       await vm.dispose();

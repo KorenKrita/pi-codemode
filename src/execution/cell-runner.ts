@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -708,6 +710,38 @@ export class CellRunner {
             : outcome.text;
         }
 
+        case "trash": {
+          checkAdmission("trash", "trash");
+          const filePath = String(args[0] ?? "").trim();
+          if (!filePath) {
+            throw new TypeError("trash(path) requires a non-empty path string");
+          }
+          const abs = resolvePath(filePath);
+          const eff = ledger.start({ toolName: "trash", op: "trash" });
+          if (!existsSync(abs)) {
+            ledger.finish(eff, { status: "failed", detail: `Path not found: ${filePath}` });
+            throw Object.assign(new Error(`Path not found: ${filePath}`), { code: "ENOENT", toolName: "trash" });
+          }
+          try {
+            const execFileAsync = promisify(execFile);
+            await execFileAsync("trash", [abs]);
+            if (existsSync(abs)) {
+              throw Object.assign(new Error(`trash exited 0 but path still exists: ${filePath}`), { code: "ETRASH", toolName: "trash" });
+            }
+            ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
+            return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
+          } catch (err) {
+            const errObj = err as NodeJS.ErrnoException & { stderr?: string; toolName?: string };
+            const detail = errObj?.stderr?.trim() || errObj?.message || String(err);
+            ledger.finish(eff, { status: "failed", detail });
+            if (errObj?.toolName === "trash") throw err;
+            throw Object.assign(new Error(`trash("${filePath}") failed: ${detail}`), {
+              code: errObj?.code ?? "ETRASH",
+              toolName: "trash",
+            });
+          }
+        }
+
         // ---- Privacy-Aligned Multi-Step Undo (undoToken zero-leak) ----
         case "undo": {
           const filePath = String(args[0] ?? "");
@@ -1221,7 +1255,7 @@ export class CellRunner {
             args[0] == null ? undefined : String(args[0]),
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
-              ? (args[1] as { full?: boolean; filter?: string; prefix?: string; namesOnly?: boolean; limit?: number })
+              ? (args[1] as { full?: boolean; filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; structured?: boolean })
               : undefined,
           );
 

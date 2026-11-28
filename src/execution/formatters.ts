@@ -189,6 +189,7 @@ export interface DiffOptions {
   maxLines?: number;
   maxTotalChars?: number;
   showFormat?: boolean;
+  patch?: boolean;
 }
 
 /**
@@ -242,14 +243,16 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   const maxLines = clampInt(opts.maxLines, MAX_DIFF_LINES, 10, 4000);
   const maxTotal = clampInt(opts.maxTotalChars, MAX_DIFF_TOTAL_CHARS, 128, 128_000);
   const formatNotes: string[] = [];
-  if (splitA.hasBom !== splitB.hasBom) {
-    formatNotes.push(splitB.hasBom ? "# format: BOM added (no BOM -> UTF-8 BOM)" : "# format: BOM removed (UTF-8 BOM -> no BOM)");
-  }
-  if (splitA.lineEndings !== splitB.lineEndings) {
-    formatNotes.push(`# format: line endings changed (${splitA.lineEndings} -> ${splitB.lineEndings})`);
-  }
-  if (opts.showFormat && formatNotes.length === 0) {
-    formatNotes.push(`# format: bom=${splitA.hasBom ? "yes" : "no"} eol=${splitA.lineEndings} eof_nl=${splitA.trailingNewline ? "yes" : "no"} (unchanged)`);
+  if (!opts.patch) {
+    if (splitA.hasBom !== splitB.hasBom) {
+      formatNotes.push(splitB.hasBom ? "# format: BOM added (no BOM -> UTF-8 BOM)" : "# format: BOM removed (UTF-8 BOM -> no BOM)");
+    }
+    if (splitA.lineEndings !== splitB.lineEndings) {
+      formatNotes.push(`# format: line endings changed (${splitA.lineEndings} -> ${splitB.lineEndings})`);
+    }
+    if (opts.showFormat && formatNotes.length === 0) {
+      formatNotes.push(`# format: bom=${splitA.hasBom ? "yes" : "no"} eol=${splitA.lineEndings} eof_nl=${splitA.trailingNewline ? "yes" : "no"} (unchanged)`);
+    }
   }
 
   // Compute LCS table for moderate inputs; fall back to linear prefix/suffix diff on huge texts.

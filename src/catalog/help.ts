@@ -51,7 +51,7 @@ const TOPICS = {
     "- find(pattern, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit? }): Promise<string>; find.paths(patternOrOpts, pathOrOpts?): Promise<string[]> (returns paths relative to cwd); ffind(pattern, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit? }): Promise<string> (fuzzy frecency search; aliases find when no separate ffind tool is registered)",
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (restoredHash aliases hash; hasBom/lineEndings omitted when deleted: true); undo.list(path?): Promise<UndoEntry[]>",
     "- Formatting: table(rows: object[], opts?): Promise<string>; diff(a: string, b: string, opts?): Promise<string>; preview(val, opts?): Promise<string>",
-    '- Delete files/dirs via await $("trash <path>") (trash is a shell command, not a global)',
+    "- trash(path: string): Promise<{ trashed: true, path, resolvedPath, existedBefore: true }> (moves a file or directory to Trash safely without shell quoting; throws ENOENT if missing)",
     "Postlude raw block example (verbatim text without escaping backticks, ${...}, or backslashes; trailing newline before end marker is not included unless blank line added):",
     '  await write("/tmp/demo.txt", raw("BODY"));',
     "  === raw:BODY ===",
@@ -127,6 +127,7 @@ const GLOBALS = {
   table: ["table(rows: unknown[], opts?: TableOptions): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
   text: ["text(val: unknown)", "Emit text or a JSON representation of the value."],
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
+  trash: ["trash(path: string): Promise<{ trashed: true, path, resolvedPath, existedBefore: true }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent."],
   undo: ["undo(path: string, n?: number)", "Undo tracked edits, refusing to overwrite a mismatched file. See also undo.list(path?)."],
   vars: ["vars()", "List live variable names, kinds, and type/size summaries without invoking getters."],
   write: ["write(path: string, content: string, opts?: WriteOptions)", "Write whole-file UTF-8 content. See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
@@ -462,6 +463,30 @@ export interface DescribeNamespaceOptions {
   prefix?: string;
   namesOnly?: boolean;
   limit?: number;
+  structured?: boolean;
+}
+
+export interface StructuredNamespaceTool {
+  name: string;
+  call: string;
+  params?: string;
+  description: string;
+}
+
+export interface StructuredNamespaceInfo {
+  namespace: string;
+  shortName?: string;
+  found: boolean;
+  total?: number;
+  matched?: number;
+  shown?: number;
+  omitted?: number;
+  tools?: StructuredNamespaceTool[];
+  availableNamespaces?: Array<{ namespace: string; shortName: string; count: number }>;
+}
+
+export interface StructuredNamespaceList {
+  namespaces: Array<{ namespace: string; shortName: string; count: number }>;
 }
 
 export interface DescribeToolOptions {
@@ -552,6 +577,20 @@ function summarizeParamsInline(parameters: unknown): string {
 
 // compactFirstSentence is imported from ./loadout.ts so loadout & help stay in lockstep.
 
+function listLiveNamespacesData(snapshot: CatalogSnapshot): Array<{ namespace: string; shortName: string; count: number }> {
+  const tools = searchTools("", snapshot);
+  const counts = new Map<string, number>();
+  for (const t of tools) {
+    if (!t.namespace) continue;
+    counts.set(t.namespace, (counts.get(t.namespace) ?? 0) + 1);
+  }
+  return [...counts.keys()].sort().map((ns) => ({
+    namespace: ns,
+    shortName: ns.replace(/^mcp__/, "").replace(/-/g, "_"),
+    count: counts.get(ns) ?? 0,
+  }));
+}
+
 function listLiveNamespacesText(snapshot: CatalogSnapshot): string {
   const tools = searchTools("", snapshot);
   const counts = new Map<string, number>();
@@ -572,7 +611,7 @@ function namespaceDoc(
   resolution: NonNullable<ReturnType<typeof resolveNamespace>>,
   snapshot: CatalogSnapshot,
   opts?: DescribeNamespaceOptions,
-): string {
+): string | StructuredNamespaceInfo {
   const allMethodNames = resolution.$tools();
   const prefixNorm = opts?.prefix?.trim().toLowerCase();
   const filterNorm = opts?.filter?.trim().toLowerCase();
@@ -615,6 +654,27 @@ function namespaceDoc(
         ? `${allMethodNames.length} tools`
         : `${totalMatched} of ${allMethodNames.length} tools matching filter`;
 
+  if (opts?.structured) {
+    return {
+      namespace: scriptToolName(resolution.namespace),
+      shortName: short,
+      found: true,
+      total: allMethodNames.length,
+      matched: totalMatched,
+      shown: shownMethods.length,
+      omitted: omittedCount,
+      tools: shownMethods.map((method) => {
+        const tool = resolution.$call(method)!;
+        const params = summarizeParamsInline(tool.parameters) || undefined;
+        return {
+          name: method,
+          call: `mcp("${short}").${method}`,
+          ...(params ? { params } : {}),
+          description: compactFirstSentence(tool.description, 120),
+        };
+      }),
+    };
+  }
   if (opts?.namesOnly) {
     const header = `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (namesOnly; call via mcp("${short}").<method>(args))`;
     const body = shownMethods.length > 0 ? shownMethods.join(", ") : "(no matching tools)";
@@ -643,7 +703,7 @@ function namespaceDoc(
       `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
       lines.length > 0 ? lines.join("\n") : "(no matching tools)",
       ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}`] : []),
-      `Use describeNamespace("${short}", { prefix?, filter?, namesOnly?, limit?, full? }) or describeTool("${short}.<method>", { signatureOnly?, argsOnly? }).`,
+      `Use describeNamespace("${short}", { prefix?, filter?, namesOnly?, limit?, full?, structured? }) or describeTool("${short}.<method>", { signatureOnly?, argsOnly? }).`,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -664,13 +724,33 @@ function namespaceDoc(
 export function describeNamespace(
   name: string | undefined,
   snapshot: CatalogSnapshot,
+  opts: DescribeNamespaceOptions & { structured: true },
+): StructuredNamespaceInfo | StructuredNamespaceList;
+export function describeNamespace(
+  name: string | undefined,
+  snapshot: CatalogSnapshot,
+  opts?: DescribeNamespaceOptions & { structured?: false },
+): string;
+export function describeNamespace(
+  name: string | undefined,
+  snapshot: CatalogSnapshot,
   opts?: DescribeNamespaceOptions,
-): string {
+): string | StructuredNamespaceInfo | StructuredNamespaceList;
+export function describeNamespace(
+  name: string | undefined,
+  snapshot: CatalogSnapshot,
+  opts?: DescribeNamespaceOptions,
+): string | StructuredNamespaceInfo | StructuredNamespaceList {
   if (!name || !name.trim()) {
-    return listLiveNamespacesText(snapshot);
+    return opts?.structured ? { namespaces: listLiveNamespacesData(snapshot) } : listLiveNamespacesText(snapshot);
   }
   const resolution = resolveNamespace(name, snapshot);
-  return resolution ? namespaceDoc(resolution, snapshot, opts) : `No callable MCP namespace named ${JSON.stringify(name)}.\n${listLiveNamespacesText(snapshot)}`;
+  if (!resolution) {
+    return opts?.structured
+      ? { namespace: name, found: false, availableNamespaces: listLiveNamespacesData(snapshot) }
+      : `No callable MCP namespace named ${JSON.stringify(name)}.\n${listLiveNamespacesText(snapshot)}`;
+  }
+  return namespaceDoc(resolution, snapshot, opts);
 }
 
 export function help(topic: string | undefined, snapshot: CatalogSnapshot): string {
@@ -685,7 +765,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
         : `MCP tools: ${mcpTools.length} across ${namespaces.length} namespaces (use describeNamespace("<ns>") or searchTools("<query>"))`;
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")} (call help("<topic>") for signatures & examples)`,
-      "Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ask, advisor, new_context, notes, history, sleep, exit, models, _",
+      "Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw | search: grep, find/find.paths, ffind | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ask, advisor, new_context, notes, history, sleep, exit, models, _",
       `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...); notes/history/advisor/new_context are also globals)`,
       `MCP namespaces: ${namespaces.map((ns) => scriptToolName(ns)).join(", ") || "none"}`,
       mcpToolsLine,
@@ -705,5 +785,5 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   const tool = toolByName(topic, snapshot);
   if (tool) return toolDoc(tool, snapshot);
   const resolution = resolveNamespace(topic, snapshot);
-  return resolution ? namespaceDoc(resolution, snapshot) : `No help for ${JSON.stringify(topic)}. Call help() for the directory.`;
+  return resolution ? (namespaceDoc(resolution, snapshot) as string) : `No help for ${JSON.stringify(topic)}. Call help() for the directory.`;
 }

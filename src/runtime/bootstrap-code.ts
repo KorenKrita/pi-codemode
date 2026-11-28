@@ -533,6 +533,12 @@ export const PRELUDE_SOURCE = `
     return callHost("undo", [path, steps]);
   };
   undoFn.list = (path) => callHost("undo_list", [path]);
+  const trashFn = (path) => {
+    if (typeof path !== "string" || !path.trim()) {
+      throw new TypeError("trash(path) requires a non-empty file or directory path string");
+    }
+    return callHost("trash", [path]);
+  };
 
   const keepFn = (name, fn) => {
     if (typeof name !== "string" || !name.trim()) {
@@ -777,6 +783,7 @@ export const PRELUDE_SOURCE = `
       });
     },
     undo: undoFn,
+    trash: trashFn,
     store: Object.assign((k, v) => callHost("store", [k, v]), {
       delete: (k) => callHost("store_delete", [k]),
       keys: () => callHost("store_keys", []),

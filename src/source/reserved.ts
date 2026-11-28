@@ -32,6 +32,7 @@ export const HOST_GLOBAL_NAMES = [
   "jobs",
   "job",
   "undo",
+  "trash",
   "store",
   "load",
   "models",
