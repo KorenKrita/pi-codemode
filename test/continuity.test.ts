@@ -314,6 +314,25 @@ describe("Track B", () => {
     } finally { await Promise.all(vms.map((vm) => vm.dispose())); }
   }), 20_000);
 
+  test("reports quarantined helper names and tracks without exposing raw errors", async () => withTemp(async (root) => {
+    const personalLibrary = new PersonalLibraryStore(root);
+    await personalLibrary.save("goodPersonal", "() => 2");
+    await personalLibrary.save("badPersonal", "() => 3");
+    await truncate(join(root, "badPersonal.js"), 0);
+    const coordinator = new ContinuityCoordinator({ personalLibrary });
+    const init = await coordinator.initialize({ sessionId: "session", rewriterHash: "rewriter", trustContext: "trusted", branchEntries: [],
+      keepEntries: [set("goodBranch", "() => personal.goodPersonal() + 1"), set("badBranch", "() => privateFixtureText")] });
+    try {
+      expect(init).toMatchObject({ kind: "fresh", quarantined: [{ track: "personal", name: "badPersonal" }, { track: "branch", name: "badBranch" }] });
+      expect(init.banner).toContain('personal helper "badPersonal"');
+      expect(init.banner).toContain('branch helper "badBranch"');
+      expect(init.banner).not.toContain("privateFixtureText");
+      expect(init.banner).not.toContain("does not match the manifest");
+      expect(await init.vm.runCell({ source: "[goodBranch(), typeof personal.badPersonal, typeof badBranch]" }))
+        .toMatchObject({ ok: true, value: [3, "undefined", "undefined"] });
+    } finally { await init.vm.dispose(); }
+  }), 20_000);
+
   test("counts encrypted staged files against the global cap", async () => withTemp(async (root) => {
     const store = new SnapshotStore({ baseDir: root, keyStore });
     const stage = (invocationNonce: string) => store.stageSnapshot({ sessionId: "session", invocationNonce, metadata, snapshotBytes: Buffer.from("heap") });

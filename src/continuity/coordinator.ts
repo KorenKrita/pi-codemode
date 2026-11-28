@@ -149,9 +149,11 @@ export class ContinuityCoordinator {
         }
       }
       const installed = await installTrackAIntoVm(vm, branch, personal.helpers);
-      return { kind: "fresh", vm, info, context, reason, lostVarNames,
-        quarantined: [...personal.quarantined, ...installed.quarantined],
-        banner: `fresh VM (${reason}); lost variables: ${listVars(lostVarNames)}.` };
+      const quarantined = [...personal.quarantined, ...installed.quarantined];
+      const skipped = quarantined.map(({ track, name }) => `${track} helper ${JSON.stringify(name)}`);
+      return { kind: "fresh", vm, info, context, reason, lostVarNames, quarantined,
+        banner: `fresh VM (${reason}); lost variables: ${listVars(lostVarNames)}.` +
+          (skipped.length ? ` Quarantined: ${skipped.join(", ")}.` : "") };
     } catch (err) {
       await vm.dispose();
       throw err;
