@@ -1582,6 +1582,38 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         statusReceiptHasDupExitCode: false,
       });
 
+      // 12. Round 7 V10 polish: argsOnly keeps compact comments for ALL params, help("output") exists,
+      // status()/kill() lift signal/killedBy uniformly with zero duplication in receipt
+      const v10Check = await runner.run({
+        toolCallId: "tc-v10-1",
+        assistantEntryId: "a-v10-1",
+        source: [
+          "const notesArgs = await describeTool('notes', { argsOnly: true });",
+          "const outHelp = await help('output');",
+          "const sleeper = await $('sleep 10').waitFor(0);",
+          "const k = await sleeper.kill();",
+          "const s = await sleeper.status();",
+          "return {",
+          "  argsOnlyHasBoolComment: notesArgs.includes('Regular typed boolean description.'),",
+          "  outputHelpHasNoAutoPrint: outHelp.includes('do NOT print automatically'),",
+          "  killHasReachable: k.reachable === false,",
+          "  killReceiptNoDupSignal: !('signal' in k.receipt) && !('killedBy' in k.receipt),",
+          "  statusHasTopSignal: s.signal === 'SIGTERM' && s.killedBy === 'requested',",
+          "  statusReceiptNoDupSignal: !('signal' in s.receipt) && !('killedBy' in s.receipt),",
+          "};",
+        ].join("\n"),
+      });
+      expect(v10Check.cellExec?.error).toBeUndefined();
+      expect(v10Check.ok).toBe(true);
+      expect(v10Check.cellExec?.value).toEqual({
+        argsOnlyHasBoolComment: true,
+        outputHelpHasNoAutoPrint: true,
+        killHasReachable: true,
+        killReceiptNoDupSignal: true,
+        statusHasTopSignal: true,
+        statusReceiptNoDupSignal: true,
+      });
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

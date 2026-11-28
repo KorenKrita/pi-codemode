@@ -117,13 +117,14 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
           const afterMod = await read("sample.txt");
           const u = await undo("sample.txt", 1);
           const afterUndo = await read("sample.txt");
-          ({ afterMod, afterUndo, undone: u.undone, hashMatch: u.hash === u.restoredHash, bytes: u.bytes, hasBom: u.hasBom, lineEndings: u.lineEndings })
+          ({ afterMod, afterUndo, undone: u.undone, hashMatch: u.hash === u.restoredHash, hasPreHash: typeof u.preHash === "string" && u.preHash !== u.hash, bytes: u.bytes, hasBom: u.hasBom, lineEndings: u.lineEndings })
         `,
       });
       expect(r1.ok).toBe(true);
       expect(r1.cellExec?.value).toMatchObject({
         undone: 1,
         hashMatch: true,
+        hasPreHash: true,
         bytes: Buffer.byteLength("SECRET_PREIMAGE_ALPHA\r\nline2\n"),
         hasBom: false,
         lineEndings: "mixed",

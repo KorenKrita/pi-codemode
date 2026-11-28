@@ -621,6 +621,7 @@ export class CellRunner {
             path: filePath,
             restoredHash,
             hash: restoredHash,
+            preHash: cur.hash,
             deleted,
             bytes: post && post.exists && post.bytes ? post.bytes.length : 0,
             ...(fmt ? { hasBom: fmt.hasBom, lineEndings: fmt.lineEndings } : {}),
@@ -758,16 +759,15 @@ export class CellRunner {
               commandSummary: res.commandSummary,
               state: actuallyKilled ? "killed" : "exited",
               exitCode: res.exitCode,
-              elapsedMs: res.elapsedMs,
-              killed: actuallyKilled,
-              alreadyExited,
               signal: res.signal ?? null,
               killedBy: res.killedBy ?? null,
+              elapsedMs: res.elapsedMs,
+              reachable: false,
+              killed: actuallyKilled,
+              alreadyExited,
               receipt: {
                 startedAt: res.startedAt,
                 finishedAt: res.finishedAt,
-                signal: res.signal,
-                killedBy: res.killedBy,
                 adoptions: res.adoptions,
               },
             };
@@ -1119,9 +1119,13 @@ function formatCellOutputs(outputs: CellOutputEvent[]): string {
   return parts.join("\n");
 }
 
-function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(s: T): T & { state?: string; exitCode?: unknown } {
+function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(
+  s: T,
+): T & { state?: string; exitCode?: unknown; signal?: unknown; killedBy?: unknown } {
   const receiptRec = s.receipt && typeof s.receipt === "object" ? (s.receipt as Record<string, unknown>) : undefined;
   const liftedExitCode = receiptRec && "exitCode" in receiptRec ? receiptRec.exitCode : undefined;
+  const liftedSignal = receiptRec && "signal" in receiptRec ? receiptRec.signal : undefined;
+  const liftedKilledBy = receiptRec && "killedBy" in receiptRec ? receiptRec.killedBy : undefined;
   const compactReceipt = receiptRec
     ? (() => {
         const {
@@ -1131,6 +1135,8 @@ function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(s:
           branchId: _b,
           ownerBranchId: _ob,
           exitCode: _ec,
+          signal: _sig,
+          killedBy: _kb,
           ...rest
         } = receiptRec;
         return rest;
@@ -1140,6 +1146,8 @@ function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(s:
     ...s,
     ...(typeof s.status === "string" ? { state: s.status } : {}),
     ...(liftedExitCode !== undefined ? { exitCode: liftedExitCode } : {}),
+    ...(liftedSignal !== undefined ? { signal: liftedSignal } : {}),
+    ...(liftedKilledBy !== undefined ? { killedBy: liftedKilledBy } : {}),
     ...(compactReceipt ? { receipt: compactReceipt } : {}),
   };
 }

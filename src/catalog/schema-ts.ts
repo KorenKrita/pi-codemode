@@ -44,7 +44,7 @@ function compactComment(value: string, maxLen = 100): string {
 function renderObject(
   schema: Record<string, unknown>,
   depth: number,
-  commentMode: "all" | "opaque" | "none",
+  commentMode: "all" | "compact" | "opaque" | "none",
 ): string {
   const properties = record(schema.properties) ?? {};
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
@@ -60,10 +60,10 @@ function renderObject(
     const showComment =
       typeof description === "string" &&
       comment(description) &&
-      (commentMode === "all" || (commentMode === "opaque" && isOpaqueField(field)));
+      (commentMode === "all" || commentMode === "compact" || (commentMode === "opaque" && isOpaqueField(field)));
     return [
       ...(showComment
-        ? [`${indent}/** ${commentMode === "opaque" ? compactComment(description, 180) : comment(description)} */`]
+        ? [`${indent}/** ${commentMode === "opaque" || commentMode === "compact" ? compactComment(description, 180) : comment(description)} */`]
         : []),
       `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];
@@ -121,7 +121,7 @@ function summarizeLargeReturnObject(schema: unknown): string | null {
   return `{ ${preview}${more} }`;
 }
 
-function render(value: unknown, depth: number, commentMode: "all" | "opaque" | "none" = "all"): string {
+function render(value: unknown, depth: number, commentMode: "all" | "compact" | "opaque" | "none" = "all"): string {
   if (value === false) return "never";
   const schema = record(value);
   if (!schema) return "unknown";
@@ -187,7 +187,7 @@ export function formatJsonSchemaAsTs(
   const argsOnly = Boolean(opts?.argsOnly);
   const signatureOnly = Boolean(opts?.signatureOnly) || argsOnly;
   const doc = signatureOnly ? "" : comment(description);
-  const argCommentMode = signatureOnly ? "opaque" : "all";
+  const argCommentMode = argsOnly ? "compact" : signatureOnly ? "opaque" : "all";
   let ret: string;
   if (argsOnly) {
     ret = "unknown /* omitted; argsOnly */";
