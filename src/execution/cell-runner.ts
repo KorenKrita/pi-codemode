@@ -373,16 +373,66 @@ export class CellRunner {
       return content;
     };
 
-    const finalizeFind = async (toolName: string, raw: Record<string, unknown>, outcome: NestedToolOutcome, wantPaths: boolean): Promise<unknown> => {
+    const parseStructuredFindOutput = (
+      text: string,
+      includeRaw: boolean,
+      resolvedPathsOverride?: string[],
+    ): { paths: string[]; cursor?: string; truncated: boolean; raw?: string } => {
+      if (resolvedPathsOverride !== undefined) {
+        return { paths: resolvedPathsOverride, truncated: false, ...(includeRaw ? { raw: text } : {}) };
+      }
+      const paths: string[] = [];
+      let cursor: string | undefined;
+      let truncated = false;
+      if (text !== FIND_NO_MATCH) {
+        for (const rawLine of text.split(/\r?\n/)) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          const cursorMatch =
+            /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/i.exec(trimmed) ??
+            /^\[[^\]]*\bcursor="([^"]+)"[^\]]*\]$/i.exec(trimmed);
+          if (cursorMatch) {
+            cursor = cursorMatch[1];
+            truncated = true;
+            continue;
+          }
+          if (/^\[(?:\d+ more match|Query "|Showing\b|Truncated\b)/i.test(trimmed) || /^(?:Showing|Truncated)\b/i.test(trimmed)) {
+            if (/more match|truncated|limit reached/i.test(trimmed)) truncated = true;
+            continue;
+          }
+          paths.push(stripFffAnnotation(trimmed));
+        }
+      }
+      return {
+        paths,
+        ...(cursor ? { cursor } : {}),
+        truncated,
+        ...(includeRaw ? { raw: text } : {}),
+      };
+    };
+
+    const finalizeFind = async (
+      toolName: string,
+      raw: Record<string, unknown>,
+      outcome: NestedToolOutcome,
+      opts: { wantPaths?: boolean; wantStructured?: boolean; includeRaw?: boolean } = {},
+    ): Promise<unknown> => {
+      const wantPaths = Boolean(opts.wantPaths);
+      const wantStructured = Boolean(opts.wantStructured);
+      const includeRaw = Boolean(opts.includeRaw);
       if (outcome.structuredContent !== undefined) return outcome.structuredContent;
       const schema = this.deps.nestedTools.getToolSchema(toolName);
-      if (wantPaths && outcome.text === FIND_NO_MATCH && outcome.details === undefined && schema?.isBuiltinFind) {
+      if ((wantPaths || wantStructured) && outcome.text === FIND_NO_MATCH && outcome.details === undefined && schema?.isBuiltinFind) {
         const normalized = normalizeArgsAgainstSchema(raw, schema.parameters) as Record<string, unknown>;
-        return await confirmBuiltinFindSentinel(normalized, this.deps.cwd, signal) ? [FIND_NO_MATCH] : [];
+        const matched = await confirmBuiltinFindSentinel(normalized, this.deps.cwd, signal);
+        const resolved = matched ? [FIND_NO_MATCH] : [];
+        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, resolved) : resolved;
       }
       // Only a recognized backend can confirm an ambiguous text-only result.
       const props = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
-      if (!props || !("cursor" in props) || !("exclude" in props)) return outcome.text;
+      if (!props || !("cursor" in props) || !("exclude" in props)) {
+        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw) : outcome.text;
+      }
       // Keep backend cursors opaque. External continuations must repeat path:
       // FFF resumes the index internally but does not return its auxiliary root.
       const scoped = externalFffScope(raw.path, this.deps.cwd);
@@ -390,14 +440,17 @@ export class CellRunner {
         const count = outcome.details?.totalMatched;
         if (typeof count === "number" && count > 0) {
           const file = scoped ? scoped(FIND_NO_MATCH) : FIND_NO_MATCH;
+          if (wantStructured) return parseStructuredFindOutput(file, includeRaw, [file]);
           return wantPaths ? [file] : file;
         }
-        return outcome.text;
+        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, []) : outcome.text;
       }
-      if (!scoped) return outcome.text;
-      return outcome.text.split(/\r?\n/).map((line) =>
-        !line || /^\[(?:\d+ more match|Query ")/.test(line) ? line : scoped(line)
-      ).join("\n");
+      const rebased = !scoped
+        ? outcome.text
+        : outcome.text.split(/\r?\n/).map((line) =>
+            !line || /^\[(?:\d+ more match|Query ")/.test(line) ? line : scoped(line)
+          ).join("\n");
+      return wantStructured ? parseStructuredFindOutput(rebased, includeRaw) : rebased;
     };
 
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
@@ -822,6 +875,7 @@ export class CellRunner {
             path: filePath,
             content: nextText,
             expectedHash: prep.preHash,
+            ...(this.deps.nestedTools.isOwnFileOverrideActive("write") ? { mutationOp: "modify" } : {}),
           });
           const fmt = inspectTextFormat(nextBytes);
           return outcome.structuredContent && typeof outcome.structuredContent === "object"
@@ -1327,7 +1381,12 @@ export class CellRunner {
         }
 
         case "find": {
-          const raw = (args[0] && typeof args[0] === "object" ? (args[0] as Record<string, unknown>) : {}) ?? {};
+          const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
+          const wantPaths = args[1] === true;
+          const wantStructured = !wantPaths && Boolean(raw.structured);
+          const includeRaw = Boolean(raw.includeRaw);
+          if ("structured" in raw) delete raw.structured;
+          if ("includeRaw" in raw) delete raw.includeRaw;
           if (typeof raw.path === "string") {
             const p = raw.path.trim();
             const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
@@ -1336,7 +1395,7 @@ export class CellRunner {
             }
           }
           const outcome = await runNestedTool("find", "find", raw);
-          return finalizeFind("find", raw, outcome, args[1] === true);
+          return finalizeFind("find", raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
         case "notes":
         case "history": {
@@ -1345,7 +1404,12 @@ export class CellRunner {
         }
 
         case "ffind": {
-          const raw = (args[0] && typeof args[0] === "object" ? (args[0] as Record<string, unknown>) : {}) ?? {};
+          const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
+          const wantPaths = args[1] === true;
+          const wantStructured = !wantPaths && Boolean(raw.structured);
+          const includeRaw = Boolean(raw.includeRaw);
+          if ("structured" in raw) delete raw.structured;
+          if ("includeRaw" in raw) delete raw.includeRaw;
           if (typeof raw.path === "string") {
             const p = raw.path.trim();
             const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
@@ -1356,7 +1420,7 @@ export class CellRunner {
           const snap = liveCatalog();
           const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
           const outcome = await runNestedTool(target, "ffind", raw);
-          return finalizeFind(target, raw, outcome, args[1] === true);
+          return finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
 
         case "image": {

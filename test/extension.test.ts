@@ -603,4 +603,67 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("read.json strips UTF-8 BOM, read.lines handles reversed range and images, and undo.list records op & createdAt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-files-ux-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const ctx = mock.makeCtx() as any;
+
+    try {
+      const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      const res = await controller.executeCodemodeCall(
+        "f-ux-1",
+        `
+          await write("bom.json", "\\uFEFF{\\"ok\\":true,\\"n\\":42}");
+          const bomParsed = await read.json("bom.json");
+
+          await write("lines.txt", "l1\\nl2\\nl3\\n");
+          const revLines = await read.lines("lines.txt", 3, 2);
+          let missingRevErr;
+          try { await read.lines("no-such.txt", 3, 2); } catch (e) { missingRevErr = { code: e.code }; }
+
+          await write.base64("pixel.png", ${JSON.stringify(pngB64)});
+          let imgLinesErr;
+          try { await read.lines("pixel.png"); } catch (e) { imgLinesErr = { code: e.code, toolName: e.toolName }; }
+          let imgJsonErr;
+          try { await read.json("pixel.png"); } catch (e) { imgJsonErr = { code: e.code, toolName: e.toolName }; }
+
+          await edit("lines.txt", "l2", "L2");
+          await modify("lines.txt", (s) => s.replace("l3", "L3"));
+          const linesHistory = await undo.list("lines.txt");
+          const pngHistory = await undo.list("pixel.png");
+
+          return {
+            bomParsed,
+            revLines,
+            missingRevErr,
+            imgLinesErr,
+            imgJsonErr,
+            linesOps: linesHistory.map((h) => h.op),
+            pngOps: pngHistory.map((h) => h.op),
+            allHaveCreatedAt: [...linesHistory, ...pngHistory].every((h) => typeof h.createdAt === "string" && !Number.isNaN(Date.parse(h.createdAt))),
+          };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(res.ok, res.text).toBe(true);
+      expect(res.images).toHaveLength(0);
+      expect(JSON.parse(res.text)).toEqual({
+        bomParsed: { ok: true, n: 42 },
+        revLines: [],
+        missingRevErr: { code: "ENOENT" },
+        imgLinesErr: { code: "INVALID_ENCODING", toolName: "read.lines" },
+        imgJsonErr: { code: "INVALID_JSON", toolName: "read.json" },
+        linesOps: ["write", "edit", "modify"],
+        pngOps: ["write_bytes"],
+        allHaveCreatedAt: true,
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

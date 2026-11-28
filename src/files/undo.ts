@@ -18,6 +18,8 @@ const MAX_BYTES = 50 * 1024 * 1024;
 const DISK_ENTRY = /^[0-9a-f-]{36}\.undo$/;
 const DISK_HISTORY_FILE = /^[0-9a-f-]{36}\.undo(?:\.pending|\.evicted)?$/;
 
+export type UndoOp = "write" | "write_bytes" | "edit" | "modify";
+
 export interface UndoMutation {
   branchId: string;
   toolCallId?: string;
@@ -25,6 +27,8 @@ export interface UndoMutation {
   preHash: string;
   postHash: string;
   preBytes: Buffer | null;
+  op?: UndoOp;
+  createdAt?: string;
 }
 
 export interface UndoEntry extends Omit<UndoMutation, "preBytes"> {
@@ -168,14 +172,26 @@ export class UndoStore {
   private async storeMutation(mutation: UndoMutation, commit?: () => Promise<void>): Promise<UndoEntry> {
     this.assertCanRecord(mutation.preBytes);
     const byteLength = mutation.preBytes?.byteLength ?? 0;
-    const { branchId, toolCallId, filePath, preHash, postHash } = mutation;
+    const { branchId, toolCallId, filePath, preHash, postHash, op } = mutation;
+    const createdAt = mutation.createdAt ?? new Date().toISOString();
     const preBytes = mutation.preBytes === null ? null : Buffer.from(mutation.preBytes);
     if ((preBytes === null ? ABSENT_PREIMAGE : computeContentHash(preBytes)) !== preHash) {
       return Promise.reject(new Error("Undo preimage does not match its hash"));
     }
     const path = resolve(filePath);
     return this.run(async () => {
-      const meta: DiskMetadata = { id: randomUUID(), branchId, ...(toolCallId ? { toolCallId } : {}), filePath: path, preHash, postHash, byteLength, sequence: this.nextSequence };
+      const meta: DiskMetadata = {
+        id: randomUUID(),
+        branchId,
+        ...(toolCallId ? { toolCallId } : {}),
+        filePath: path,
+        preHash,
+        postHash,
+        byteLength,
+        ...(op ? { op } : {}),
+        createdAt,
+        sequence: this.nextSequence,
+      };
       const recordPath = this.disk ? this.diskPath(meta.id) : undefined;
       // Prepare the encrypted preimage without exposing an entry for a mutation that hasn't happened.
       const pendingPath = recordPath === undefined ? undefined : `${recordPath}.pending`;

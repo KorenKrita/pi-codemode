@@ -163,3 +163,41 @@ test.skipIf(!Bun.which("fd") && !Bun.which("fdfind"))("builtin find distinguishe
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("find and ffind support structured pagination with cursor, truncated, and optional raw", async () => {
+  const seenArgs: Array<Record<string, unknown>> = [];
+  const value = await runSearchCell(
+    `
+      const page1 = await find({ path: "src", limit: 2, structured: true });
+      const page2 = await find({ path: "src", limit: 2, cursor: page1.cursor, structured: true, includeRaw: true });
+      const empty = await ffind({ pattern: "missing", structured: true });
+      return { page1, page2, empty };
+    `,
+    async (_name, rawArgs) => {
+      const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Record<string, unknown>;
+      seenArgs.push(args);
+      if (args.pattern === "missing") {
+        return { isError: false, text: noMatch };
+      }
+      if (!args.cursor) {
+        return {
+          isError: false,
+          text: "src/a.ts  [often touched file]\nsrc/b.ts\n\n[2 more matches available. cursor=\"c-2\" to continue]",
+        };
+      }
+      return {
+        isError: false,
+        text: "src/c.ts\nsrc/d.ts",
+      };
+    },
+  );
+  expect(value).toEqual({
+    page1: { paths: ["src/a.ts", "src/b.ts"], cursor: "c-2", truncated: true },
+    page2: { paths: ["src/c.ts", "src/d.ts"], truncated: false, raw: "src/c.ts\nsrc/d.ts" },
+    empty: { paths: [], truncated: false },
+  });
+  for (const args of seenArgs) {
+    expect("structured" in args).toBe(false);
+    expect("includeRaw" in args).toBe(false);
+  }
+});

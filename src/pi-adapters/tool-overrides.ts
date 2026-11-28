@@ -70,6 +70,7 @@ const WRITE_PARAMS = Type.Object({
   contentBase64: Type.Optional(Type.String({ description: "Full binary file content encoded as base64" })),
   undoToken: Type.Optional(Type.String({ description: "Internal one-time host undo token" })),
   expectedHash: Type.Optional(Type.String({ description: "Expected preimage SHA-256 hash or 'absent'" })),
+  mutationOp: Type.Optional(Type.Union([Type.Literal("write"), Type.Literal("modify")])),
 });
 
 const EDIT_PARAMS = Type.Object({
@@ -242,7 +243,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     parameters: writeParams,
     async execute(
       _toolCallId: string,
-      params: { path: string; content?: string; contentBase64?: string; undoToken?: string; expectedHash?: string },
+      params: { path: string; content?: string; contentBase64?: string; undoToken?: string; expectedHash?: string; mutationOp?: "write" | "modify" },
       _signal: AbortSignal | undefined,
       _onUpdate: unknown,
       ctx: { cwd: string },
@@ -334,6 +335,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           preHash: commitRes.preHash,
           postHash: commitRes.postHash,
           preBytes: commitRes.preBytes,
+          op: params.mutationOp === "modify" ? "modify" : (hasBase64 ? "write_bytes" : "write"),
         }, commit),
       });
 
@@ -415,6 +417,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           preHash: commitRes.preHash,
           postHash: commitRes.postHash,
           preBytes: commitRes.preBytes,
+          op: "edit",
         }, commit),
       });
 

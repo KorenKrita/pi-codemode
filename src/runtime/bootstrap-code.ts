@@ -977,9 +977,17 @@ export const PRELUDE_SOURCE = `
 
   const readFn = (path, opts) => callHost("read", [requirePathArg("read(path, opts?)", path), opts]);
   readFn.json = async (path) => {
-    const rawText = await callHost("read", [requirePathArg("read.json(path)", path)]);
+    const p = requirePathArg("read.json(path)", path);
+    const rawText = await callHost("read", [p, { attach: false }]);
+    if (typeof rawText !== "string") {
+      const e = new SyntaxError("Cannot parse non-text file as JSON: " + p);
+      e.code = "INVALID_JSON";
+      e.toolName = "read.json";
+      throw e;
+    }
+    const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
     try {
-      return JSON.parse(rawText);
+      return JSON.parse(cleanText);
     } catch (e) {
       if (e && typeof e === "object") {
         e.code = "INVALID_JSON";
@@ -990,13 +998,30 @@ export const PRELUDE_SOURCE = `
   };
   readFn.lines = async (path, optsOrStart, endLine) => {
     const p = requirePathArg("read.lines(path, opts?)", path);
-    let readOpts = optsOrStart;
+    let readOpts = optsOrStart && typeof optsOrStart === "object" ? { ...optsOrStart, attach: false } : { attach: false };
+    let emptyRange = false;
     if (typeof optsOrStart === "number") {
       const offset = Math.max(1, Math.trunc(optsOrStart));
-      const limit = typeof endLine === "number" ? Math.max(1, Math.trunc(endLine) - offset + 1) : undefined;
-      readOpts = limit !== undefined ? { offset, limit } : { offset };
+      if (typeof endLine === "number") {
+        const end = Math.trunc(endLine);
+        if (end < offset) {
+          emptyRange = true;
+          readOpts = { offset: 1, limit: 1, attach: false };
+        } else {
+          readOpts = { offset, limit: end - offset + 1, attach: false };
+        }
+      } else {
+        readOpts = { offset, attach: false };
+      }
     }
-    const content = String(await callHost("read", [p, readOpts]));
+    const content = await callHost("read", [p, readOpts]);
+    if (typeof content !== "string") {
+      const e = new TypeError("Cannot read " + nativeStringify(p) + " as text lines (file is an image or binary)");
+      e.code = "INVALID_ENCODING";
+      e.toolName = "read.lines";
+      throw e;
+    }
+    if (emptyRange) return [];
     const trimmed = content.replace(/\\r?\\n$/, "");
     return trimmed === "" ? [] : trimmed.split(/\\r?\\n/);
   };
