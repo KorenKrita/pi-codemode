@@ -124,6 +124,8 @@ export const PRELUDE_SOURCE = `
     return { typeSummary: ctorName, sizeSummary: keys.length + " keys" };
   };
 
+  const nativeStringify = JSON.stringify;
+  const nativeDefProp = Object.defineProperty;
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
   defineLocked(globalThis, "__cm_set", (k, v, kind) => { ns[k] = v; meta[k] = kind; }, false);
   defineLocked(globalThis, "__cm_delete", (k) => {
@@ -132,13 +134,14 @@ export const PRELUDE_SOURCE = `
     delete meta[k];
     return existed;
   }, false);
-  defineLocked(globalThis, "__cm_meta_json", () => JSON.stringify(meta), false);
+  defineLocked(globalThis, "__cm_meta_json", () => nativeStringify(meta), false);
   defineLocked(globalThis, "__cm_vars_json", () => {
     const list = Object.keys(meta).sort().map((name) => {
       const info = describeSafe(ns[name]);
       return { name, kind: meta[name], ...info };
     });
-    return JSON.stringify(list);
+    nativeDefProp(list, "toJSON", { value: undefined, enumerable: false, configurable: true });
+    return nativeStringify(list);
   }, false);
   defineLocked(globalThis, "__cm_set_raw", (blocksJson) => {
     const obj = Object.create(null);
@@ -159,8 +162,7 @@ export const PRELUDE_SOURCE = `
     });
   }, false);
 
-  const nativeStringify = JSON.stringify;
-  const nativeDefProp = Object.defineProperty;
+  // nativeStringify & nativeDefProp captured above before any user code runs
   const callHost = (op, args) => {
     const safeArgs = Array.isArray(args) ? [...args] : [];
     nativeDefProp(safeArgs, "toJSON", { value: undefined, enumerable: false, configurable: true });

@@ -145,6 +145,11 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         });
       }
     });
+    pi.events?.on?.("pi-codemode:query-vars-sync", (payload: unknown) => {
+      if (payload && typeof payload === "object") {
+        (payload as { value?: string | null }).value = controller.getCachedVarsInventoryLine();
+      }
+    });
 
     // 4. User commands (`/codemode purge | undo-purge | library | status | recycle`)
     pi.registerCommand("codemode", {

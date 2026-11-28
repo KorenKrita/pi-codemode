@@ -98,6 +98,7 @@ export class SessionController {
   private watchedWakeupJobs = new Set<string>();
   private shutdownAbort = new AbortController();
   private activeCodemodeCallId: string | null = null;
+  private cachedVarsInventoryLine: string | null = null;
   private initBannerPending: string | null = null;
 
   // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
@@ -555,6 +556,10 @@ export class SessionController {
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested) {
       const vars = await vm.getVars().catch(() => [] as VarSummary[]);
+      this.cachedVarsInventoryLine =
+        !Array.isArray(vars) || vars.length === 0
+          ? null
+          : `Live codemode VM variables: ${vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
       const prep = await this.coordinator.prepareCheckpoint({
         vm,
         sessionId: this.sessionId,
@@ -742,11 +747,23 @@ export class SessionController {
     }
   }
 
+  getCachedVarsInventoryLine(): string | null {
+    return this.cachedVarsInventoryLine;
+  }
+
   async getVarsInventoryLine(): Promise<string | null> {
-    if (!this.vm || !this.vm.isRunning) return null;
+    if (!this.vm || !this.vm.isRunning) {
+      this.cachedVarsInventoryLine = null;
+      return null;
+    }
     const vars = await this.vm.getVars().catch(() => [] as VarSummary[]);
-    if (vars.length === 0) return null;
-    return `Live codemode VM variables: ${vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
+    if (!Array.isArray(vars) || vars.length === 0) {
+      this.cachedVarsInventoryLine = null;
+      return null;
+    }
+    const line = `Live codemode VM variables: ${vars.map((v) => `${v.name} (${v.kind}: ${v.typeSummary}, ${v.sizeSummary})`).join(", ")}`;
+    this.cachedVarsInventoryLine = line;
+    return line;
   }
 
   async recycleVm(ctx: ExtensionContext): Promise<void> {
@@ -755,6 +772,7 @@ export class SessionController {
       this.vm = null;
     }
     this.lastCheckpoint = undefined;
+    this.cachedVarsInventoryLine = null;
     await this.ensureVmInitialized(ctx);
   }
 
@@ -764,6 +782,7 @@ export class SessionController {
       this.vm = null;
     }
     this.lastCheckpoint = undefined;
+    this.cachedVarsInventoryLine = null;
     this.pendingStagedByCallId.clear();
     this.syncSessionMeta(ctx);
   }
