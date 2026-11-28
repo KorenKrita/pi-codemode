@@ -589,7 +589,7 @@ declare const tools: {
     expect(bareDir).not.toContain("search: ");
     expect(help("files", bareSnap)).not.toContain("- grep(");
     expect(help("files", bareSnap)).not.toContain("- find(");
-    expect(help("files", bareSnap)).toContain("rg/fd");
+    expect(help("files", bareSnap)).toContain("use $ for shell content/file search");
     expect(help("grep", bareSnap)).toContain("not available in this environment");
     expect(help("find", bareSnap)).toContain("not available in this environment");
     expect(help("find.paths", bareSnap)).toContain("not available in this environment");

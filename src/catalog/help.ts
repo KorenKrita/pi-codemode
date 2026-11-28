@@ -183,7 +183,7 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
   const searchLead =
     hasGrep || hasFind || hasFfind
       ? "Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits."
-      : "Use undo or undo.list for tracked edits (use $ with rg/fd for content/file search).";
+      : "Use undo or undo.list for tracked edits (use $ for shell content/file search).";
   const findParts = [
     ...(hasFind ? [FILES_FIND_PART] : []),
     ...(hasFfind ? [FILES_FFIND_PART] : []),
@@ -962,13 +962,13 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   }
   if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
   if (topic === "grep" && !liveNames.has("grep")) {
-    return 'grep is not available in this environment (backing tool "grep" is not registered). Use $ with rg instead.';
+    return 'grep is not available in this environment (backing tool "grep" is not registered). Use $ instead.';
   }
   if ((topic === "find" || topic === "find.paths") && !liveNames.has("find")) {
-    return `${topic} is not available in this environment (backing tool "find" is not registered). Use $ with fd instead.`;
+    return `${topic} is not available in this environment (backing tool "find" is not registered). Use $ instead.`;
   }
   if (topic === "ffind" && !liveNames.has("ffind") && !liveNames.has("find")) {
-    return 'ffind is not available in this environment (backing tool "ffind"/"find" is not registered). Use $ with fd instead.';
+    return 'ffind is not available in this environment (backing tool "ffind"/"find" is not registered). Use $ instead.';
   }
   const defaultAdapterGlobalNames = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
   const adapterForTopic = findAdapterByGlobal(topic, adapters);

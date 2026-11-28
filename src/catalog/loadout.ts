@@ -107,7 +107,7 @@ export function buildCoreCodemodeDescription(
     activeDirectGlobals.length > 0
       ? `; ${activeDirectGlobals.map((a) => `${a.global}(...)`).join(" & ")} ${activeDirectGlobals.length === 1 ? "is also a direct global" : "are also direct globals"}`
       : "";
-  const shellSearchNote = !hasAnySearch ? " Use $ with rg/fd for content/file search." : "";
+  const shellSearchNote = !hasAnySearch ? " Use $ for shell content/file search." : "";
   const reservedExamples = hasAnySearch
     ? "text, raw, read, write, edit, grep, find, trash, diff, job, tools"
     : "text, raw, read, write, edit, trash, diff, job, tools";

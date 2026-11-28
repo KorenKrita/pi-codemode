@@ -829,7 +829,7 @@ export class CellRunner {
             ) {
               err.message = err.message.replace(
                 "use find() or find.paths() to list files",
-                "use $ with fd or ls to list files",
+                "use $ to list files",
               );
             }
             throw err;
@@ -927,7 +927,7 @@ export class CellRunner {
             if (code === "EISDIR") {
               const listHint = liveCatalog().callable.some((t) => t.name === "find")
                 ? "use find() or find.paths() to list files"
-                : "use $ with fd or ls to list files";
+                : "use $ to list files";
               ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail: `Cannot read "${filePath}": path is a directory` });
               throw Object.assign(
                 new Error(`Cannot read "${filePath}": path is a directory (${listHint})`),

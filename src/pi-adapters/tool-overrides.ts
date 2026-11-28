@@ -146,7 +146,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       });
       if (st?.isDirectory()) {
         const listHint = refs.hasFindTool && !refs.hasFindTool()
-          ? "use $ with fd or ls to list files"
+          ? "use $ to list files"
           : "use find() or find.paths() to list files";
         throw makeCodedError(`Cannot read "${params.path}": path is a directory (${listHint})`, { code: "EISDIR", toolName: "read" });
       }
