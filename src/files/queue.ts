@@ -1,5 +1,14 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+
+export function expandHomePath(inputPath: string): string {
+  if (inputPath === "~") return homedir();
+  if (inputPath.startsWith("~/") || (process.platform === "win32" && inputPath.startsWith("~\\"))) {
+    return join(homedir(), inputPath.slice(2));
+  }
+  return inputPath;
+}
 
 const caseSensitivity = new Map<string, Promise<boolean>>();
 
@@ -47,12 +56,13 @@ function foldCaseInsensitive(key: string): string {
  * resolves against the symlink's real target rather than lexically cancelling the link name.
  */
 export async function resolvePathSymlinkSafe(inputPath: string, baseDir?: string): Promise<string> {
+  const expanded = expandHomePath(inputPath);
   const isWin = process.platform === "win32";
-  const isAbsInput = isWin ? /^[A-Za-z]:[\\/]|^\\\\/.test(inputPath) : inputPath.startsWith("/");
+  const isAbsInput = isWin ? /^[A-Za-z]:[\\/]|^\\\\/.test(expanded) : expanded.startsWith("/");
   const combined =
     baseDir && !isAbsInput
-      ? `${baseDir.replace(isWin ? /[\\/]+$/ : /\/+$/, "")}${isWin ? "\\" : "/"}${inputPath}`
-      : inputPath;
+      ? `${expandHomePath(baseDir).replace(isWin ? /[\\/]+$/ : /\/+$/, "")}${isWin ? "\\" : "/"}${expanded}`
+      : expanded;
 
   const rawParts = isWin ? combined.split(/[\\/]/) : combined.split("/");
   if (!rawParts.includes("..")) {

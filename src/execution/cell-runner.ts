@@ -27,6 +27,7 @@ import {
   inspectTextFormat,
   modify,
   readLocalFileWithHash,
+  expandHomePath,
   resolvePathSymlinkSafe,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
@@ -180,7 +181,7 @@ export class CellRunner {
     let jobPendingSeal = false;
     let recycleRequested = false;
 
-    const resolvePath = (p: string): string => resolve(this.deps.cwd, p);
+    const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
 
     const checkAdmission = (toolName: string, op: string): void => {
       if (!admission.isOpen) {

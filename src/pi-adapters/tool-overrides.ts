@@ -1,7 +1,9 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   detectSupportedImageMimeTypeFromFile,
+  formatDimensionNote,
+  resizeImage,
   withFileMutationQueue,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
@@ -12,6 +14,7 @@ import {
   UndoStore,
   WriteIfError,
   applyEdits,
+  expandHomePath,
   readLocalFileWithHash,
   resolvePathSymlinkSafe,
   writeIfLocal,
@@ -111,15 +114,38 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     annotations: { readOnlyHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
+      const st = await stat(absPath).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return null;
+        throw err;
+      });
+      if (st?.isDirectory()) {
+        throw new Error(`Cannot read "${params.path}": path is a directory (use find() or find.paths() to list files)`);
+      }
+
       const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
       if (imageMime) {
+        if (refs.config.images?.blockImages) {
+          throw new Error(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`);
+        }
         const bytes = await readFile(absPath);
+        let finalData = bytes.toString("base64");
+        let finalMime = imageMime;
+        let dimNote: string | undefined;
+        if (refs.config.images?.autoResize !== false) {
+          const resized = await resizeImage(bytes, imageMime).catch(() => null);
+          if (resized) {
+            finalData = resized.data;
+            finalMime = resized.mimeType;
+            dimNote = formatDimensionNote(resized);
+          }
+        }
+        const noteLine = dimNote ? `\n${dimNote}` : "";
         return {
           content: [
-            { type: "text", text: `Read image file ${params.path} (${imageMime}, ${bytes.byteLength} bytes)` },
-            { type: "image", data: bytes.toString("base64"), mimeType: imageMime },
+            { type: "text", text: `Read image file ${params.path} (${finalMime}, ${bytes.byteLength} bytes)${noteLine}` },
+            { type: "image", data: finalData, mimeType: finalMime },
           ],
-          details: { path: params.path, mimeType: imageMime },
+          details: { path: params.path, mimeType: finalMime },
         };
       }
 
@@ -127,7 +153,12 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       if (!info.exists || info.bytes === null) {
         throw new Error(`File not found: ${params.path}`);
       }
-      const rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(info.bytes);
+      let rawText: string;
+      try {
+        rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(info.bytes);
+      } catch {
+        throw new Error(`Cannot read "${params.path}" as UTF-8 text (binary or non-UTF-8 file; use read.hex() for raw bytes)`);
+      }
       const lines = rawText.split(/\r?\n/);
       let content = rawText;
       if (params.offset !== undefined || params.limit !== undefined) {
@@ -135,7 +166,14 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const end = params.limit !== undefined ? start + params.limit : lines.length;
         content = lines.slice(start, end).join("\n");
       }
-
+      const MAX_TEXT_SLICE_BYTES = 16 * 1024 * 1024;
+      const contentBytes = Buffer.byteLength(content, "utf8");
+      if (contentBytes > MAX_TEXT_SLICE_BYTES) {
+        const mb = (contentBytes / (1024 * 1024)).toFixed(1);
+        throw new Error(
+          `File "${params.path}" text slice is ${mb} MB (exceeds 16 MB cell safety limit); pass { offset, limit } to read in pages or use grep().`,
+        );
+      }
       return {
         content: [{ type: "text", text: content }],
         structuredContent: {
@@ -370,7 +408,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         params.timeoutMs ?? (params.timeout !== undefined ? Math.max(1, Math.round(params.timeout * 1000)) : undefined);
       const handle = await jobManager.launch({
         command: params.command,
-        cwd: params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd,
+        cwd: params.cwd ? resolve(ctx.cwd, expandHomePath(params.cwd)) : ctx.cwd,
         branchId,
         killAfterMs,
         waitForMs,

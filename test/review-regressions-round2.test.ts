@@ -1848,6 +1848,69 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       ) as { content: Array<{ text: string }> };
       expect(bashSyntaxRes.content[0]?.text).toMatch(/^bash-ok:\d+\./);
 
+      // ~/ tilde expansion in resolvePathSymlinkSafe and bash cwd
+      const { homedir } = await import("node:os");
+      expect(await resolvePathSymlinkSafe("~", tmpDir)).toBe(homedir());
+      expect(await resolvePathSymlinkSafe("~/sub/file.txt", tmpDir)).toBe(join(homedir(), "sub", "file.txt"));
+      const homePwd = await bashOverride.execute(
+        "tc-bash-tilde-cwd",
+        { command: "pwd", cwd: "~" },
+        undefined,
+        undefined,
+        { cwd: tmpDir },
+      ) as { content: Array<{ text: string }> };
+      expect(homePwd.content[0]?.text.trim()).toBe(homedir());
+
+      // read override: friendly errors for directory, binary non-UTF-8 file, and images.blockImages
+      const readOverride = registeredTools.get("read")!;
+      let dirErr = "";
+      try {
+        await readOverride.execute("tc-read-dir", { path: tmpDir }, undefined, undefined, { cwd: tmpDir });
+      } catch (err) {
+        dirErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(dirErr).toContain("path is a directory");
+
+      const binPath = join(tmpDir, "raw.bin");
+      writeFileSync(binPath, Buffer.from([0xff, 0xfe, 0x00, 0x80]));
+      let binErr = "";
+      try {
+        await readOverride.execute("tc-read-bin", { path: binPath }, undefined, undefined, { cwd: tmpDir });
+      } catch (err) {
+        binErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(binErr).toContain("read.hex()");
+
+      const blockedTools = new Map<string, { execute: (...a: unknown[]) => Promise<unknown> }>();
+      registerToolOverrides(
+        {
+          registerTool: (def: { name: string; execute: (...a: unknown[]) => Promise<unknown> }) => {
+            blockedTools.set(def.name, def);
+          },
+        } as never,
+        {
+          getSessionId: () => "s-v17",
+          getBranchId: () => "b-v17",
+          getUndoStore: () => new UndoStore({ storageMode: "memory" }),
+          getJobManager: () => jm,
+          fileQueue: new FileMutationQueue(),
+          config: { allowUnsafeLinuxSurvive: false, images: { autoResize: true, blockImages: true } } as never,
+          ownToolMarker: Symbol("v17-block-img"),
+        },
+      );
+      const pngPath = join(tmpDir, "dot.png");
+      writeFileSync(
+        pngPath,
+        Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64"),
+      );
+      let imgBlockErr = "";
+      try {
+        await blockedTools.get("read")!.execute("tc-read-img-block", { path: pngPath }, undefined, undefined, { cwd: tmpDir });
+      } catch (err) {
+        imgBlockErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(imgBlockErr).toContain("images.blockImages: true");
+
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

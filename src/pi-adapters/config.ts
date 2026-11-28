@@ -15,10 +15,18 @@ export interface CodemodeConfig {
   defaultWaitForMs: number;
   defaultCpuBudgetMs: number;
   shellPath?: string;
+  images: {
+    autoResize: boolean;
+    blockImages: boolean;
+  };
 }
 
 export interface RawSettingsLike {
   shellPath?: unknown;
+  images?: {
+    autoResize?: unknown;
+    blockImages?: unknown;
+  };
   codemode?: {
     snapshots?: unknown;
     undoStorage?: unknown;
@@ -90,5 +98,9 @@ export function resolveCodemodeConfig(
         ? cm.defaultCpuBudgetMs
         : 30_000,
     ...(shellPath ? { shellPath } : {}),
+    images: {
+      autoResize: settings?.images?.autoResize !== false,
+      blockImages: settings?.images?.blockImages === true,
+    },
   };
 }
