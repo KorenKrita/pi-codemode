@@ -84,6 +84,7 @@ let cachedAllToolsJson = "[]";
 // Active cell state
 interface ActiveCell {
   reqId: string;
+  wrappedSource: string;
   declaredNames: string[];
   promiseHandle: JSValueHandle;
   pendingCalls: Map<string, Deferred>;
@@ -338,16 +339,28 @@ function clearPendingCellHandles(cell: ActiveCell): void {
   }
 }
 
-function extractCellLocation(stackText: string | undefined): string | null {
+function extractCellLocation(stackText: string | undefined, wrappedSource: string): string | null {
   if (!stackText) return null;
   const m = /\bcell\.js:(\d+)(?::(\d+))?/.exec(stackText);
   if (!m) return null;
   // cell-wrapper prepends a 1-line async IIFE header before user line 1.
-  const userLine = Math.max(1, Number(m[1]) - 1);
-  return m[2] ? `cell line ${userLine}:${m[2]}` : `cell line ${userLine}`;
+  const stackLine = Number(m[1]);
+  const location = `cell line ${Math.max(1, stackLine - 1)}`;
+  if (!m[2]) return location;
+  const line = wrappedSource.split(/\r\n|[\r\n\u2028\u2029]/, stackLine)[stackLine - 1];
+  if (line === undefined) return location;
+  // QuickJS reports a one-based UTF-8 byte column; JS source excerpts use UTF-16 offsets.
+  const byteColumn = Number(m[2]);
+  let bytes = 1, column = 1;
+  for (const ch of line) {
+    if (bytes >= byteColumn) break;
+    bytes += Buffer.byteLength(ch);
+    column += ch.length;
+  }
+  return `${location}:${column}`;
 }
 
-function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle): string {
+function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle, wrappedSource: string): string {
   const base = errHandle.toString() || "Unknown guest error";
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
@@ -356,7 +369,7 @@ function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle)
         "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return e && typeof e.stack === 'string' ? e.stack : ''; })()",
       )
       .consume((h) => h.toString());
-    const loc = extractCellLocation(stack);
+    const loc = extractCellLocation(stack, wrappedSource);
     if (loc && !base.includes("cell line ")) {
       return `${base} (${loc})`;
     }
@@ -507,7 +520,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     isExit = targetVm.evalCode("Boolean(globalThis.__cm_is_exit_sentinel(globalThis.__cm_tmp_err))").consume((h) => h.toBoolean());
     targetVm.evalCode("delete globalThis.__cm_tmp_err;").dispose();
     if (!isExit) {
-      errText = formatGuestErrorHandle(targetVm, settled.error);
+      errText = formatGuestErrorHandle(targetVm, settled.error, cell.wrappedSource);
     }
   } finally {
     settled.error.dispose();
@@ -608,6 +621,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
 
         const cell: ActiveCell = {
           reqId: cmd.reqId,
+          wrappedSource: cmd.wrappedSource,
           declaredNames: cmd.declaredNames,
           promiseHandle: vm.undefined, // replaced immediately below
           pendingCalls: new Map(),
@@ -629,7 +643,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           activeCell = null;
           safeDeletePublish(vm);
           const rawMsg = err instanceof Error ? err.message : String(err);
-          const syncLoc = err instanceof Error ? extractCellLocation(err.stack) : null;
+          const syncLoc = err instanceof Error ? extractCellLocation(err.stack, cmd.wrappedSource) : null;
           const msg = syncLoc && !rawMsg.includes("cell line ") ? `${rawMsg} (${syncLoc})` : rawMsg;
           const reason = Atomics.load(ctrl, CTRL_INTERRUPT_REASON_SLOT);
           let errorKind: "oom" | "cancelled" | "cpu_budget" | "runtime" = "runtime";

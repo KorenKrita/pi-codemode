@@ -145,6 +145,12 @@ describe("cell display output budget", () => {
         expect(status[1]).toStartWith("Effect ledger:");
       } else if (mode === "error") {
         expect(status[0]).toContain("guest failed");
+        for (const pad of ["a", "界", "😀"]) {
+          const line = `/*${pad.repeat(128)}*/throw new Error("position"); /*${"z".repeat(800)}*/`;
+          const located = await runner.run({ toolCallId: `pos-${pad}`, assistantEntryId: "pos", source: `await 0;\n${line}` });
+          expect(located.cellExec?.error).toBe(`Error: position (cell line 2:${line.indexOf("Error") + 1})`);
+          expect(located.text.match(/^> 2 \| (.*)$/m)?.[1]).toContain('throw new Error("position")');
+        }
         expect(status[0]).not.toMatch(/[\uD800-\uDFFF]/u);
       }
     } finally {
