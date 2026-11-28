@@ -50,6 +50,12 @@ const SECRET_PATTERNS = [
   /((?:api[_-]?key|token|secret|password|passwd|credential|authorization)\s*[:=]\s*)([^\s"',}]{4,})/gi,
 ];
 
+/** Keep UTF-16 column offsets without returning half of a surrogate pair. */
+export function sliceCodePointsAtOffsets(text: string, start: number, end: number): string {
+  if (text.codePointAt(start - 1)! > 0xffff) start++;
+  if (text.codePointAt(end - 1)! > 0xffff) end--;
+  return text.slice(start, end);
+}
 export function redactLedgerDetail(raw: string, maxChars = MAX_DETAIL_CHARS): string {
   let out = raw;
   for (const pat of SECRET_PATTERNS) {
@@ -61,7 +67,7 @@ export function redactLedgerDetail(raw: string, maxChars = MAX_DETAIL_CHARS): st
     });
   }
   if (out.length > maxChars) {
-    return `${out.slice(0, Math.max(0, maxChars - 3))}...`;
+    return `${sliceCodePointsAtOffsets(out, 0, Math.max(0, maxChars - 3))}...`;
   }
   return out;
 }

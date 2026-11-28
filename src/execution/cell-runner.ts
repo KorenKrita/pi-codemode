@@ -48,6 +48,7 @@ import {
   EffectLedger,
   classifyImmediateToolError,
   redactLedgerDetail,
+  sliceCodePointsAtOffsets,
   type EffectLedgerEntry,
   type ToolValidationHooks,
 } from "./ledger.ts";
@@ -1508,9 +1509,9 @@ export class CellRunner {
               if (num === lineNum && colNum && colNum > 100) {
                 const start = Math.max(0, colNum - 100);
                 const end = Math.min(rawLineText.length, start + 196);
-                clipped = `${start > 0 ? "…" : ""}${rawLineText.slice(start, end)}${end < rawLineText.length ? "…" : ""}`;
+                clipped = `${start > 0 ? "…" : ""}${sliceCodePointsAtOffsets(rawLineText, start, end)}${end < rawLineText.length ? "…" : ""}`;
               } else {
-                clipped = `${rawLineText.slice(0, 199)}…`;
+                clipped = `${sliceCodePointsAtOffsets(rawLineText, 0, 199)}…`;
               }
             }
             snippetLines.push(`${num === lineNum ? ">" : " "} ${String(num).padStart(width)} | ${clipped}`);
@@ -1578,10 +1579,7 @@ function boundGuestText(text: string, maxOutputTokens?: number): string {
   if (text.length <= charBudget) return text;
 
   const notice = `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`;
-  let end = charBudget - notice.length;
-  // The budget counts UTF-16 units, but a cut must not split a surrogate pair.
-  if (text.codePointAt(end - 1)! > 0xFFFF) end--;
-  return text.slice(0, end) + notice;
+  return sliceCodePointsAtOffsets(text, 0, charBudget - notice.length) + notice;
 }
 
 function formatCellOutputs(outputs: CellOutputEvent[]): string {

@@ -98,7 +98,7 @@ describe("cell display output budget", () => {
     ["normal", 'return "x" + "😀".repeat(100);'],
     ["terminal", 'text("x" + "😀".repeat(100)); await advisor();'],
     ["pending", 'text("x" + "😀".repeat(100)); await $("synthetic");'],
-    ["error", 'text("x" + "😀".repeat(100)); throw new Error("guest failed");'],
+    ["error", 'text("x" + "😀".repeat(100)); throw new Error("guest failed");\n//' + "a".repeat(196) + "😀".repeat(12)],
   ])("bounds guest text without cutting Unicode or status: %s", async (mode, body) => {
     const cwd = mkdtempSync(join(tmpdir(), "codemode-output-"));
     const vm = new VmClient();
@@ -145,6 +145,7 @@ describe("cell display output budget", () => {
         expect(status[1]).toStartWith("Effect ledger:");
       } else if (mode === "error") {
         expect(status[0]).toContain("guest failed");
+        expect(status[0]).not.toMatch(/[\uD800-\uDFFF]/u);
       }
     } finally {
       await vm.dispose();
