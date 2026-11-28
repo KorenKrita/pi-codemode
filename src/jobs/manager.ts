@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
   checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint,
   sliceTail, validateKillAfterMs, type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt,
@@ -215,7 +215,7 @@ export class JobManager {
     };
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(SystemRoot|ComSpec|PATH|TEMP|TMP|WINDIR)$/i.test(key)));
-    const child = spawn(process.execPath, [fileURLToPath(new URL("./supervisor.ts", import.meta.url))], {
+    const child = spawn(process.execPath, [resolvePackageFile("./supervisor.ts", import.meta.url, "src/jobs/supervisor.ts")], {
       detached: true, env: { ...env, BUN_BE_BUN: "1" }, stdio: ["pipe", "pipe", "pipe"],
     });
     let diagnostic = "";

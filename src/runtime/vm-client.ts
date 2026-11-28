@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
   parseCellOptions,
   stripPostludeRawBlocks,
@@ -130,7 +130,7 @@ export class VmClient {
       return this.initInfo;
     }
 
-    const hostPath = fileURLToPath(new URL("./vm-host.ts", import.meta.url));
+    const hostPath = resolvePackageFile("./vm-host.ts", import.meta.url, "src/runtime/vm-host.ts");
     let logFd: number | null = null;
     try {
       const stderrTarget: "ignore" | number = this.stderrLogPath
