@@ -422,6 +422,26 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(val.special).toContain("[Function: demo]");
       expect(val.special).toContain("Symbol(s)");
       expect(val.hostile).toContain("[Thrown: getter-fail]");
+
+      // .quiet() combined with .text()/.lines()/.json() throws helpful TypeError
+      const qErr = await client.runCell({
+        source: `
+          const errs = [];
+          for (const fn of [
+            () => $("echo hi").quiet().text(),
+            () => $("echo hi").text().quiet(),
+            () => $("echo hi").quiet().lines(),
+            () => $("echo hi").json().quiet(),
+          ]) {
+            try { fn(); errs.push("NO_THROW"); } catch (e) { errs.push(e.message); }
+          }
+          return errs;
+        `,
+      });
+      expect(qErr.ok).toBe(true);
+      for (const msg of qErr.value as string[]) {
+        expect(msg).toContain("do not combine it with text(), lines(), or json()");
+      }
     } finally {
       await client.dispose();
     }

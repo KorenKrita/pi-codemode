@@ -221,7 +221,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
             return;
           }
           await controller.recycleVm(ctx);
-          ctx.ui.notify("Recycled pi-codemode VM (Track A helpers preserved).", "info");
+          ctx.ui.notify("Recycled pi-codemode VM (branch-kept helpers preserved).", "info");
           return;
         }
         if (sub === "library") {

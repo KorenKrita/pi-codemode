@@ -719,7 +719,7 @@ export class SessionController {
 
     if (result.recycleRequested) {
       await this.recycleVm(ctx);
-      result.text = `${result.text}\n\n[VM recycled; Track A helpers preserved.]`;
+      result.text = `${result.text}\n\n[VM recycled; branch-kept helpers preserved.]`;
     }
 
     if (bannerPrefix) {

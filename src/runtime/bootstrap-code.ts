@@ -416,11 +416,23 @@ export const PRELUDE_SOURCE = `
         return callHost("shell", [{ ...cfg, waitForMs: 0, backgroundWake: wake }]).then(attachJobMethods);
       },
       nothrow() { return makeShellBuilder(command, { ...cfg, nothrow: true }); },
-      quiet() { return makeShellBuilder(command, { ...cfg, quiet: true }); },
+      quiet() {
+        if (cfg.mode !== "full") throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        return makeShellBuilder(command, { ...cfg, quiet: true });
+      },
       survive(flag = true) { return makeShellBuilder(command, { ...cfg, survive: Boolean(flag) }); },
-      text() { return makeShellBuilder(command, { ...cfg, mode: "text" }); },
-      json() { return makeShellBuilder(command, { ...cfg, mode: "json" }); },
-      lines() { return makeShellBuilder(command, { ...cfg, mode: "lines" }); },
+      text() {
+        if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        return makeShellBuilder(command, { ...cfg, mode: "text" });
+      },
+      json() {
+        if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        return makeShellBuilder(command, { ...cfg, mode: "json" });
+      },
+      lines() {
+        if (cfg.quiet) throw new TypeError("quiet() suppresses output on the resolved job object; do not combine it with text(), lines(), or json()");
+        return makeShellBuilder(command, { ...cfg, mode: "lines" });
+      },
       then(onFulfilled, onRejected) {
         return run().then(onFulfilled, onRejected);
       },

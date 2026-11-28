@@ -282,4 +282,18 @@ declare const tools: {
     expect(searchTools("late_registration", next)).toHaveLength(1);
     expect(help(undefined, next)).toContain("External tools: late_registration");
   });
+
+  test("help topics stay aligned with grep exclude, diff showFormat/patch, async mcp helpers, $.raw, quiet, and exit/state docs", () => {
+    expect(help(undefined, snapshot)).toContain('help("<global>")');
+    expect(help("files", snapshot)).toContain("exclude?");
+    expect(help("files", snapshot)).toContain("offset/limit slices");
+    expect(help("jobs", snapshot)).toContain("$.raw(val)");
+    expect(help("jobs", snapshot)).toContain(".quiet()");
+    expect(help("state", snapshot)).toContain("exit(value?)");
+    expect(help("state", snapshot)).toContain("sleep(ms)");
+    expect(help("mcp", snapshot)).toContain("await ns.$tools()");
+    expect(help("output", snapshot)).toContain("showFormat?: boolean; patch?: boolean");
+    expect(help("describeTool", snapshot)).toContain("signatureOnly");
+    expect(help("describeTool", snapshot)).toContain("argsOnly");
+  });
 });
