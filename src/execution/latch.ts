@@ -96,10 +96,12 @@ export class AssistantBatchLatch {
     return this.latchedByAssistantId.has(assistantEntryId);
   }
 
-  /**
-   * Prunes old entries only when a brand-new assistant turn begins; NEVER clears
-   * an assistant message that still has unexecuted sibling calls.
-   */
+  /** Retires only the assistant batch Pi reports complete at turn_end. */
+  complete(assistantEntryId: string): void {
+    this.latchedByAssistantId.delete(assistantEntryId);
+  }
+
+  /** Prunes old entries; only clear all once Pi confirms no batch is in flight. */
   pruneExcept(activeAssistantEntryId?: string): void {
     if (!activeAssistantEntryId) {
       this.latchedByAssistantId.clear();

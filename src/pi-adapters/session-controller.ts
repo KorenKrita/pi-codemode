@@ -852,8 +852,13 @@ export class SessionController {
    * reading back each `entryId` in `toolResultEntryIds` and pairing on exact
    * `role === "toolResult"` + `toolCallId` (NEVER zipping by index, SPEC §3.3.3).
    */
-  async handleTurnEnd(toolResultEntryIds: readonly string[], ctx: ExtensionContext): Promise<void> {
+  async handleTurnEnd(
+    toolResultEntryIds: readonly string[],
+    ctx: ExtensionContext,
+    messageEntryId?: string,
+  ): Promise<void> {
     this.syncSessionMeta(ctx);
+    if (messageEntryId) this.batchLatch.complete(messageEntryId);
     if (this.pendingStagedByCallId.size === 0) return;
 
     const byId = new Map<string, RawBranchEntry>();
@@ -907,6 +912,12 @@ export class SessionController {
     if (assistantId) {
       this.batchLatch.latch(assistantId, kind, toolCallId);
     }
+  }
+
+  handleAgentSettled(): void {
+    // An interrupted run may settle without emitting turn_end for every batch.
+    this.batchLatch.pruneExcept();
+    this.flushJobWakeups();
   }
 
   getCachedVarsInventoryLine(): string | null {

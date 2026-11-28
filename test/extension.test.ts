@@ -157,6 +157,28 @@ describe("assistant batch latch lifecycle", () => {
       await controller.shutdown();
     }
   });
+
+  test("retires only the completed assistant batch and cleans abort residuals at settlement", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-batch-"));
+    const mock = createMockPi(dir);
+    const { controller } = createPiCodemodeExtension({ settings: {
+      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    } })(mock.pi);
+    try {
+      controller.batchLatch.latch("completed", "ask", "ask-a");
+      controller.batchLatch.latch("queued", "advisor", "advisor-b");
+      mock.setBranch([{ id: "queued-input", message: { role: "user" } }]);
+      controller.syncSessionMeta(mock.makeCtx() as any);
+      expect(controller.batchLatch.checkSibling("completed", "sibling-a")).not.toBeNull();
+      await mock.emitEvent("turn_end", { messageEntryId: "completed", toolResultEntryIds: [] }, mock.makeCtx());
+      expect(controller.batchLatch.checkSibling("completed", "sibling-a")).toBeNull();
+      expect(controller.batchLatch.checkSibling("queued", "sibling-b")).not.toBeNull();
+      await mock.emitEvent("agent_settled", { aborted: true }, mock.makeCtx());
+      expect(controller.batchLatch.checkSibling("queued", "sibling-b")).toBeNull();
+    } finally {
+      await controller.shutdown();
+    }
+  });
 });
 
 describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRecorder verification", () => {
