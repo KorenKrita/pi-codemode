@@ -1,0 +1,283 @@
+import { describe, expect, test } from "bun:test";
+import type { ToolLoadout } from "@earendil-works/pi-coding-agent";
+import {
+  CORE_CODEMODE_DESCRIPTION,
+  McpAmbiguousMethodError,
+  McpAmbiguousServerError,
+  buildCodemodeLoadout,
+  describeNamespace,
+  describeTool,
+  formatJsonSchemaAsTs,
+  help,
+  resolveMcpServerTools,
+  searchTools,
+  type CatalogSnapshot,
+  type CodemodeLoadout,
+  type LoadoutInput,
+} from "../src/catalog/index.ts";
+import { HOST_GLOBAL_NAMES } from "../src/source/index.ts";
+
+const piBuild = buildCodemodeLoadout satisfies (loadout: ToolLoadout) => CodemodeLoadout;
+const builtIns = ["read", "write", "edit", "bash", "powershell", "grep", "find", "ls"];
+const controls = ["ask_user_question", "advisor", "new_context"];
+const continuedGuideline = `  Keep whitespace.\n${"Untruncated ".repeat(35)}  `;
+
+function fixture(): LoadoutInput {
+  const extensions = [
+    { name: "read_audio", description: "Transcribe audio. Extra details after the first sentence." },
+    { name: "session_search", description: "Search past sessions.\nMore information." },
+    { name: "late-plugin", description: "x".repeat(350) },
+    { name: "mcp__t3-code__foo", description: "T3 tool with index coverage." },
+    { name: "mcp__t3_code__foo", description: "T3 tool with alternate spelling." },
+    { name: "mcp__docs__fetch", description: "Read reference docs." },
+    { name: "grouped-plugin", description: "An ordinary tool in a non-MCP group." },
+  ];
+  const normal = [...builtIns, ...controls, "codemode", "ask"].map((name) => ({ name }));
+  const filtered = ["tool_search", "mcp__docs__withdrawn", "inactive_direct"].map((name) => ({ name }));
+  const exposure: Record<string, string> = {
+    tool_search: "model-only",
+    mcp__docs__withdrawn: "hidden",
+    inactive_direct: "direct",
+  };
+  const namespaces: Record<string, string> = {
+    "mcp__t3-code__foo": "mcp__t3-code",
+    mcp__t3_code__foo: "mcp__t3_code",
+    mcp__docs__fetch: "docs",
+    mcp__docs__withdrawn: "docs",
+    "grouped-plugin": "extensions",
+  };
+  const guidelines: Record<string, string[]> = {
+    read: ["Use the original text only."],
+    "mcp__t3-code__foo": [continuedGuideline, "Second rule", continuedGuideline],
+    mcp__docs__fetch: ["Cite all consulted docs."],
+    mcp__docs__withdrawn: ["Do not expose this rule."],
+    inactive_direct: ["Not active."],
+  };
+  return {
+    declared: [...normal, { name: "tool_search" }, extensions[2]!],
+    registered: [...normal, ...extensions, ...filtered, { name: "registered_only" }],
+    // Stale metadata must not make excluded entries discoverable.
+    callable: [...normal, ...extensions, ...filtered],
+    getExposure: (name) => exposure[name],
+    getNamespace: (name) => namespaces[name],
+    getPromptGuidelines: (name) => guidelines[name] ?? [],
+  };
+}
+
+describe("buildCodemodeLoadout", () => {
+  test("masks both registered and historical tools and restores independent controls", () => {
+    const loadout = fixture();
+    const historical = new Set(["uninstalled", "codemode", "tool_search", "advisor"]);
+    const hidden = [...new Set([...loadout.registered.map(({ name }) => name), ...historical])]
+      .filter((name) => name !== "codemode").sort();
+    expect(buildCodemodeLoadout(loadout, { branchHistoricalToolNames: historical }).hiddenDeclarations).toEqual(hidden);
+    for (const [flag, name] of [
+      ["topLevelAsk", "ask_user_question"], ["topLevelAdvisor", "advisor"], ["topLevelNewContext", "new_context"],
+    ] as const) {
+      expect(buildCodemodeLoadout(loadout, {
+        branchHistoricalToolNames: historical, fallback: { [flag]: true },
+      }).hiddenDeclarations).toEqual(hidden.filter((key) => key !== name));
+    }
+    expect(buildCodemodeLoadout(loadout, {
+      fallback: { topLevelAsk: true, topLevelAdvisor: true, topLevelNewContext: true },
+    }).hiddenDeclarations.filter((name) => controls.includes(name))).toEqual([]);
+  });
+
+  test("indexes only callable external tools and respects actual MCP/T3 coverage", () => {
+    const loadout = fixture();
+    const covered = buildCodemodeLoadout(loadout);
+    expect(covered.indexedExternalTools.map(({ name }) => name)).toEqual([
+      "grouped-plugin", "late-plugin", "read_audio", "session_search",
+    ]);
+    expect(covered.indexedExternalTools.find(({ name }) => name === "late-plugin")).toEqual({
+      name: "late-plugin", scriptName: "late_plugin", summary: `${"x".repeat(249)}…`,
+    });
+    expect(covered.indexedExternalTools.find(({ name }) => name === "read_audio")?.summary).toBe("Transcribe audio.");
+    expect(covered.indexedExternalTools.find(({ name }) => name === "session_search")?.summary).toBe("Search past sessions.");
+    expect(covered.description).toStartWith(CORE_CODEMODE_DESCRIPTION);
+    expect(CORE_CODEMODE_DESCRIPTION).toEndWith('help() lists all helpers; use help("files" | "jobs" | "state" | "mcp") for details.');
+    expect(CORE_CODEMODE_DESCRIPTION).toContain("not a third editor");
+    expect(CORE_CODEMODE_DESCRIPTION).not.toMatch(/undo|ffind|recycle|models|table|diff/);
+
+    const names = (t3IndexPrefixes?: string[]) => buildCodemodeLoadout(loadout, {
+      hasMcpServersSection: false, t3IndexPrefixes,
+    }).indexedExternalTools.map(({ name }) => name);
+    expect(names()).toEqual([
+      "grouped-plugin", "late-plugin", "mcp__docs__fetch", "mcp__t3_code__foo", "read_audio", "session_search",
+    ]);
+    expect(names([])).toContain("mcp__t3-code__foo");
+    expect(names(["mcp__t3_code__"])).not.toContain("mcp__t3_code__foo");
+  });
+
+  test("preserves verbatim ordered guidelines even for skipped summary lines", () => {
+    const result = buildCodemodeLoadout(fixture());
+    expect(result.preservedGuidelines).toEqual([
+      { toolName: "mcp__docs__fetch", guidelines: ["Cite all consulted docs."] },
+      { toolName: "mcp__t3-code__foo", guidelines: [continuedGuideline, "Second rule"] },
+      { toolName: "read", guidelines: ["Use the original text only."] },
+    ]);
+    expect(result.description).toContain(`mcp__t3-code__foo:\n${continuedGuideline}\nSecond rule`);
+    expect(result.description).not.toContain("Do not expose this rule.");
+    expect(result.description).not.toContain("inactive_direct");
+  });
+
+  test("is byte-stable on reordering and MCP reconnects with unchanged effective metadata", () => {
+    const loadout = fixture();
+    const mcpName = "mcp__docs__fetch";
+    const reconnect = (readiness: string, timestamp: number) => (tool: { name: string }) => ({
+      ...tool, readiness, timestamp, connectionCount: timestamp, path: "/tmp/mcp",
+    });
+    const disconnected = {
+      ...loadout,
+      callable: loadout.callable.map(reconnect("disconnected", 111)),
+    };
+    const reconnected = {
+      ...loadout,
+      callable: [...loadout.callable].reverse().map(reconnect("ready", 222)),
+      declared: [...loadout.declared].reverse(),
+      registered: [...loadout.registered].reverse(),
+      getNamespace: (name: string) => name === mcpName ? "docs" : loadout.getNamespace(name),
+    };
+    const before = buildCodemodeLoadout(disconnected, { branchHistoricalToolNames: ["z", "a"] });
+    const after = buildCodemodeLoadout(reconnected, { branchHistoricalToolNames: ["a", "z"] });
+    expect(JSON.stringify(after)).toBe(JSON.stringify(before));
+    expect(after.description).not.toMatch(/disconnected|ready|\/tmp\/mcp|111|222/);
+  });
+
+  test("accepts Pi's readonly loadout and namespace metadata without adaptation", () => {
+    const tool = { name: "mcp__docs__get" };
+    const loadout = {
+      declared: [] as const,
+      callable: [tool] as const,
+      registered: [tool] as const,
+      getNamespace: () => ({ name: "mcp__docs", aliases: ["docs"] as const }),
+      getExposure: () => "codemode" as const,
+      getPromptGuidelines: () => ["Use primary sources."] as const,
+    };
+    expect(piBuild(loadout).indexedExternalTools).toEqual([]);
+    expect(piBuild(loadout).preservedGuidelines).toEqual([{ toolName: tool.name, guidelines: ["Use primary sources."] }]);
+    expect(resolveMcpServerTools("docs", loadout.callable, loadout.getNamespace)?.$call("get")).toBe(tool);
+  });
+});
+
+describe("resolveMcpServerTools", () => {
+  test("supports server aliases, exact lookup, special methods, and related-server isolation", () => {
+    const tools = ["mcp__a_b__run_job", "mcp__a_b__then", "mcp__a_b__a.b", "mcp__other__run_job", "run_job"]
+      .map((name) => ({ name }));
+    const getNamespace = (name: string) => name.startsWith("mcp__a_b__") ? "mcp__a_b"
+      : name.startsWith("mcp__other__") ? "mcp__other" : undefined;
+    const server = resolveMcpServerTools("a-b", tools, getNamespace)!;
+    expect(server.namespace).toBe("mcp__a_b");
+    expect(server.$tools()).toEqual(["a.b", "run_job", "then"]);
+    expect(server.resolveMethod("run-job")).toBe(tools[0]);
+    expect(server.$call("run-job")).toBeUndefined();
+    expect(server.$call("then")).toBe(tools[1]);
+    expect(server.$call("a.b")).toBe(tools[2]);
+    expect(resolveMcpServerTools("missing", tools, getNamespace)).toBeUndefined();
+  });
+
+  test("rejects server collisions even for an exact spelling", () => {
+    const tools = [{ name: "mcp__a_b__x" }, { name: "mcp__a-b__y" }];
+    const getNamespace = (name: string) => name === tools[0]?.name ? "mcp__a_b" : "mcp__a-b";
+    for (const name of ["a-b", "a_b", "mcp__a_b"]) {
+      expect(() => resolveMcpServerTools(name, tools, getNamespace)).toThrow(McpAmbiguousServerError);
+    }
+  });
+
+  test("rejects ambiguous method aliases while allowing exact $call", () => {
+    const tools = [{ name: "mcp__docs__a-b" }, { name: "mcp__docs__a_b" }];
+    const server = resolveMcpServerTools("docs", tools, () => "docs")!;
+    expect(server.$tools()).toEqual(["a-b", "a_b"]);
+    expect(() => server.resolveMethod("a-b")).toThrow(McpAmbiguousMethodError);
+    expect(() => server.resolveMethod("a_b")).toThrow(McpAmbiguousMethodError);
+    expect(server.$call("a-b")).toBe(tools[0]);
+    expect(server.$call("a_b")).toBe(tools[1]);
+  });
+});
+
+describe("schema and help", () => {
+  const schema = {
+    type: "object",
+    required: ["query", "filters"],
+    properties: {
+      query: { type: "string", description: "Search terms.\nDo not include */ in the comment." },
+      "search-mode": { enum: ["fuzzy", "exact", null] },
+      filters: { type: "array", items: { type: "object", required: ["label"], properties: {
+        label: { const: "docs" },
+        weight: { anyOf: [{ type: "integer" }, { type: "null" }] },
+        enabled: { oneOf: [{ type: "boolean" }, { const: "default" }] },
+      } } },
+      nested: { type: ["number", "string"] },
+    },
+  };
+  const snapshot: CatalogSnapshot = {
+    callable: [
+      { name: "session-search", parameters: schema, description: "Search the transcript." },
+      { name: "mcp__reference_docs__get_document", parameters: { type: "object", additionalProperties: false } },
+      { name: "mcp__reference_docs__delete_secret", description: "Hidden tool." },
+      { name: "tool_search", description: "Model only." },
+    ],
+    getNamespace: (name) => name.startsWith("mcp__") ? "mcp__reference_docs" : undefined,
+    getExposure: (name) => name.endsWith("_secret") ? "hidden" : name === "tool_search" ? "model-only" : "codemode",
+    getPromptGuidelines: (name) => name === "session-search" ? ["  Report provenance.\nAlways.", "  Report provenance.\nAlways."] : [],
+    keptHelpers: [{ name: "groupDocs", signature: "groupDocs(ids: string[]): Map<string, string[]>", description: "Group documents.", promptGuidelines: ["Deduplicate IDs."] }],
+  };
+
+  test("renders a deterministic declaration with nested types and safe comments", () => {
+    expect(formatJsonSchemaAsTs("example-tool", "Search the transcript.", schema)).toBe(`/** Search the transcript. */
+declare const tools: {
+  "example-tool"(args: {
+    filters: Array<{
+      enabled?: boolean | "default";
+      label: "docs";
+      weight?: number | null;
+    }>;
+    nested?: number | string;
+    /** Search terms. Do not include * / in the comment. */
+    query: string;
+    "search-mode"?: "fuzzy" | "exact" | null;
+  }): Promise<unknown>;
+};`);
+    expect(formatJsonSchemaAsTs("map", "", { type: "object", additionalProperties: { type: "boolean" } })).toContain("Record<string, boolean>");
+    expect(formatJsonSchemaAsTs("arr", "", { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } })).toContain("Array<string | null>");
+    expect(formatJsonSchemaAsTs("empty", "", false)).toContain("args: never");
+    expect(formatJsonSchemaAsTs("unknownTool", "", undefined)).toContain("args: unknown");
+  });
+
+  test("lists and documents topics, globals, tools, namespaces, and kept helpers", () => {
+    const index = help(undefined, snapshot);
+    expect(index).toContain("Topics: files, jobs, state, mcp");
+    expect(index).toContain("External tools: session_search");
+    expect(index).toContain("MCP namespaces: mcp__reference_docs");
+    expect(index).toContain("MCP tools: mcp__reference_docs__get_document");
+    expect(index).toContain("Kept helpers: groupDocs");
+    expect(index).not.toMatch(/delete_secret|tool_search/);
+    for (const [topic, text] of [["files", "postlude raw block"], ["jobs", "kill deadline"], ["state", "keep.save(name)"], ["mcp", "ns.$call"]] as const) {
+      expect(help(topic, snapshot)).toContain(text);
+    }
+    for (const name of HOST_GLOBAL_NAMES) expect(help(name, snapshot)).not.toStartWith("No help");
+    expect(help("read.json", snapshot)).toContain("read.json(path: string)");
+    expect(help("groupDocs", snapshot)).toContain("groupDocs(ids: string[]): Map<string, string[]>\nGroup documents.\n\nGuidelines:\nDeduplicate IDs.");
+    const tool = help("session_search", snapshot);
+    expect(tool).toBe(`${formatJsonSchemaAsTs("session_search", "Search the transcript.", schema)}\n\nGuidelines:\n  Report provenance.\nAlways.`);
+    expect(tool).toBe(describeTool("session-search", snapshot));
+    expect(help("reference-docs", snapshot)).toBe(describeNamespace("mcp__reference_docs", snapshot));
+    expect(help("reference-docs", snapshot)).toContain("get_document:");
+    expect(help("reference-docs.get-document", snapshot)).toContain("mcp__reference_docs__get_document(args: Record<string, never>)");
+    expect(help("tool_search", snapshot)).toStartWith("No help");
+    expect(describeTool("mcp__reference_docs__delete_secret", snapshot)).toStartWith("No callable tool");
+  });
+
+  test("search uses live callable tools, namespace aliases, normalized names and limits", () => {
+    expect(searchTools("search transcript", snapshot).map(({ name }) => name)).toEqual(["session-search"]);
+    expect(searchTools("get-document", snapshot, { namespace: "reference-docs" }).map(({ name }) => name))
+      .toEqual(["mcp__reference_docs__get_document"]);
+    expect(searchTools("", snapshot, { limit: 1 })).toHaveLength(1);
+    expect(searchTools("", snapshot, { namespace: "missing" })).toEqual([]);
+    expect(searchTools("", snapshot, { limit: 0 })).toEqual([]);
+    expect(searchTools("secret", snapshot)).toEqual([]);
+    const next = { ...snapshot, callable: [{ name: "late-registration" }] };
+    expect(searchTools("late_registration", next)).toHaveLength(1);
+    expect(help(undefined, next)).toContain("External tools: late_registration");
+  });
+});
