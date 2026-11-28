@@ -756,7 +756,7 @@ export class CellRunner {
             return {
               ...res,
               killed: actuallyKilled,
-              ...(actuallyKilled ? {} : { alreadyExited }),
+              alreadyExited,
             };
           } catch (err) {
             ledger.finish(eff, {
@@ -1106,24 +1106,27 @@ function formatCellOutputs(outputs: CellOutputEvent[]): string {
   return parts.join("\n");
 }
 
-function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(s: T): T & { state?: string } {
-  const compactReceipt =
-    s.receipt && typeof s.receipt === "object"
-      ? (() => {
-          const {
-            jobId: _j,
-            commandSummary: _c,
-            elapsedMs: _e,
-            branchId: _b,
-            ownerBranchId: _ob,
-            ...rest
-          } = s.receipt as Record<string, unknown>;
-          return rest;
-        })()
-      : undefined;
+function compactJobSnapshot<T extends { status?: string; receipt?: unknown }>(s: T): T & { state?: string; exitCode?: unknown } {
+  const receiptRec = s.receipt && typeof s.receipt === "object" ? (s.receipt as Record<string, unknown>) : undefined;
+  const liftedExitCode = receiptRec && "exitCode" in receiptRec ? receiptRec.exitCode : undefined;
+  const compactReceipt = receiptRec
+    ? (() => {
+        const {
+          jobId: _j,
+          commandSummary: _c,
+          elapsedMs: _e,
+          branchId: _b,
+          ownerBranchId: _ob,
+          exitCode: _ec,
+          ...rest
+        } = receiptRec;
+        return rest;
+      })()
+    : undefined;
   return {
     ...s,
     ...(typeof s.status === "string" ? { state: s.status } : {}),
+    ...(liftedExitCode !== undefined ? { exitCode: liftedExitCode } : {}),
     ...(compactReceipt ? { receipt: compactReceipt } : {}),
   };
 }
