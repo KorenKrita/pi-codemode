@@ -106,6 +106,50 @@ describe("Track A", () => {
     expect(await library.computeManifestHash()).toBe(empty);
   }));
 
+  test("preserves case-only helper names according to the library filesystem, even with identical source", async () => withTemp(async (root) => {
+    const library = new PersonalLibraryStore(join(root, "library"));
+    const original = await library.save("mixed", "() => 3");
+    const caseSensitive = await stat(join(library.baseDir, "MIXED.js")).then(() => false, (err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return true;
+    });
+    if (caseSensitive) {
+      await library.save("MIXED", "() => 4");
+      expect(await library.read("MIXED")).toBe("() => 4");
+    } else {
+      const manifest = await readFile(join(library.baseDir, "manifest.json"));
+      for (const source of ["() => 3", "() => 4"]) {
+        await expect(library.save("MIXED", source)).rejects.toThrow(/MIXED.*mixed/);
+      }
+      expect(await readFile(join(library.baseDir, "manifest.json"))).toEqual(manifest);
+      expect(await library.list()).toEqual([{ name: "mixed", ...original }]);
+    }
+    expect(await library.read("mixed")).toBe("() => 3");
+  }));
+
+  test("serializes concurrent personal saves without losing entries or overwriting a case alias", async () => withTemp(async (root) => {
+    const library = new PersonalLibraryStore(root);
+    await library.save("probe", "() => 0");
+    const caseSensitive = await stat(join(root, "PROBE.js")).then(() => false, (err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return true;
+    });
+    const fixture = [["mixed", "() => 1"], ["MIXED", "() => 2"], ["other", "() => 3"]] as const;
+    const saves = await Promise.allSettled(fixture.map(([name, source]) => new PersonalLibraryStore(root).save(name, source)));
+    expect(saves[2]?.status).toBe("fulfilled");
+    expect(saves.filter((save) => save.status === "fulfilled")).toHaveLength(caseSensitive ? 3 : 2);
+    const savedNames = ["probe"];
+    for (const [i, [name, source]] of fixture.entries()) {
+      if (saves[i]?.status === "fulfilled") {
+        savedNames.push(name);
+        expect(await library.read(name)).toBe(source);
+      } else {
+        expect(await library.read(name)).toBeUndefined();
+      }
+    }
+    expect((await library.list()).map(({ name }) => name)).toEqual(savedNames.sort());
+  }));
+
   test("projects revisions and tombstones and isolates an actual guest compilation failure", async () => {
     const active = projectActiveKeepHelpers([
       set("caller", "v => twice(v) + personal.constant()"),

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { readFile, unlink } from "node:fs/promises";
+import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensurePrivateDir, writePrivateFileAtomic } from "../crypto/index.ts";
+import { FileMutationQueue } from "../files/queue.ts";
 import { isKeepIdentifier, validateKeepHelper } from "./keep-ast.ts";
 
 export interface PersonalLibraryEntry {
@@ -13,6 +14,15 @@ export interface PersonalLibraryEntry {
 
 interface Manifest {
   helpers: Record<string, PersonalLibraryEntry>;
+}
+
+const mutations = new FileMutationQueue();
+
+function sourceStat(path: string) {
+  return lstat(path, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
 }
 
 export class PersonalLibraryStore {
@@ -79,27 +89,74 @@ export class PersonalLibraryStore {
     return entry && this.readSource(name, entry);
   }
 
+  private async assertUnsharedSource(name: string, manifest: Manifest): Promise<void> {
+    const source = await sourceStat(join(this.baseDir, `${name}.js`));
+    if (!source) return;
+    for (const [other, entry] of Object.entries(manifest.helpers)) {
+      if (other === name) continue;
+      const candidate = await sourceStat(join(this.baseDir, entry.file));
+      if (candidate?.dev === source.dev && candidate.ino === source.ino) {
+        throw new Error(`Personal helper ${name} shares a source file with ${other}`);
+      }
+    }
+  }
+
   async save(name: string, source: string): Promise<PersonalLibraryEntry> {
     const validated = validateKeepHelper(name, source, new Set());
     if (!validated.ok) throw new Error(validated.error);
     const entry = { file: `${name}.js`, sha256: validated.sha256, updatedAt: new Date().toISOString() };
-    const manifest = await this.manifest();
-    await writePrivateFileAtomic(join(this.baseDir, entry.file), Buffer.from(validated.canonicalSource));
-    manifest.helpers[name] = entry;
-    await this.writeManifest(manifest);
-    return entry;
+    await ensurePrivateDir(this.baseDir);
+    return mutations.run(join(this.baseDir, "manifest.json"), async () => {
+      const manifest = await this.manifest();
+      const path = join(this.baseDir, entry.file);
+      await this.assertUnsharedSource(name, manifest);
+      const existing = manifest.helpers[name] !== undefined;
+      if (existing) {
+        await writePrivateFileAtomic(path, Buffer.from(validated.canonicalSource));
+      } else {
+        // Exclusive creation follows the volume's filename equivalence rules,
+        // including concurrent first saves from another Pi process.
+        const handle = await open(path, "wx", 0o600).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== "EEXIST") throw err;
+          throw new Error(`Personal helper ${name} conflicts with an existing source file`);
+        });
+        try {
+          try {
+            await handle.writeFile(validated.canonicalSource);
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+        } catch (err) {
+          await unlink(path).catch(() => {});
+          throw err;
+        }
+      }
+      manifest.helpers[name] = entry;
+      try {
+        await this.writeManifest(manifest);
+      } catch (err) {
+        if (!existing) await unlink(path).catch(() => {});
+        throw err;
+      }
+      return entry;
+    });
   }
 
   async remove(name: string): Promise<boolean> {
-    const manifest = await this.manifest();
-    const entry = manifest.helpers[name];
-    if (!entry) return false;
-    delete manifest.helpers[name];
-    await this.writeManifest(manifest);
-    await unlink(join(this.baseDir, entry.file)).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== "ENOENT") throw err;
+    await ensurePrivateDir(this.baseDir);
+    return mutations.run(join(this.baseDir, "manifest.json"), async () => {
+      const manifest = await this.manifest();
+      const entry = manifest.helpers[name];
+      if (!entry) return false;
+      await this.assertUnsharedSource(name, manifest);
+      delete manifest.helpers[name];
+      await this.writeManifest(manifest);
+      await unlink(join(this.baseDir, entry.file)).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") throw err;
+      });
+      return true;
     });
-    return true;
   }
 
   async loadForVm() {
