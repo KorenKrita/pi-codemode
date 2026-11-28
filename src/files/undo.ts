@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { access, constants as fsConstants, readdir, readFile, unlink } from "node:fs/promises";
+import { access, constants as fsConstants, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   KeyStoreUnavailableError,
@@ -151,9 +151,17 @@ export class UndoStore {
     });
   }
 
+  async recordMutationAround(mutation: UndoMutation, commit: () => Promise<void>): Promise<void> {
+    await this.storeMutation(mutation, commit);
+  }
+
   recordMutation(mutation: UndoMutation): Promise<UndoEntry> {
+    return this.storeMutation(mutation);
+  }
+
+  private async storeMutation(mutation: UndoMutation, commit?: () => Promise<void>): Promise<UndoEntry> {
+    this.assertCanRecord(mutation.preBytes);
     const byteLength = mutation.preBytes?.byteLength ?? 0;
-    if (byteLength > MAX_BYTES) return Promise.reject(new Error("Undo preimage exceeds the 50 MiB quota"));
     const { branchId, toolCallId, filePath, preHash, postHash } = mutation;
     const preBytes = mutation.preBytes === null ? null : Buffer.from(mutation.preBytes);
     if ((preBytes === null ? ABSENT_PREIMAGE : computeContentHash(preBytes)) !== preHash) {
@@ -161,15 +169,26 @@ export class UndoStore {
     }
     const path = resolve(filePath);
     return this.run(async () => {
-      while (this.entries.size >= MAX_ENTRIES || this.totalBytes + byteLength > MAX_BYTES) {
-        await this.removeEntries([this.entries.keys().next().value!]);
-      }
-      const meta: DiskMetadata = { id: randomUUID(), branchId, ...(toolCallId ? { toolCallId } : {}), filePath: path, preHash, postHash, byteLength, sequence: this.nextSequence++ };
-      if (this.disk) {
+      const meta: DiskMetadata = { id: randomUUID(), branchId, ...(toolCallId ? { toolCallId } : {}), filePath: path, preHash, postHash, byteLength, sequence: this.nextSequence };
+      const recordPath = this.disk ? this.diskPath(meta.id) : undefined;
+      // Prepare the encrypted preimage without exposing an entry for a mutation that hasn't happened.
+      const pendingPath = recordPath === undefined ? undefined : `${recordPath}.pending`;
+      if (pendingPath !== undefined) {
         const header = Buffer.from(JSON.stringify(meta) + "\n");
         const data = preBytes === null ? header : Buffer.concat([header, preBytes]);
-        await writePrivateFileAtomic(this.diskPath(meta.id), sealEncryptedGzip(data, this.key!, meta.id));
+        await writePrivateFileAtomic(pendingPath, sealEncryptedGzip(data, this.key!, meta.id));
       }
+      try {
+        while (this.entries.size >= MAX_ENTRIES || this.totalBytes + byteLength > MAX_BYTES) {
+          await this.removeEntries([this.entries.keys().next().value!]);
+        }
+        if (commit) await commit();
+        if (pendingPath !== undefined) await rename(pendingPath, recordPath!);
+      } catch (err) {
+        if (pendingPath !== undefined) await unlink(pendingPath).catch(() => {});
+        throw err;
+      }
+      this.nextSequence++;
       this.entries.set(meta.id, this.disk ? { meta } : { meta, preBytes });
       this.totalBytes += byteLength;
       return this.summary(meta);

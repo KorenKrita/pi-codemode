@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as crypto from "../src/crypto/index.ts";
 import { UndoStore } from "../src/files/undo.ts";
 import { ABSENT_PREIMAGE, computeContentHash, writeIfLocal } from "../src/files/write-if.ts";
 
@@ -23,6 +24,78 @@ async function fixture() {
   const options = { storageMode: "encrypted-disk", directory, keyStore } as const;
   return { directory, filePath, options, store: new UndoStore(options) };
 }
+
+function trackedWrite(store: UndoStore, filePath: string, bytes = after, expectedHash = preHash) {
+  return writeIfLocal({
+    filePath, bytes, expectedHash,
+    aroundCommit: (result, commit) => store.recordMutationAround({ ...result, branchId: "main", filePath }, commit),
+  });
+}
+
+test("does not publish the target when undo-record preparation fails after the readiness check", async () => {
+  const { directory, filePath, store } = await fixture();
+  await mkdir(directory);
+  await writeFile(filePath, before);
+  const failure = new Error("synthetic history persistence failure");
+  const persist = spyOn(crypto, "writePrivateFileAtomic").mockRejectedValue(failure);
+  try {
+    const err = await trackedWrite(store, filePath).catch((err: unknown) => err);
+    expect(await readFile(filePath)).toEqual(before);
+    expect(err).toBe(failure);
+    expect(persist).toHaveBeenCalledTimes(1);
+  } finally {
+    persist.mockRestore();
+  }
+});
+
+test("does not publish the target when encrypted FIFO eviction fails", async () => {
+  const { directory, filePath, store } = await fixture();
+  await writeFile(filePath, before);
+  const entries = await Promise.all(Array.from({ length: 100 }, () => store.recordMutation({
+    branchId: "main", filePath, preBytes: null, preHash: ABSENT_PREIMAGE, postHash,
+  })));
+  const oldest = join(directory, `${entries[0]!.id}.undo`);
+  await unlink(oldest);
+  await mkdir(oldest);
+
+  const err = await trackedWrite(store, filePath).catch((err: unknown) => err);
+  expect(await readFile(filePath)).toEqual(before);
+  expect(err).toBeInstanceOf(Error);
+  expect(err).not.toMatchObject({ code: "POST_COMMIT_FAILED" });
+  expect(await store.list()).toEqual(entries);
+  expect((await readdir(directory)).sort()).toEqual(entries.map(({ id }) => `${id}.undo`).sort());
+});
+
+test("does not publish a pending undo record when a late hash check rejects the mutation", async () => {
+  const { directory, filePath, store } = await fixture();
+  const external = Buffer.from("external mutation");
+  await writeFile(filePath, before);
+  const writePrivateFileAtomic = crypto.writePrivateFileAtomic;
+  const persist = spyOn(crypto, "writePrivateFileAtomic").mockImplementation(async (path, bytes) => {
+    await writePrivateFileAtomic(path, bytes);
+    await writeFile(filePath, external);
+  });
+  try {
+    await expect(trackedWrite(store, filePath)).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+    expect(await readFile(filePath)).toEqual(external);
+    expect(await store.list()).toEqual([]);
+    expect(await readdir(directory)).toEqual([]);
+  } finally {
+    persist.mockRestore();
+  }
+});
+
+test("records ordinary mutations and permits undo in memory and encrypted modes", async () => {
+  const { filePath, store: encrypted, options } = await fixture();
+  for (const store of [new UndoStore(), encrypted]) {
+    await writeFile(filePath, before);
+    expect(await trackedWrite(store, filePath)).toMatchObject({ postHash });
+    const history = store === encrypted ? new UndoStore(options) : store;
+    const request = { sessionId: "session", branchId: "main", filePath };
+    const token = await history.prepareUndo({ ...request, steps: 1, currentHash: postHash });
+    expect(history.consumeUndoToken({ ...request, token }).targetBytes).toEqual(before);
+  }
+});
 
 test("reports that disk changed when history retirement fails after undo", async () => {
   for (const bytes of [before, null]) {
