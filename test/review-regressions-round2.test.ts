@@ -1385,6 +1385,40 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       });
       expect(res3.ok).toBe(true);
       expect(res3.cellExec?.value).toEqual({ vars: [], helpLine: "Kept helpers: none" });
+
+      // 7. Un-awaited Promise property warning & smart priority key ordering in signatureOnly
+      const warnRes = await runner.run({
+        toolCallId: "tc-v4-4",
+        assistantEntryId: "a-v4-4",
+        source: "return { forgottenAwait: help('jobs') };",
+      });
+      expect(warnRes.ok).toBe(true);
+      expect(warnRes.outputs.some((o) => o.kind === "console" && o.text.includes("forgottenAwait"))).toBe(true);
+      const priorityDoc = formatJsonSchemaAsTs(
+        "t3_project_read",
+        "Read project",
+        { type: "object", properties: {} },
+        {
+          type: "object",
+          properties: {
+            archivedAt: { type: "string" },
+            autoPull: { type: "boolean" },
+            createdAt: { type: "string" },
+            deletedAt: { type: "string" },
+            extra1: { type: "string" },
+            extra2: { type: "string" },
+            extra3: { type: "string" },
+            extra4: { type: "string" },
+            extra5: { type: "string" },
+            extra6: { type: "string" },
+            id: { type: "string" },
+            title: { type: "string" },
+            workspaceRoot: { type: "string" },
+          },
+        },
+        { signatureOnly: true },
+      );
+      expect(priorityDoc).toContain("{ id, title, workspaceRoot, archivedAt, autoPull, createdAt, ...");
     } finally {
       await vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

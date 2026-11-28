@@ -86,12 +86,35 @@ function renderEnum(values: unknown[]): string {
   return `${head} | string /* +${unique.length - 8} more enum values */`;
 }
 
+const PRIORITY_RETURN_KEYS = new Set([
+  "id",
+  "title",
+  "name",
+  "path",
+  "workspaceRoot",
+  "status",
+  "state",
+  "type",
+  "url",
+  "text",
+  "items",
+  "projects",
+  "threads",
+  "results",
+  "message",
+  "error",
+]);
+
 function summarizeLargeReturnObject(schema: unknown): string | null {
   const rec = record(schema);
   if (!rec) return null;
   const props = record(rec.properties);
   if (!props) return null;
-  const keys = Object.keys(props).sort();
+  const keys = Object.keys(props).sort((a, b) => {
+    const ap = PRIORITY_RETURN_KEYS.has(a) ? 0 : 1;
+    const bp = PRIORITY_RETURN_KEYS.has(b) ? 0 : 1;
+    return ap !== bp ? ap - bp : a < b ? -1 : a > b ? 1 : 0;
+  });
   if (keys.length === 0) return null;
   const preview = keys.slice(0, 6).join(", ");
   const more = keys.length > 6 ? `, ... /* +${keys.length - 6} fields; call describeTool(name) for full return type */` : "";

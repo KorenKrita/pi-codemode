@@ -456,7 +456,30 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       pubResult = invokeCellPublish(targetVm, cell.declaredNames);
       // Store last result into `_` inside VM.
       targetVm.setProp(targetVm.global, "__cm_tmp_res", settled.value);
-      targetVm.evalCode("globalThis.__cm_set_last_result(globalThis.__cm_tmp_res); delete globalThis.__cm_tmp_res;").dispose();
+      const unawaitedKeys = targetVm
+        .evalCode(
+          `(() => {
+            const v = globalThis.__cm_tmp_res;
+            globalThis.__cm_set_last_result(v);
+            delete globalThis.__cm_tmp_res;
+            if (!v || typeof v !== "object" || Array.isArray(v)) return "";
+            const keys = Object.keys(v).filter((k) => {
+              try {
+                const p = v[k];
+                return p && (p instanceof Promise || typeof p.then === "function");
+              } catch { return false; }
+            });
+            return keys.length ? keys.join(", ") : "";
+          })()`,
+        )
+        .consume((h) => h.toString());
+      if (unawaitedKeys) {
+        cell.outputs.push({
+          kind: "console",
+          level: "warn",
+          text: `Returned object contains un-awaited Promise/thenable field(s): ${unawaitedKeys} (serialized as {}). Did you forget await?`,
+        });
+      }
       val = targetVm.dump(settled.value);
     } finally {
       settled.value.dispose();
