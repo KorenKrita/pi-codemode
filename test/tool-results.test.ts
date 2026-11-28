@@ -65,3 +65,18 @@ test("session purge in memory mode also removes its earlier disk records", async
     expect(await store.list()).toEqual([]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("direct read treats offset zero as the first line on both sides of the index threshold", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cm-read-zero-"));
+  const run = overrides({});
+  try {
+    for (const size of [65535, 65536]) {
+      const path = join(dir, String(size));
+      await writeFile(path, "one\ntwo\nthree\n".padEnd(size, "x"));
+      for (const [offset, expected] of [[0, "one\ntwo"], [1, "one\ntwo"], [2, "two\nthree"]] as const) {
+        const page = await run("read", { path, offset, limit: 2 });
+        expect(page.structuredContent, `${size} bytes, offset ${offset}`).toMatchObject({ content: expected });
+      }
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

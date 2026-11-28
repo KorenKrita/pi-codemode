@@ -52,7 +52,8 @@ function versionOf(s: BigIntStats) {
   return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
 }
 
-export async function readTextRange(path: string, start: number, limit?: number) {
+export async function readTextRange(path: string, offset: number, limit?: number) {
+  const start = Math.max(1, offset);
   const fd = await open(path, "r");
   try {
     const stat = await fd.stat({ bigint: true }), version = versionOf(stat), size = Number(stat.size);
