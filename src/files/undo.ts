@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { access, constants as fsConstants, link, readdir, readFile, readlink, realpath, rename, unlink } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
   KeyStoreUnavailableError,
   createSystemKeyStore,
@@ -18,25 +18,44 @@ export async function resolveUndoTargetPath(absPath: string, depth = 0): Promise
   try {
     return await realpath(absPath);
   } catch {
-    try {
-      const linkTarget = await readlink(absPath);
-      const joined = resolve(dirname(absPath), linkTarget);
-      return await resolveUndoTargetPath(joined, depth + 1);
-    } catch {
-      const tail: string[] = [];
-      let cur = absPath;
-      while (true) {
+    // Walk path components left-to-right expanding intermediate symlinks BEFORE
+    // applying '..' so dangling paths like L -> X/../a (where X -> sub/deep)
+    // resolve to sub/a instead of lexically collapsing X/.. to a.
+    const parsed = parse(absPath);
+    let cur = parsed.root || sep;
+    const rest = absPath.slice(cur.length);
+    const queue = rest.split(/[\\/]+/).filter((seg) => seg.length > 0);
+    let linkHops = depth;
+    while (queue.length > 0) {
+      const seg = queue.shift()!;
+      if (seg === ".") continue;
+      if (seg === "..") {
+        cur = dirname(cur);
+        continue;
+      }
+      const next = join(cur, seg);
+      try {
+        const linkTarget = await readlink(next);
+        linkHops += 1;
+        if (linkHops > 40) return next;
+        if (isAbsolute(linkTarget)) {
+          const linkParsed = parse(linkTarget);
+          cur = linkParsed.root || sep;
+          const linkSegs = linkTarget.slice(cur.length).split(/[\\/]+/).filter((s) => s.length > 0);
+          queue.unshift(...linkSegs);
+        } else {
+          const linkSegs = linkTarget.split(/[\\/]+/).filter((s) => s.length > 0);
+          queue.unshift(...linkSegs);
+        }
+      } catch {
         try {
-          const base = await realpath(cur);
-          return tail.length ? join(base, ...tail.reverse()) : base;
+          cur = await realpath(next);
         } catch {
-          const parent = dirname(cur);
-          if (parent === cur) return absPath;
-          tail.push(basename(cur));
-          cur = parent;
+          cur = next;
         }
       }
     }
+    return cur;
   }
 }
 const MAX_ENTRIES = 100;

@@ -279,10 +279,10 @@ export class CellRunner {
         else if (/^Working directory is not a directory:/.test(txt)) props.code = "ENOTDIR";
         else if (/^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
         else if (/^(?:File already exists:|Cannot write through dangling symlink)/.test(txt)) props.code = "ALREADY_EXISTS";
-        else if (/^Cannot read ".*": path is a directory/.test(txt)) props.code = "EISDIR";
-        else if (/^Cannot read image ".*": file has .* corrupt or truncated/.test(txt)) props.code = "INVALID_IMAGE";
-        else if (/^Cannot read ".*" as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
-        else if (/^File ".*" text slice (?:is [^\n]+ \()?exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
+        else if (/^Cannot read "[\s\S]*": path is a directory/.test(txt)) props.code = "EISDIR";
+        else if (/^Cannot read image "[\s\S]*": file has [\s\S]* corrupt or truncated/.test(txt)) props.code = "INVALID_IMAGE";
+        else if (/^Cannot read "[\s\S]*" as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
+        else if (/^File "[\s\S]*" text slice (?:is [^\n]+ \()?exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
         else if (/images\.blockImages:\s*true/.test(txt)) props.code = "IMAGE_BLOCKED";
         else if (/as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
         else if (/exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
@@ -467,22 +467,30 @@ export class CellRunner {
               rec.outputBytes = receiptBytes;
             }
             if (rec.truncated === undefined) {
-              let clipped = Boolean(snap.receipt.truncated) || (receiptBytes !== undefined && receiptBytes > 8192);
-              if (!clipped && typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
-                let tailTimer: ReturnType<typeof setTimeout> | undefined;
-                const rawTail = await Promise.race([
-                  this.deps.jobManager
-                    .tail(failedJobId, { bytes: 8192, branchId: this.deps.branchId, branchAncestorIds: this.deps.branchAncestorIds })
-                    .catch(() => null),
-                  new Promise<null>((resolve) => {
-                    tailTimer = setTimeout(() => resolve(null), 50);
-                  }),
-                ]).finally(() => {
-                  if (tailTimer !== undefined) clearTimeout(tailTimer);
-                });
-                if (typeof rawTail === "string") {
-                  const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length * 4, 65536));
-                  clipped = Buffer.byteLength(redacted, "utf8") > 8192;
+              let clipped = Boolean(snap.receipt.truncated);
+              if (!clipped) {
+                const needRedactedCheck =
+                  (receiptBytes !== undefined && receiptBytes > 8192) ||
+                  (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n"));
+                if (needRedactedCheck) {
+                  const readBudget = Math.min(Math.max(receiptBytes ?? 8192, 8192), 65536);
+                  let tailTimer: ReturnType<typeof setTimeout> | undefined;
+                  const rawTail = await Promise.race([
+                    this.deps.jobManager
+                      .tail(failedJobId, { bytes: readBudget, branchId: this.deps.branchId, branchAncestorIds: this.deps.branchAncestorIds })
+                      .catch(() => null),
+                    new Promise<null>((resolve) => {
+                      tailTimer = setTimeout(() => resolve(null), 50);
+                    }),
+                  ]).finally(() => {
+                    if (tailTimer !== undefined) clearTimeout(tailTimer);
+                  });
+                  if (typeof rawTail === "string") {
+                    const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length * 4, 65536));
+                    clipped = Buffer.byteLength(redacted, "utf8") > 8192;
+                  } else {
+                    clipped = receiptBytes !== undefined && receiptBytes > 8192;
+                  }
                 }
               }
               rec.truncated = clipped;

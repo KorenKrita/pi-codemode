@@ -109,14 +109,14 @@ const GLOBALS = {
   new_context: ["new_context(opts?: NewContextOptions)", "Schedule a context switch and end this cell."],
   notes: ["notes(args: NotesArgs)", "Access session notes."],
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
-  preview: ["preview(val: unknown, opts?: { maxChars?: number; maxDepth?: number; maxArrayItems?: number; maxObjectKeys?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
+  preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
   read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; whole-file text preserves BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
   recycle: ["recycle()", "After this cell, reset guest globals, bindings, and `_` to reclaim memory; branch-kept helpers and session store survive."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools (default limit 15; multi-word queries AND-match; pass { full: true } for untruncated descriptions and no default limit). Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
   store: ["await store(key: string, val: unknown): Promise<void>", "Store a JSON round-trip of val under a non-empty string key for this session (survives recycle()). Standard toJSON() applies; convert raw Map/Set first. Retrieve with await load(key)."],
-  table: ["table(rows: unknown[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number }): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
+  table: ["table(rows: unknown[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
   text: ["text(val: unknown)", "Emit text or a JSON representation of the value."],
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
   trash: ["trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent unless { ignoreMissing: true }."],
@@ -189,12 +189,13 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
   const hasGrep = liveNames.has("grep");
   const hasFind = liveNames.has("find");
   const hasFfind = liveNames.has("ffind") || hasFind;
+  const findLead = hasFind ? "find or find.paths" : "ffind";
   const searchLead = hasGrep && (hasFind || hasFfind)
-    ? "Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits."
+    ? `Use grep, ${hasFind ? "find, or find.paths" : "or ffind"} to locate content/files, and undo or undo.list for tracked edits.`
     : hasGrep
       ? "Use grep to locate content, and undo or undo.list for tracked edits (use $ for file listing)."
       : hasFind || hasFfind
-        ? "Use find or find.paths to locate files, and undo or undo.list for tracked edits (use $ for content search)."
+        ? `Use ${findLead} to locate files, and undo or undo.list for tracked edits (use $ for content search).`
         : "Use undo or undo.list for tracked edits (use $ for shell content/file search).";
   const findParts = [
     ...(hasFind ? [FILES_FIND_PART] : []),
@@ -262,22 +263,48 @@ function isReservedMcpMethod(method: string): boolean {
   return MCP_PROXY_RESERVED.has(method) || !VALID_JS_PROP_RE.test(method);
 }
 
-function formatMcpCallExpr(shortNs: string, method: string, withArgs = false): string {
-  if (isReservedMcpMethod(method)) {
+function formatMcpCallExpr(shortNs: string, method: string, withArgs = false, forceExact = false): string {
+  if (forceExact || isReservedMcpMethod(method)) {
     return withArgs ? `mcp("${shortNs}").$call(${JSON.stringify(method)}, args)` : `mcp("${shortNs}").$call(${JSON.stringify(method)})`;
   }
   return withArgs ? `mcp("${shortNs}").${method}(args)` : `mcp("${shortNs}").${method}`;
 }
+
+function extractRawMcpMethod(toolName: string, ns: string): string {
+  const prefix = `mcp__${ns.replace(/^mcp__/, "")}__`;
+  const candidate = toolName.slice(0, prefix.length);
+  if (scriptToolName(candidate).toLowerCase() === scriptToolName(prefix).toLowerCase()) {
+    return toolName.slice(prefix.length);
+  }
+  const nsScript = scriptToolName(ns);
+  const sName = scriptToolName(toolName);
+  return sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
+    ? toolName.slice(nsScript.length + 2)
+    : toolName;
+}
+
+function hasConflictingMcpAlias(ns: string, method: string, snapshot: CatalogSnapshot): boolean {
+  const alias = scriptToolName(method);
+  const seen = new Set<string>();
+  for (const t of callable(snapshot)) {
+    if (namespaceOf(t.name, snapshot) !== ns) continue;
+    const m = extractRawMcpMethod(t.name, ns);
+    if (scriptToolName(m) === alias) {
+      seen.add(m);
+      if (seen.size > 1) return true;
+    }
+  }
+  return false;
+}
+
 function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string | undefined {
   const sName = scriptToolName(tool.name);
   const ns = namespaceOf(tool.name, snapshot);
   if (ns) {
-    const nsScript = scriptToolName(ns);
     const shortNs = ns.replace(/^mcp__/, "").replace(/-/g, "_");
-    const shortMethod = sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
-      ? sName.slice(nsScript.length + 2)
-      : sName;
-    return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true)} (or tools.${sName}(args))`;
+    const shortMethod = extractRawMcpMethod(tool.name, ns);
+    const forceExact = hasConflictingMcpAlias(ns, shortMethod, snapshot);
+    return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true, forceExact)} (or tools.${sName}(args))`;
   }
   const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
   if (adapter?.global) {
@@ -328,10 +355,30 @@ function withGuidelines(doc: string, guidelines?: readonly string[]): string {
   return guidelines?.length ? [doc, "", "Guidelines:", ...new Set(guidelines)].join("\n") : doc;
 }
 
+function unquoteJsStringLiteral(lit: string): string | undefined {
+  if (lit.startsWith('"') && lit.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(lit);
+      return typeof parsed === "string" ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return lit.length >= 2 ? lit.slice(1, -1) : undefined;
+}
+
+function parseExactMcpLookup(raw: string): { ns: string; method: string } | undefined {
+  const trimmed = raw.trim();
+  const m = /^mcp\(\s*(['"`])([^'"`]+)\1\s*\)\.\$call\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`)\s*\)$/.exec(trimmed);
+  if (!m) return undefined;
+  const method = unquoteJsStringLiteral(m[3]!);
+  return method !== undefined ? { ns: m[2]!, method } : undefined;
+}
+
 function normalizeToolLookupName(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === "$") return "bash";
-  const mcpCall = /^mcp\(\s*(['"])([^'"]+)\1\s*\)\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
+  const mcpCall = /^mcp\(\s*(['"`])([^'"`]+)\1\s*\)\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
   if (mcpCall) {
     return `${mcpCall[2]}.${mcpCall[3]}`;
   }
@@ -343,8 +390,12 @@ function normalizeToolLookupName(raw: string): string {
 }
 
 function toolByName(rawName: string, snapshot: CatalogSnapshot): LoadoutToolInfo | undefined {
-  const name = normalizeToolLookupName(rawName);
   const tools = callable(snapshot);
+  const exactMcp = parseExactMcpLookup(rawName);
+  if (exactMcp) {
+    return resolveNamespace(exactMcp.ns, snapshot, tools)?.$call(exactMcp.method);
+  }
+  const name = normalizeToolLookupName(rawName);
   const exact = tools.find((tool) => tool.name === name);
   if (exact) return exact;
 
@@ -355,7 +406,11 @@ function toolByName(rawName: string, snapshot: CatalogSnapshot): LoadoutToolInfo
   if (aliased.length) return aliased[0];
 
   const dot = name.indexOf(".");
-  if (dot > 0) return resolveNamespace(name.slice(0, dot), snapshot, tools)?.resolveMethod(name.slice(dot + 1));
+  if (dot > 0) {
+    const res = resolveNamespace(name.slice(0, dot), snapshot, tools);
+    const method = name.slice(dot + 1);
+    return res?.$call(method) ?? res?.resolveMethod(method);
+  }
 
   // Unique bare MCP method lookup (e.g. describeTool("t3_thread_list") -> mcp__t3_code__t3_thread_list).
   const target = scriptToolName(name).toLowerCase();
@@ -369,7 +424,6 @@ function toolByName(rawName: string, snapshot: CatalogSnapshot): LoadoutToolInfo
   if (suffixMatches.length === 1) return suffixMatches[0];
   return undefined;
 }
-
 const DEFAULT_SEARCH_LIMIT = 15;
 const COMPACT_HELP_MCP_THRESHOLD = 12;
 const SHADOWED_BUILTIN_TOOLS = new Set([
@@ -403,15 +457,14 @@ function resolveToolCallExpr(
   toolName: string,
   ns: string | undefined,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
+  snapshot?: CatalogSnapshot,
 ): { call: string; backendCall?: string } {
   const sName = scriptToolName(toolName);
   if (ns) {
-    const nsScript = scriptToolName(ns);
     const shortNs = ns.replace(/^mcp__/, "").replace(/-/g, "_");
-    const shortMethod = sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
-      ? sName.slice(nsScript.length + 2)
-      : sName;
-    return { call: formatMcpCallExpr(shortNs, shortMethod) };
+    const shortMethod = extractRawMcpMethod(toolName, ns);
+    const forceExact = snapshot ? hasConflictingMcpAlias(ns, shortMethod, snapshot) : false;
+    return { call: formatMcpCallExpr(shortNs, shortMethod, false, forceExact) };
   }
   if (Object.hasOwn(WRAPPED_GLOBAL_CALLS, toolName)) {
     return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
@@ -454,7 +507,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     if (namespace !== undefined && namespace !== ns) continue;
     const rawDesc = tool.description ?? "";
     const sName = scriptToolName(tool.name);
-    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot));
+    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot), snapshot);
     const lowerName = sName.toLowerCase();
     const nsScript = ns ? scriptToolName(ns.toLowerCase()) : undefined;
     const shortNsLower = nsScript ? nsScript.replace(/^mcp__/, "") : "";
@@ -720,7 +773,7 @@ export function describeToolSchema(name: string, snapshot: CatalogSnapshot): Too
   const ns = namespaceOf(tool.name, snapshot);
   const sName = scriptToolName(tool.name);
   const nsScript = ns ? scriptToolName(ns) : undefined;
-  const resolvedCall = ffindFallback ? { call: "ffind" } : resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot));
+  const resolvedCall = ffindFallback ? { call: "ffind" } : resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot), snapshot);
   const guidelines = snapshot.getPromptGuidelines?.(tool.name);
   return {
     call: resolvedCall.call,
@@ -844,16 +897,17 @@ function namespaceDoc(
       omitted: omittedCount,
       tools: shownMethods.map((method) => {
         const tool = resolution.$call(method)!;
+        const forceExact = allMethodNames.some((m) => m !== method && scriptToolName(m) === scriptToolName(method));
         if (opts?.namesOnly) {
           return {
             name: method,
-            call: formatMcpCallExpr(short, method),
+            call: formatMcpCallExpr(short, method, false, forceExact),
           };
         }
         const params = summarizeParamsInline(tool.parameters) || undefined;
         return {
           name: method,
-          call: formatMcpCallExpr(short, method),
+          call: formatMcpCallExpr(short, method, false, forceExact),
           ...(params ? { params } : {}),
           description: opts?.full ? (tool.description ?? "") : compactFirstSentence(tool.description, 120),
         };

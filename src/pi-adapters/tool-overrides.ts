@@ -155,19 +155,26 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       if (!imageMime && st && st.isFile() && st.size >= 8) {
         const headBytes = await open(absPath, "r").then(async (fh) => {
           try {
-            const buf = Buffer.alloc(12);
-            const { bytesRead } = await fh.read(buf, 0, 12, 0);
+            const buf = Buffer.alloc(16);
+            const { bytesRead } = await fh.read(buf, 0, 16, 0);
             return buf.subarray(0, bytesRead);
           } finally {
             await fh.close().catch(() => {});
           }
         }, () => null);
-        if (
-          headBytes &&
-          headBytes.length >= 8 &&
-          headBytes[0] === 0x89 && headBytes[1] === 0x50 && headBytes[2] === 0x4e && headBytes[3] === 0x47 &&
-          headBytes[4] === 0x0d && headBytes[5] === 0x0a && headBytes[6] === 0x1a && headBytes[7] === 0x0a
-        ) {
+        const hasPngSig =
+          Boolean(headBytes) &&
+          headBytes!.length >= 8 &&
+          headBytes![0] === 0x89 && headBytes![1] === 0x50 && headBytes![2] === 0x4e && headBytes![3] === 0x47 &&
+          headBytes![4] === 0x0d && headBytes![5] === 0x0a && headBytes![6] === 0x1a && headBytes![7] === 0x0a;
+        const hasValidIhdrHeader =
+          hasPngSig &&
+          headBytes!.length >= 16 &&
+          headBytes!.readUInt32BE(8) === 13 &&
+          headBytes![12] === 0x49 && headBytes![13] === 0x48 && headBytes![14] === 0x44 && headBytes![15] === 0x52;
+        // Only fall back for corrupt/truncated PNG headers; valid IHDR headers that
+        // detectSupportedImageMimeTypeFromFile returned null for are explicitly-excluded APNGs.
+        if (hasPngSig && !hasValidIhdrHeader) {
           imageMime = "image/png";
         }
       }
@@ -547,13 +554,33 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         let safeOutput = "";
         let outputClipped = false;
         if (!quiet && output) {
-          const redacted = redactLedgerDetail(output, Math.max(output.length * 4, 65536));
+          let rawForRedaction = output;
+          let droppedLeadingFragment = false;
+          if (initial.receipt?.truncated) {
+            const firstNl = rawForRedaction.indexOf("\n");
+            if (firstNl >= 0 && firstNl < rawForRedaction.length - 1) {
+              // Drop the partial first line severed by the 64 KiB raw tail boundary so key=value
+              // secret prefixes cut off before the window cannot leak unredacted values.
+              rawForRedaction = rawForRedaction.slice(firstNl + 1);
+              droppedLeadingFragment = true;
+            } else {
+              const ws = /\s/.exec(rawForRedaction);
+              if (ws && ws.index < rawForRedaction.length - 1) {
+                rawForRedaction = rawForRedaction.slice(ws.index + 1);
+                droppedLeadingFragment = true;
+              }
+            }
+          }
+          const redacted = redactLedgerDetail(rawForRedaction, Math.max(rawForRedaction.length * 4, 65536));
           const redactedBuf = Buffer.from(redacted, "utf8");
           if (redactedBuf.byteLength > 8192) {
             let tail = sliceTail(redactedBuf, { bytes: 8192 });
             const nl = tail.indexOf("\n");
             if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
             safeOutput = `… (truncated)\n${tail}`;
+            outputClipped = true;
+          } else if (droppedLeadingFragment) {
+            safeOutput = `… (truncated)\n${redacted}`;
             outputClipped = true;
           } else {
             safeOutput = redacted;

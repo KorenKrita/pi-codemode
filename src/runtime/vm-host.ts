@@ -54,7 +54,10 @@ worker.on("error", (err) => {
   process.exit(1);
 });
 
+let shuttingDown = false;
+
 worker.on("exit", (code) => {
+  if (shuttingDown) return;
   if (code !== 0) {
     console.error(`[pi-codemode vm-host] worker exited with code ${code}`);
     process.exit(code);
@@ -71,6 +74,7 @@ process.on("message", (msg: ParentToHostMessage) => {
   }
   worker.postMessage(msg);
   if (msg.type === "dispose") {
+    shuttingDown = true;
     setTimeout(() => {
       void worker.terminate().catch(() => {}).finally(() => process.exit(0));
     }, 100);
@@ -78,6 +82,7 @@ process.on("message", (msg: ParentToHostMessage) => {
 });
 
 process.on("disconnect", () => {
+  shuttingDown = true;
   Atomics.store(ctrl, CTRL_CANCEL_SLOT, 1);
   void worker.terminate().catch(() => {}).finally(() => process.exit(0));
 });

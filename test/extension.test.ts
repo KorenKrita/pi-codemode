@@ -2765,4 +2765,115 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("R3 review regressions (B2, B4, B6, B7, B10, I1, I2): vm-host clean exit, 64KiB secret cut, redacted shrink truncated flag, intermediate symlink .. undo, newline filename INVALID_IMAGE, VmClient trim truncated flag, APNG exclusion", async () => {
+    const { mkdir, symlink, unlink } = await import("node:fs/promises");
+    const { spawn } = await import("node:child_process");
+    const { resolvePackageFile } = await import("../src/resolve-package-file.ts");
+    const dir = await mkdtemp(join(tmpdir(), "cm-r3-reg-"));
+    const { pi, makeCtx } = createMockPi(dir);
+    const ctx = makeCtx() as any;
+    const ext = createPiCodemodeExtension({ settings: { codemode: { baseDir: join(dir, ".cm"), jobRunDir: join(dir, ".run") } } });
+    const { controller } = ext(pi);
+    try {
+      // B7: X -> sub/deep, L -> X/../a; unlinking sub/a without retargeting L yields HASH_MISMATCH
+      await mkdir(join(dir, "sub", "deep"), { recursive: true });
+      await writeFile(join(dir, "sub", "a"), "v0");
+      await symlink("sub/deep", join(dir, "X"));
+      await symlink("X/../a", join(dir, "L"));
+      const rW = await controller.executeCodemodeCall("r3-b7-w", 'await write("L", "v1"); return "ok";', undefined, ctx);
+      expect(rW.ok, rW.text).toBe(true);
+      await unlink(join(dir, "sub", "a"));
+      const rGone = await controller.executeCodemodeCall("r3-b7-u1", 'try { await undo("L"); return { ok: true }; } catch (e) { return { code: e.code }; }', undefined, ctx);
+      expect(rGone.ok, rGone.text).toBe(true);
+      expect(JSON.parse(rGone.text).code).toBe("HASH_MISMATCH");
+      await unlink(join(dir, "L"));
+      await symlink("other-missing", join(dir, "L"));
+      const rRetarget = await controller.executeCodemodeCall("r3-b7-u2", 'try { await undo("L"); return { ok: true }; } catch (e) { return { code: e.code }; }', undefined, ctx);
+      expect(rRetarget.ok, rRetarget.text).toBe(true);
+      expect(JSON.parse(rRetarget.text).code).toBe("SYMLINK_RETARGETED");
+
+      // B10: corrupt PNG with literal newline in filename preserves INVALID_IMAGE code
+      const badPng = Buffer.alloc(40, 0);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(badPng, 0);
+      badPng.writeUInt32BE(17, 8);
+      Buffer.from("IHDR", "ascii").copy(badPng, 12);
+      await writeFile(join(dir, "two\nlines.png"), badPng);
+      const rB10 = await controller.executeCodemodeCall("r3-b10", 'try { await read("two\\nlines.png"); return { ok: true }; } catch (e) { return { code: e.code ?? null }; }', undefined, ctx);
+      expect(rB10.ok, rB10.text).toBe(true);
+      expect(JSON.parse(rB10.text).code).toBe("INVALID_IMAGE");
+
+      // I2: valid APNG header (PNG sig + valid 13-byte IHDR + acTL chunk) is NOT attached as static image/png
+      const apng = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from([0x00, 0x00, 0x00, 0x0d]),
+        Buffer.from("IHDR", "ascii"),
+        Buffer.alloc(13 + 4, 0),
+        Buffer.from([0x00, 0x00, 0x00, 0x08]),
+        Buffer.from("acTL", "ascii"),
+        Buffer.alloc(8 + 4, 0),
+      ]);
+      await writeFile(join(dir, "anim.png"), apng);
+      const rI2 = await controller.executeCodemodeCall("r3-i2", 'try { await read("anim.png"); return { ok: true }; } catch (e) { return { code: e.code ?? null }; }', undefined, ctx);
+      expect(rI2.ok, rI2.text).toBe(true);
+      expect(JSON.parse(rI2.text).code).toBe("INVALID_ENCODING");
+      expect(rI2.images.length).toBe(0);
+
+      // B4: >64 KiB log where token=MOCKVALUE straddles the 64 KiB raw tail boundary does NOT leak MOCKVALUE
+      const b4Lines = ["token=MOCKVALUE"];
+      while (Buffer.byteLength(b4Lines.join("\n") + "\nFATAL: boom\n", "utf8") < 65542) {
+        b4Lines.push("password=" + "s".repeat(120));
+      }
+      const b4Path = join(dir, "b4.log");
+      await writeFile(b4Path, b4Lines.join("\n") + "\nFATAL: boom\n");
+      const rB4 = await controller.executeCodemodeCall("r3-b4", "try { await $(" + JSON.stringify("/bin/cat " + b4Path + "; exit 1") + "); return { ok: true }; } catch (e) { return { code: e.code, tr: e.truncated, rawMock: String(e.output).includes(\"MOCKVALUE\"), hasEnd: String(e.output).includes(\"FATAL: boom\") }; }", undefined, ctx);
+      expect(rB4.ok, rB4.text).toBe(true);
+      const dB4 = JSON.parse(rB4.text);
+      expect(dB4.code).toBe("EXIT_NONZERO");
+      expect(dB4.tr).toBe(true);
+      expect(dB4.rawMock).toBe(false);
+      expect(dB4.hasEnd).toBe(true);
+
+      // B6: >8192 raw output that shrinks under redaction to <=8192 reports truncated=false in guest
+      const b6Lines = ["… (truncated)"];
+      for (let i = 0; i < 120; i++) b6Lines.push("password=" + "p".repeat(90));
+      b6Lines.push("END_OK");
+      const b6Path = join(dir, "b6.log");
+      await writeFile(b6Path, b6Lines.join("\n") + "\n");
+      const rB6 = await controller.executeCodemodeCall("r3-b6", "try { await $(" + JSON.stringify("/bin/cat " + b6Path + "; exit 1") + "); return { ok: true }; } catch (e) { return { code: e.code, tr: e.truncated, hasEnd: String(e.output).includes(\"END_OK\") }; }", undefined, ctx);
+      expect(rB6.ok, rB6.text).toBe(true);
+      const dB6 = JSON.parse(rB6.text);
+      expect(dB6.code).toBe("EXIT_NONZERO");
+      expect(dB6.tr).toBe(false);
+      expect(dB6.hasEnd).toBe(true);
+
+      // I1: VmClient trimming an >8208-byte INVALID_JSON error output sets error.truncated = true
+      const i1Path = join(dir, "i1.txt");
+      await writeFile(i1Path, "… (truncated)\n" + "A" + "x".repeat(8193));
+      const rI1 = await controller.executeCodemodeCall("r3-i1", "try { await $(" + JSON.stringify("/bin/cat " + i1Path) + ").json(); return { ok: true }; } catch (e) { return { code: e.code, tr: e.truncated, hasA: String(e.output).includes(\"A\") }; }", undefined, ctx);
+      expect(rI1.ok, rI1.text).toBe(true);
+      const dI1 = JSON.parse(rI1.text);
+      expect(dI1.code).toBe("INVALID_JSON");
+      expect(dI1.tr).toBe(true);
+      expect(dI1.hasA).toBe(false);
+
+      // B2: vm-host exits with code 0 (and clean stderr) on intentional dispose
+      const hostScript = join(import.meta.dir, "../src/runtime/vm-host.ts");
+      const hostExit = await new Promise<{ code: number | null; stderr: string }>((resolveExit) => {
+        const child = spawn(process.execPath, [hostScript], { stdio: ["ignore", "ignore", "pipe", "ipc"], env: { ...process.env, BUN_BE_BUN: "1" } });
+        let stderr = "";
+        child.stderr?.on("data", (d) => { stderr += String(d); });
+        child.on("message", (msg: any) => {
+          if (msg?.type === "response" && msg?.reqId === 1) child.send({ type: "dispose" });
+        });
+        child.send({ type: "init", reqId: 1 });
+        child.on("exit", (code) => resolveExit({ code, stderr }));
+      });
+      expect(hostExit.code).toBe(0);
+      expect(hostExit.stderr).toBe("");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

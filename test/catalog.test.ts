@@ -691,4 +691,71 @@ declare const tools: {
     expect(findHelp).toContain("glob?");
     expect(help("ffind", snap)).not.toContain("FfindArgs");
   });
+
+  test("B8/A8: hyphenated and alias-colliding MCP methods preserve exact names and use $call across discovery APIs", () => {
+    const snap = {
+      callable: [
+        { name: "mcp__demo__read-file", description: "Read hyphenated file.", parameters: { type: "object", properties: { x: { type: "string" } } } },
+        { name: "mcp__demo__read_file", description: "Read underscored file.", parameters: { type: "object", properties: { x: { type: "string" } } } },
+        { name: "mcp__lab__9-lives", description: "Digit-leading hyphenated tool." },
+        { name: "mcp__lab__9_lives", description: "Digit-leading underscored tool." },
+        { name: "mcp__lab__normal", description: "Plain tool." },
+      ],
+      getExposure: () => "deferred",
+    };
+    const dtHyphen = describeTool("mcp__demo__read-file", snap);
+    expect(dtHyphen).toContain('mcp("demo").$call("read-file", args)');
+    const dtUnder = describeTool("mcp__demo__read_file", snap);
+    expect(dtUnder).toContain('mcp("demo").$call("read_file", args)');
+    const dt9 = describeTool("mcp__lab__9-lives", snap);
+    expect(dt9).toContain('mcp("lab").$call("9-lives", args)');
+    // Reverse lookup using exact $call expression works even under alias collision
+    expect(describeTool('mcp("lab").$call("9-lives")', snap)).toContain("Digit-leading hyphenated tool.");
+    expect(describeTool('mcp("lab").$call("9_lives")', snap)).toContain("Digit-leading underscored tool.");
+    const hits = searchTools("read", snap, { compact: true });
+    const calls = hits.map((h) => h.call);
+    expect(calls).toContain('mcp("demo").$call("read-file")');
+    expect(calls).toContain('mcp("demo").$call("read_file")');
+    const nsInfo = describeNamespace("demo", snap, { structured: true });
+    expect("tools" in nsInfo).toBe(true);
+    if ("tools" in nsInfo) {
+      const nsCalls = (nsInfo.tools ?? []).map((t) => t.call);
+      expect(nsCalls).toContain('mcp("demo").$call("read-file")');
+      expect(nsCalls).toContain('mcp("demo").$call("read_file")');
+    }
+    expect(describeTool("mcp__lab__normal", snap)).toContain('mcp("lab").normal(args)');
+  });
+
+  test("B9/A9: help('files') recommends ffind (not find) on ffind-only hosts", () => {
+    const ffindOnly = {
+      callable: [{ name: "ffind", description: "Fuzzy find" }],
+      getExposure: () => "codemode",
+    };
+    const filesHelp = help("files", ffindOnly);
+    expect(filesHelp).toContain("Use ffind to locate files");
+    expect(filesHelp).not.toContain("Use find or find.paths");
+    const grepFfind = {
+      callable: [
+        { name: "grep", description: "Search content" },
+        { name: "ffind", description: "Fuzzy find" },
+      ],
+      getExposure: () => "codemode",
+    };
+    expect(help("files", grepFfind)).toContain("Use grep, or ffind to locate content/files");
+  });
+
+  test("B12/A12: help('preview') and help('table') list exact runtime option keys", () => {
+    const snap = { callable: [], getExposure: () => "codemode" };
+    const prevHelp = help("preview", snap);
+    expect(prevHelp).toContain("maxDepth?");
+    expect(prevHelp).toContain("maxItems?");
+    expect(prevHelp).toContain("maxStringChars?");
+    expect(prevHelp).toContain("maxTotalChars?");
+    expect(prevHelp).not.toContain("maxChars?");
+    expect(prevHelp).not.toContain("maxArrayItems?");
+    expect(prevHelp).not.toContain("maxObjectKeys?");
+    const tableHelp = help("table", snap);
+    expect(tableHelp).toContain("maxColumns?");
+    expect(tableHelp).toContain("maxTotalChars?");
+  });
 });

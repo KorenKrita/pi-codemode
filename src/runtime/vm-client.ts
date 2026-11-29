@@ -460,6 +460,7 @@ export class VmClient {
                   const nl = tail.indexOf("\n");
                   if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
                   errorProps.output = `… (truncated)\n${tail}`;
+                  errorProps.truncated = true;
                 } else {
                   errorProps.output = rec.output;
                 }
