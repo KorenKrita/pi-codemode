@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseToolAdapters, type FallbackConfig, type ToolAdapterSpec } from "../catalog/index.ts";
 import type { SnapshotMode } from "../continuity/index.ts";
+import type { ArgRepairApi, ArgRepairConfig, ArgRepairEffort } from "../execution/index.ts";
 
 export type UndoStorageMode = "memory" | "encrypted-disk";
 
@@ -25,6 +26,7 @@ export interface CodemodeConfig {
     autoResize: boolean;
     blockImages: boolean;
   };
+  argRepair: ArgRepairConfig;
 }
 
 export interface RawSettingsLike {
@@ -46,6 +48,57 @@ export interface RawSettingsLike {
     defaultWaitForMs?: unknown;
     defaultCpuBudgetMs?: unknown;
     t3KeepAliveMs?: unknown;
+    argRepair?: unknown;
+  };
+}
+
+function parseArgRepairConfig(
+  raw: unknown,
+  baseDir: string,
+  env: NodeJS.ProcessEnv,
+): ArgRepairConfig {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const envEnabled = env.PI_CODEMODE_ARG_REPAIR;
+  const enabled =
+    envEnabled === "1" || envEnabled === "true"
+      ? true
+      : envEnabled === "0" || envEnabled === "false"
+        ? false
+        : rec.enabled === true;
+  const parseEffort = (v: unknown, fallback: ArgRepairEffort): ArgRepairEffort =>
+    v === "none" || v === "low" || v === "medium" || v === "high" ? v : fallback;
+  const parseStringArray = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+  const provider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : "local-responses";
+  const model = typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : "gpt-6-sol";
+  const effort = parseEffort(rec.effort, "low");
+  const api: ArgRepairApi | undefined =
+    rec.api === "openai-responses" || rec.api === "openai-completions" ? rec.api : undefined;
+  const timeoutMs =
+    typeof rec.timeoutMs === "number" && Number.isFinite(rec.timeoutMs) && rec.timeoutMs >= 500
+      ? Math.min(60_000, Math.trunc(rec.timeoutMs))
+      : 10_000;
+  const cachePath =
+    typeof rec.cachePath === "string" && rec.cachePath.trim()
+      ? rec.cachePath.trim()
+      : rec.cachePath === false
+        ? undefined
+        : join(baseDir, "arg-repair-classify-cache.json");
+  return {
+    enabled,
+    provider,
+    model,
+    effort,
+    ...(typeof rec.classifyProvider === "string" && rec.classifyProvider.trim() ? { classifyProvider: rec.classifyProvider.trim() } : {}),
+    ...(typeof rec.classifyModel === "string" && rec.classifyModel.trim() ? { classifyModel: rec.classifyModel.trim() } : {}),
+    ...(rec.classifyEffort !== undefined ? { classifyEffort: parseEffort(rec.classifyEffort, effort) } : {}),
+    ...(typeof rec.baseUrl === "string" && rec.baseUrl.trim() ? { baseUrl: rec.baseUrl.trim() } : {}),
+    ...(typeof rec.apiKey === "string" && rec.apiKey.trim() ? { apiKey: rec.apiKey.trim() } : {}),
+    ...(api ? { api } : {}),
+    timeoutMs,
+    readOnlyTools: parseStringArray(rec.readOnlyTools),
+    nonReadOnlyTools: parseStringArray(rec.nonReadOnlyTools),
+    ...(cachePath ? { cachePath } : {}),
   };
 }
 
@@ -124,5 +177,6 @@ export function resolveCodemodeConfig(
       autoResize: settings?.images?.autoResize !== false,
       blockImages: settings?.images?.blockImages === true,
     },
+    argRepair: parseArgRepairConfig(cm.argRepair, baseDir, env),
   };
 }

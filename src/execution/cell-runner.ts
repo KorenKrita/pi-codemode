@@ -54,6 +54,12 @@ import {
   type TerminalControlKind,
 } from "./latch.ts";
 import {
+  type ArgRepairEngine,
+  type ArgRepairNotice,
+  formatArgRepairNotice,
+  summarizeArgsRedacted,
+} from "./arg-repair.ts";
+import {
   EffectLedger,
   classifyImmediateToolError,
   redactLedgerDetail,
@@ -75,7 +81,14 @@ export interface NestedToolOutcome {
 export interface NestedToolExecutor {
   executeTool(name: string, args: unknown, signal?: AbortSignal): Promise<NestedToolOutcome>;
   getValidationHooks(name: string): ToolValidationHooks;
-  getToolSchema(name: string): { description: string; parameters?: unknown; outputSchema?: unknown; isBuiltinFind?: boolean } | undefined;
+  getToolSchema(name: string): {
+    description: string;
+    parameters?: unknown;
+    outputSchema?: unknown;
+    isBuiltinFind?: boolean;
+    isBuiltin?: boolean;
+    annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+  } | undefined;
   isOwnFileOverrideActive(toolName: "write" | "edit"): boolean;
 }
 
@@ -119,6 +132,7 @@ export interface CellRunnerDeps {
   getNextKeepRevision?: (name: string) => number;
   appendKeepEntry: (entry: KeepBranchEntry) => void;
   toolAdapters?: readonly ToolAdapterSpec[];
+  argRepair?: ArgRepairEngine;
   nestedTools: NestedToolExecutor;
   onTerminalControl: TerminalControlHandler;
   onOutput?: (event: CellOutputEvent) => void;
@@ -142,6 +156,7 @@ export interface RunCodemodeCellResult {
   terminalControl?: { kind: TerminalControlKind; outcome: TerminalControlOutcome };
   jobPending?: { jobIds: string[] };
   recycleRequested: boolean;
+  argRepairNotices?: ArgRepairNotice[];
   cellExec?: CellExecResult;
 }
 
@@ -194,8 +209,10 @@ export class CellRunner {
     }
 
     const admission = new CellAdmissionController();
+    const cellAbort = new AbortController();
     const ledger = new EffectLedger();
     const images: Array<{ data: string; mimeType: string }> = [];
+    const argRepairNotices: ArgRepairNotice[] = [];
     const preparedModifies = new Map<string, PreparedModify>();
     const launchedJobIds: string[] = [];
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -383,11 +400,6 @@ export class CellRunner {
       if (outcome.immediate) {
         const hooks = this.deps.nestedTools.getValidationHooks(toolName);
         const cls = classifyImmediateToolError(validationArgsSnapshot, hooks, Boolean(effectiveSignal?.aborted));
-        ledger.finish(effectId, {
-          status: cls.status,
-          retryAdvice: cls.status === "failed" ? readOnlyFailAdvice : undefined,
-          detail: cls.reason ?? outcome.text,
-        });
         const immediateCode =
           cls.status === "blocked"
             ? "EACCES"
@@ -397,6 +409,120 @@ export class CellRunner {
                 ? "TOOL_NOT_FOUND"
                 : "INVALID_ARGUMENTS";
         const preferImmediateCode = cls.status === "failed";
+
+        // Optional Path 3 LLM-backed argument repair (opt-in via config.argRepair.enabled).
+        // Only runs on guaranteed-no-side-effect immediate validation errors for non-builtin tools.
+        let suggestBlock = "";
+        if (
+          cls.status === "failed" &&
+          hooks.exists &&
+          !WRAPPED_BUILTIN_HELP_NAMES.has(toolName) &&
+          toolName !== "bash" &&
+          this.deps.argRepair?.isEnabled()
+        ) {
+          const schemaForRepair = this.deps.nestedTools.getToolSchema(toolName);
+          if (schemaForRepair?.parameters && !schemaForRepair.isBuiltin) {
+            const repair = await this.deps.argRepair.attemptRepair({
+              meta: {
+                name: toolName,
+                description: schemaForRepair.description,
+                parameters: schemaForRepair.parameters,
+                isBuiltin: schemaForRepair.isBuiltin,
+                annotations: schemaForRepair.annotations,
+              },
+              rawArgs: validationArgsSnapshot,
+              validationError: cls.reason ?? outcome.text,
+              hooks,
+              adapters,
+              signal: effectiveSignal ? AbortSignal.any([effectiveSignal, cellAbort.signal]) : cellAbort.signal,
+            });
+            if (repair.action === "replay" && repair.repairedArgs !== undefined) {
+              // Re-check admission & abort AFTER awaiting the repair LLM so we never launch a tool
+              // after the cell has been sealed (e.g. concurrent terminal control, timeout, or abort).
+              if (!admission.isOpen || effectiveSignal?.aborted) {
+                ledger.finish(effectId, {
+                  status: cls.status,
+                  retryAdvice: readOnlyFailAdvice,
+                  detail: cls.reason ?? outcome.text,
+                });
+                const reason = effectiveSignal?.aborted
+                  ? "Operation aborted during arg-repair"
+                  : `skipped: cell admission closed during arg-repair (${admission.closeDetail ?? admission.closeReason})`;
+                ledger.recordNotStarted({ toolName, op: `${op}:repaired`, detail: reason });
+                throw new Error(reason);
+              }
+              const sentSummary = summarizeArgsRedacted(validationArgsSnapshot);
+              const usedSummary = summarizeArgsRedacted(repair.repairedArgs);
+              const safeChanges = (repair.changes ?? []).map((c) => redactLedgerDetail(c, 200));
+              ledger.finish(effectId, {
+                status: "failed",
+                retryAdvice: "safe_retry",
+                detail: `arg-repair (${repair.elapsedMs}ms) -> auto-replaying read-only tool`,
+              });
+              const replayEffectId = ledger.start({ toolName, op: `${op}:repaired` });
+              argRepairNotices.push({
+                toolName,
+                changes: safeChanges,
+                sentSummary,
+                usedSummary,
+                elapsedMs: repair.elapsedMs,
+                classificationSource: repair.classificationSource ?? "llm",
+              });
+              let replayOutcome: NestedToolOutcome;
+              try {
+                replayOutcome = await this.deps.nestedTools.executeTool(toolName, repair.repairedArgs, effectiveSignal);
+              } catch (replayErr) {
+                const msg = replayErr instanceof Error ? replayErr.message : String(replayErr);
+                ledger.finish(replayEffectId, {
+                  status: effectiveSignal?.aborted ? "killed" : "failed",
+                  retryAdvice: effectiveSignal?.aborted ? undefined : "safe_retry",
+                  detail: msg,
+                });
+                const annotatedMsg = `${msg}\n\n[arg-repair attempted with: ${usedSummary}]`;
+                if (replayErr instanceof Error) {
+                  const wrapped = new Error(annotatedMsg);
+                  Object.assign(wrapped, replayErr);
+                  throw wrapped;
+                }
+                throw new Error(annotatedMsg);
+              }
+              if (replayOutcome.images?.length && !runOpts?.suppressImageAttach) {
+                images.push(...replayOutcome.images);
+              }
+              if (!replayOutcome.isError) {
+                const baseDetail = runOpts?.ledgerDetailOverride ?? redactLedgerDetail(replayOutcome.text, 120);
+                ledger.finish(replayEffectId, {
+                  status: "ok",
+                  detail: redactLedgerDetail(`repaired(${safeChanges.join("; ") || "schema"}): ${baseDetail}`),
+                });
+                return replayOutcome;
+              }
+              const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
+              ledger.finish(replayEffectId, {
+                status: replayStatus,
+                retryAdvice: replayStatus === "failed" ? "safe_retry" : undefined,
+                detail: replayOutcome.text,
+              });
+              throw makeStructuredOutcomeError(
+                toolName,
+                replayOutcome,
+                `${replayOutcome.text}\n\n[arg-repair attempted with: ${usedSummary}]`,
+              );
+            }
+            if (repair.action === "suggest" && repair.repairedArgs !== undefined) {
+              const suggestedJson = summarizeArgsRedacted(repair.repairedArgs, 1200);
+              const safeChanges = (repair.changes ?? []).map((c) => redactLedgerDetail(c, 200));
+              const changesLine = safeChanges.length > 0 ? `\nChanges: ${safeChanges.join("; ")}` : "";
+              suggestBlock = `\n\nSuggested repaired arguments (NOT auto-executed because "${toolName}" is not read-only):\n${suggestedJson}${changesLine}`;
+            }
+          }
+        }
+
+        ledger.finish(effectId, {
+          status: cls.status,
+          retryAdvice: cls.status === "failed" ? readOnlyFailAdvice : undefined,
+          detail: cls.reason ?? outcome.text,
+        });
         if (cls.status === "failed") {
           if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
             const wrappedSig = help(toolName, liveCatalog());
@@ -414,13 +540,13 @@ export class CellRunner {
             throw makeStructuredOutcomeError(
               toolName,
               outcome,
-              `${outcome.text}\n\nExpected signature:\n${decl}`,
+              `${outcome.text}${suggestBlock}\n\nExpected signature:\n${decl}`,
               immediateCode,
               preferImmediateCode,
             );
           }
         }
-        throw makeStructuredOutcomeError(toolName, outcome, outcome.text, immediateCode, preferImmediateCode);
+        throw makeStructuredOutcomeError(toolName, outcome, `${outcome.text}${suggestBlock}`, immediateCode, preferImmediateCode);
       }
 
       const errSc = outcome.structuredContent;
@@ -2187,6 +2313,7 @@ export class CellRunner {
       throw err;
     } finally {
       this.deps.vm.setForgetListener(undefined);
+      cellAbort.abort(new Error("cell ended"));
       this.deps.registerActiveJobLaunchListener?.(null);
       cancelAllTimers();
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -2221,6 +2348,9 @@ export class CellRunner {
       const sections: string[] = [];
       if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
       sections.push(termOutcome.text);
+      if (argRepairNotices.length > 0) {
+        sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
+      }
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
       return {
@@ -2231,6 +2361,7 @@ export class CellRunner {
         outputs: cellExec.outputs,
         terminalControl: { kind, outcome: termOutcome },
         recycleRequested,
+        ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         cellExec,
       };
     }
@@ -2239,6 +2370,9 @@ export class CellRunner {
       const sections: string[] = [];
       if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
       sections.push(`job_pending: implicit observation budget (${defaultWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
+      if (argRepairNotices.length > 0) {
+        sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
+      }
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
       return {
@@ -2249,6 +2383,7 @@ export class CellRunner {
         outputs: cellExec.outputs,
         jobPending: { jobIds: launchedJobIds },
         recycleRequested,
+        ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         cellExec,
       };
     }
@@ -2260,6 +2395,11 @@ export class CellRunner {
       if (cellExec.value !== undefined) {
         sections.push(
           typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
+        );
+      }
+      if (argRepairNotices.length > 0) {
+        sections.push(
+          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`,
         );
       }
       if (cellExec.lintWarnings.length > 0) {
@@ -2279,6 +2419,11 @@ export class CellRunner {
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
       sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${discarded}`);
+      if (argRepairNotices.length > 0) {
+        sections.push(
+          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`,
+        );
+      }
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
     }
@@ -2291,6 +2436,7 @@ export class CellRunner {
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
       recycleRequested,
+      ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
       cellExec,
     };
   }

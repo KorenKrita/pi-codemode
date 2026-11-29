@@ -30,6 +30,7 @@ import {
 } from "../continuity/index.ts";
 import { createSystemKeyStore } from "../crypto/index.ts";
 import {
+  ArgRepairEngine,
   AssistantBatchLatch,
   CellRunner,
   findAssistantEntryIdForToolCall,
@@ -87,6 +88,7 @@ export class SessionController {
   readonly personalLibrary: PersonalLibraryStore;
   readonly snapshotStore: SnapshotStore;
   readonly coordinator: ContinuityCoordinator;
+  readonly argRepair: ArgRepairEngine;
 
   private readonly pi: ExtensionAPI;
   private readonly extensionPathHint?: string;
@@ -159,6 +161,7 @@ export class SessionController {
       personalLibrary: this.personalLibrary,
     });
 
+    this.argRepair = new ArgRepairEngine(config.argRepair);
     this.undoStore = this.createUndoStore("default", this.keyStore);
     this.jobManager = this.createJobManager("default");
   }
@@ -678,16 +681,27 @@ export class SessionController {
         const t =
           ctx.tools.find((tool) => tool.name === name) ??
           this.lastLoadout?.callable.find((tool) => tool.name === name);
-        // Pi's runtime wrapper omits provenance; the registered tool inventory retains it.
-        const isBuiltinFind = name === "find" && this.pi.getAllTools?.().some((tool) =>
-          tool.name === name && tool.parameters === t?.parameters && tool.sourceInfo?.source === "builtin"
+        // Pi's runtime wrapper (wrapToolDefinition) omits provenance AND annotations;
+        // recover both from the registered tool inventory (`pi.getAllTools()`).
+        const registered = this.pi.getAllTools?.().find((tool) => tool.name === name);
+        const isBuiltin = Boolean(
+          registered &&
+            registered.sourceInfo?.source === "builtin" &&
+            (!t || registered.parameters === t.parameters),
         );
+        const isBuiltinFind = name === "find" && isBuiltin;
+        type ToolAnn = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+        const annotations =
+          (t as { annotations?: ToolAnn } | undefined)?.annotations ??
+          (registered as { annotations?: ToolAnn } | undefined)?.annotations;
         return t
           ? {
               description: t.description ?? "",
               parameters: t.parameters,
               outputSchema: (t as { outputSchema?: unknown }).outputSchema,
               isBuiltinFind,
+              isBuiltin,
+              ...(annotations ? { annotations } : {}),
             }
           : undefined;
       },
@@ -809,6 +823,7 @@ export class SessionController {
         }
       },
       toolAdapters: this.config.toolAdapters,
+      argRepair: this.argRepair,
       nestedTools,
       onTerminalControl: (req, termSignal) =>
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),

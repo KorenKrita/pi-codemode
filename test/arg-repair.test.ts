@@ -1,0 +1,967 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_TOOL_ADAPTERS } from "../src/catalog/index.ts";
+import {
+  ArgRepairEngine,
+  AssistantBatchLatch,
+  CellRunner,
+  checkBidirectionalValueConservation,
+  resolveModelsConfigSecret,
+  type ArgRepairConfig,
+  type ArgRepairLlmCall,
+  type NestedToolExecutor,
+} from "../src/execution/index.ts";
+import { UndoStore } from "../src/files/index.ts";
+import { JobManager } from "../src/jobs/index.ts";
+import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
+import { VmClient } from "../src/runtime/index.ts";
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pi-codemode-arg-repair-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe("checkBidirectionalValueConservation", () => {
+  test("accepts lossless reshapes, coercions, explicit unit conversions, anchor splits, and JSON string unpacking", () => {
+    // 1. Flat -> nested packing (codex-research)
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "pi-bolt 1.4.0", recency: 7 },
+        { search_query: [{ q: "pi-bolt 1.4.0", recency: 7 }] },
+        { type: "object", properties: { search_query: { type: "array" } } },
+      ).ok,
+    ).toBe(true);
+
+    // 2. Discriminator enum tag (schedule.type = "once")
+    expect(
+      checkBidirectionalValueConservation(
+        { title: "check", prompt: "ci", runAt: "2026-11-30T09:00:00+08:00" },
+        { title: "check", prompt: "ci", schedule: { type: "once", runAt: "2026-11-30T09:00:00+08:00" } },
+        {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            prompt: { type: "string" },
+            schedule: {
+              type: "object",
+              properties: { type: { type: "string", enum: ["once", "interval"] }, runAt: { type: "string" } },
+            },
+          },
+        },
+      ).ok,
+    ).toBe(true);
+
+    // 3. Explicit lossless time-unit conversions
+    expect(
+      checkBidirectionalValueConservation(
+        { jobId: "j-1", timeoutMs: 15000 },
+        { jobId: "j-1", timeoutSeconds: 15 },
+        { type: "object", properties: { jobId: { type: "string" }, timeoutSeconds: { type: "integer" } } },
+      ).ok,
+    ).toBe(true);
+    expect(
+      checkBidirectionalValueConservation(
+        { intervalSeconds: 120 },
+        { everyMs: 120000 },
+        { type: "object", properties: { everyMs: { type: "integer" } } },
+      ).ok,
+    ).toBe(true);
+
+    // 4. Enum abbreviation expansion + string->number coercion
+    expect(
+      checkBidirectionalValueConservation(
+        { order: "asc", limit: "25" },
+        { sortOrder: "ascending", limit: 25 },
+        {
+          type: "object",
+          properties: {
+            sortOrder: { type: "string", enum: ["ascending", "descending"] },
+            limit: { type: "integer" },
+          },
+        },
+      ).ok,
+    ).toBe(true);
+
+    // 5. Benign display/filter boolean antonym inversion
+    expect(
+      checkBidirectionalValueConservation(
+        { dir: "/tmp/app", excludeHidden: true },
+        { dir: "/tmp/app", showHidden: false },
+        { type: "object", properties: { dir: { type: "string" }, showHidden: { type: "boolean" } } },
+      ).ok,
+    ).toBe(true);
+
+    // 6. Structured anchor split
+    expect(
+      checkBidirectionalValueConservation(
+        { sessionPath: "abc.jsonl#L88" },
+        { session: "abc.jsonl", line: 88 },
+        { type: "object", properties: { session: { type: "string" }, line: { type: "integer" } } },
+      ).ok,
+    ).toBe(true);
+
+    // 7. JSON-encoded object string unpacking AND literal JSON string passthrough
+    expect(
+      checkBidirectionalValueConservation(
+        { sections: '{"State":"已完成","Next":"等确认"}' },
+        { sections: { State: "已完成", Next: "等确认" } },
+        { type: "object", properties: { sections: { type: "object" } } },
+      ).ok,
+    ).toBe(true);
+    expect(
+      checkBidirectionalValueConservation(
+        { q: '{"literal":1}' },
+        { query: '{"literal":1}' },
+        { type: "object", properties: { query: { type: "string" } } },
+      ).ok,
+    ).toBe(true);
+
+    // 8. Exact coerced duplicate alias collapse
+    expect(
+      checkBidirectionalValueConservation(
+        { repository: "KorenKrita/pi-codemode", pr: "42", pullNumber: 42 },
+        { repo: "KorenKrita/pi-codemode", pullNumber: 42 },
+        { type: "object", properties: { repo: { type: "string" }, pullNumber: { type: "integer" } } },
+      ).ok,
+    ).toBe(true);
+  });
+
+  test("rejects silent drops, multi-boolean drop masking, safety polarity flips, fabrication, corruption, and ambiguous unit scaling", () => {
+    const simpleSchema = {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        content: { type: "string" },
+        append: { type: "boolean" },
+        hardDelete: { type: "boolean" },
+        userId: { type: "string" },
+        query: { type: "string" },
+        objective: { type: "string" },
+        timeoutSeconds: { type: "integer" },
+        environment: { type: "string" },
+        domain: { type: "string", enum: ["finance", "code"] },
+      },
+    };
+
+    // Silent drop of overwrite:false
+    expect(
+      checkBidirectionalValueConservation(
+        { path: "/tmp/cfg.json", content: "{}", overwrite: false },
+        { path: "/tmp/cfg.json", content: "{}" },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Multi-boolean drop masking: append:false MUST NOT absorb dropped overwrite:false
+    expect(
+      checkBidirectionalValueConservation(
+        { path: "/tmp/cfg.json", append: false, overwrite: false },
+        { path: "/tmp/cfg.json", append: false },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Safety polarity inversion (softOnly:true -> hardDelete:false) rejected
+    expect(
+      checkBidirectionalValueConservation(
+        { id: "u-1", softOnly: true },
+        { userId: "u-1", hardDelete: false },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Fabricated missing required field (prompt injection / invented objective)
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "pi-bolt" },
+        { query: "pi-bolt", objective: "find pi-bolt release notes" },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Chinese value corruption ("25分钟保活" -> "25分钟保 keep-alive")
+    expect(
+      checkBidirectionalValueConservation(
+        { 关键词: "25分钟保活" },
+        { query: "25分钟保 keep-alive" },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Conflicting aliases (staging vs prod)
+    expect(
+      checkBidirectionalValueConservation(
+        { env: "staging", environment: "prod" },
+        { environment: "prod" },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Ambiguous bare timeout unit scaling
+    expect(
+      checkBidirectionalValueConservation(
+        { timeout: 5000 },
+        { timeoutSeconds: 5 },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+
+    // Non-synonym enum invention ("stocks" -> "finance")
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "NVDA", domain: "stocks" },
+        { query: "NVDA", domain: "finance" },
+        simpleSchema,
+      ).ok,
+    ).toBe(false);
+  });
+});
+
+describe("ArgRepairEngine", () => {
+  function baseConfig(overrides: Partial<ArgRepairConfig> = {}): ArgRepairConfig {
+    return {
+      enabled: true,
+      provider: "local-responses",
+      model: "gpt-6-sol",
+      effort: "low",
+      timeoutMs: 5_000,
+      readOnlyTools: [],
+      nonReadOnlyTools: [],
+      ...overrides,
+    };
+  }
+
+  test("isolates classify calls from rawArgs and caches tool classification on disk", async () => {
+    const dir = makeTmpDir();
+    const cachePath = join(dir, "classify-cache.json");
+    const seenCalls: ArgRepairLlmCall[] = [];
+
+    const mockCaller = async (req: ArgRepairLlmCall): Promise<string> => {
+      seenCalls.push(req);
+      if (req.purpose === "classify") {
+        return JSON.stringify({ kind: "read_only", reason: "pure search tool" });
+      }
+      return JSON.stringify({
+        fixable: true,
+        args: { query: "secret-injection-token" },
+        changes: ["renamed q -> query"],
+      });
+    };
+
+    const meta = {
+      name: "custom_search",
+      description: "Search internal docs.",
+      parameters: {
+        type: "object",
+        required: ["query"],
+        additionalProperties: false,
+        properties: { query: { type: "string" } },
+      },
+    };
+    const hooks = {
+      exists: true,
+      validateArguments: (a: unknown) => {
+        const rec = a as Record<string, unknown>;
+        return typeof rec?.query === "string" ? { valid: true } : { valid: false, error: "missing query" };
+      },
+    };
+
+    const engine1 = new ArgRepairEngine(baseConfig({ cachePath }), mockCaller);
+    const r1 = await engine1.attemptRepair({
+      meta,
+      rawArgs: { q: "secret-injection-token" },
+      validationError: "missing query",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(r1.action).toBe("replay");
+    expect(r1.repairedArgs).toEqual({ query: "secret-injection-token" });
+    expect(r1.classificationSource).toBe("llm");
+
+    const classifyCall = seenCalls.find((c) => c.purpose === "classify");
+    expect(classifyCall).toBeDefined();
+    // Critical security invariant: classify prompt MUST NEVER see rawArgs!
+    expect(classifyCall!.userPrompt).not.toContain("secret-injection-token");
+
+    // Fresh engine instance loads classification from disk cache -> zero classify LLM calls!
+    seenCalls.length = 0;
+    const engine2 = new ArgRepairEngine(baseConfig({ cachePath }), mockCaller);
+    const r2 = await engine2.attemptRepair({
+      meta,
+      rawArgs: { q: "secret-injection-token" },
+      validationError: "missing query",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(r2.action).toBe("replay");
+    expect(r2.classificationSource).toBe("cache");
+    expect(seenCalls.filter((c) => c.purpose === "classify")).toHaveLength(0);
+    expect(seenCalls.filter((c) => c.purpose === "repair")).toHaveLength(1);
+  });
+
+  test("respects annotations, nonReadOnlyTools override, and conditional notes adapter", async () => {
+    const classifyCount = { n: 0 };
+    const mockCaller = async (req: ArgRepairLlmCall): Promise<string> => {
+      if (req.purpose === "classify") {
+        classifyCount.n++;
+        return JSON.stringify({ kind: "read_only" });
+      }
+      const input = JSON.parse(req.userPrompt);
+      if (input.tool === "notes") {
+        return JSON.stringify({ fixable: true, args: { sections: { Task: "t1" } }, changes: ["packed sections"] });
+      }
+      return JSON.stringify({ fixable: true, args: { query: "abc" }, changes: ["renamed q"] });
+    };
+
+    const hooks = {
+      exists: true,
+      validateArguments: () => ({ valid: true }),
+    };
+
+    const engine = new ArgRepairEngine(
+      baseConfig({ nonReadOnlyTools: ["annotated_but_denied"] }),
+      mockCaller,
+    );
+
+    // 1. Annotation readOnlyHint:true -> replay without calling classify LLM
+    const resRead = await engine.attemptRepair({
+      meta: {
+        name: "annotated_read",
+        description: "Read item",
+        parameters: { type: "object", properties: { query: { type: "string" } } },
+        annotations: { readOnlyHint: true },
+      },
+      rawArgs: { q: "abc" },
+      validationError: "missing query",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(resRead.action).toBe("replay");
+    expect(resRead.classificationSource).toBe("annotation");
+    expect(classifyCount.n).toBe(0);
+
+    // 2. destructiveHint:true overrides readOnlyHint:true -> suggest only
+    const resDestructive = await engine.attemptRepair({
+      meta: {
+        name: "mixed_hints",
+        description: "Delete item",
+        parameters: { type: "object", properties: { query: { type: "string" } } },
+        annotations: { readOnlyHint: true, destructiveHint: true },
+      },
+      rawArgs: { q: "abc" },
+      validationError: "missing query",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(resDestructive.action).toBe("suggest");
+
+    // 3. nonReadOnlyTools overrides readOnlyHint:true -> suggest only
+    const resDenied = await engine.attemptRepair({
+      meta: {
+        name: "annotated_but_denied",
+        description: "Look up",
+        parameters: { type: "object", properties: { query: { type: "string" } } },
+        annotations: { readOnlyHint: true },
+      },
+      rawArgs: { q: "abc" },
+      validationError: "missing query",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(resDenied.action).toBe("suggest");
+
+    // 4. Conditional `notes` adapter writing `sections` -> NEVER auto-replayed!
+    const resNotesWrite = await engine.attemptRepair({
+      meta: {
+        name: "notes",
+        description: "Notebook",
+        parameters: { type: "object", properties: { sections: { type: "object" } } },
+      },
+      rawArgs: { Task: "t1" },
+      validationError: "unknown Task",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(resNotesWrite.action).toBe("suggest");
+    expect(resNotesWrite.risk).toBe("write");
+  });
+});
+
+describe("CellRunner + ArgRepair end-to-end", () => {
+  test("auto-replays read-only tool with disclosure notice and NEVER auto-replays write tool", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const executedCalls: Array<{ name: string; args: unknown }> = [];
+    const searchSchema = {
+      type: "object",
+      required: ["query"],
+      additionalProperties: false,
+      properties: { query: { type: "string" } },
+    };
+    const sendSchema = {
+      type: "object",
+      required: ["to", "message"],
+      additionalProperties: false,
+      properties: { to: { type: "string" }, message: { type: "string" } },
+    };
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: () => true,
+      getToolSchema: (name) => {
+        if (name === "search_docs") return { description: "Search docs", parameters: searchSchema };
+        if (name === "send_msg") return { description: "Send a chat message", parameters: sendSchema };
+        return undefined;
+      },
+      getValidationHooks: (name) => ({
+        exists: name === "search_docs" || name === "send_msg",
+        validateArguments: (a) => {
+          const rec = a as Record<string, unknown>;
+          if (name === "search_docs") {
+            return typeof rec?.query === "string" && Object.keys(rec).every((k) => k === "query")
+              ? { valid: true }
+              : { valid: false, error: "Validation failed: missing required query" };
+          }
+          if (name === "send_msg") {
+            return typeof rec?.to === "string" && typeof rec?.message === "string" && Object.keys(rec).every((k) => k === "to" || k === "message")
+              ? { valid: true }
+              : { valid: false, error: "Validation failed: missing required message" };
+          }
+          return { valid: false, error: "not found" };
+        },
+      }),
+      executeTool: async (name, args) => {
+        executedCalls.push({ name, args });
+        const rec = args as Record<string, unknown>;
+        if (name === "search_docs") {
+          if (typeof rec?.query === "string" && Object.keys(rec).length === 1) {
+            return { isError: false, text: `found:${rec.query}` };
+          }
+          return { isError: true, immediate: true, text: "Validation failed: missing required query" };
+        }
+        if (name === "send_msg") {
+          if (typeof rec?.to === "string" && typeof rec?.message === "string" && Object.keys(rec).length === 2) {
+            return { isError: false, text: "SENT" };
+          }
+          return { isError: true, immediate: true, text: "Validation failed: missing required message" };
+        }
+        return { isError: true, immediate: true, text: "Tool not found" };
+      },
+    };
+
+    const argRepair = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        const payload = JSON.parse(req.userPrompt);
+        if (req.purpose === "classify") {
+          return JSON.stringify({
+            kind: payload.tool_name === "search_docs" ? "read_only" : "write",
+            reason: "test classification",
+          });
+        }
+        if (payload.tool === "search_docs") {
+          return JSON.stringify({
+            fixable: true,
+            args: { query: payload.rawArgs.q },
+            changes: ["renamed q -> query"],
+          });
+        }
+        if (payload.tool === "send_msg") {
+          return JSON.stringify({
+            fixable: true,
+            args: { to: payload.rawArgs.to, message: payload.rawArgs.text },
+            changes: ["renamed text -> message"],
+          });
+        }
+        return JSON.stringify({ fixable: false, reason: "unknown" });
+      },
+    );
+
+    const runner = new CellRunner({
+      sessionId: "s1",
+      branchId: "b1",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "search_docs", description: "Search docs", parameters: searchSchema },
+          { name: "send_msg", description: "Send a chat message", parameters: sendSchema },
+        ],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair,
+      nestedTools,
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // 1. Read-only tool -> auto-replayed AND disclosed in final text!
+      const res1 = await runner.run({
+        toolCallId: "tc-1",
+        assistantEntryId: "a-1",
+        source: `return await tools.search_docs({ q: "pi-bolt" });`,
+      });
+      expect(res1.ok).toBe(true);
+      expect(res1.text).toContain("found:pi-bolt");
+      expect(res1.text).toContain("Arg repair notices");
+      expect(res1.text).toContain("renamed q -> query");
+      expect(res1.text).toContain('sent: {"q":"pi-bolt"}');
+      expect(res1.text).toContain('used: {"query":"pi-bolt"}');
+      expect(res1.argRepairNotices).toHaveLength(1);
+      expect(executedCalls.filter((c) => c.name === "search_docs")).toHaveLength(2);
+
+      // 2. Write tool -> NEVER auto-replayed; error carries suggested args!
+      const res2 = await runner.run({
+        toolCallId: "tc-2",
+        assistantEntryId: "a-2",
+        source: `return await tools.send_msg({ to: "alice", text: "hello" });`,
+      });
+      expect(res2.ok).toBe(false);
+      expect(executedCalls.filter((c) => c.name === "send_msg")).toHaveLength(1);
+      expect(res2.text).toContain('Suggested repaired arguments (NOT auto-executed because "send_msg" is not read-only)');
+      expect(res2.text).toContain('"message":"hello"');
+      expect(res2.text).toContain("Expected signature:");
+    } finally {
+      await vm.dispose();
+    }
+  });
+});
+
+describe("resolveCodemodeConfig argRepair", () => {
+  test("defaults to disabled gpt-6-sol/low and respects settings + env overrides", () => {
+    const def = resolveCodemodeConfig({}, {});
+    expect(def.argRepair.enabled).toBe(false);
+    expect(def.argRepair.provider).toBe("local-responses");
+    expect(def.argRepair.model).toBe("gpt-6-sol");
+    expect(def.argRepair.effort).toBe("low");
+
+    const fromSettings = resolveCodemodeConfig(
+      {
+        codemode: {
+          argRepair: {
+            enabled: true,
+            model: "gpt-6.1-terra",
+            effort: "low",
+            readOnlyTools: ["codex-research"],
+            nonReadOnlyTools: ["danger_tool"],
+          },
+        },
+      },
+      {},
+    );
+    expect(fromSettings.argRepair.enabled).toBe(true);
+    expect(fromSettings.argRepair.model).toBe("gpt-6.1-terra");
+    expect(fromSettings.argRepair.readOnlyTools).toEqual(["codex-research"]);
+    expect(fromSettings.argRepair.nonReadOnlyTools).toEqual(["danger_tool"]);
+
+    const envOff = resolveCodemodeConfig({ codemode: { argRepair: { enabled: true } } }, { PI_CODEMODE_ARG_REPAIR: "0" });
+    expect(envOff.argRepair.enabled).toBe(false);
+    const envOn = resolveCodemodeConfig({ codemode: { argRepair: { enabled: false } } }, { PI_CODEMODE_ARG_REPAIR: "1" });
+    expect(envOn.argRepair.enabled).toBe(true);
+  });
+});
+
+describe("Review regression suite (B1-B3, B5-B11, A3-A6, A8-A9, A12, INC1)", () => {
+  test("B1/B3/A4/INC1: rejects substring truncation, prose digit extraction, value duplication, and root enum guessing", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        query: { type: "string" },
+        objective: { type: "string" },
+        url: { type: "string" },
+        note: { type: "string" },
+        limit: { type: "integer" },
+        kind: { type: "string", enum: ["a", "b"] },
+      },
+    };
+    // B1: path & text substring truncation
+    expect(
+      checkBidirectionalValueConservation(
+        { file: "/etc/nginx/conf.d/site.conf" },
+        { path: "/etc/nginx" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { q: "delete all users except admin" },
+        { query: "delete all users" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    // A4: URL query-string truncation
+    expect(
+      checkBidirectionalValueConservation(
+        { link: "https://a.com/x?id=1&k=2" },
+        { url: "https://a.com/x" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    // B3: prose digit extraction
+    expect(
+      checkBidirectionalValueConservation(
+        { note: "retry 30 times" },
+        { note: "retry 30 times", limit: 30 },
+        schema,
+      ).ok,
+    ).toBe(false);
+    // INC1 / A4: duplicating one input value into a second required field
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "release notes" },
+        { query: "release notes", objective: "release notes" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    // A4: guessing root-level enum kind
+    expect(
+      checkBidirectionalValueConservation(
+        { q: "foo" },
+        { query: "foo", kind: "a" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    // Valid explicit anchor split STILL passes (and half-anchor truncation fails)
+    expect(
+      checkBidirectionalValueConservation(
+        { ref: "src/a.ts:12" },
+        { path: "src/a.ts", line: 12 },
+        { type: "object", properties: { path: { type: "string" }, line: { type: "integer" } } },
+      ).ok,
+    ).toBe(true);
+    expect(
+      checkBidirectionalValueConservation(
+        { ref: "src/a.ts:12" },
+        { path: "src/a.ts" },
+        { type: "object", properties: { path: { type: "string" } } },
+      ).ok,
+    ).toBe(false);
+  });
+
+  test("A5: rejects dropping empty arrays/objects, dropping duplicate array items, and merging directional fields", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        account: { type: "string" },
+      },
+    };
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "foo", tags: [] },
+        { query: "foo" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "foo", filters: {} },
+        { query: "foo" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { tags: ["a", "a"] },
+        { tags: ["a"] },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { sourceAccount: "A1", destinationAccount: "A1" },
+        { account: "A1" },
+        schema,
+      ).ok,
+    ).toBe(false);
+  });
+
+  test("B2/A6: rejects boolean swaps, opposite-polarity same-value renames, and cross-stem safety inversions", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        overwrite: { type: "boolean" },
+        noNetwork: { type: "boolean" },
+        requireConfirm: { type: "boolean" },
+        skipConfirm: { type: "boolean" },
+        safe: { type: "boolean" },
+        showHidden: { type: "boolean" },
+      },
+    };
+    // B2: cross-stem / safety inversions & unrelated safety renames
+    expect(checkBidirectionalValueConservation({ excludeHidden: true }, { overwrite: false }, schema).ok).toBe(false);
+    expect(checkBidirectionalValueConservation({ skipConfirm: true }, { requireConfirm: false }, schema).ok).toBe(false);
+    expect(checkBidirectionalValueConservation({ disableSafety: true }, { safe: false }, schema).ok).toBe(false);
+    expect(checkBidirectionalValueConservation({ caseSensitive: true }, { overwrite: true }, schema).ok).toBe(false);
+    // A6: swapping two boolean flags & opposite-polarity same-value rename
+    expect(
+      checkBidirectionalValueConservation(
+        { overwrite: true, noNetwork: false },
+        { overwrite: false, noNetwork: true },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(checkBidirectionalValueConservation({ excludeHidden: true }, { showHidden: true }, schema).ok).toBe(false);
+    expect(checkBidirectionalValueConservation({ requireConfirm: true }, { skipConfirm: true }, schema).ok).toBe(false);
+    // Benign same-stem opposite-polarity inversion still passes
+    expect(checkBidirectionalValueConservation({ excludeHidden: true }, { showHidden: false }, schema).ok).toBe(true);
+  });
+
+  test("B5/A3/B7/B10/A8/A9: excludes ls/powershell/isBuiltin, rejects noisy classify JSON, and never auto-replays mixed notes or nonReadOnlyTools", async () => {
+    const seen: ArgRepairLlmCall[] = [];
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["notes"],
+        nonReadOnlyTools: ["notes"],
+      },
+      async (req) => {
+        seen.push(req);
+        if (req.purpose === "classify") {
+          // B7: trailing prose after JSON MUST fail closed to write
+          return '{"kind":"read_only"} 不确定是否会写入';
+        }
+        return JSON.stringify({ fixable: true, args: { query: "abc" }, changes: ["renamed q"] });
+      },
+    );
+    const hooks = { exists: true, validateArguments: () => ({ valid: true }) };
+    const params = { type: "object", properties: { query: { type: "string" } } };
+
+    // B5/A3: ls, powershell, and any isBuiltin:true make 0 LLM calls
+    for (const meta of [
+      { name: "ls", description: "list dir", parameters: params },
+      { name: "powershell", description: "ps", parameters: params },
+      { name: "custom_builtin", description: "x", parameters: params, isBuiltin: true },
+    ]) {
+      const r = await engine.attemptRepair({
+        meta,
+        rawArgs: { q: "abc" },
+        validationError: "bad",
+        hooks,
+        adapters: DEFAULT_TOOL_ADAPTERS,
+      });
+      expect(r.action).toBe("none");
+    }
+    expect(seen).toHaveLength(0);
+
+    // B7: noisy trailing text after classify JSON fails closed to write (suggest only)
+    const noisy = await engine.attemptRepair({
+      meta: { name: "mystery_tool", description: "mystery", parameters: params },
+      rawArgs: { q: "abc" },
+      validationError: "bad",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(noisy.action).toBe("suggest");
+    expect(noisy.risk).toBe("write");
+
+    // B10/A8/A9: notes (conditional mixed adapter, even with read-only args AND/OR nonReadOnlyTools) NEVER replays
+    const notesEngine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: [],
+      },
+      async () => JSON.stringify({ fixable: true, args: { limit: 5 }, changes: ["renamed n -> limit"] }),
+    );
+    const notesReadForm = await notesEngine.attemptRepair({
+      meta: { name: "notes", description: "Notebook", parameters: { type: "object", properties: { limit: { type: "integer" } } } },
+      rawArgs: { n: 5 },
+      validationError: "unknown n",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(notesReadForm.action).toBe("suggest");
+    expect(notesReadForm.risk).toBe("write");
+  });
+
+  test("B6/B8/B9/A12: redacts secrets in changes, annotates replay throws, normalizes candidate args, and aborts replay after cell seal", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const searchSchema = {
+      type: "object",
+      required: ["query"],
+      additionalProperties: false,
+      properties: { query: { type: "string" }, maxItems: { type: "integer" } },
+    };
+
+    const calls: Array<{ name: string; args: unknown }> = [];
+    let throwOnSecond = false;
+    let delayRepairMs = 0;
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: () => true,
+      getToolSchema: (name) =>
+        name === "search_docs"
+          ? { description: "Search docs", parameters: searchSchema, annotations: { readOnlyHint: true } }
+          : undefined,
+      getValidationHooks: (name) => ({
+        exists: name === "search_docs" || name === "advisor",
+        validateArguments: (a) => {
+          const rec = a as Record<string, unknown>;
+          return typeof rec?.query === "string" && Object.keys(rec).every((k) => k === "query" || k === "maxItems")
+            ? { valid: true }
+            : { valid: false, error: "Validation failed" };
+        },
+      }),
+      executeTool: async (name, args) => {
+        calls.push({ name, args });
+        const rec = args as Record<string, unknown>;
+        if (typeof rec?.query === "string" && Object.keys(rec).every((k) => k === "query" || k === "maxItems")) {
+          if (throwOnSecond) throw new Error("stale extension ctx");
+          return { isError: false, text: `ok:${rec.query}:${rec.maxItems ?? ""}` };
+        }
+        return { isError: true, immediate: true, text: "Validation failed" };
+      },
+    };
+
+    const argRepair = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        if (delayRepairMs > 0) {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, delayRepairMs);
+            req.signal.addEventListener("abort", () => {
+              clearTimeout(t);
+              reject(new Error("aborted"));
+            }, { once: true });
+          });
+        }
+        const input = JSON.parse(req.userPrompt);
+        return JSON.stringify({
+          fixable: true,
+          // Deliberately emit snake_case `max_items` to verify B9 normalization before replay
+          args: { query: input.rawArgs.q, ...(input.rawArgs.maxItems !== undefined ? { max_items: input.rawArgs.maxItems } : {}) },
+          // Deliberately echo secret in changes to verify B8/A12 redaction
+          changes: ["echo Bearer abcdef1234567890SECRET api_key=sk-FAKE_SECRET_TOKEN_999"],
+        });
+      },
+    );
+
+    const runner = new CellRunner({
+      sessionId: "s-reg",
+      branchId: "b-reg",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => ({
+        callable: [{ name: "search_docs", description: "Search docs", parameters: searchSchema }, { name: "advisor", description: "advisor" }],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair,
+      nestedTools,
+      onTerminalControl: async () => ({ text: "terminal ok" }),
+    });
+
+    try {
+      // B8/A12 + B9 normalization: secrets redacted in changes AND max_items normalized to maxItems
+      const r1 = await runner.run({
+        toolCallId: "tc-reg-1",
+        assistantEntryId: "a-reg-1",
+        source: `return await tools.search_docs({ q: "hello", max_items: 12 });`,
+      });
+      expect(r1.ok).toBe(true);
+      expect(r1.text).toContain("ok:hello:12");
+      expect(r1.text).not.toContain("abcdef1234567890SECRET");
+      expect(r1.text).not.toContain("sk-FAKE_SECRET_TOKEN_999");
+      expect(r1.text).toContain("[REDACTED]");
+      expect(calls[1]?.args).toEqual({ query: "hello", maxItems: 12 });
+
+      // B6: replay throwing exception still attaches [arg-repair attempted with: ...]
+      throwOnSecond = true;
+      const r2 = await runner.run({
+        toolCallId: "tc-reg-2",
+        assistantEntryId: "a-reg-2",
+        source: `try { await tools.search_docs({ q: "boom" }); return "none"; } catch (e) { return e.message; }`,
+      });
+      expect(r2.ok).toBe(true);
+      expect(r2.text).toContain("stale extension ctx");
+      expect(r2.text).toContain("[arg-repair attempted with:");
+      expect(r2.text).toContain('{"query":"boom"}');
+      throwOnSecond = false;
+
+      // B9: concurrent terminal control seals cell while repair is in flight -> repair aborted & NO post-return replay!
+      calls.length = 0;
+      delayRepairMs = 200;
+      const r3 = await runner.run({
+        toolCallId: "tc-reg-3",
+        assistantEntryId: "a-reg-3",
+        source: `
+          const p = tools.search_docs({ q: "late" }).catch(() => "caught");
+          await advisor();
+          return await p;
+        `,
+      });
+      await new Promise((r) => setTimeout(r, 260));
+      expect(r3.ok).toBe(true);
+      // Only the initial failed validation call ran; replay NEVER executed after cell returned!
+      expect(calls).toHaveLength(1);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("B11: resolveModelsConfigSecret resolves $ENV / ${ENV} / escapes and returns undefined when env var is missing", () => {
+    const env = { MY_KEY: "secret-val-123" } as unknown as NodeJS.ProcessEnv;
+    expect(resolveModelsConfigSecret("$MY_KEY", env)).toBe("secret-val-123");
+    expect(resolveModelsConfigSecret("prefix-${MY_KEY}-suffix", env)).toBe("prefix-secret-val-123-suffix");
+    expect(resolveModelsConfigSecret("$$literal", env)).toBe("$literal");
+    expect(resolveModelsConfigSecret("$!bang", env)).toBe("!bang");
+    expect(resolveModelsConfigSecret("$MISSING_KEY", env)).toBeUndefined();
+    expect(resolveModelsConfigSecret("!echo nope", env)).toBeUndefined();
+    expect(resolveModelsConfigSecret("plain-key", env)).toBe("plain-key");
+  });
+});

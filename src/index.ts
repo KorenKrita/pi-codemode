@@ -250,7 +250,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         if (sub === "status") {
           const inv = (await controller.getVarsInventoryLine()) ?? "VM not started (lazy).";
           ctx.ui.notify(
-            `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | keepAlive=${config.inT3 && config.t3KeepAliveMs > 0 ? `${Math.round(config.t3KeepAliveMs / 60_000)}m` : "off"} | ${inv}`,
+            `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | keepAlive=${config.inT3 && config.t3KeepAliveMs > 0 ? `${Math.round(config.t3KeepAliveMs / 60_000)}m` : "off"} | argRepair=${config.argRepair.enabled ? `${config.argRepair.model}/${config.argRepair.effort}` : "off"} | ${inv}`,
             "info",
           );
           return;

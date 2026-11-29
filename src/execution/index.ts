@@ -29,6 +29,24 @@ export {
   type TableOptions,
 } from "./formatters.ts";
 export {
+  ArgRepairEngine,
+  checkBidirectionalValueConservation,
+  formatArgRepairNotice,
+  hasRepairableInput,
+  resolveModelsConfigSecret,
+  summarizeArgsRedacted,
+  type ArgRepairApi,
+  type ArgRepairConfig,
+  type ArgRepairEffort,
+  type ArgRepairLlmCall,
+  type ArgRepairLlmCaller,
+  type ArgRepairNotice,
+  type ArgRepairResult,
+  type ArgRepairToolMeta,
+  type ToolRiskClass,
+  type ValueConservationResult,
+} from "./arg-repair.ts";
+export {
   CellRunner,
   type CellRunnerDeps,
   type NestedToolExecutor,
