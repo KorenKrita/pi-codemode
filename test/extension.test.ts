@@ -184,10 +184,9 @@ describe("assistant batch latch lifecycle", () => {
 describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRecorder verification", () => {
   test("A12/B11: real write override + undoToken leaks ZERO plaintext preimage on ok, blocked, and error branches", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-ext-"));
-    const mock = createMockPi(dir, {
-      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
-    });
-    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings, extensionPathHint: "/test/pi-codemode" })(mock.pi);
     try {
       const secretPreimage = "TOP_SECRET_SENTINEL_XYZ_987654321";
       const filePath = join(dir, "secret.txt");
@@ -284,10 +283,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
 
   test("prepareLoadout hides registered + historical tools and preserves external plugin guidelines", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-loadout-"));
-    const mock = createMockPi(dir, {
-      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
-    });
-    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings, extensionPathHint: "/test/pi-codemode" })(mock.pi);
     try {
       mock.setBranch([
         {
@@ -438,10 +436,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
 
   test("sole job-mode bash override emits 'launched <id>; exit unknown' with exit_code omitted, and pi-note-context:idle drains wakeups", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-bash-"));
-    const mock = createMockPi(dir, {
-      codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
-    });
-    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings, extensionPathHint: "/test/pi-codemode" })(mock.pi);
     try {
       const bashTool = mock.tools.get("bash")!;
       const res = await bashTool.execute(

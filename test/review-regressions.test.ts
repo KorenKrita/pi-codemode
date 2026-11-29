@@ -295,7 +295,7 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       for (const h of handlers.get(name) ?? []) await h(event, ctx);
     };
 
-    const { controller } = createPiCodemodeExtension({ extensionPathHint: "/test/pi-codemode" })(pi);
+    const { controller } = createPiCodemodeExtension({ settings: { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } }, extensionPathHint: "/test/pi-codemode" })(pi);
 
     // Register extra test tools: fast-throwing tool, hyphenated tool, advisor tool
     let advisorCalls = 0;
