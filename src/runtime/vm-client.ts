@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { resolvePackageFile } from "../resolve-package-file.ts";
+import { sliceTail } from "../jobs/index.ts";
 import {
   CellWrapError,
   parseCellOptions,
@@ -453,8 +454,9 @@ export class VmClient {
                 if (rec[key] !== undefined) errorProps[key] = rec[key];
               }
               if (typeof rec.output === "string") {
-                if (rec.output.length > 8192 && !rec.output.startsWith("… (truncated)\n")) {
-                  let tail = rec.output.slice(-8192);
+                const outBuf = Buffer.from(rec.output, "utf8");
+                if (outBuf.byteLength > 8192 && !(outBuf.byteLength <= 8220 && rec.output.startsWith("… (truncated)\n"))) {
+                  let tail = sliceTail(outBuf, { bytes: 8192 });
                   const nl = tail.indexOf("\n");
                   if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
                   errorProps.output = `… (truncated)\n${tail}`;

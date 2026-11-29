@@ -2613,6 +2613,64 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR17.mid).toEqual({ code: "EXIT_NONZERO", truncated: true, outputBytes: 8960, clipped: true });
       expect(parsedR17.charsDiff.code).toBe("DIFF_TOO_LARGE");
       expect(parsedR17.charsDiff.msg).toContain("omit patch: true");
+
+      // 23. Review (3b1a330..7ec85d9) regressions: UTF-8 byte-capped 8 KiB tail, literal "… (truncated)\n"
+      //     short log stays truncated=false, tight max_output_tokens keeps EXIT_NONZERO failure tail,
+      //     maxTotalChars=128000 hard-cap hint omits increase, and emoji jobId truncates by code points
+      const rRevP2 = await controller.executeCodemodeCall(
+        "rev-p2-fixes",
+        `
+          const out = {};
+          // UTF-8 multibyte 24 KB log -> byte-capped <= 8 KiB + truncated: true
+          try { await $("python3 -c 'import sys; sys.stdout.write(\\\"界\\\"*8000 + \\\"\\\\nUTF8_END\\\\n\\\"); sys.exit(3)'"); }
+          catch (e) { out.utf8 = { truncated: e.truncated, outputBytes: e.outputBytes, hasEnd: e.output.includes("UTF8_END"), clipped: e.output.startsWith("… (truncated)\\n"), outLen: e.output.length }; }
+
+          // Short log literally starting with "… (truncated)\\n" -> truncated: false
+          try { await $("printf '… (truncated)\\nshort'; exit 4"); }
+          catch (e) { out.literalPrefix = { truncated: e.truncated, outputBytes: e.outputBytes, output: e.output }; }
+
+          // maxTotalChars at hard cap 128000 omits "increase { maxTotalChars }"
+          try { await diff("x".repeat(70000) + "\\n", "y".repeat(70000) + "\\n", { patch: true, maxLines: 4000, maxTotalChars: 128000 }); }
+          catch (e) { out.capChars = { code: e.code, msg: String(e.message) }; }
+
+          // Emoji jobId codepoint truncation (41 emoji untouched; 81 emoji keeps 79 whole emoji + … without lone surrogate)
+          try { await job("😀".repeat(41)).status(); }
+          catch (e) { out.emoji41 = { hasEllipsis: String(e.message).includes("…"), len: [...String(e.message)].length }; }
+          try { await job("😀".repeat(81)).status(); }
+          catch (e) {
+            const msg = String(e.message);
+            const hasLoneSurrogate = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/.test(msg);
+            out.emoji81 = { hasEllipsis: msg.includes("…"), hasLoneSurrogate };
+          }
+          return out;
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rRevP2.ok, rRevP2.text).toBe(true);
+      const parsedRevP2 = JSON.parse(rRevP2.text);
+      expect(parsedRevP2.utf8.truncated).toBe(true);
+      expect(parsedRevP2.utf8.outputBytes).toBe(24010);
+      expect(parsedRevP2.utf8.hasEnd).toBe(true);
+      expect(parsedRevP2.utf8.clipped).toBe(true);
+      expect(parsedRevP2.utf8.outLen).toBeLessThan(3000);
+      expect(parsedRevP2.literalPrefix).toEqual({ truncated: false, outputBytes: 21, output: "… (truncated)\nshort" });
+      expect(parsedRevP2.capChars.code).toBe("DIFF_TOO_LARGE");
+      expect(parsedRevP2.capChars.msg).not.toContain("increase { maxTotalChars }");
+      expect(parsedRevP2.capChars.msg).toContain("omit patch: true");
+      expect(parsedRevP2.emoji41.hasEllipsis).toBe(false);
+      expect(parsedRevP2.emoji81).toEqual({ hasEllipsis: true, hasLoneSurrogate: false });
+
+      // Tight max_output_tokens on uncaught EXIT_NONZERO preserves header + final failure line
+      const rRevP2Tail = await controller.executeCodemodeCall(
+        "rev-p2-tail-budget",
+        `// @options: {"max_output_tokens": 80}\nawait $("python3 -c 'import sys; [sys.stdout.write(f\\\"line-{i:03d}\\\\n\\\") for i in range(120)]; sys.stdout.write(\\\"ACTUAL_FAILURE_099\\\\n\\\"); sys.exit(2)'");`,
+        undefined,
+        ctx,
+      );
+      expect(rRevP2Tail.ok).toBe(false);
+      expect(rRevP2Tail.text).toContain("Command failed (");
+      expect(rRevP2Tail.text).toContain("ACTUAL_FAILURE_099");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

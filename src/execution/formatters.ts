@@ -692,7 +692,10 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
       }
       patchChars += line.length + 1;
       if (patchChars > maxTotal) {
-        throw Object.assign(new Error(`Patch exceeds maxTotalChars (${maxTotal}); increase { maxTotalChars }, split the diff, omit patch: true, or run git diff via $.`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
+        const hint = maxTotal >= 128_000
+          ? "split the diff, omit patch: true, or run git diff via $"
+          : "increase { maxTotalChars }, split the diff, omit patch: true, or run git diff via $";
+        throw Object.assign(new Error(`Patch exceeds maxTotalChars (${maxTotal}); ${hint}.`), { code: "DIFF_TOO_LARGE", toolName: "diff" });
       }
     }
     if (out.length < maxLines) out.push(line);

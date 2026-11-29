@@ -462,14 +462,16 @@ export class CellRunner {
             if (timer !== undefined) clearTimeout(timer);
           });
           if (snap?.receipt) {
-            if (rec.truncated === undefined) rec.truncated = Boolean(snap.receipt.truncated);
-            if (rec.outputBytes === undefined && typeof snap.receipt.outputBytes === "number") {
-              rec.outputBytes = snap.receipt.outputBytes;
+            const receiptBytes = typeof snap.receipt.outputBytes === "number" ? snap.receipt.outputBytes : undefined;
+            if (rec.outputBytes === undefined && receiptBytes !== undefined) {
+              rec.outputBytes = receiptBytes;
             }
+            if (rec.truncated === undefined) {
+              rec.truncated = Boolean(snap.receipt.truncated) || (receiptBytes !== undefined && receiptBytes > 8192);
+            }
+          } else if (rec.truncated === undefined && typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
+            rec.truncated = true;
           }
-        }
-        if (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
-          rec.truncated = true;
         }
       }
       throw structuredErr;
@@ -2242,7 +2244,7 @@ export class CellRunner {
       const sourceSnippet = lineMatch
         ? formatSourceSnippet(Number(lineMatch[1]), lineMatch[2] ? Number(lineMatch[2]) : undefined)
         : "";
-      const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens);
+      const errMsg = boundErrorText(rawErrMsg, cellExec.maxOutputTokens);
       const discarded =
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
@@ -2355,6 +2357,35 @@ function boundGuestText(text: string, maxOutputTokens?: number): string {
   if (text.length <= DEFAULT_MAX_OUTPUT_CHARS) return text;
   const notice = `\n… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
   return sliceCodePointsAtOffsets(text, 0, Math.max(0, DEFAULT_MAX_OUTPUT_CHARS - notice.length)) + notice;
+}
+
+function boundErrorText(text: string, maxOutputTokens?: number): string {
+  const charBudget =
+    maxOutputTokens !== undefined && maxOutputTokens > 0
+      ? Math.max(128, Math.floor(maxOutputTokens * 4))
+      : DEFAULT_MAX_OUTPUT_CHARS;
+  if (text.length <= charBudget) return text;
+  // For shell failure errors (`Command failed (...):\n<log>`), preserve the header + failure TAIL
+  // instead of head-cutting away the final error line when max_output_tokens is tight.
+  const firstNl = text.indexOf("\n");
+  if (firstNl > 0 && /^(?:Error:\s*)?Command failed \(/.test(text)) {
+    const header = text.slice(0, firstNl);
+    const notice =
+      maxOutputTokens !== undefined && maxOutputTokens > 0
+        ? `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]\n`
+        : `\n… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]\n`;
+    const tailBudget = charBudget - header.length - notice.length;
+    if (tailBudget >= 24) {
+      const tailStart = Math.max(firstNl + 1, text.length - tailBudget);
+      let tail = sliceCodePointsAtOffsets(text, tailStart, text.length);
+      const nl = tail.indexOf("\n");
+      if (nl >= 0 && nl < tail.length - 1 && tail.length - (nl + 1) >= 16) {
+        tail = tail.slice(nl + 1);
+      }
+      return header + notice + tail;
+    }
+  }
+  return boundGuestText(text, maxOutputTokens);
 }
 
 function formatCellOutputs(outputs: CellOutputEvent[]): string {

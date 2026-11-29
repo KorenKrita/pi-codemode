@@ -22,7 +22,7 @@ import {
   validateImageStructure,
   writeIfLocal,
 } from "../files/index.ts";
-import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
+import { DEFAULT_WAIT_FOR_MS, sliceTail, type JobManager } from "../jobs/index.ts";
 import { readTextRange } from "../files/read-range.ts";
 import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
@@ -540,8 +540,9 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         let outputClipped = false;
         if (!quiet && output) {
           const redacted = redactLedgerDetail(output, Math.max(output.length + 64, 4096));
-          if (redacted.length > 8192) {
-            let tail = redacted.slice(-8192);
+          const redactedBuf = Buffer.from(redacted, "utf8");
+          if (redactedBuf.byteLength > 8192) {
+            let tail = sliceTail(redactedBuf, { bytes: 8192 });
             const nl = tail.indexOf("\n");
             if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
             safeOutput = `… (truncated)\n${tail}`;
