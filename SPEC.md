@@ -1,7 +1,6 @@
 # `pi-codemode` 终极版设计规范（Ultimate Edition SPEC）
 
-> 状态：已定稿（已纳入全部本机前置核心探针实测结果，并已完整收口 Astra 与 Opus 终审的全部合同修补项）。
-> 范围承诺：严格按已锁定架构落盘，不额外新增未约定能力，不删减已锁定能力。
+> 状态：现行实现规范（已同步 Path 3 参数修补、统一本地遥测、T3 25 分钟保活与零斜杠命令改动）。
 
 ---
 
@@ -13,14 +12,15 @@
 - 面向多模型日常主力（Claude Opus / Sonnet / Fable、GPT-6 / 6.1 / 6.2 Astra / Sol / Luna、Gemini 4、DeepSeek / GLM / Kimi）与重度 MCP 场景（T3 80+ 工具、exa、anysearch、context7、cua、ocu、pinky）。
 
 ### 0.2 运行环境与跨平台矩阵
-- **主力环境**：macOS arm64（Apple Silicon），运行 Pi-Bolt（Bun 1.4.3 AOT 独立二进制）与 T3 Code（`pi --mode rpc`，30 分钟无操作自动回收、1 秒 `SIGTERM` → `SIGKILL` 宽限）。`pi-codemode` 通过自身 `package.json` 精确锁定运行时依赖 `"quickjs-wasi": "3.7.0"`（不复用 Pi 本体自带的 `3.6.2`）。
-- **次级环境**：个人 Windows 笔记本与 Linux 服务器。所有依赖平台原语的能力（macOS Keychain 加密快照/磁盘撤销、`setsid` 进程组脱离存活）在不支持的平台上**显式拒绝并清晰报错**，绝不静默降级为不安全实现。
+- **主要验证平台**：macOS arm64（Apple Silicon），支持标准 Pi 与 Pi-Bolt（AOT 独立二进制）以及 T3 Code（`pi --mode rpc`，30 分钟空闲回收）。`pi-codemode` 通过自身 `package.json` 精确锁定运行时依赖 `"quickjs-wasi": "3.7.0"`（不复用宿主可能自带的旧版本）。
+- **跨平台支持**：支持 macOS、Linux 与 Windows。所有依赖平台原语的能力（macOS Keychain 加密快照/磁盘撤销、进程组脱离存活）在不支持的平台上**显式拒绝并清晰报错**，绝不静默降级为不安全实现。
 
 ### 0.3 明确不包含（Non-Goals）
 - **不包含 `applyPatch`**（用户已明确取消；文件编辑收敛为 `edit`、`write`、`modify` + 后置 raw blocks）。
 - **不包含项目/仓库级自动加载或自动执行助手库**（避免克隆不可信仓库时自动执行脚本）。
 - **不包含明文快照回退或无条件明文磁盘撤销日志**（隐私边界与快照加密开关严格对齐）。
 - **不包含空参数调用自动返回 schema 的魔术行为**（统一由 `help(x)` 与校验错误中的 TS 声明承担）。
+- **不注册任何 `/` 斜杠命令**：保持宿主命令面板干净；状态查看、重置、清理与遥测复盘均通过脚本原语或离线脚本完成。
 
 ---
 
@@ -42,7 +42,7 @@
   10. `vars`
   11. `ask`
   12. `keep`
-  - 末尾附加一行**固定不变的 `help()` 路标**：`help() lists all helpers; use help("files" | "jobs" | "state" | "mcp") for details.`（不在顶层卡片里逐一枚举 `undo`/`raw`/`ffind`/`table`/`diff`/`recycle`/`models` 等内置扩展助手）。
+  - 末尾附加一行**固定不变的 `help()` 路标**：`help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output" | "options") for details.`（不在顶层卡片里逐一枚举 `undo`/`raw`/`ffind`/`table`/`diff`/`recycle`/`models` 等内置扩展助手）。
 - **通过 `prepareLoadout` 自动索引被隐藏的外部插件工具与强制规则（替代 `codemode-only.ts`）**：
   - Pi 会在**所有 `before_agent_start` 执行完毕后**调用 `prepareLoadout(loadout)`（`core/agent-session.js:594-610, 1244-1291, 1394-1400, 1561-1599`），并在活跃工具集变化时重算。`pi-codemode` 的 `prepareLoadout` 同时返回 `hiddenDeclarations` 与 `descriptions.codemode`，**彻底消除 `codemode-only.ts` “必须放在 `settings.json` 最后加载”的脆弱顺序依赖，也不再注入冗余的 `<codemode_only_tools>` 系统提示段**。
   - **双起点派生（严格区分隐藏与宣传，零手写白名单）**：
@@ -188,9 +188,9 @@
    - **分支正确持久化**：通过 `pi.appendEntry()` 写入带版本号（revision）和删除墓碑（tombstone）的记录，天然跟随 Pi `/tree` 与 `fork` 分支历史。
    - **急切编译与单助手熔断**：唤醒新 VM 时急切编译每个活跃助手（仅定义函数，不执行任何用户副作用）；单个损坏助手隔离熔断并上报，不拖垮其余助手。
 2. **跨会话个人助手库**：
-   - 存放于 `~/.pi/agent/codemode/library/<name>.js`（目录 `0700`，文件 `0600`）并维护哈希清单（manifest）。
+   - 存放于 `<baseDir>/library/<name>.js`（默认 `$PI_CODING_AGENT_DIR/codemode/library`，目录 `0700`，文件 `0600`）并维护哈希清单（manifest）。
    - 晋升流程为**终结型交互**：`keep.save("name")` 触发宿主 `ctx.ui.confirm` 弹窗（附完整源码预览），必须经用户确认才写入磁盘。
-   - 加载挂载在 `personal.<name>`（可被当前会话的 `keep()` 同名遮蔽），通过 `/codemode library` 命令管理（列举/查看/删除）。
+   - 加载挂载在 `personal.<name>`（可被当前会话的 `keep()` 同名遮蔽），不注册额外 `/` 命令。
    - **严禁存在仓库/项目级自动运行层**。
 
 ### 3.3 Track B：可选加密堆快照（`codemode.snapshots: "off" | "t3" | "on"`，默认 `"off"`）
@@ -213,7 +213,7 @@
    - **零误杀阈值规则**：
      - **硬上限**：当 `vm._getMemory().buffer.byteLength > 64 MiB` 时，无论活数据来自 QuickJS 还是 C++ 扩展，一律**跳过快照**，输出 `checkpoint skipped` + 当前变量清单，并提示 `recycle()`；
      - **确认释放滞留优化（48–64 MiB 区间）**：宿主在每个 cell 结束时先采样 `preGcAllocated = vm.getAllocatedSize()` 更新本 VM 历史峰值 `peakAllocatedSize`，再执行 `runGC()` 采样 `postGcAllocated`。仅当 `vm._getMemory().buffer.byteLength > 48 MiB`、**本 VM 确曾观测到显著 QuickJS 堆释放回落（`peakAllocatedSize - postGcAllocated >= 32 MiB`）**、且当前 `postGcAllocated < 2 MiB` 时，确凿判定为释放后滞留空壳并跳过快照、提示 `recycle()`（重建新 VM，保留 Track A 助手并按界限拷贝可序列化纯数据）。若在 48–64 MiB 区间内未观测到显著 QuickJS 堆回落（例如大量强可达的 `URL` 对象），则**绝不误杀跳过**，照常完成加密快照。
-5. **保留与清理策略**：每个分支叶节点仅保留最新一份快照；每会话最多保留 3 份；7 天 TTL；全局总上限 1 GiB；提供 `/codemode purge` 手动一键清理。
+5. **保留与清理策略**：每个分支叶节点仅保留最新一份快照；每会话最多保留 3 份；7 天 TTL；全局总上限 1 GiB；支持通过 `SnapshotStore.purgeAll()` 或直接清理 `<baseDir>/snap/` 清除。
 
 ---
 
@@ -299,7 +299,7 @@
   - `codemode.undoStorage: "memory"`（默认模式，当 `snapshots: "off"` 时强制默认）：撤销栈保存在 **Pi 扩展主进程内存**中（**绝不放在可被 `SIGKILL`、`recycle()` 或重置销毁的 JIT 子进程里**），会话退出即消散，零明文落盘。
   - `codemode.undoStorage: "encrypted-disk"`（显式 opt-in，需用户明确同意将编辑前文件原文加密落盘）：共享 Track B 的 macOS Keychain + AES-256-GCM 加密边界，存放在 `~/.pi/agent/codemode/undo/<session>/`（目录 `0700`，文件 `0600`），在无已验证密钥库时显式拒绝而不降级明文。
 - **配额、归属与全链校验**：
-  - 最多 100 条目 / 50 MiB 总容量，执行**事前体积检查**（写入前计算是否超限并按 FIFO 淘汰或拒绝超大单文件），带独立分支归属标记与单独清理命令 `/codemode undo-purge`。
+  - 最多 100 条目 / 50 MiB 总容量，执行**事前体积检查**（写入前计算是否超限并按 FIFO 淘汰或拒绝超大单文件），带独立分支归属标记并支持通过 `UndoStore.purge()` 清理。
   - 执行 `undo(path, n)` 前必须**先校验完整 `n` 步哈希链连续吻合**（当前磁盘哈希等于最近一条的 `postHash`，且每条的 `preHash` 串联上一条的 `postHash`；若目标步为文件创建，其 `preHash` 为 `"absent"`，撤销即校验后删除文件）：链上任意处不匹配或外部已改动则整步拒绝覆盖并明确提示（保护协作写入方并检测观察到的外部修改；文档明确说明不宣称操作系统级原子 CAS）。
   - **多步软链预检**：执行 `undo(path, n)` 前对整条 `n` 步链逐项核对 `targetPath`，若当前路径为已改指的软链（含悬空软链）则拒绝写入并返回 `SYMLINK_RETARGETED`。
   - **防 `NestedCallRecorder` 明文落盘泄漏与受控删除（关键隐私闭环）**：已查证 Pi 的 `NestedCallRecorder.start()`（`core/nested-tool-calls.js:40-52, 98-116`）会把嵌套工具的入参 JSON 复制到外层 `toolResult.nestedCalls` 并随会话明文写入 JSONL。因此 `undo(path, n)` 调用嵌套 `write` 覆写时，**严禁在工具入参中直接传递明文文件前像 `content`**，而是传递一个仅在扩展主进程内有效、用后即焚的一次性引用令牌 `{ path, undoToken, expectedHash }`；`write` 覆写在单次队列内凭 `undoToken` 直接从主进程内存（或现解密的 Keychain 密文）读取目标字节流落盘（或当令牌标记的目标前像为 `"absent"` 时执行受控删除，远程后端缺删除原语则显式拒绝），确保会话 JSONL 中零明文前像泄漏，同时完整保留 `write` 工具名身份与权限语义。
@@ -367,8 +367,8 @@
 | **1. macOS Keychain CLI** | `security add/find/delete-generic-password` 非交互闭环 | 全部 exit 0，`roundtripMatch: true` |
 | **2. 64 MiB 快照压缩加密** | 64 MiB 合成缓冲 → `gzip(level:1)` → `AES-256-GCM` → 解密解压回读 | 压缩后 2.89 MiB；gzip 31.1 ms，加密 1.7 ms，解密+解压 22.6 ms；**已通过全量 `Buffer.equals` 逐字节精确核验（`full64MBBufferEquals: true`）**；进程 RSS 80.7 MiB → 221.9 MiB（验证需跨会话限制并发常驻内存） |
 | **3. Supervisor + Unix Socket + 父管道 EOF** | `~/.pi/agent/cm/run/12345678.sock`（48 B < 104 B）、stdin EOF 清理孙进程组 `sleep 30 & wait`、SIGKILL 后 stale socket 行为 | 被测 `sleep 30 & wait` 进程树在父管道 EOF 后 **154.5 ms** 实测清零（`groupAliveAfterEof: false`，此为该样本观测值而非通用上限保证）并写出原子 `exit.json`；SIGKILL 后旧 socket 稳定返回 `ECONNREFUSED` |
-| **4. Pi-Bolt `process.execPath` 与 `pi --mode rpc`** | 在真实 `pi --mode rpc` 加载测试扩展检查 `process.execPath` 与 stdout 纯净度 | `process.execPath` = `/Users/korenkrita/.pi-bolt/pi-bolt-darwin-arm64/pi-bin`（非 launcher）；stdout 100% 合法 JSONL |
-| **5. `quickjs-wasi@3.7.0` 运行时全量复测** | 已在 `~/Coding/pi-codemode/node_modules/quickjs-wasi` 精确锁定安装 `3.7.0`（QuickJS-NG `0.18.0` / ada `3.4.3` / mbedtls `4.0.0`），同包加载 `url`/`encoding`/`structured-clone`/`crypto`（WASI `random_get`） | ① 700k JIT 循环 **39.0 ms**（< 150 ms 阈值）；<br>② 膨胀与类型校准：采用严格 TS 合法的 `vm._getMemory().buffer.byteLength` 与 `vm.getAllocatedSize()`——空 VM `161,632 B` / `1,638,400 B`，分配 50 MiB 后 `52,590,476 B` / `54,067,200 B`，删除+`runGC()` 后回落至 **`161,632 B`** 而线性内存滞留 **`54,067,200 B (51.56 MiB)`**；同时实测 800 个活 `URL` 占 `106 MiB` 线性内存但 `getAllocatedSize()` 仅 `296 KiB`，据此确立“64 MiB 硬上限 + 48–64 MiB 需观测到 ≥32 MiB QuickJS 堆回落”零误杀规则；<br>③ 证实 `3.7.0` `url.so` 仍缺失 `URL#searchParams`（`undefined`），双向 WeakMap+Proxy shim 必需且已验通；<br>④ 实证 QuickJS-NG `0.18.0` **guest OOM 跳过 `catch` 与 `finally`**（`catchRan: false`, `finallyRan: false`），且 `quickjs-wasi` 的 `hostToHandle(Promise)` 会把异步排空 OOM 误判为 interrupt 吞掉；<br>⑤ 实证 **`vm.newPromise()` 结算绝不自动排干微任务**（`ranRightAfterResolve: 0`, `pendingAfterResolve: 1`），改用 `vm._getExports().qjs_is_job_pending()` / `qjs_execute_pending_job()` 单步泵后，直接 await OOM 与尾部 reaction OOM 均被 100% 捕获（`rc: -1, uncatchable: true, interruptedByUs: false, shouldPublish: false`）且 VM 仍存活；<br>⑥ 实证 `Worker` + `SharedArrayBuffer` + `options.interruptHandler` 在 `pi-bin` 下 15 ms 置取消后 **17.52 ms**（延迟 2.52 ms）穿透同步 `while(true)` 并保留 VM 活内存（`stillAlive: 123`）；<br>⑦ 单行 `"use strict"` 包装 + fulfillment 后 `__cellPublish` 实测全绿；首个 cell 前不可变 `Math.random` + 两次 `QuickJS.restore` 跨 3 实例共 6 次采样全部唯一（`allUnique: true`，快照原始 1.63 MiB） |
+| **4. Pi-Bolt `process.execPath` 与 `pi --mode rpc`** | 在真实 `pi --mode rpc` 加载测试扩展检查 `process.execPath` 与 stdout 纯净度 | `process.execPath` = `~/.pi-bolt/pi-bolt-darwin-arm64/pi-bin`（非 launcher）；stdout 100% 合法 JSONL |
+| **5. `quickjs-wasi@3.7.0` 运行时全量复测** | 已在 `<repo>/node_modules/quickjs-wasi` 精确锁定安装 `3.7.0`（QuickJS-NG `0.18.0` / ada `3.4.3` / mbedtls `4.0.0`），同包加载 `url`/`encoding`/`structured-clone`/`crypto`（WASI `random_get`） | ① 700k JIT 循环 **39.0 ms**（< 150 ms 阈值）；<br>② 膨胀与类型校准：采用严格 TS 合法的 `vm._getMemory().buffer.byteLength` 与 `vm.getAllocatedSize()`——空 VM `161,632 B` / `1,638,400 B`，分配 50 MiB 后 `52,590,476 B` / `54,067,200 B`，删除+`runGC()` 后回落至 **`161,632 B`** 而线性内存滞留 **`54,067,200 B (51.56 MiB)`**；同时实测 800 个活 `URL` 占 `106 MiB` 线性内存但 `getAllocatedSize()` 仅 `296 KiB`，据此确立“64 MiB 硬上限 + 48–64 MiB 需观测到 ≥32 MiB QuickJS 堆回落”零误杀规则；<br>③ 证实 `3.7.0` `url.so` 仍缺失 `URL#searchParams`（`undefined`），双向 WeakMap+Proxy shim 必需且已验通；<br>④ 实证 QuickJS-NG `0.18.0` **guest OOM 跳过 `catch` 与 `finally`**（`catchRan: false`, `finallyRan: false`），且 `quickjs-wasi` 的 `hostToHandle(Promise)` 会把异步排空 OOM 误判为 interrupt 吞掉；<br>⑤ 实证 **`vm.newPromise()` 结算绝不自动排干微任务**（`ranRightAfterResolve: 0`, `pendingAfterResolve: 1`），改用 `vm._getExports().qjs_is_job_pending()` / `qjs_execute_pending_job()` 单步泵后，直接 await OOM 与尾部 reaction OOM 均被 100% 捕获（`rc: -1, uncatchable: true, interruptedByUs: false, shouldPublish: false`）且 VM 仍存活；<br>⑥ 实证 `Worker` + `SharedArrayBuffer` + `options.interruptHandler` 在 `pi-bin` 下 15 ms 置取消后 **17.52 ms**（延迟 2.52 ms）穿透同步 `while(true)` 并保留 VM 活内存（`stillAlive: 123`）；<br>⑦ 单行 `"use strict"` 包装 + fulfillment 后 `__cellPublish` 实测全绿；首个 cell 前不可变 `Math.random` + 两次 `QuickJS.restore` 跨 3 实例共 6 次采样全部唯一（`allUnique: true`，快照原始 1.63 MiB） |
 
 ### 7.2 实现阶段的集成验证闸门（Release Blockers）
 以下项目依赖真实构建后的扩展或实时 T3 会话，列为正式发布前的必过验收项（非功能削减）：
@@ -381,3 +381,46 @@
 7. **词法作用域、单步微任务泵、异步 OOM 与后置 Raw Block 语料库测试**：至少 60 组对抗用例，显式覆盖：解构、嵌套函数、`for await`、labeled block、`try/finally` 内 `return`、**`finally { throw }` 与 `return Promise.reject(...)` 不发布**、**跨 cell 旧闭包修改 `let` 的按值边界**、**`var`/`function`/`class` 跨 cell 重赋值**、**`for (var i = 0; ...)` 提升遮蔽**、终结控制请求与 `waitFor` 封口时的 `globalThis.__cellPublish()` 保留、不可写不可配置宿主全局防 `delete` 篡改、`vm.newPromise()` 取消后零后续微任务偷跑、直接 await OOM 与尾部 reaction OOM 均被单步泵捕获且不误发布、800 活 `URL` 不误触发空壳跳过、raw block 先于 `// @options:` 指令解析（正文含 `// @options:` 行不被误拒）、raw block 位于模板字面量内不被误切、界定符冲突与行号列号源映射对齐。
 8. **快照静默态断言与实现期单测**：验证恢复路径绝不会进入半执行态（由静默态快照闸门与恢复断言双重保障），并保留 64 MiB 加密快照全量 `Buffer.equals` 回归单测。
 9. **`quickjs-wasi` 精确版本升级复测闸门（常驻规则）**：当前 `3.7.0` 产物、OOM、`vm._getMemory()`/`vm._getExports()` strict TS 编译、`vm.newPromise()` 单步泵、`Worker`/`SharedArrayBuffer` 异步中断、膨胀阈值与快照 PRNG 已在 §7.1 实测通过；实现阶段需补充真实 `vm-host.js` 子进程 IPC → `SharedArrayBuffer` 打断集成测试以及与 Pi 内置 `3.6.2` 共存隔离验证；此后每次升级 `quickjs-wasi` 精确版本均须重跑 §7.1 全套探针。
+
+---
+
+## 8. 可选参数修补与统一本地遥测（Opt-In Path 3 Arg Repair & Unified Local Telemetry）
+
+### 8.1 可选 Path 3 参数修补（`codemode.argRepair`，默认关闭）
+在不引入核心强依赖的前提下（`argRepair.enabled` 默认 `false`），允许用户按需启用模型辅助参数修补，减少外部/MCP 工具因轻微结构、键名或单位偏差浪费整轮主模型交互：
+
+1. **严格触发边界**：
+   - 仅在 `outcome.immediate === true`（由 Pi 保证工具体未执行）、`cls.status === "failed"` 且 `hooks.exists` 时触发；
+   - 排除全部内置工具（`HARD_EXCLUDED_TOOLS` 含 `bash`/`powershell`/`read`/`write`/`edit`/`grep`/`find`/`ffind`/`ls` 与终结控制工具，以及 `pi.getAllTools()` 中 `sourceInfo.source === "builtin"` 的任意工具）；
+   - `rawArgs` 无有效输入叶子或超过大小上限时直接跳过（`decision: "skipped"`），不发请求。
+2. **工具级只读风险分类（与 `rawArgs` 绝对隔离）**：
+   - 分类优先级（fail-closed，任何异常/超时/非严格 JSON/未闭合围栏一律判 `write`）：
+     1. 内置与终结工具、`nonReadOnlyTools` → `write`；
+     2. 声明适配器：仅 `adapter.readOnly === true`（如 `history`）判 `read_only`，混合读写适配器（如条件式 `notes`）固定判 `write` 且不可被 `readOnlyTools` 覆盖；
+     3. `readOnlyTools` / 静态只读表 → `read_only`；
+     4. 从 `pi.getAllTools()` 回读的 `annotations`（`destructiveHint === true` 优先判 `write`，否则按 `readOnlyHint`）；
+     5. 本地持久化分类缓存 `<baseDir>/arg-repair-classify-cache.json`（`0600` 原子写，按 `name + description + stableJson(schema)` SHA-256 索引）；
+     6. 未命中时并发调用分类模型（仅传工具元数据，**绝不传 `rawArgs`**）。
+3. **宿主机两道机械硬锁**：
+   - **锁 1（真实校验）**：候选先经 `normalizeArgsAgainstSchema`，再通过目标工具真实的 `prepareArguments` + `validateToolArguments` 复验；
+   - **锁 2（双向值守恒 `checkBidirectionalValueConservation`）**：
+     - 禁止凭空造值、改值、子串/URL 截断、自由文本抽数字、单值复制填双字段；仅允许显式行锚点（`^(.+?)(?:#L|:)(\d+)$`）完整双片拆分（且不可拆分后又保留原串）；嵌套判别标签仅限嵌套对象内的 `type` 且同对象必含已保留输入值；
+     - 保留空数组/空对象哨兵（禁跨键互换）、数组元素重数与嵌套子数组分组结构、方向性键（`from`/`to`/`src`/`dst` 等）同键保值且禁合并；
+     - 布尔值严格 1 对 1 匹配：同名键保值、同值禁反极性（含 `force` → `noForce`）、反转仅限同词干非安全标志（`SAFETY_BOOL_TOKEN_RE` 排除）；
+     - 零静默删字段：除已知 schema 键与未知同值非方向别名折叠外，不得丢弃任何输入字段。
+4. **执行策略与脱敏披露**：
+   - `read_only`：复查 `admission.isOpen && !effectiveSignal?.aborted && !cellAbort.signal.aborted` 后**最多自动重放 1 次**，在全部返回路径（正常/报错/终结控制/`job_pending`）输出脱敏后的 `Arg repair notices`（`sent`/`used`/`changes`）；重放失败或抛异常均附加 `[arg-repair attempted with: <redacted>]`。
+   - `write`：**绝不自动重放**，仅在 `INVALID_ARGUMENTS` 报错中附带脱敏建议参数与改动说明。
+   - `models.json` 凭据支持 `$ENV_VAR` / `${ENV_VAR}` / `$$` / `$!` 模板解析（检查自有属性，不执行 `!cmd`），缺失环境变量时返回 `null` 静默降级不发请求。
+
+### 8.2 统一本地摩擦遥测（`codemode.telemetry`，默认开启、零 `/` 命令）
+- **存储与权限**：按 UTC 月份写入 `<baseDir>/telemetry/events-YYYY-MM.jsonl`（`<baseDir>` 遵循 `$PI_CODING_AGENT_DIR/codemode`，目录 `0700`、文件 `0600`），异步有界队列（上限 500）、进程退出时 `flush()`、落盘失败静默忽略绝不影响执行；可通过 `codemode.telemetry.enabled: false` 或 `PI_CODEMODE_TELEMETRY=0` 关闭。
+- **脱敏**：全字段统一经 `redactLedgerDetail` 脱敏（覆盖 Bearer/Basic、`sk-`/`ghp_`、短密码与 `*_secret_access_key` 等键）并按 `maxPayloadChars` 截断。
+- **6 类结构化事件（`v: 1`）**：
+  1. `arg_repair`：记录改前 `rawArgs`、`validationError`、决策（`replay`/`suggest`/`rejected_by_model`/`rejected_by_conservation`/`rejected_by_validation`/`skipped`/`error`）、`rejectReason`、改后/候选 `repairedArgs`、`changes`、`risk`、`classificationSource`、`model`/`effort`、`elapsedMs`、`replayOutcome`、`replayErrorHead`；
+  2. `schema_normalize`：记录确定性归一化命中；
+  3. `cell_summary`：每个 cell 一条汇总（`ok`、`errorKind`、`errorCode`、`failedToolName`、脱敏 `errorHead`（含 `CellWrapError`）、`elapsedMs`、`nestedCallCount`、`outputChars`、`truncated`、`lintWarnings`、`discardedBindingsCount`、`argRepairCount`、`jobPending`、`terminalControl`）；
+  4. `tool_failure`：cell 内任意嵌套工具失败（含被 `try/catch` 捕获者）；
+  5. `discovery_lookup`：`help`/`searchTools`/`describeTool`/`describeToolSchema`/`describeNamespace` 查询与命中数；
+  6. `runtime_lifecycle`：`vm_cold_start`、`vm_recycle`、`vm_memory_bloat`、`vm_hard_cap`、`t3_keepalive_sent`、`job_wakeup_delivered`。
+- **离线统计**：提供独立脚本 `scripts/telemetry-stats.ts`（`bun scripts/telemetry-stats.ts [days=7] [dir]`），不注册任何 `/` 斜杠命令。

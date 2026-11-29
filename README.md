@@ -1,31 +1,39 @@
 # pi-codemode
 
-Codemode-only execution plane for [Pi](https://github.com/earendil-works/pi) and Pi-Bolt: a persistent QuickJS-WASI sandbox with per-cell lexical scoping, dual-track continuity, unified background jobs, privacy-aligned multi-step undo, and dynamic single-tool discovery.
+A codemode-only execution plane for [Pi](https://github.com/earendil-works/pi) and [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt): replaces sprawling tool schemas with a single `codemode` tool backed by a persistent QuickJS-WASI sandbox, unified background jobs, privacy-aligned multi-step undo, opt-in LLM argument repair, and local friction telemetry.
 
 ## Features
 
-- **Single-tool loadout**: Masks redundant tool declarations behind `codemode` while preserving verbatim `promptGuidelines` and automatically trimming tools/adapters absent in minimal hosts (such as `barepi`).
-- **Persistent QuickJS-WASI runtime**: Runs cells in an isolated `quickjs-wasi@3.7.0` Worker with sub-100ms `SharedArrayBuffer` cancellation, OOM containment, and cross-cell `const`/`let`/`var`/`function`/`class` persistence.
+- **Single-tool loadout (`codemode`)**: Hides redundant tool declarations behind one stable top-level declaration via `prepareLoadout` while preserving verbatim `promptGuidelines` and dynamically trimming tools/adapters absent in minimal hosts. Registers **zero slash commands** so your `/` palette stays uncluttered.
+- **Persistent QuickJS-WASI runtime**: Executes cells in a lazily started `quickjs-wasi@3.7.0` Worker with `SharedArrayBuffer` cancellation, OOM containment, and per-cell lexical scoping (`const`/`let`/`var`/`function`/`class` persist across successful cells without rewriting declarations).
 - **File I/O & zero-escape editing**:
-  - `read`, `read.json`, `read.lines`, `read.hex` (UTF-8 strict text, BOM/CRLF handling, and pixel-decoded PNG/JPEG/GIF/WebP/BMP image attachment)
-  - `edit` (exact unique/batch replacement), `modify` (line-ending-preserving transform), `write` / `write.json` / `write.bytes` / `write.base64`, `trash`
-  - Postlude raw blocks (`=== raw:NAME === ... === end:NAME ===`) for literal text without escaping backslashes, backticks, or `${...}`
-  - Privacy-aligned multi-step `undo(path, steps?)` / `undo.list(path?)` with symlink-retarget guards and zero plaintext preimage leakage into session JSONL
-- **Unified shell & background jobs**: `$(cmd)` / `$\`...\`` with `.background({ wake: boolean })`, `.timeout(ms)`, `.waitFor(ms)`, `.nothrow()`, `.quiet()`, `.cwd(dir)`, `.survive(flag?)`, plus `jobs()` and `job(id)`.
+  - `read`, `read.json`, `read.lines`, `read.hex` (strict UTF-8 text, BOM/CRLF handling, and pixel-verified PNG/JPEG/GIF/WebP/BMP image attachment)
+  - `edit` (exact unique/batch replacement), `modify` (per-line EOL-preserving transform), `write` / `write.json` / `write.bytes` / `write.base64`, `trash`
+  - Postlude raw blocks (`=== raw:NAME === ... === end:NAME ===`) for literal text with no backslash, backtick, or `${...}` escaping
+  - Privacy-aligned multi-step `undo(path, steps?)` / `undo.list(path?)` (`memory` by default, opt-in `encrypted-disk` using AES-256-GCM + macOS Keychain, with symlink-retarget guards and zero plaintext preimage leakage into session JSONL)
+- **Unified shell & background jobs**: `$(cmd)` / `` $`...` `` with `.background({ wake })`, `.timeout(ms)`, `.waitFor(ms)`, `.nothrow()`, `.quiet()`, `.cwd(dir)`, `.survive(flag?)`, `jobs()`, `job(id)`, and automatic T3 keep-alive while background jobs run.
 - **Dual-track continuity**:
-  - **Track A (always on)**: Branch-scoped `keep(name, fn)` and approved `personal.<name>` helpers.
-  - **Track B (opt-in)**: Encrypted heap snapshots (`AES-256-GCM` + `gzip`, macOS Keychain).
-- **MCP & tool discovery**: `describeNamespace()`, `searchTools()`, `describeTool()`, `describeTool.schema()`, `mcp(name)` proxy (with `$tools`, `$help`, `$schema`, `$call`), and unified `help(topicOrGlobal?)`.
+  - **Track A (always on)**: Branch-scoped `keep(name, fn)` and user-approved `personal.<name>` helpers.
+  - **Track B (opt-in)**: Encrypted heap snapshots (`gzip` + `AES-256-GCM`, macOS Keychain).
+- **MCP & tool discovery**: `describeNamespace()`, `searchTools()`, `describeTool()`, `describeTool.schema()`, `mcp(name)` proxy (`$tools`, `$help`, `$schema`, `$call`), and unified `help(topicOrGlobal?)`.
+- **Opt-in Path 3 argument repair (`argRepair`)**: When an external or MCP tool fails immediate schema validation (tool body never executed), an optional repair model reshapes arguments under strict host-side **bidirectional value conservation** and **isolated tool-level risk classification** (cached on disk, never sees `rawArgs`). Strictly read-only tools auto-replay once with mandatory redacted `Arg repair notices`; write/mixed tools never auto-replay and instead attach suggested arguments to the error.
+- **Unified local friction telemetry**: Appends redacted, bounded JSONL events (`arg_repair`, `schema_normalize`, `cell_summary`, `tool_failure`, `discovery_lookup`, `runtime_lifecycle`) to `<baseDir>/telemetry/events-YYYY-MM.jsonl` (`0700`/`0600`, offline-only, opt-outable) with a standalone CLI summary script.
 
 ## Installation
 
-Add the package path to `packages` (last entry so `prepareLoadout` sees all registered tools) and enable `+codemode` in `~/.pi/agent/settings.json`:
+Install the package with Pi:
+
+```bash
+pi install git:github.com/KorenKrita/pi-codemode
+```
+
+Then enable `+codemode` in your Pi `settings.json` (`~/.pi/agent/settings.json` or `$PI_CODING_AGENT_DIR/settings.json`):
 
 ```json
 {
   "defaultTools": ["+codemode"],
   "packages": [
-    "/path/to/pi-codemode"
+    "git:github.com/KorenKrita/pi-codemode"
   ],
   "codemode": {
     "snapshots": "t3",
@@ -34,26 +42,26 @@ Add the package path to `packages` (last entry so `prepareLoadout` sees all regi
 }
 ```
 
-If you use Pi-Bolt, recompile extensions after installing or updating `pi-codemode`:
+If you run [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt), recompile extensions after installing or updating:
 
 ```bash
-~/.pi/agent/skills/pi-bolt-full-compile/full-compile.sh --launcher ~/.pi/bare/pi
+pi-bolt compile
 ```
 
 ## Configuration (`settings.json`)
 
-All keys live under `codemode` (with optional environment overrides):
+All options live under `codemode` (with optional environment variable overrides). Core `pi-codemode` has **zero LLM dependencies** unless `codemode.argRepair.enabled` is explicitly set to `true`.
 
 | Key | Env override | Default | Description |
 |---|---|---|---|
 | `snapshots` | `PI_CODEMODE_SNAPSHOTS` | `"off"` | Track B encrypted heap snapshots: `"off"` \| `"t3"` \| `"on"` |
-| `undoStorage` | `PI_CODEMODE_UNDO_STORAGE` | `"memory"` | Undo preimage storage: `"memory"` \| `"encrypted-disk"` |
-| `topLevelAsk` | `PI_CODEMODE_TOP_LEVEL_ASK` | `false` | Keep `ask_user_question` declared top-level |
-| `topLevelAdvisor` | `PI_CODEMODE_TOP_LEVEL_ADVISOR` | `false` | Keep `advisor` declared top-level |
-| `topLevelNewContext` | `PI_CODEMODE_TOP_LEVEL_NEW_CONTEXT` | `false` | Keep `new_context` declared top-level |
+| `undoStorage` | `PI_CODEMODE_UNDO_STORAGE` | `"memory"` | Undo preimage storage: `"memory"` (RAM only) \| `"encrypted-disk"` (AES-256-GCM persisted across restarts) |
+| `topLevelAsk` | `PI_CODEMODE_TOP_LEVEL_ASK` | `false` | Keep `ask_user_question` declared as a top-level tool |
+| `topLevelAdvisor` | `PI_CODEMODE_TOP_LEVEL_ADVISOR` | `false` | Keep `advisor` declared as a top-level tool |
+| `topLevelNewContext` | `PI_CODEMODE_TOP_LEVEL_NEW_CONTEXT` | `false` | Keep `new_context` declared as a top-level tool |
 | `toolAdapters` | — | built-in defaults | Customize, rename, or disable direct/terminal tool adapters |
 | `allowUnsafeLinuxSurvive` | `PI_CODEMODE_ALLOW_UNSAFE_LINUX_SURVIVE` | `false` | Allow `.survive(true)` under Linux systemd scopes |
-| `baseDir` | — | `~/.pi/agent/codemode` | Runtime state directory (snapshots, undo, library, jobs) |
+| `baseDir` | `PI_CODING_AGENT_DIR` | `$PI_CODING_AGENT_DIR/codemode` (else `~/.pi/agent/codemode`) | Runtime state root (snapshots, undo, library, jobs, classify cache, telemetry) |
 | `jobRunDir` | — | `~/.pi/agent/cm/run` | Short Unix socket directory for job supervisors |
 | `defaultWaitForMs` | — | `45000` | Default shell observation window (ms) |
 | `defaultCpuBudgetMs` | — | `30000` | Default per-cell synchronous CPU budget (ms) |
@@ -61,18 +69,55 @@ All keys live under `codemode` (with optional environment overrides):
 
 Top-level Pi settings `shellPath`, `images.autoResize`, and `images.blockImages` are also honored.
 
-## Slash Commands
+### Opt-in Argument Repair (`codemode.argRepair`)
 
-- `/codemode status` — Show runtime state, snapshot mode, undo storage, and VM memory.
-- `/codemode library` — List saved personal helpers.
-- `/codemode recycle` — Reset the QuickJS VM (preserves kept helpers and session `store`).
-- `/codemode purge` — Permanently delete all encrypted snapshots (confirms in interactive UI).
-- `/codemode undo-purge` — Permanently clear tracked undo history for the session.
+Disabled by default. Enable it to recover schema mismatches on external/MCP tools using a provider configured in your Pi `models.json`:
+
+```json
+{
+  "codemode": {
+    "argRepair": {
+      "enabled": true,
+      "provider": "local-responses",
+      "model": "gpt-6-sol",
+      "effort": "low"
+    }
+  }
+}
+```
+
+| Key | Env override | Default | Description |
+|---|---|---|---|
+| `argRepair.enabled` | `PI_CODEMODE_ARG_REPAIR` | `false` | Enable Path 3 argument repair (`1`/`true` or `0`/`false`) |
+| `argRepair.provider` | — | `"local-responses"` | Provider key in `models.json` (`openai-responses` or `openai-completions`) |
+| `argRepair.model` | — | `"gpt-6-sol"` | Model ID used for argument repair |
+| `argRepair.effort` | — | `"low"` | Reasoning effort: `"none"` \| `"low"` \| `"medium"` \| `"high"` |
+| `argRepair.classifyProvider` / `classifyModel` / `classifyEffort` | — | inherits repair settings | Optional separate model for cold tool-level risk classification |
+| `argRepair.timeoutMs` | — | `10000` | Per-call timeout (ms, clamped `500..60000`) |
+| `argRepair.readOnlyTools` | — | `[]` | Additional tool names treated as read-only (never overrides `nonReadOnlyTools` or mixed adapters) |
+| `argRepair.nonReadOnlyTools` | — | `[]` | Tool names explicitly barred from auto-replay |
+| `argRepair.cachePath` | — | `<baseDir>/arg-repair-classify-cache.json` | Disk cache path for tool-level risk classification (`false` disables disk cache) |
+
+### Local Friction Telemetry (`codemode.telemetry`)
+
+Enabled by default (strictly local, redacted, non-blocking JSONL):
+
+| Key | Env override | Default | Description |
+|---|---|---|---|
+| `telemetry.enabled` | `PI_CODEMODE_TELEMETRY` | `true` | Enable local JSONL friction telemetry (`0`/`false` disables) |
+| `telemetry.dir` | — | `<baseDir>/telemetry` | Directory storing monthly `events-YYYY-MM.jsonl` files (`0700`/`0600`) |
+| `telemetry.maxPayloadChars` | — | `1200` | Per-field truncation bound for serialized payloads |
+
+Inspect recent friction and argument-repair stats offline (no slash commands required):
+
+```bash
+bun scripts/telemetry-stats.ts 7
+```
 
 ## Development
 
 ```bash
-bun run verify   # TypeScript typecheck + full test suite
+bun run verify     # TypeScript typecheck + full test suite
 bun run typecheck
 bun test
 ```
