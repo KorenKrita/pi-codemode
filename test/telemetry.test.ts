@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   AssistantBatchLatch,
   CellRunner,
   CodemodeTelemetry,
+  summarizeArgsRedacted,
   type NestedToolExecutor,
 } from "../src/execution/index.ts";
 import { UndoStore } from "../src/files/index.ts";
@@ -290,5 +291,35 @@ describe("CodemodeTelemetry + CellRunner unified friction logging", () => {
 
     const disabledEnv = resolveCodemodeConfig({ codemode: { telemetry: { enabled: true } } }, { PI_CODEMODE_TELEMETRY: "0" });
     expect(disabledEnv.telemetry.enabled).toBe(false);
+  });
+});
+
+describe("Round-2 telemetry & redaction regressions (B5/B11/B12)", () => {
+  test("redacts short passwords & AWS_SECRET_ACCESS_KEY and tightens pre-existing 0755 telemetry dir to 0700", async () => {
+    expect(summarizeArgsRedacted({ password: "abc", query: "ok" })).not.toContain('"abc"');
+    expect(summarizeArgsRedacted({ msg: "AWS_SECRET_ACCESS_KEY=LOCAL_DEMO_CREDENTIAL_0987654321" })).not.toContain(
+      "LOCAL_DEMO_CREDENTIAL_0987654321",
+    );
+
+    const dir = makeTmpDir();
+    const telDir = join(dir, "preexisting-tel");
+    mkdirSync(telDir, { mode: 0o755 });
+    chmodSync(telDir, 0o755);
+
+    const tel = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    tel.record({
+      event: "discovery_lookup",
+      helper: "searchTools",
+      target: "AWS_SECRET_ACCESS_KEY=LOCAL_DEMO_CREDENTIAL_0987654321 password=abc",
+      hitCount: 0,
+    });
+    await tel.flush();
+
+    expect(statSync(telDir).mode & 0o777).toBe(0o700);
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    const text = readFileSync(join(telDir, files[0]!), "utf8");
+    expect(text).not.toContain("LOCAL_DEMO_CREDENTIAL_0987654321");
+    expect(text).not.toContain("password=abc");
+    expect(text).toContain("[REDACTED]");
   });
 });

@@ -38,16 +38,18 @@ export interface EffectLedgerEntry {
 }
 
 const MAX_DETAIL_CHARS = 300;
+const SECRET_KEY_GROUP =
+  "\\b(?:[A-Za-z0-9_-]{0,32}(?:api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|secret|password|passwd|credential|authorization)|(?:auth[_-]?|access[_-]?|refresh[_-]?|id[_-]?)?token)\\b";
 const SECRET_PATTERNS = [
   /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
   /(basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   /(sk-[A-Za-z0-9_-]{12,})/g,
   /(ghp_[A-Za-z0-9]{16,})/g,
-  // Quoted values (e.g. JSON "password": "blue \"green\"") must redact the ENTIRE quoted string including escapes.
-  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*")((?:[^"\\\r\n]|\\.){4,})/gi,
-  /((?:["']?)(?:api[_-]?key|token|secret|password|passwd|credential|authorization)(?:["']?)\s*[:=]\s*')((?:[^'\\\r\n]|\\.){4,})/gi,
-  // Unquoted values stop at whitespace or delimiters.
-  /((?:api[_-]?key|token|secret|password|passwd|credential|authorization)\s*[:=]\s*)([^\s"',}]{4,})/gi,
+  // Quoted values (e.g. JSON "password": "abc" or "blue \"green\"") redact the entire quoted string including short passwords.
+  new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)\\s*[:=]\\s*")((?:[^"\\\\\\r\\n]|\\\\.){1,})`, "gi"),
+  new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)\\s*[:=]\\s*')((?:[^'\\\\\\r\\n]|\\\\.){1,})`, "gi"),
+  // Unquoted values stop at whitespace or delimiters (min 4 chars for generic token, min 1 for explicit password/secret/key).
+  new RegExp(`(${SECRET_KEY_GROUP}\\s*[:=]\\s*)([^\\s"',}]{1,})`, "gi"),
 ];
 
 /** Keep UTF-16 column offsets without returning half of a surrogate pair. */

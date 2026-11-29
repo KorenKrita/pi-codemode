@@ -965,3 +965,152 @@ describe("Review regression suite (B1-B3, B5-B11, A3-A6, A8-A9, A12, INC1)", () 
     expect(resolveModelsConfigSecret("plain-key", env)).toBe("plain-key");
   });
 });
+
+describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
+  test("B1/B2/A2/B3: blocks anchor split+retain, directional swaps, nested array regrouping, empty-container swaps, and neutral->neg bool renames", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        line: { type: "integer" },
+        ref: { type: "string" },
+        from: { type: "string" },
+        to: { type: "string" },
+        query: { type: "string" },
+        groups: { type: "array" },
+        excludePatterns: {},
+        options: {},
+        noForce: { type: "boolean" },
+        noOverwrite: { type: "boolean" },
+      },
+    };
+    // B1: anchor split AND retain full anchor in same output (both key orders)
+    expect(
+      checkBidirectionalValueConservation(
+        { ref: "src/a.ts:10" },
+        { path: "src/a.ts", line: 10, ref: "src/a.ts:10" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { ref: "src/a.ts:10" },
+        { ref: "src/a.ts:10", path: "src/a.ts", line: 10 },
+        schema,
+      ).ok,
+    ).toBe(false);
+
+    // B2: directional swap (from/to) and nested array regrouping ([[1],[2]] -> [[1,2]])
+    expect(
+      checkBidirectionalValueConservation(
+        { from: "a", to: "b", q: "trips" },
+        { from: "b", to: "a", query: "trips" },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { batches: [[1], [2]] },
+        { groups: [[1, 2]] },
+        schema,
+      ).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation(
+        { batches: [[1], [2]] },
+        { groups: [[1], [2]] },
+        schema,
+      ).ok,
+    ).toBe(true);
+
+    // A2: swapping empty array and empty object between two keys
+    expect(
+      checkBidirectionalValueConservation(
+        { excludePatterns: [], options: {} },
+        { excludePatterns: {}, options: [] },
+        schema,
+      ).ok,
+    ).toBe(false);
+
+    // B3: neutral -> neg same-value boolean renames (force:true -> noForce:true)
+    expect(checkBidirectionalValueConservation({ force: true }, { noForce: true }, schema).ok).toBe(false);
+    expect(checkBidirectionalValueConservation({ overwrite: false }, { noOverwrite: false }, schema).ok).toBe(false);
+  });
+
+  test("B6/B7/B9/B10/B11/B12/INC1: unclosed fence fails closed, rejectReason & short passwords & AWS_SECRET_ACCESS_KEY redact, notes ignores readOnlyTools, $constructor returns undefined, PI_CODING_AGENT_DIR aligns", async () => {
+    // B10: prototype property names like $constructor must NOT resolve
+    expect(resolveModelsConfigSecret("$constructor", {} as unknown as NodeJS.ProcessEnv)).toBeUndefined();
+    expect(resolveModelsConfigSecret("${toString}", {} as unknown as NodeJS.ProcessEnv)).toBeUndefined();
+
+    // B11 + INC1: PI_CODING_AGENT_DIR aligns config.baseDir and config.telemetry.dir
+    const cfg = resolveCodemodeConfig({}, { PI_CODING_AGENT_DIR: "/tmp/custom-agent-dir" });
+    expect(cfg.baseDir).toBe("/tmp/custom-agent-dir/codemode");
+    expect(cfg.telemetry.dir).toBe("/tmp/custom-agent-dir/codemode/telemetry");
+
+    // B6: unclosed markdown fence fails closed to write; B7: rejectReason redacted; B9: readOnlyTools cannot override notes
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["notes"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        if (req.purpose === "classify") {
+          return '```json\n{"kind":"read_only"}';
+        }
+        const input = JSON.parse(req.userPrompt);
+        if (input.rawArgs?.decline) {
+          return JSON.stringify({
+            fixable: false,
+            reason: "Do not forward Bearer fakeCanaryToken1234 or AWS_SECRET_ACCESS_KEY=LOCAL_DEMO_CREDENTIAL_0987654321",
+          });
+        }
+        return JSON.stringify({
+          fixable: true,
+          args: input.tool === "notes" ? { sections: { State: "ok" } } : { query: "abc", password: "abc" },
+          changes: ["kept AWS_SECRET_ACCESS_KEY=LOCAL_DEMO_CREDENTIAL_0987654321"],
+        });
+      },
+    );
+    const hooks = { exists: true, validateArguments: () => ({ valid: true }) };
+
+    // B6: unclosed fence -> write / suggest only
+    const rFence = await engine.attemptRepair({
+      meta: { name: "unclosed_fence_tool", description: "x", parameters: { type: "object", properties: { query: { type: "string" }, password: { type: "string" } } } },
+      rawArgs: { q: "abc", password: "abc" },
+      validationError: "bad",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(rFence.action).toBe("suggest");
+    expect(rFence.risk).toBe("write");
+    expect(rFence.changes?.[0]).not.toContain("LOCAL_DEMO_CREDENTIAL_0987654321");
+
+    // B7: rejectReason is redacted
+    const rDecline = await engine.attemptRepair({
+      meta: { name: "decline_tool", description: "x", parameters: { type: "object", properties: { query: { type: "string" } } } },
+      rawArgs: { decline: true },
+      validationError: "bad",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(rDecline.action).toBe("none");
+    expect(rDecline.reason).not.toContain("fakeCanaryToken1234");
+    expect(rDecline.reason).not.toContain("LOCAL_DEMO_CREDENTIAL_0987654321");
+
+    // B9: readOnlyTools:["notes"] cannot promote mixed notes adapter to replay
+    const rNotes = await engine.attemptRepair({
+      meta: { name: "notes", description: "Notebook", parameters: { type: "object", properties: { sections: { type: "object" } } } },
+      rawArgs: { section: { State: "ok" } },
+      validationError: "unknown section",
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(rNotes.action).toBe("suggest");
+    expect(rNotes.risk).toBe("write");
+  });
+});

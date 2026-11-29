@@ -159,10 +159,14 @@ export function resolveCodemodeConfig(
     return settingVal === true;
   };
 
+  const agentDir =
+    typeof env.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim().length > 0
+      ? env.PI_CODING_AGENT_DIR.trim()
+      : join(homedir(), ".pi", "agent");
   const baseDir =
     typeof cm.baseDir === "string" && cm.baseDir.length > 0
       ? cm.baseDir
-      : join(homedir(), ".pi", "agent", "codemode");
+      : join(agentDir, "codemode");
 
   // Keep Unix socket path short (< 104 B Darwin sun_path limit, SPEC §6.3).
   const jobRunDir =

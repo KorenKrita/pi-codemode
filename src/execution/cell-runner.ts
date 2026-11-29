@@ -509,7 +509,7 @@ export class CellRunner {
             if (repair.action === "replay" && repair.repairedArgs !== undefined) {
               // Re-check admission & abort AFTER awaiting the repair LLM so we never launch a tool
               // after the cell has been sealed (e.g. concurrent terminal control, timeout, or abort).
-              if (!admission.isOpen || effectiveSignal?.aborted) {
+              if (!admission.isOpen || effectiveSignal?.aborted || cellAbort.signal.aborted) {
                 ledger.finish(effectId, {
                   status: cls.status,
                   retryAdvice: readOnlyFailAdvice,

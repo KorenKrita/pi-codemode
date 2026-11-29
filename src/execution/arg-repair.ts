@@ -140,6 +140,8 @@ interface LeafEntry {
   key: string;
   parentPath: string;
   fromArray: boolean;
+  /** Identifies the enclosing nested sub-array when inside an array-of-arrays (blocks regrouping [[1],[2]] -> [[1,2]]). */
+  arrayGroup: string;
   value: LeafValue;
 }
 
@@ -211,11 +213,10 @@ function stableJson(value: unknown): string {
 }
 
 function stripJsonFences(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .trim();
+  const trimmed = raw.trim();
+  // Only unwrap balanced markdown code fences; an unclosed fence must fail strict JSON parsing.
+  const fenced = /^```(?:json)?\r?\n([\s\S]*?)\r?\n?```$/i.exec(trimmed);
+  return fenced ? fenced[1]!.trim() : trimmed;
 }
 
 function parseJsonStrict(raw: string): Record<string, unknown> | null {
@@ -250,13 +251,14 @@ function extractLeaves(
   key: string,
   parentPath: string,
   fromArray: boolean,
+  arrayGroup: string,
   out: LeafEntry[],
   expandJsonStrings: boolean,
   depth = 0,
 ): void {
   if (depth > 12 || value === undefined) return;
   if (value === null || typeof value === "number" || typeof value === "boolean") {
-    out.push({ key, parentPath, fromArray, value });
+    out.push({ key, parentPath, fromArray, arrayGroup, value });
     return;
   }
   if (typeof value === "string") {
@@ -265,25 +267,27 @@ function extractLeaves(
       if (parsed !== undefined) {
         const sub: LeafEntry[] = [];
         const nextParent = parentPath ? `${parentPath}.${key}` : key;
-        extractLeaves(parsed, key, nextParent, fromArray, sub, false, depth + 1);
+        extractLeaves(parsed, key, nextParent, fromArray, arrayGroup, sub, false, depth + 1);
         if (sub.length > 0) {
           out.push(...sub);
           return;
         }
       }
     }
-    out.push({ key, parentPath, fromArray, value });
+    out.push({ key, parentPath, fromArray, arrayGroup, value });
     return;
   }
   if (Array.isArray(value)) {
     if (value.length === 0) {
       if (depth > 0) {
-        out.push({ key, parentPath, fromArray, value: EMPTY_ARRAY_SENTINEL });
+        out.push({ key, parentPath, fromArray, arrayGroup, value: EMPTY_ARRAY_SENTINEL });
       }
       return;
     }
-    for (const item of value) {
-      extractLeaves(item, key, parentPath, true, out, expandJsonStrings, depth + 1);
+    for (let idx = 0; idx < value.length; idx++) {
+      const item = value[idx];
+      const nextGroup = fromArray ? `${arrayGroup}[${idx}]` : arrayGroup;
+      extractLeaves(item, key, parentPath, true, nextGroup, out, expandJsonStrings, depth + 1);
     }
     return;
   }
@@ -291,20 +295,20 @@ function extractLeaves(
     const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined);
     if (entries.length === 0) {
       if (depth > 0) {
-        out.push({ key, parentPath, fromArray, value: EMPTY_OBJECT_SENTINEL });
+        out.push({ key, parentPath, fromArray, arrayGroup, value: EMPTY_OBJECT_SENTINEL });
       }
       return;
     }
     const nextParent = depth === 0 ? "" : parentPath ? `${parentPath}.${key}` : key;
     for (const [k, v] of entries) {
-      extractLeaves(v, k, nextParent, false, out, expandJsonStrings, depth + 1);
+      extractLeaves(v, k, nextParent, false, "", out, expandJsonStrings, depth + 1);
     }
   }
 }
 
 export function hasRepairableInput(rawArgs: unknown): boolean {
   const leaves: LeafEntry[] = [];
-  extractLeaves(rawArgs, "", "", false, leaves, true);
+  extractLeaves(rawArgs, "", "", false, "", leaves, true);
   return leaves.length > 0;
 }
 
@@ -422,11 +426,9 @@ function booleanLeavesMatch(
   }
 
   if (inBool === outLeaf.value) {
-    // Same boolean value: reject opposite polarities (e.g. excludeHidden:true -> showHidden:true, requireConfirm:true -> skipConfirm:true).
-    if (
-      (inInfo.polarity === "neg" && outInfo.polarity === "pos") ||
-      (inInfo.polarity === "pos" && outInfo.polarity === "neg")
-    ) {
+    // Same boolean value: reject ANY negation polarity mismatch — including bare positive-implied
+    // neutral keys renamed to negated keys (e.g. force:true -> noForce:true, overwrite:false -> noOverwrite:false).
+    if ((inInfo.polarity === "neg") !== (outInfo.polarity === "neg")) {
       return false;
     }
     // Reject renaming a non-safety boolean key into an unrelated safety/destructive key (e.g. caseSensitive:true -> overwrite:true).
@@ -520,13 +522,49 @@ function runConservationCheck(
     if (l.key && typeof l.value === "boolean") outBoolKeys.set(l.key, l.value);
   }
 
+  // Collect directional & empty-container key maps to prevent role swaps (e.g. from/to swap, excludePatterns:[] <-> options:{}).
+  const inDirectionalKeys = new Map<string, LeafValue>();
+  const inEmptyContainerKeys = new Map<string, LeafValue>();
+  for (const l of inLeaves) {
+    if (!l.key) continue;
+    if (DIRECTIONAL_KEY_PREFIX_RE.test(l.key)) inDirectionalKeys.set(l.key, l.value);
+    if (l.value === EMPTY_ARRAY_SENTINEL || l.value === EMPTY_OBJECT_SENTINEL) {
+      inEmptyContainerKeys.set(l.key, l.value);
+    }
+  }
+  const outDirectionalKeys = new Map<string, LeafValue>();
+  const outEmptyContainerKeys = new Map<string, LeafValue>();
+  for (const l of outLeaves) {
+    if (!l.key) continue;
+    if (DIRECTIONAL_KEY_PREFIX_RE.test(l.key)) outDirectionalKeys.set(l.key, l.value);
+    if (l.value === EMPTY_ARRAY_SENTINEL || l.value === EMPTY_OBJECT_SENTINEL) {
+      outEmptyContainerKeys.set(l.key, l.value);
+    }
+  }
+  // Any directional key present in both input and output must preserve its own value (blocks from/to swap).
+  for (const [k, inVal] of inDirectionalKeys.entries()) {
+    if (outDirectionalKeys.has(k) && !isSameNormalizedValue(inVal, outDirectionalKeys.get(k)!)) {
+      return { ok: false, reason: `directional field "${k}" changed value` };
+    }
+  }
+  // Any empty-container key present in both input and output must keep the same container kind (blocks [] <-> {} swap).
+  for (const [k, inVal] of inEmptyContainerKeys.entries()) {
+    if (outEmptyContainerKeys.has(k) && outEmptyContainerKeys.get(k) !== inVal) {
+      return { ok: false, reason: `empty container field "${k}" changed container type` };
+    }
+  }
+
   // Track input leaf consumption (strict 1-to-1; explicit anchor splits track path + line slots separately).
   const inConsumed = new Array<boolean>(inLeaves.length).fill(false);
   const anchorUsedPath = new Array<boolean>(inLeaves.length).fill(false);
   const anchorUsedLine = new Array<boolean>(inLeaves.length).fill(false);
   const parsedAnchors = inLeaves.map((l) => parseExplicitAnchor(l.value));
 
-  // Track which output leaves were deferred as potential discriminator tags (`type`/`kind`)
+  // Track nested array partition mapping so [[1],[2]] cannot silently regroup into [[1,2]].
+  const inGroupToOutGroup = new Map<string, string>();
+  const outGroupToInGroup = new Map<string, string>();
+
+  // Track which output leaves were deferred as potential discriminator tags (`type`)
   const deferredDiscriminators: number[] = [];
   // Track which output parentPaths have at least one conserved real input leaf
   const conservedParentPaths = new Set<string>();
@@ -540,7 +578,7 @@ function runConservationCheck(
       // Pass 1: prefer exact same key first, then compatible renamed key
       for (const preferSameKey of [true, false]) {
         for (let i = 0; i < inLeaves.length; i++) {
-          if (inConsumed[i]) continue;
+          if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
           if (preferSameKey && inLeaves[i]!.key !== outLeaf.key) continue;
           if (booleanLeavesMatch(inLeaves[i]!, outLeaf, inBoolKeys, outBoolKeys)) {
             matchedIdx = i;
@@ -554,11 +592,33 @@ function runConservationCheck(
       // Pass 1: exact same key, then any unconsumed matching input leaf
       for (const preferSameKey of [true, false]) {
         for (let i = 0; i < inLeaves.length; i++) {
-          if (inConsumed[i]) continue;
-          if (preferSameKey && inLeaves[i]!.key !== outLeaf.key) continue;
-          if (nonBooleanLeavesMatch(inLeaves[i]!, outLeaf, enumInfo)) {
+          if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
+          const inLeaf = inLeaves[i]!;
+          if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
+          // Preserve nested sub-array grouping bijection when input/output have nested array partitions
+          if (inLeaf.arrayGroup || outLeaf.arrayGroup) {
+            if (!inLeaf.arrayGroup || !outLeaf.arrayGroup) continue;
+            const prevOut = inGroupToOutGroup.get(inLeaf.arrayGroup);
+            const prevIn = outGroupToInGroup.get(outLeaf.arrayGroup);
+            if ((prevOut !== undefined && prevOut !== outLeaf.arrayGroup) || (prevIn !== undefined && prevIn !== inLeaf.arrayGroup)) {
+              continue;
+            }
+          }
+          // Block cross-key empty-container swaps when output key already existed as a different key in input
+          if (
+            (outLeaf.value === EMPTY_ARRAY_SENTINEL || outLeaf.value === EMPTY_OBJECT_SENTINEL) &&
+            inLeaf.key !== outLeaf.key &&
+            inEmptyContainerKeys.has(outLeaf.key)
+          ) {
+            continue;
+          }
+          if (nonBooleanLeavesMatch(inLeaf, outLeaf, enumInfo)) {
             matchedIdx = i;
             inConsumed[i] = true;
+            if (inLeaf.arrayGroup && outLeaf.arrayGroup) {
+              inGroupToOutGroup.set(inLeaf.arrayGroup, outLeaf.arrayGroup);
+              outGroupToInGroup.set(outLeaf.arrayGroup, inLeaf.arrayGroup);
+            }
             break;
           }
         }
@@ -691,17 +751,17 @@ export function checkBidirectionalValueConservation(
   collectSchemaEnumInfo(schema, enumInfo);
 
   const outLeaves: LeafEntry[] = [];
-  extractLeaves(repairedArgs, "", "", false, outLeaves, false);
+  extractLeaves(repairedArgs, "", "", false, "", outLeaves, false);
 
   // First try without expanding JSON-encoded strings (preserves literal JSON string passthrough).
   const rawInLeaves: LeafEntry[] = [];
-  extractLeaves(rawArgs, "", "", false, rawInLeaves, false);
+  extractLeaves(rawArgs, "", "", false, "", rawInLeaves, false);
   const direct = runConservationCheck(rawInLeaves, outLeaves, enumInfo);
   if (direct.ok) return direct;
 
   // Retry expanding JSON-encoded object/array strings (e.g. sections: '{"State":"ok"}') when present.
   const expandedInLeaves: LeafEntry[] = [];
-  extractLeaves(rawArgs, "", "", false, expandedInLeaves, true);
+  extractLeaves(rawArgs, "", "", false, "", expandedInLeaves, true);
   if (expandedInLeaves.length !== rawInLeaves.length) {
     const expanded = runConservationCheck(expandedInLeaves, outLeaves, enumInfo);
     if (expanded.ok) return expanded;
@@ -711,6 +771,12 @@ export function checkBidirectionalValueConservation(
 
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_VAR_NAME_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+function readOwnEnvString(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(env, name)) return undefined;
+  const val = env[name];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
 
 /**
  * Resolves Pi's models.json `$ENV_VAR`, `${ENV_VAR}`, `$$`, and `$!` value templates
@@ -741,7 +807,7 @@ export function resolveModelsConfigSecret(
       if (end > dollar + 2) {
         const varName = rawValue.slice(dollar + 2, end);
         if (ENV_VAR_NAME_RE.test(varName)) {
-          const val = env[varName];
+          const val = readOwnEnvString(env, varName);
           if (!val) return undefined;
           out += val;
           i = end + 1;
@@ -754,7 +820,7 @@ export function resolveModelsConfigSecret(
     }
     const prefix = ENV_VAR_NAME_PREFIX_RE.exec(rawValue.slice(dollar + 1));
     if (prefix) {
-      const val = env[prefix[0]!];
+      const val = readOwnEnvString(env, prefix[0]!);
       if (!val) return undefined;
       out += val;
       i = dollar + 1 + prefix[0]!.length;
@@ -994,17 +1060,17 @@ export class ArgRepairEngine {
     if (this.config.nonReadOnlyTools.includes(meta.name)) {
       return { risk: "write", source: "static" };
     }
-    if (this.config.readOnlyTools.includes(meta.name) || STATIC_READ_ONLY_TOOLS.has(meta.name)) {
-      return { risk: "read_only", source: "static" };
-    }
+    // Check declared tool adapters BEFORE user readOnlyTools so mixed read/write adapters
+    // (e.g. conditional `notes` or non-readOnly adapters) can never be auto-replayed via readOnlyTools.
     const adapter = findAdapterByTool(meta.name, adapters);
     if (adapter) {
-      // Only unconditionally read-only adapters (e.g. `history`) are `read_only`.
-      // Conditional mixed read/write adapters (e.g. `notes`) ALWAYS stay `write` (suggest-only).
       if (adapter.readOnly === true) {
         return { risk: "read_only", source: "static" };
       }
       return { risk: "write", source: "static" };
+    }
+    if (this.config.readOnlyTools.includes(meta.name) || STATIC_READ_ONLY_TOOLS.has(meta.name)) {
+      return { risk: "read_only", source: "static" };
     }
     if (meta.annotations?.destructiveHint === true) {
       return { risk: "write", source: "annotation" };
@@ -1111,7 +1177,9 @@ export class ArgRepairEngine {
         return {
           decision: "rejected_by_model",
           rejectReason:
-            typeof parsed.reason === "string" ? parsed.reason : "model declined to repair",
+            typeof parsed.reason === "string"
+              ? redactLedgerDetail(parsed.reason, 300)
+              : "model declined to repair",
         };
       }
       const changes = Array.isArray(parsed.changes)

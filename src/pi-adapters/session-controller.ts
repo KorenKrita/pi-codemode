@@ -707,12 +707,8 @@ export class SessionController {
         // Pi's runtime wrapper (wrapToolDefinition) omits provenance AND annotations;
         // recover both from the registered tool inventory (`pi.getAllTools()`).
         const registered = this.pi.getAllTools?.().find((tool) => tool.name === name);
-        const isBuiltin = Boolean(
-          registered &&
-            registered.sourceInfo?.source === "builtin" &&
-            (!t || registered.parameters === t.parameters),
-        );
-        const isBuiltinFind = name === "find" && isBuiltin;
+        const isBuiltin = Boolean(registered && registered.sourceInfo?.source === "builtin");
+        const isBuiltinFind = Boolean(name === "find" && isBuiltin && (!t || registered?.parameters === t.parameters));
         type ToolAnn = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
         const annotations =
           (t as { annotations?: ToolAnn } | undefined)?.annotations ??

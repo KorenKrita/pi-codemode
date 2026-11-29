@@ -194,6 +194,9 @@ export class CodemodeTelemetry {
         try {
           if (!this.dirEnsured) {
             mkdirSync(this.config.dir, { recursive: true, mode: 0o700 });
+            try {
+              chmodSync(this.config.dir, 0o700);
+            } catch {}
             this.dirEnsured = true;
           }
           await appendFile(filePath, line, { encoding: "utf8", mode: 0o600 });
