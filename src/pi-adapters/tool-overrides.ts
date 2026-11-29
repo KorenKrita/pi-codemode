@@ -537,6 +537,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : (!wasKilled ? ", exit_code=unknown" : "");
         const quiet = Boolean(params.quiet);
         let safeOutput = "";
+        let outputClipped = false;
         if (!quiet && output) {
           const redacted = redactLedgerDetail(output, Math.max(output.length + 64, 4096));
           if (redacted.length > 8192) {
@@ -544,6 +545,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             const nl = tail.indexOf("\n");
             if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
             safeOutput = `… (truncated)\n${tail}`;
+            outputClipped = true;
           } else {
             safeOutput = redacted;
           }
@@ -558,7 +560,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             status: initial.status,
             state: initial.status,
             output: quiet ? "" : safeOutput,
-            truncated: Boolean(initial.receipt?.truncated),
+            truncated: Boolean(initial.receipt?.truncated) || outputClipped,
             ...(typeof initial.receipt?.outputBytes === "number" ? { outputBytes: initial.receipt.outputBytes } : {}),
             ...(killedBy ? { killedBy } : {}),
             ...(initial.receipt?.signal ? { signal: initial.receipt.signal } : {}),

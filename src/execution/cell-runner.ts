@@ -468,6 +468,9 @@ export class CellRunner {
             }
           }
         }
+        if (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
+          rec.truncated = true;
+        }
       }
       throw structuredErr;
     };

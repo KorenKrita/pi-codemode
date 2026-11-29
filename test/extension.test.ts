@@ -2592,6 +2592,27 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedCapDiff.code).toBe("DIFF_TOO_LARGE");
       expect(parsedCapDiff.msg).toContain("split the diff");
       expect(parsedCapDiff.msg).not.toContain("increase { maxLines }");
+
+      // 22. Round-17 regressions: 8-64 KiB EXIT_NONZERO sets err.truncated=true when err.output is 8 KiB clipped,
+      //     and maxTotalChars DIFF_TOO_LARGE advises omit patch: true / git diff
+      const rR17 = await controller.executeCodemodeCall(
+        "r17-trunc-mid",
+        `
+          const out = {};
+          try { await $("python3 -c 'import sys; sys.stdout.write((\\\"L\\\"*63 + \\\"\\\\n\\\")*140); sys.exit(17)'"); }
+          catch (e) { out.mid = { code: e.code, truncated: e.truncated, outputBytes: e.outputBytes, clipped: e.output.startsWith("… (truncated)\\n") }; }
+          try { await diff("x".repeat(40000) + "\\n", "y".repeat(40000) + "\\n", { patch: true, maxLines: 4000 }); }
+          catch (e) { out.charsDiff = { code: e.code, msg: String(e.message) }; }
+          return out;
+        `,
+        undefined,
+        ctx,
+      );
+      expect(rR17.ok, rR17.text).toBe(true);
+      const parsedR17 = JSON.parse(rR17.text);
+      expect(parsedR17.mid).toEqual({ code: "EXIT_NONZERO", truncated: true, outputBytes: 8960, clipped: true });
+      expect(parsedR17.charsDiff.code).toBe("DIFF_TOO_LARGE");
+      expect(parsedR17.charsDiff.msg).toContain("omit patch: true");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
