@@ -667,4 +667,28 @@ declare const tools: {
     const doc = describeTool("demo.then", snap);
     expect(doc).toContain('mcp("demo").$call("then", args)');
   });
+
+  test("help(notes/history/grep/find/ffind) surfaces concrete parameter schemas instead of undefined type stubs", () => {
+    const snap: CatalogSnapshot = {
+      callable: [
+        { name: "grep", description: "Search content", parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] } },
+        { name: "find", description: "Find paths", parameters: { type: "object", properties: { pattern: { type: "string" } } } },
+        { name: "notes", description: "Read or update notebook.", parameters: { type: "object", properties: { sections: { type: "object" }, reviewed: { type: "boolean" } } } },
+        { name: "history", description: "Search earlier conversation.", parameters: { type: "object", properties: { query: { type: "string" }, list: { type: "boolean" } } } },
+      ],
+    };
+    const notesHelp = help("notes", snap);
+    expect(notesHelp).toContain("sections?:");
+    expect(notesHelp).toContain("reviewed?:");
+    const histHelp = help("history", snap);
+    expect(histHelp).toContain("query?:");
+    expect(histHelp).toContain("list?:");
+    const grepHelp = help("grep", snap);
+    expect(grepHelp).not.toContain("GrepArgs");
+    expect(grepHelp).toContain("structured?");
+    const findHelp = help("find", snap);
+    expect(findHelp).not.toContain("FindArgs");
+    expect(findHelp).toContain("glob?");
+    expect(help("ffind", snap)).not.toContain("FfindArgs");
+  });
 });

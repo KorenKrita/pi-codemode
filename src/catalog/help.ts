@@ -92,10 +92,10 @@ const GLOBALS = {
   diff: ["diff(oldText: string, newText: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string for two text strings (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applicable patches — labels cannot contain NUL/CR/LF/tab, patch mode enforces min context 1, default maxLines 400 [hard cap 4000], and throws DIFF_TOO_LARGE instead of truncating)."],
   edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value). Implemented as a control signal — rethrow inside catch blocks and do not return from finally."],
-  ffind: ["ffind(args: FfindArgs)", "Search paths by fuzzy frecency."],
-  find: ["find(args: FindArgs)", "Find paths by exact glob or fd matching."],
+  ffind: ["ffind(pattern: string, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit?, cursor?, structured?, includeRaw? })", "Fuzzy frecency path search (aliases find when no separate ffind tool is registered). See help(\"files\")."],
+  find: ["find(pattern: string, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit?, cursor?, structured?, includeRaw? })", "Find paths (bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching; structured: true returns { paths, cursor?, truncated, raw? }). See also find.paths() and help(\"files\")."],
   forget: ["forget(name: string): boolean", "Remove a VM binding."],
-  grep: ["grep(args: GrepArgs)", "Search file contents. With FFF, limit is a page target, not a hard row limit; follow cursor until absent."],
+  grep: ["grep(pattern: string, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? })", "Search file contents (pass literal: true or regex: true explicitly when exact semantics matter; structured: true returns { matches, cursor?, truncated, raw? }; with FFF, limit is a page target — follow cursor until absent). See help(\"files\")."],
   help: ["help(topic?: string)", "List the directory or inspect an exact topic, tool, namespace, or helper."],
   history: ["history(args: HistoryArgs)", "Query session history."],
   image: ["await image(base64DataUrl: string | { mimeType: string; data: string }): Promise<{ attached: true; mimeType: string }>", "Attach a complete PNG, JPEG, GIF, or WebP image to the cell result. Invalid image data rejects asynchronously with code: 'INVALID_IMAGE', toolName: 'image'; if an input getter throws, the promise rejects with that exception unchanged."],
@@ -109,20 +109,20 @@ const GLOBALS = {
   new_context: ["new_context(opts?: NewContextOptions)", "Schedule a context switch and end this cell."],
   notes: ["notes(args: NotesArgs)", "Access session notes."],
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
-  preview: ["preview(val: unknown, opts?: PreviewOptions): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
+  preview: ["preview(val: unknown, opts?: { maxChars?: number; maxDepth?: number; maxArrayItems?: number; maxObjectKeys?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
   read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; whole-file text preserves BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
   recycle: ["recycle()", "After this cell, reset guest globals, bindings, and `_` to reclaim memory; branch-kept helpers and session store survive."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools (default limit 15; multi-word queries AND-match; pass { full: true } for untruncated descriptions and no default limit). Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
   store: ["await store(key: string, val: unknown): Promise<void>", "Store a JSON round-trip of val under a non-empty string key for this session (survives recycle()). Standard toJSON() applies; convert raw Map/Set first. Retrieve with await load(key)."],
-  table: ["table(rows: unknown[], opts?: TableOptions): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
+  table: ["table(rows: unknown[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number }): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
   text: ["text(val: unknown)", "Emit text or a JSON representation of the value."],
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
   trash: ["trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent unless { ignoreMissing: true }."],
   undo: ["undo(path: string, steps?: number)", "Undo tracked edits (default steps=1), refusing to overwrite a mismatched file. See also undo.list(path?)."],
   vars: ["vars()", "List live variable names, kinds, and type/size summaries without invoking getters."],
-  write: ["write(path: string, content: string, opts?: WriteOptions)", "Write whole-file UTF-8 content. See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
+  write: ["write(path: string, content: string, opts?: { expectedHash?: string })", "Write whole-file UTF-8 content (auto-creates parent dirs; expectedHash is SHA-256 hex or 'absent'). See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
 } satisfies Record<(typeof HOST_GLOBAL_NAMES)[number], GlobalDoc>;
 
 const SUBHELPERS = {
@@ -135,7 +135,7 @@ const SUBHELPERS = {
   "read.lines": ["read.lines(path: string, startLine?: number, endLine?: number) | read.lines(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean })", "Read text and split it into lines (1-based inclusive range for startLine/endLine, or 1-based offset + count for { offset, limit }; lineNumbers: true formats \"N: …\" and strips leading UTF-8 BOM on line 1)."],
 
   "read.hex": ["read.hex(path: string, opts?: { offsetBytes?: number; maxBytes?: number })", "Read raw bytes as lowercase hex."],
-  "find.paths": ["find.paths(pattern: string | FindArgs, pathOrOpts?)", "Return a single-page path array; external FFF paths are absolute. No matches returns []. For cursor pagination, use find({ ..., structured: true })."],
+  "find.paths": ["find.paths(pattern: string | { pattern?, path?, glob?, exclude?, limit? }, pathOrOpts?)", "Return a single-page path array; external FFF paths are absolute. No matches returns []. For cursor pagination, use find({ ..., structured: true })."],
   "forget.all": ["forget.all(): string[]", "Remove all VM bindings and branch-kept helpers in one call without creating new top-level bindings."],
   "store.delete": ["store.delete(key: string): Promise<boolean>", "Delete a key from session storage."],
   "store.keys": ["store.keys(): Promise<string[]>", "List all keys in session storage."],
@@ -1019,8 +1019,11 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       defaultOwner.tool === adapterForTopic.tool &&
       defaultOwner.kind === adapterForTopic.kind;
     const global = sameDefaultOwner ? globalDocs.get(topic) : undefined;
-    if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
     const backingTool = toolByName(adapterForTopic.tool, snapshot);
+    if (global && backingTool && backingTool.parameters !== undefined) {
+      return `${global.join("\n")}\n\n${toolDoc(backingTool, snapshot)}`;
+    }
+    if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
     if (backingTool) return toolDoc(backingTool, snapshot);
   } else if (!defaultAdapterGlobalNames.has(topic)) {
     const global = globalDocs.get(topic);
