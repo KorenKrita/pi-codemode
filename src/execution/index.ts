@@ -47,6 +47,14 @@ export {
   type ValueConservationResult,
 } from "./arg-repair.ts";
 export {
+  CodemodeTelemetry,
+  sanitizeTelemetryJson,
+  type ArgRepairTelemetryDecision,
+  type TelemetryConfig,
+  type TelemetryContext,
+  type TelemetryEvent,
+} from "./telemetry.ts";
+export {
   CellRunner,
   type CellRunnerDeps,
   type NestedToolExecutor,

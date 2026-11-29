@@ -32,6 +32,7 @@ import { createSystemKeyStore } from "../crypto/index.ts";
 import {
   ArgRepairEngine,
   AssistantBatchLatch,
+  CodemodeTelemetry,
   CellRunner,
   findAssistantEntryIdForToolCall,
   type BranchEntryLike,
@@ -89,6 +90,7 @@ export class SessionController {
   readonly snapshotStore: SnapshotStore;
   readonly coordinator: ContinuityCoordinator;
   readonly argRepair: ArgRepairEngine;
+  readonly telemetry: CodemodeTelemetry;
 
   private readonly pi: ExtensionAPI;
   private readonly extensionPathHint?: string;
@@ -162,6 +164,7 @@ export class SessionController {
     });
 
     this.argRepair = new ArgRepairEngine(config.argRepair);
+    this.telemetry = new CodemodeTelemetry(config.telemetry);
     this.undoStore = this.createUndoStore("default", this.keyStore);
     this.jobManager = this.createJobManager("default");
   }
@@ -281,6 +284,10 @@ export class SessionController {
           details: { jobIds: active.map((j) => j.jobId) },
         },
         { triggerTurn: true, deliverAs: "followUp" },
+      );
+      this.telemetry.record(
+        { event: "runtime_lifecycle", kind: "t3_keepalive_sent", detail: `jobs=${active.length}` },
+        { sessionId: this.sessionId, branchId: this.branchId },
       );
     } catch {
       // Ignore transient status-probe errors; next tick will retry.
@@ -500,6 +507,12 @@ export class SessionController {
       );
       delivered++;
     }
+    if (delivered > 0) {
+      this.telemetry.record(
+        { event: "runtime_lifecycle", kind: "job_wakeup_delivered", detail: `count=${delivered}` },
+        { sessionId: this.sessionId, branchId: this.branchId },
+      );
+    }
     return delivered;
   }
 
@@ -612,6 +625,7 @@ export class SessionController {
       return this.vm;
     }
 
+    const vmStartT0 = performance.now();
     const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
     const branchRefs = this.extractBranchMessageRefs(this.latestBranchEntries);
     const init = await this.coordinator.initialize({
@@ -629,6 +643,15 @@ export class SessionController {
 
     this.vm = init.vm;
     this.activeContextHash.context = init.context;
+    this.telemetry.record(
+      {
+        event: "runtime_lifecycle",
+        kind: "vm_cold_start",
+        elapsedMs: Math.max(0, Math.round(performance.now() - vmStartT0)),
+        detail: `init=${init.kind}`,
+      },
+      { sessionId: this.sessionId, branchId: this.branchId },
+    );
     if (init.kind === "restored") {
       this.lastCheckpoint = init.checkpoint;
       this.initBannerPending = init.banner;
@@ -824,6 +847,7 @@ export class SessionController {
       },
       toolAdapters: this.config.toolAdapters,
       argRepair: this.argRepair,
+      telemetry: this.telemetry,
       nestedTools,
       onTerminalControl: (req, termSignal) =>
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),
@@ -897,6 +921,14 @@ export class SessionController {
             ? `VM linear memory reached ${mb} MiB (above 64 MiB cap)`
             : `VM linear memory bloat detected (${mb} MiB linear, live objects small)`;
         result.text = `${result.text}\n\n[${detail}; call recycle() to reclaim memory.]`;
+        this.telemetry.record(
+          {
+            event: "runtime_lifecycle",
+            kind: memLevel === "hard_cap" ? "vm_hard_cap" : "vm_memory_bloat",
+            detail: `${mb}MiB`,
+          },
+          { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
+        );
       }
     }
 
@@ -1134,6 +1166,10 @@ export class SessionController {
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
     this.initBannerPending = null;
+    this.telemetry.record(
+      { event: "runtime_lifecycle", kind: "vm_recycle" },
+      { sessionId: this.sessionId, branchId: this.branchId },
+    );
     await this.ensureVmInitialized(ctx, { skipSnapshotRestore: true });
   }
 
@@ -1172,6 +1208,7 @@ export class SessionController {
       this.vm = null;
     }
     await this.jobManager.disposeAllAttached();
+    await this.telemetry.flush();
   }
 }
 

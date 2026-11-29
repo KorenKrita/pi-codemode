@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { ToolAdapterSpec } from "../catalog/index.ts";
 import { findAdapterByTool, normalizeArgsAgainstSchema } from "../catalog/index.ts";
 import { redactLedgerDetail, type ToolValidationHooks } from "./ledger.ts";
+import type { ArgRepairTelemetryDecision } from "./telemetry.ts";
 
 export type ArgRepairEffort = "none" | "low" | "medium" | "high";
 export type ArgRepairApi = "openai-responses" | "openai-completions";
@@ -38,10 +39,14 @@ export interface ArgRepairNotice {
 
 export interface ArgRepairResult {
   action: "replay" | "suggest" | "none";
+  decision: ArgRepairTelemetryDecision;
   repairedArgs?: unknown;
+  candidateArgs?: unknown;
   changes?: string[];
   risk?: ToolRiskClass;
   classificationSource?: "static" | "annotation" | "cache" | "llm";
+  model: string;
+  effort: ArgRepairEffort;
   reason?: string;
   elapsedMs: number;
 }
@@ -1066,19 +1071,19 @@ export class ArgRepairEngine {
     rawArgs: unknown,
     validationError: string,
     parentSignal?: AbortSignal,
-  ): Promise<{ args: unknown; changes: string[] } | { rejectReason: string }> {
+  ): Promise<{ args: unknown; changes: string[] } | { rejectReason: string; decision: "skipped" | "rejected_by_model" | "error" }> {
     const schemaStr = JSON.stringify(meta.parameters ?? {});
     if (schemaStr.length > MAX_REPAIR_SCHEMA_CHARS) {
-      return { rejectReason: "tool schema too large for argument repair" };
+      return { decision: "skipped", rejectReason: "tool schema too large for argument repair" };
     }
     let rawArgsStr: string;
     try {
       rawArgsStr = JSON.stringify(rawArgs);
     } catch {
-      return { rejectReason: "raw arguments are not JSON-serializable" };
+      return { decision: "skipped", rejectReason: "raw arguments are not JSON-serializable" };
     }
     if (!rawArgsStr || rawArgsStr.length > MAX_REPAIR_ARGS_CHARS) {
-      return { rejectReason: "raw arguments too large for argument repair" };
+      return { decision: "skipped", rejectReason: "raw arguments too large for argument repair" };
     }
 
     const payload = JSON.stringify({
@@ -1099,11 +1104,12 @@ export class ArgRepairEngine {
         userPrompt: payload,
         signal: bounded.signal,
       });
-      if (!raw) return { rejectReason: "repair model returned empty response" };
+      if (!raw) return { decision: "error", rejectReason: "repair model returned empty response" };
       const parsed = parseJsonStrict(raw);
-      if (!parsed) return { rejectReason: "repair model returned invalid JSON" };
+      if (!parsed) return { decision: "error", rejectReason: "repair model returned invalid JSON" };
       if (parsed.fixable !== true || !parsed.args || typeof parsed.args !== "object") {
         return {
+          decision: "rejected_by_model",
           rejectReason:
             typeof parsed.reason === "string" ? parsed.reason : "model declined to repair",
         };
@@ -1116,7 +1122,7 @@ export class ArgRepairEngine {
         : [];
       return { args: parsed.args, changes };
     } catch (err) {
-      return { rejectReason: err instanceof Error ? err.message : String(err) };
+      return { decision: "error", rejectReason: err instanceof Error ? err.message : String(err) };
     } finally {
       bounded.cleanup();
     }
@@ -1135,14 +1141,15 @@ export class ArgRepairEngine {
     signal?: AbortSignal;
   }): Promise<ArgRepairResult> {
     const t0 = performance.now();
+    const baseMeta = { model: this.config.model, effort: this.config.effort };
     if (!this.config.enabled || input.signal?.aborted) {
-      return { action: "none", elapsedMs: 0 };
+      return { action: "none", decision: "skipped", ...baseMeta, elapsedMs: 0 };
     }
     if (input.meta.isBuiltin || HARD_EXCLUDED_TOOLS.has(input.meta.name)) {
-      return { action: "none", elapsedMs: 0, reason: "builtin tool excluded" };
+      return { action: "none", decision: "skipped", ...baseMeta, elapsedMs: 0, reason: "builtin tool excluded" };
     }
     if (!input.meta.parameters || !hasRepairableInput(input.rawArgs)) {
-      return { action: "none", elapsedMs: 0, reason: "nothing in rawArgs to repair" };
+      return { action: "none", decision: "skipped", ...baseMeta, elapsedMs: 0, reason: "nothing in rawArgs to repair" };
     }
 
     const staticRisk = this.resolveStaticRisk(input.meta, input.adapters);
@@ -1155,7 +1162,15 @@ export class ArgRepairEngine {
 
     const elapsedMs = Math.max(0, Math.round(performance.now() - t0));
     if ("rejectReason" in repairOutcome) {
-      return { action: "none", elapsedMs, reason: repairOutcome.rejectReason };
+      return {
+        action: "none",
+        decision: repairOutcome.decision,
+        ...baseMeta,
+        risk: riskOutcome.risk,
+        classificationSource: riskOutcome.source,
+        elapsedMs,
+        reason: repairOutcome.rejectReason,
+      };
     }
 
     // Apply the same deterministic schema normalization that direct calls use before validation & conservation.
@@ -1170,6 +1185,12 @@ export class ArgRepairEngine {
     } catch (err) {
       return {
         action: "none",
+        decision: "rejected_by_validation",
+        ...baseMeta,
+        candidateArgs,
+        changes: repairOutcome.changes,
+        risk: riskOutcome.risk,
+        classificationSource: riskOutcome.source,
         elapsedMs,
         reason: `prepareArguments rejected repaired args: ${err instanceof Error ? err.message : String(err)}`,
       };
@@ -1178,6 +1199,12 @@ export class ArgRepairEngine {
     if (!validation.valid) {
       return {
         action: "none",
+        decision: "rejected_by_validation",
+        ...baseMeta,
+        candidateArgs,
+        changes: repairOutcome.changes,
+        risk: riskOutcome.risk,
+        classificationSource: riskOutcome.source,
         elapsedMs,
         reason: `schema validation rejected repaired args: ${validation.error ?? "invalid"}`,
       };
@@ -1192,14 +1219,24 @@ export class ArgRepairEngine {
     if (!conservation.ok) {
       return {
         action: "none",
+        decision: "rejected_by_conservation",
+        ...baseMeta,
+        candidateArgs,
+        changes: repairOutcome.changes,
+        risk: riskOutcome.risk,
+        classificationSource: riskOutcome.source,
         elapsedMs,
         reason: `conservation guard rejected repair: ${conservation.reason}`,
       };
     }
 
+    const action = riskOutcome.risk === "read_only" ? "replay" : "suggest";
     return {
-      action: riskOutcome.risk === "read_only" ? "replay" : "suggest",
+      action,
+      decision: action,
+      ...baseMeta,
       repairedArgs: candidateArgs,
+      candidateArgs,
       changes: repairOutcome.changes,
       risk: riskOutcome.risk,
       classificationSource: riskOutcome.source,

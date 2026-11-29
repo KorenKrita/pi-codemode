@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseToolAdapters, type FallbackConfig, type ToolAdapterSpec } from "../catalog/index.ts";
 import type { SnapshotMode } from "../continuity/index.ts";
-import type { ArgRepairApi, ArgRepairConfig, ArgRepairEffort } from "../execution/index.ts";
+import type { ArgRepairApi, ArgRepairConfig, ArgRepairEffort, TelemetryConfig } from "../execution/index.ts";
 
 export type UndoStorageMode = "memory" | "encrypted-disk";
 
@@ -27,6 +27,7 @@ export interface CodemodeConfig {
     blockImages: boolean;
   };
   argRepair: ArgRepairConfig;
+  telemetry: TelemetryConfig;
 }
 
 export interface RawSettingsLike {
@@ -49,6 +50,7 @@ export interface RawSettingsLike {
     defaultCpuBudgetMs?: unknown;
     t3KeepAliveMs?: unknown;
     argRepair?: unknown;
+    telemetry?: unknown;
   };
 }
 
@@ -100,6 +102,30 @@ function parseArgRepairConfig(
     nonReadOnlyTools: parseStringArray(rec.nonReadOnlyTools),
     ...(cachePath ? { cachePath } : {}),
   };
+}
+
+function parseTelemetryConfig(
+  raw: unknown,
+  baseDir: string,
+  env: NodeJS.ProcessEnv,
+): TelemetryConfig {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const envEnabled = env.PI_CODEMODE_TELEMETRY;
+  const enabled =
+    envEnabled === "1" || envEnabled === "true"
+      ? true
+      : envEnabled === "0" || envEnabled === "false"
+        ? false
+        : rec.enabled !== false;
+  const dir =
+    typeof rec.dir === "string" && rec.dir.trim().length > 0
+      ? rec.dir.trim()
+      : join(baseDir, "telemetry");
+  const maxPayloadChars =
+    typeof rec.maxPayloadChars === "number" && Number.isFinite(rec.maxPayloadChars) && rec.maxPayloadChars >= 120
+      ? Math.min(8_000, Math.trunc(rec.maxPayloadChars))
+      : 1_200;
+  return { enabled, dir, maxPayloadChars };
 }
 
 function parseKeepAliveMs(envVal: string | undefined, settingVal: unknown): number {
@@ -178,5 +204,6 @@ export function resolveCodemodeConfig(
       blockImages: settings?.images?.blockImages === true,
     },
     argRepair: parseArgRepairConfig(cm.argRepair, baseDir, env),
+    telemetry: parseTelemetryConfig(cm.telemetry, baseDir, env),
   };
 }

@@ -1,0 +1,294 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ArgRepairEngine,
+  AssistantBatchLatch,
+  CellRunner,
+  CodemodeTelemetry,
+  type NestedToolExecutor,
+} from "../src/execution/index.ts";
+import { UndoStore } from "../src/files/index.ts";
+import { JobManager } from "../src/jobs/index.ts";
+import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
+import { VmClient } from "../src/runtime/index.ts";
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pi-codemode-telemetry-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("CodemodeTelemetry + CellRunner unified friction logging", () => {
+  test("records arg_repair (before/decision/after for replay, suggest, conservation reject, model reject), schema_normalize, tool_failure, discovery_lookup, cell_summary, and redacts secrets with 0600 file mode", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "telemetry");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const searchSchema = {
+      type: "object",
+      required: ["query"],
+      additionalProperties: false,
+      properties: { query: { type: "string" }, maxItems: { type: "integer" } },
+    };
+    const sendSchema = {
+      type: "object",
+      required: ["to", "message"],
+      additionalProperties: false,
+      properties: { to: { type: "string" }, message: { type: "string" } },
+    };
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: () => true,
+      getToolSchema: (name) => {
+        if (name === "search_docs") {
+          return { description: "Search docs", parameters: searchSchema, annotations: { readOnlyHint: true } };
+        }
+        if (name === "send_msg") {
+          return { description: "Send chat message", parameters: sendSchema, annotations: { readOnlyHint: false } };
+        }
+        return undefined;
+      },
+      getValidationHooks: (name) => ({
+        exists: name === "search_docs" || name === "send_msg",
+        validateArguments: (a) => {
+          const rec = a as Record<string, unknown>;
+          if (name === "search_docs") {
+            return typeof rec?.query === "string" && Object.keys(rec).every((k) => k === "query" || k === "maxItems")
+              ? { valid: true }
+              : { valid: false, error: "missing query" };
+          }
+          if (name === "send_msg") {
+            return typeof rec?.to === "string" && typeof rec?.message === "string" && Object.keys(rec).every((k) => k === "to" || k === "message")
+              ? { valid: true }
+              : { valid: false, error: "missing message" };
+          }
+          return { valid: false, error: "not found" };
+        },
+      }),
+      executeTool: async (name, args) => {
+        const rec = args as Record<string, unknown>;
+        if (name === "search_docs") {
+          if (typeof rec?.query === "string" && Object.keys(rec).every((k) => k === "query" || k === "maxItems")) {
+            return { isError: false, text: `hits:${rec.query}` };
+          }
+          return { isError: true, immediate: true, text: "Validation failed: missing query" };
+        }
+        if (name === "send_msg") {
+          return { isError: true, immediate: true, text: "Validation failed: missing message" };
+        }
+        return { isError: true, immediate: true, text: "not found" };
+      },
+    };
+
+    const argRepair = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        const input = JSON.parse(req.userPrompt);
+        if (input.tool === "search_docs" && input.rawArgs?.dropMe) {
+          // Deliberately drop dropMe so conservation guard rejects it!
+          return JSON.stringify({
+            fixable: true,
+            args: { query: input.rawArgs.q },
+            changes: ["dropped dropMe"],
+          });
+        }
+        if (input.tool === "search_docs" && input.rawArgs?.declineMe) {
+          return JSON.stringify({ fixable: false, reason: "ambiguous query" });
+        }
+        if (input.tool === "search_docs") {
+          return JSON.stringify({
+            fixable: true,
+            args: { query: input.rawArgs.q },
+            changes: ["renamed q -> query (Bearer abcdef0123456789SECRET)"],
+          });
+        }
+        if (input.tool === "send_msg") {
+          return JSON.stringify({
+            fixable: true,
+            args: { to: input.rawArgs.to, message: input.rawArgs.text },
+            changes: ["renamed text -> message"],
+          });
+        }
+        return JSON.stringify({ fixable: false, reason: "nope" });
+      },
+    );
+
+    const runner = new CellRunner({
+      sessionId: "sess-tel",
+      branchId: "br-tel",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "search_docs", description: "Search docs", parameters: searchSchema },
+          { name: "send_msg", description: "Send chat message", parameters: sendSchema },
+        ],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair,
+      telemetry,
+      nestedTools,
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // Cell 1: schema_normalize hit + discovery_lookup + read-only arg_repair replay with secret redaction
+      const c1 = await runner.run({
+        toolCallId: "tc-1",
+        assistantEntryId: "a-1",
+        source: `
+          await help("files");
+          await searchTools("nonexistent_xyz_tool");
+          await tools.search_docs({ query: "direct", max_items: 5 });
+          return await tools.search_docs({ q: "Bearer abcdef0123456789SECRET" });
+        `,
+      });
+      expect(c1.ok).toBe(true);
+
+      // Cell 2: write tool suggest + conservation reject + model reject (all caught inside try/catch!)
+      const c2 = await runner.run({
+        toolCallId: "tc-2",
+        assistantEntryId: "a-2",
+        source: `
+          const errs = [];
+          for (const call of [
+            () => tools.send_msg({ to: "alice", text: "hi" }),
+            () => tools.search_docs({ q: "x", dropMe: true }),
+            () => tools.search_docs({ declineMe: "y" }),
+          ]) {
+            try { await call(); } catch (e) { errs.push(e.code); }
+          }
+          return errs;
+        `,
+      });
+      expect(c2.ok).toBe(true);
+
+      await telemetry.flush();
+    } finally {
+      await vm.dispose();
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    expect(files).toHaveLength(1);
+    const filePath = join(telDir, files[0]!);
+    expect(statSync(filePath).mode & 0o777).toBe(0o600);
+
+    const rawText = readFileSync(filePath, "utf8");
+    // No secret leakage anywhere in telemetry JSONL!
+    expect(rawText).not.toContain("abcdef0123456789SECRET");
+    expect(rawText).toContain("[REDACTED]");
+
+    const events = rawText
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>);
+
+    // 1. Check arg_repair events cover all 4 decisions (replay, suggest, rejected_by_conservation, rejected_by_model)
+    const repairs = events.filter((e) => e.event === "arg_repair");
+    expect(repairs).toHaveLength(4);
+    expect(repairs[0]).toMatchObject({
+      toolName: "search_docs",
+      decision: "replay",
+      replayOutcome: "ok",
+      risk: "read_only",
+      classificationSource: "annotation",
+      model: "gpt-6-sol",
+      effort: "low",
+    });
+    expect(repairs[0]!.rawArgs).toContain("[REDACTED]");
+    expect(repairs[0]!.repairedArgs).toContain("[REDACTED]");
+
+    expect(repairs[1]).toMatchObject({
+      toolName: "send_msg",
+      decision: "suggest",
+      replayOutcome: "not_replayed",
+      risk: "write",
+    });
+    expect(repairs[1]!.rawArgs).toContain('"text":"hi"');
+    expect(repairs[1]!.repairedArgs).toContain('"message":"hi"');
+
+    expect(repairs[2]).toMatchObject({
+      toolName: "search_docs",
+      decision: "rejected_by_conservation",
+      replayOutcome: "not_replayed",
+    });
+    expect(repairs[2]!.rawArgs).toContain('"dropMe":true');
+    expect(repairs[2]!.repairedArgs).toContain('"query":"x"');
+    expect(repairs[2]!.rejectReason).toContain("conservation guard");
+
+    expect(repairs[3]).toMatchObject({
+      toolName: "search_docs",
+      decision: "rejected_by_model",
+      replayOutcome: "not_replayed",
+      rejectReason: "ambiguous query",
+    });
+
+    // 2. schema_normalize hit recorded for max_items -> maxItems
+    const norms = events.filter((e) => e.event === "schema_normalize");
+    expect(norms.length).toBeGreaterThanOrEqual(1);
+    expect(norms[0]).toMatchObject({ toolName: "search_docs", rawKind: "object" });
+
+    // 3. discovery_lookup recorded (including zero-hit searchTools)
+    const lookups = events.filter((e) => e.event === "discovery_lookup");
+    expect(lookups.some((l) => l.helper === "help" && l.target === "files")).toBe(true);
+    expect(lookups.some((l) => l.helper === "searchTools" && l.target === "nonexistent_xyz_tool" && l.hitCount === 0)).toBe(true);
+
+    // 4. tool_failure recorded even though cell 2 caught errors in try/catch
+    const fails = events.filter((e) => e.event === "tool_failure");
+    expect(fails.length).toBeGreaterThanOrEqual(3);
+
+    // 5. cell_summary recorded for both cells
+    const summaries = events.filter((e) => e.event === "cell_summary");
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]).toMatchObject({ ok: true, argRepairCount: 1 });
+    expect(summaries[1]).toMatchObject({ ok: true, argRepairCount: 3 });
+
+    // 6. Offline analysis script runs cleanly on the generated telemetry dir
+    const statsOut = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", telDir], {
+      cwd: join(import.meta.dir, ".."),
+      encoding: "utf8",
+    });
+    expect(statsOut).toContain("Arg Repair: 4 attempts");
+    expect(statsOut).toContain("rejected_by_conservation");
+    expect(statsOut).toContain("Zero-hit queries");
+  });
+
+  test("respects telemetry opt-out via settings and PI_CODEMODE_TELEMETRY=0", () => {
+    const def = resolveCodemodeConfig({}, {});
+    expect(def.telemetry.enabled).toBe(true);
+    expect(def.telemetry.dir).toContain("telemetry");
+
+    const disabledSetting = resolveCodemodeConfig({ codemode: { telemetry: { enabled: false } } }, {});
+    expect(disabledSetting.telemetry.enabled).toBe(false);
+
+    const disabledEnv = resolveCodemodeConfig({ codemode: { telemetry: { enabled: true } } }, { PI_CODEMODE_TELEMETRY: "0" });
+    expect(disabledEnv.telemetry.enabled).toBe(false);
+  });
+});

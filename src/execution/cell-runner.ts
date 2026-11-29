@@ -54,6 +54,10 @@ import {
   type TerminalControlKind,
 } from "./latch.ts";
 import {
+  type CodemodeTelemetry,
+  sanitizeTelemetryJson,
+} from "./telemetry.ts";
+import {
   type ArgRepairEngine,
   type ArgRepairNotice,
   formatArgRepairNotice,
@@ -133,6 +137,7 @@ export interface CellRunnerDeps {
   appendKeepEntry: (entry: KeepBranchEntry) => void;
   toolAdapters?: readonly ToolAdapterSpec[];
   argRepair?: ArgRepairEngine;
+  telemetry?: CodemodeTelemetry;
   nestedTools: NestedToolExecutor;
   onTerminalControl: TerminalControlHandler;
   onOutput?: (event: CellOutputEvent) => void;
@@ -193,9 +198,26 @@ export class CellRunner {
     const defaultWaitForMs = input.defaultWaitForMs ?? DEFAULT_WAIT_FOR_MS;
 
     // 1. Check sibling Batch Latch BEFORE touching VM or emitting any effect (SPEC §1.2.2)
+    const cellStartedAt = performance.now();
+    const telCtx = { sessionId: this.deps.sessionId, branchId: this.deps.branchId, toolCallId };
+    const emitTel = (ev: Parameters<CodemodeTelemetry["record"]>[0]) => this.deps.telemetry?.record(ev, telCtx);
+
     if (assistantEntryId) {
       const latched = this.deps.batchLatch.checkSibling(assistantEntryId, toolCallId);
       if (latched) {
+        emitTel({
+          event: "cell_summary",
+          ok: true,
+          skippedByLatch: true,
+          elapsedMs: 0,
+          nestedCallCount: 0,
+          outputChars: BATCH_LATCH_SKIPPED_TEXT.length,
+          truncated: false,
+          lintWarningCount: 0,
+          discardedBindingsCount: 0,
+          argRepairCount: 0,
+          jobPending: false,
+        });
         return {
           ok: true,
           skippedByLatch: true,
@@ -213,6 +235,9 @@ export class CellRunner {
     const ledger = new EffectLedger();
     const images: Array<{ data: string; mimeType: string }> = [];
     const argRepairNotices: ArgRepairNotice[] = [];
+    let argRepairAttempts = 0;
+    let lastFailedToolName: string | undefined;
+    let lastFailedErrorCode: string | undefined;
     const preparedModifies = new Map<string, PreparedModify>();
     const launchedJobIds: string[] = [];
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -336,6 +361,20 @@ export class CellRunner {
       const normalizedArgs = toolSchema?.parameters
         ? normalizeArgsAgainstSchema(args, toolSchema.parameters, extraOpts)
         : args;
+      if (normalizedArgs !== args) {
+        const rawObj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+        const normObj =
+          normalizedArgs && typeof normalizedArgs === "object" && !Array.isArray(normalizedArgs)
+            ? (normalizedArgs as Record<string, unknown>)
+            : null;
+        emitTel({
+          event: "schema_normalize",
+          toolName,
+          rawKind: rawObj ? "object" : "primitive",
+          ...(rawObj ? { rawKeys: Object.keys(rawObj) } : {}),
+          ...(normObj ? { normalizedKeys: Object.keys(normObj) } : {}),
+        });
+      }
       const validationArgsSnapshot = cloneArgsForValidation(normalizedArgs);
       let outcome: NestedToolOutcome;
       const readOnlyFailAdvice = isReadOnlyLedgerToolCall(toolName, normalizedArgs, adapters) ? "safe_retry" : undefined;
@@ -422,6 +461,7 @@ export class CellRunner {
         ) {
           const schemaForRepair = this.deps.nestedTools.getToolSchema(toolName);
           if (schemaForRepair?.parameters && !schemaForRepair.isBuiltin) {
+            argRepairAttempts++;
             const repair = await this.deps.argRepair.attemptRepair({
               meta: {
                 name: toolName,
@@ -436,6 +476,36 @@ export class CellRunner {
               adapters,
               signal: effectiveSignal ? AbortSignal.any([effectiveSignal, cellAbort.signal]) : cellAbort.signal,
             });
+            const telMax = this.deps.telemetry?.config.maxPayloadChars ?? 1_200;
+            const telRawArgs = sanitizeTelemetryJson(validationArgsSnapshot, telMax);
+            const telAfterArgs =
+              repair.repairedArgs !== undefined
+                ? sanitizeTelemetryJson(repair.repairedArgs, telMax)
+                : repair.candidateArgs !== undefined
+                  ? sanitizeTelemetryJson(repair.candidateArgs, telMax)
+                  : undefined;
+            const recordRepairTel = (
+              replayOutcome: "ok" | "error" | "aborted" | "not_replayed",
+              replayErrorHead?: string,
+            ) => {
+              emitTel({
+                event: "arg_repair",
+                toolName,
+                validationError: cls.reason ?? outcome.text,
+                rawArgs: telRawArgs,
+                decision: repair.decision,
+                ...(repair.reason ? { rejectReason: repair.reason } : {}),
+                ...(telAfterArgs !== undefined ? { repairedArgs: telAfterArgs } : {}),
+                ...(repair.changes && repair.changes.length > 0 ? { changes: repair.changes } : {}),
+                ...(repair.risk ? { risk: repair.risk } : {}),
+                ...(repair.classificationSource ? { classificationSource: repair.classificationSource } : {}),
+                model: repair.model,
+                effort: repair.effort,
+                elapsedMs: repair.elapsedMs,
+                replayOutcome,
+                ...(replayErrorHead ? { replayErrorHead } : {}),
+              });
+            };
             if (repair.action === "replay" && repair.repairedArgs !== undefined) {
               // Re-check admission & abort AFTER awaiting the repair LLM so we never launch a tool
               // after the cell has been sealed (e.g. concurrent terminal control, timeout, or abort).
@@ -449,6 +519,7 @@ export class CellRunner {
                   ? "Operation aborted during arg-repair"
                   : `skipped: cell admission closed during arg-repair (${admission.closeDetail ?? admission.closeReason})`;
                 ledger.recordNotStarted({ toolName, op: `${op}:repaired`, detail: reason });
+                recordRepairTel("aborted", reason);
                 throw new Error(reason);
               }
               const sentSummary = summarizeArgsRedacted(validationArgsSnapshot);
@@ -478,6 +549,7 @@ export class CellRunner {
                   retryAdvice: effectiveSignal?.aborted ? undefined : "safe_retry",
                   detail: msg,
                 });
+                recordRepairTel(effectiveSignal?.aborted ? "aborted" : "error", msg.split(/\r?\n/, 1)[0]);
                 const annotatedMsg = `${msg}\n\n[arg-repair attempted with: ${usedSummary}]`;
                 if (replayErr instanceof Error) {
                   const wrapped = new Error(annotatedMsg);
@@ -495,6 +567,7 @@ export class CellRunner {
                   status: "ok",
                   detail: redactLedgerDetail(`repaired(${safeChanges.join("; ") || "schema"}): ${baseDetail}`),
                 });
+                recordRepairTel("ok");
                 return replayOutcome;
               }
               const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
@@ -503,12 +576,14 @@ export class CellRunner {
                 retryAdvice: replayStatus === "failed" ? "safe_retry" : undefined,
                 detail: replayOutcome.text,
               });
+              recordRepairTel(replayStatus === "killed" ? "aborted" : "error", replayOutcome.text.split(/\r?\n/, 1)[0]);
               throw makeStructuredOutcomeError(
                 toolName,
                 replayOutcome,
                 `${replayOutcome.text}\n\n[arg-repair attempted with: ${usedSummary}]`,
               );
             }
+            recordRepairTel("not_replayed");
             if (repair.action === "suggest" && repair.repairedArgs !== undefined) {
               const suggestedJson = summarizeArgsRedacted(repair.repairedArgs, 1200);
               const safeChanges = (repair.changes ?? []).map((c) => redactLedgerDetail(c, 200));
@@ -518,10 +593,22 @@ export class CellRunner {
           }
         }
 
-        ledger.finish(effectId, {
+        const immEntry = ledger.finish(effectId, {
           status: cls.status,
           retryAdvice: cls.status === "failed" ? readOnlyFailAdvice : undefined,
           detail: cls.reason ?? outcome.text,
+        });
+        lastFailedToolName = toolName;
+        lastFailedErrorCode = immediateCode;
+        emitTel({
+          event: "tool_failure",
+          toolName,
+          op,
+          immediate: true,
+          status: cls.status,
+          errorCode: immediateCode,
+          errorHead: (cls.reason ?? outcome.text).split(/\r?\n/, 1)[0] ?? "",
+          elapsedMs: immEntry?.elapsedMs ?? 0,
         });
         if (cls.status === "failed") {
           if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
@@ -565,13 +652,28 @@ export class CellRunner {
         const firstLine = outcome.text.split(/\r?\n/, 1)[0] ?? "Command failed";
         errText = firstLine.includes("(quiet)") ? firstLine : `${firstLine.replace(/:$/, "")} (quiet)`;
       }
-      ledger.finish(effectId, {
+      const bodyFailEntry = ledger.finish(effectId, {
         status: wasKilled ? "killed" : "failed",
         retryAdvice: wasKilled ? undefined : readOnlyFailAdvice,
         detail: errText,
         jobId: errJobId,
       });
       const structuredErr = makeStructuredOutcomeError(toolName, outcome, errText);
+      const errCode = typeof (structuredErr as unknown as { code?: unknown }).code === "string"
+        ? (structuredErr as unknown as { code: string }).code
+        : undefined;
+      lastFailedToolName = toolName;
+      lastFailedErrorCode = errCode;
+      emitTel({
+        event: "tool_failure",
+        toolName,
+        op,
+        immediate: false,
+        status: wasKilled ? "killed" : "failed",
+        ...(errCode ? { errorCode: errCode } : {}),
+        errorHead: errText.split(/\r?\n/, 1)[0] ?? "",
+        elapsedMs: bodyFailEntry?.elapsedMs ?? 0,
+      });
       if (toolName === "bash") {
         const rec = structuredErr as unknown as Record<string, unknown>;
         const failedJobId = typeof rec.jobId === "string" ? rec.jobId : errJobId;
@@ -2155,32 +2257,55 @@ export class CellRunner {
         }
 
         // ---- Unified Discovery & Help ----
-        case "help":
-          return help(args[0] == null ? undefined : String(args[0]), liveCatalog());
-        case "searchTools":
-          return searchTools(
-            String(args[0] ?? ""),
+        case "help": {
+          const topic = args[0] == null ? undefined : String(args[0]);
+          const res = help(topic, liveCatalog());
+          emitTel({ event: "discovery_lookup", helper: "help", target: topic ?? "(index)" });
+          return res;
+        }
+        case "searchTools": {
+          const q = String(args[0] ?? "");
+          const res = searchTools(
+            q,
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
               ? (args[1] as { namespace?: string; limit?: number; full?: boolean; nameOnly?: boolean; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean })
               : undefined,
           );
-        case "describeTool":
-          return describeTool(
-            String(args[0] ?? ""),
+          const hitCount = Array.isArray(res) ? res.length : typeof res === "string" && /^No tools matching/i.test(res) ? 0 : undefined;
+          emitTel({ event: "discovery_lookup", helper: "searchTools", target: q, ...(hitCount !== undefined ? { hitCount } : {}) });
+          return res;
+        }
+        case "describeTool": {
+          const name = String(args[0] ?? "");
+          const res = describeTool(
+            name,
             liveCatalog(),
             args[1] != null && typeof args[1] === "object" ? (args[1] as { signatureOnly?: boolean; argsOnly?: boolean }) : undefined,
           );
-        case "describeToolSchema":
-          return describeToolSchema(String(args[0] ?? ""), liveCatalog());
-        case "describeNamespace":
-          return describeNamespace(
-            args[0] == null ? undefined : String(args[0]),
+          const hitCount = typeof res === "string" && /^Tool ".+" not found/i.test(res) ? 0 : 1;
+          emitTel({ event: "discovery_lookup", helper: "describeTool", target: name, hitCount });
+          return res;
+        }
+        case "describeToolSchema": {
+          const name = String(args[0] ?? "");
+          const res = describeToolSchema(name, liveCatalog());
+          emitTel({ event: "discovery_lookup", helper: "describeToolSchema", target: name, hitCount: res ? 1 : 0 });
+          return res;
+        }
+        case "describeNamespace": {
+          const ns = args[0] == null ? undefined : String(args[0]);
+          const res = describeNamespace(
+            ns,
             liveCatalog(),
             args[1] != null && typeof args[1] === "object"
               ? (args[1] as { full?: boolean; filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; structured?: boolean })
               : undefined,
           );
+          const hitCount = typeof res === "string" && /^Namespace ".+" not found|^No live MCP/i.test(res) ? 0 : undefined;
+          emitTel({ event: "discovery_lookup", helper: "describeNamespace", target: ns ?? "(all)", ...(hitCount !== undefined ? { hitCount } : {}) });
+          return res;
+        }
 
         case "models_classify":
         case "models_generate_images": {
@@ -2326,6 +2451,34 @@ export class CellRunner {
     const ledgerEntries = ledger.snapshot();
     const outText = formatCellOutputs(cellExec.outputs);
 
+    const recordCellSummary = (opts: {
+      ok: boolean;
+      text: string;
+      truncated: boolean;
+      jobPending: boolean;
+      terminalControl?: string;
+    }) => {
+      emitTel({
+        event: "cell_summary",
+        ok: opts.ok,
+        ...(!opts.ok && cellExec.errorKind ? { errorKind: cellExec.errorKind } : {}),
+        ...(!opts.ok && lastFailedErrorCode ? { errorCode: lastFailedErrorCode } : {}),
+        ...(!opts.ok && lastFailedToolName ? { failedToolName: lastFailedToolName } : {}),
+        elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
+        nestedCallCount: ledgerEntries.length,
+        outputChars: opts.text.length,
+        truncated: opts.truncated,
+        lintWarningCount: cellExec.lintWarnings.length,
+        ...(cellExec.lintWarnings.length > 0
+          ? { lintWarnings: cellExec.lintWarnings.map((w) => w.message) }
+          : {}),
+        discardedBindingsCount: cellExec.discardedBindings.length,
+        argRepairCount: argRepairAttempts,
+        jobPending: opts.jobPending,
+        ...(opts.terminalControl ? { terminalControl: opts.terminalControl } : {}),
+      });
+    };
+
     // Execute terminal control AFTER guest cell ends (still within outer codemode call, SPEC §1.2.3)
     if (pendingTerminal) {
       const { kind, adapter, args } = pendingTerminal as {
@@ -2353,9 +2506,17 @@ export class CellRunner {
       }
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
+      const joined = sections.join("\n\n");
+      recordCellSummary({
+        ok: !termOutcome.isError,
+        text: joined,
+        truncated: joined.includes("[output truncated"),
+        jobPending: false,
+        terminalControl: kind,
+      });
       return {
         ok: !termOutcome.isError,
-        text: sections.join("\n\n"),
+        text: joined,
         images,
         ledger: ledgerEntries,
         outputs: cellExec.outputs,
@@ -2375,9 +2536,16 @@ export class CellRunner {
       }
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
+      const joined = sections.join("\n\n");
+      recordCellSummary({
+        ok: true,
+        text: joined,
+        truncated: joined.includes("[output truncated"),
+        jobPending: true,
+      });
       return {
         ok: true,
-        text: sections.join("\n\n"),
+        text: joined,
         images,
         ledger: ledgerEntries,
         outputs: cellExec.outputs,
@@ -2429,9 +2597,16 @@ export class CellRunner {
     }
 
     const finalText = sections.join("\n\n") || "(no output)";
+    const deliveredText = cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens) : finalText;
+    recordCellSummary({
+      ok: cellExec.ok,
+      text: deliveredText,
+      truncated: deliveredText !== finalText || deliveredText.includes("[output truncated"),
+      jobPending: false,
+    });
     return {
       ok: cellExec.ok,
-      text: cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens) : finalText,
+      text: deliveredText,
       images,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
