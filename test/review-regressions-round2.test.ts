@@ -591,20 +591,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(flushed).toBe(1);
       expect(sentMessages.map((m) => m.msg.details.jobId)).toEqual(["j-mine"]);
 
-      // B4-B12: /codemode unknown subcommand prints warning & purge cancellation respects confirm=false
-      const cmd = commands.get("codemode");
-      const notices: Array<{ msg: string; level: string }> = [];
-      await cmd.handler("bogus", {
-        hasUI: true,
-        ui: { notify: (msg: string, level: string) => notices.push({ msg, level }), confirm: async () => false },
-      });
-      expect(notices.some((n) => n.level === "warning" && n.msg.includes("Usage:"))).toBe(true);
-
-      await cmd.handler("purge", {
-        hasUI: true,
-        ui: { notify: (msg: string, level: string) => notices.push({ msg, level }), confirm: async () => false },
-      });
-      expect(notices.some((n) => n.msg.includes("Cancelled"))).toBe(true);
+      // pi-codemode registers zero slash commands to keep the user's command palette clean
+      expect(commands.size).toBe(0);
 
       // Round-2 B4: case-distinct sessionIds (ReviewA vs reviewa) get isolated job receiptDirs even on APFS
       const makeSessionCtx = (sid: string) => ({

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CORE_CODEMODE_DESCRIPTION } from "./catalog/index.ts";
 import { extractReachesTools, stripPostludeRawBlocks } from "./source/index.ts";
@@ -188,79 +188,6 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       }
     });
 
-    // 4. User commands (`/codemode purge | undo-purge | library | status | recycle`)
-    pi.registerCommand("codemode", {
-      description: "Manage pi-codemode runtime, snapshots, undo history, and personal helper library",
-      async handler(args: string, ctx: ExtensionContext) {
-        const trimmed = args.trim();
-        const sub = trimmed ? trimmed.split(/\s+/)[0]! : "status";
-        if (sub === "purge") {
-          if (ctx.hasUI && typeof ctx.ui?.confirm === "function") {
-            const ok = await ctx.ui.confirm(
-              "Purge all pi-codemode encrypted snapshots?",
-              "This permanently removes all saved Track B snapshots across sessions.",
-            );
-            if (!ok) {
-              ctx.ui.notify("Cancelled pi-codemode snapshot purge.", "info");
-              return;
-            }
-          }
-          await controller.snapshotStore.purgeAll();
-          ctx.ui.notify("Purged all pi-codemode encrypted snapshots.", "info");
-          return;
-        }
-        if (sub === "undo-purge") {
-          if (ctx.hasUI && typeof ctx.ui?.confirm === "function") {
-            const ok = await ctx.ui.confirm(
-              "Purge pi-codemode undo history?",
-              "This permanently clears tracked file undo history for this session.",
-            );
-            if (!ok) {
-              ctx.ui.notify("Cancelled pi-codemode undo history purge.", "info");
-              return;
-            }
-          }
-          try {
-            await controller.getUndoStore().purge();
-          } catch {
-            ctx.ui.notify("Could not fully purge pi-codemode undo history; some records may remain.", "error");
-            return;
-          }
-          ctx.ui.notify("Purged pi-codemode undo history.", "info");
-          return;
-        }
-        if (sub === "recycle") {
-          if (controller.getActiveOuterCallId()) {
-            ctx.ui.notify("Cannot recycle VM while a codemode cell is currently running.", "warning");
-            return;
-          }
-          await controller.recycleVm(ctx);
-          ctx.ui.notify("Recycled pi-codemode VM (branch-kept helpers preserved).", "info");
-          return;
-        }
-        if (sub === "library") {
-          const list = await controller.personalLibrary.list();
-          const msg =
-            list.length === 0
-              ? "Personal helper library is empty."
-              : list.map((h: { name: string; sha256: string }) => `- personal.${h.name} (${h.sha256.slice(0, 12)})`).join("\n");
-          ctx.ui.notify(msg, "info");
-          return;
-        }
-        if (sub === "status") {
-          const inv = (await controller.getVarsInventoryLine()) ?? "VM not started (lazy).";
-          ctx.ui.notify(
-            `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | keepAlive=${config.inT3 && config.t3KeepAliveMs > 0 ? `${Math.round(config.t3KeepAliveMs / 60_000)}m` : "off"} | argRepair=${config.argRepair.enabled ? `${config.argRepair.model}/${config.argRepair.effort}` : "off"} | ${inv}`,
-            "info",
-          );
-          return;
-        }
-        ctx.ui.notify(
-          `Unknown /codemode subcommand "${sub}". Usage: /codemode [status | library | recycle | purge | undo-purge]`,
-          "warning",
-        );
-      },
-    });
 
     return { controller };
   };
