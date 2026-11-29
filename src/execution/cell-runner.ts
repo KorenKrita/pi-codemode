@@ -467,7 +467,25 @@ export class CellRunner {
               rec.outputBytes = receiptBytes;
             }
             if (rec.truncated === undefined) {
-              rec.truncated = Boolean(snap.receipt.truncated) || (receiptBytes !== undefined && receiptBytes > 8192);
+              let clipped = Boolean(snap.receipt.truncated) || (receiptBytes !== undefined && receiptBytes > 8192);
+              if (!clipped && typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
+                let tailTimer: ReturnType<typeof setTimeout> | undefined;
+                const rawTail = await Promise.race([
+                  this.deps.jobManager
+                    .tail(failedJobId, { bytes: 8192, branchId: this.deps.branchId, branchAncestorIds: this.deps.branchAncestorIds })
+                    .catch(() => null),
+                  new Promise<null>((resolve) => {
+                    tailTimer = setTimeout(() => resolve(null), 50);
+                  }),
+                ]).finally(() => {
+                  if (tailTimer !== undefined) clearTimeout(tailTimer);
+                });
+                if (typeof rawTail === "string") {
+                  const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length + 64, 4096));
+                  clipped = Buffer.byteLength(redacted, "utf8") > 8192;
+                }
+              }
+              rec.truncated = clipped;
             }
           } else if (rec.truncated === undefined && typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
             rec.truncated = true;
@@ -2368,8 +2386,8 @@ function boundErrorText(text: string, maxOutputTokens?: number): string {
   // For shell failure errors (`Command failed (...):\n<log>`), preserve the header + failure TAIL
   // instead of head-cutting away the final error line when max_output_tokens is tight.
   const firstNl = text.indexOf("\n");
-  if (firstNl > 0 && /^(?:Error:\s*)?Command failed \(/.test(text)) {
-    const header = text.slice(0, firstNl);
+  const header = firstNl > 0 ? text.slice(0, firstNl) : "";
+  if (firstNl > 0 && /^(?:Error:[ \t]*)?Command failed \(/.test(header)) {
     const notice =
       maxOutputTokens !== undefined && maxOutputTokens > 0
         ? `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]\n`
@@ -2378,9 +2396,14 @@ function boundErrorText(text: string, maxOutputTokens?: number): string {
     if (tailBudget >= 24) {
       const tailStart = Math.max(firstNl + 1, text.length - tailBudget);
       let tail = sliceCodePointsAtOffsets(text, tailStart, text.length);
-      const nl = tail.indexOf("\n");
-      if (nl >= 0 && nl < tail.length - 1 && tail.length - (nl + 1) >= 16) {
-        tail = tail.slice(nl + 1);
+      // Only drop a partial leading line when tailStart landed mid-line and enough real tail remains.
+      if (tailStart > firstNl + 1 && text[tailStart - 1] !== "\n") {
+        const nl = tail.indexOf("\n");
+        const afterNl = nl >= 0 ? tail.slice(nl + 1) : "";
+        const isOnlyLocationSuffix = /^\s*\((?:cell line|kept helper)\b[^)]*\)\s*$/.test(afterNl);
+        if (nl >= 0 && nl < Math.min(256, Math.floor(tail.length / 2)) && afterNl.length >= 16 && !isOnlyLocationSuffix) {
+          tail = afterNl;
+        }
       }
       return header + notice + tail;
     }

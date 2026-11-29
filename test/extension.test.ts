@@ -2671,6 +2671,40 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rRevP2Tail.ok).toBe(false);
       expect(rRevP2Tail.text).toContain("Command failed (");
       expect(rRevP2Tail.text).toContain("ACTUAL_FAILURE_099");
+
+      // 24. Review R2 (7ec85d9..9470be5) regressions: boundErrorText line-boundary preservation,
+      //     header-only Command failed classification, and redaction-expanded 8192-byte truncated=true
+      const exactTailFile = join(dir, "exact-tail.log");
+      await writeFile(exactTailFile, `${"p".repeat(257)}\nACTUAL_FAILURE_${"d".repeat(243)}\n`, "utf8");
+      const rRevR2Exact = await controller.executeCodemodeCall(
+        "rev-r2-exact-tail",
+        `// @options: {"max_output_tokens": 100}\nawait $("cat ${exactTailFile}; exit 3");`,
+        undefined,
+        ctx,
+      );
+      expect(rRevR2Exact.ok).toBe(false);
+      expect(rRevR2Exact.text).toContain("ACTUAL_FAILURE_");
+
+      const rRevR2Multi = await controller.executeCodemodeCall(
+        "rev-r2-multiline-non-shell",
+        `// @options: {"max_output_tokens": 50}\nthrow new Error("\\nCommand failed (lint): missing lint configuration\\n" + "detail ".repeat(120) + "TAIL_SENTINEL");`,
+        undefined,
+        ctx,
+      );
+      expect(rRevR2Multi.ok).toBe(false);
+      expect(rRevR2Multi.text).toContain("Command failed (lint): missing lint configuration");
+      expect(rRevR2Multi.text.split("\n  1 |")[0]).not.toContain("TAIL_SENTINEL");
+
+      const redactExpFile = join(dir, "redact-8192.log");
+      await writeFile(redactExpFile, `${"token=demo ".repeat(5)}${"z".repeat(8192 - 55 - 9)}UTF8_END\n`, "utf8");
+      const rRevR2Redact = await controller.executeCodemodeCall(
+        "rev-r2-redact-8192",
+        `try { await $("cat ${redactExpFile}; exit 3"); } catch (e) { return { tr: e.truncated, ob: e.outputBytes, hasRedacted: String(e.output).includes("[REDACTED]"), end: String(e.output).includes("UTF8_END") }; }`,
+        undefined,
+        ctx,
+      );
+      expect(rRevR2Redact.ok, rRevR2Redact.text).toBe(true);
+      expect(JSON.parse(rRevR2Redact.text)).toEqual({ tr: true, ob: 8192, hasRedacted: true, end: true });
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
