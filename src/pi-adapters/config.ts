@@ -5,6 +5,9 @@ import type { SnapshotMode } from "../continuity/index.ts";
 
 export type UndoStorageMode = "memory" | "encrypted-disk";
 
+export const DEFAULT_T3_KEEPALIVE_MS = 25 * 60 * 1000;
+export const T3_IDLE_CUTOFF_MS = 30 * 60 * 1000;
+
 export interface CodemodeConfig {
   snapshots: SnapshotMode;
   undoStorage: UndoStorageMode;
@@ -15,6 +18,8 @@ export interface CodemodeConfig {
   jobRunDir: string;
   defaultWaitForMs: number;
   defaultCpuBudgetMs: number;
+  t3KeepAliveMs: number;
+  inT3: boolean;
   shellPath?: string;
   images: {
     autoResize: boolean;
@@ -40,7 +45,19 @@ export interface RawSettingsLike {
     jobRunDir?: unknown;
     defaultWaitForMs?: unknown;
     defaultCpuBudgetMs?: unknown;
+    t3KeepAliveMs?: unknown;
   };
+}
+
+function parseKeepAliveMs(envVal: string | undefined, settingVal: unknown): number {
+  if (envVal !== undefined && envVal.trim() !== "") {
+    const parsed = Number(envVal);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+  }
+  if (typeof settingVal === "number") {
+    return Number.isFinite(settingVal) && settingVal > 0 ? Math.trunc(settingVal) : 0;
+  }
+  return DEFAULT_T3_KEEPALIVE_MS;
 }
 
 export function resolveCodemodeConfig(
@@ -100,6 +117,8 @@ export function resolveCodemodeConfig(
       typeof cm.defaultCpuBudgetMs === "number" && cm.defaultCpuBudgetMs > 0
         ? cm.defaultCpuBudgetMs
         : 30_000,
+    t3KeepAliveMs: parseKeepAliveMs(env.PI_CODEMODE_KEEPALIVE_MS, cm.t3KeepAliveMs),
+    inT3: Boolean(env.T3_MCP_URL),
     ...(shellPath ? { shellPath } : {}),
     images: {
       autoResize: settings?.images?.autoResize !== false,

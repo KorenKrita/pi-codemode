@@ -2876,4 +2876,81 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("T3 25-minute keepalive fires while background jobs run, respects pi-note-context busy & quiet redaction, and stays off outside T3 or when disabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-t3-keepalive-"));
+    try {
+      // 1. Inside T3 (T3_MCP_URL set) with short test interval: fires keepalive while job runs and stops when job ends
+      const mockT3 = createMockPi(dir);
+      const { controller: ctrlT3 } = createPiCodemodeExtension({
+        settings: { codemode: { baseDir: join(dir, ".cm1"), jobRunDir: join(dir, ".r1"), t3KeepAliveMs: 80 } },
+        env: { T3_MCP_URL: "http://127.0.0.1:12345" },
+      })(mockT3.pi);
+      const ctxT3 = mockT3.makeCtx() as any;
+      try {
+        const launch = await ctrlT3.executeCodemodeCall(
+          "ka-1",
+          'const h = await $("sleep 0.35; echo secret-cmd").background({ wake: false }); return h.jobId;',
+          undefined,
+          ctxT3,
+        );
+        expect(launch.ok, launch.text).toBe(true);
+        const jid = launch.text.trim();
+        ctrlT3.markJobQuiet(jid);
+        await new Promise((r) => setTimeout(r, 200));
+        const kaMsgs = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive");
+        expect(kaMsgs.length).toBeGreaterThanOrEqual(1);
+        expect(kaMsgs[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+        expect(kaMsgs[0]!.msg.content).toContain(jid);
+        expect(kaMsgs[0]!.msg.content).toContain("Shell command (quiet)");
+        expect(kaMsgs[0]!.msg.content).not.toContain("secret-cmd");
+
+        // While pi-note-context is busy, keepalive must NOT fire
+        mockT3.eventsBus.emit("pi-note-context:busy");
+        const countBeforeBusy = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length;
+        await new Promise((r) => setTimeout(r, 150));
+        const countDuringBusy = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length;
+        expect(countDuringBusy).toBe(countBeforeBusy);
+        mockT3.eventsBus.emit("pi-note-context:idle");
+
+        // Wait for job to exit and verify keepalive stops firing
+        await new Promise((r) => setTimeout(r, 250));
+        const countAfterExit = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length;
+        await new Promise((r) => setTimeout(r, 150));
+        expect(mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length).toBe(countAfterExit);
+      } finally {
+        await ctrlT3.shutdown();
+      }
+
+      // 2. Outside T3 (no T3_MCP_URL): never fires
+      const mockNoT3 = createMockPi(dir);
+      const { controller: ctrlNoT3 } = createPiCodemodeExtension({
+        settings: { codemode: { baseDir: join(dir, ".cm2"), jobRunDir: join(dir, ".r2"), t3KeepAliveMs: 50 } },
+        env: {},
+      })(mockNoT3.pi);
+      try {
+        await ctrlNoT3.executeCodemodeCall("ka-2", 'await $("sleep 0.2").background({ wake: false }); return true;', undefined, mockNoT3.makeCtx() as any);
+        await new Promise((r) => setTimeout(r, 140));
+        expect(mockNoT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length).toBe(0);
+      } finally {
+        await ctrlNoT3.shutdown();
+      }
+
+      // 3. Inside T3 with t3KeepAliveMs: 0 (disabled): never fires
+      const mockOff = createMockPi(dir);
+      const { controller: ctrlOff } = createPiCodemodeExtension({
+        settings: { codemode: { baseDir: join(dir, ".cm3"), jobRunDir: join(dir, ".r3"), t3KeepAliveMs: 0 } },
+        env: { T3_MCP_URL: "http://127.0.0.1:12345" },
+      })(mockOff.pi);
+      try {
+        await ctrlOff.executeCodemodeCall("ka-3", 'await $("sleep 0.2").background({ wake: false }); return true;', undefined, mockOff.makeCtx() as any);
+        await new Promise((r) => setTimeout(r, 140));
+        expect(mockOff.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length).toBe(0);
+      } finally {
+        await ctrlOff.shutdown();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -57,6 +57,7 @@ All keys live under `codemode` (with optional environment overrides):
 | `jobRunDir` | — | `~/.pi/agent/cm/run` | Short Unix socket directory for job supervisors |
 | `defaultWaitForMs` | — | `45000` | Default shell observation window (ms) |
 | `defaultCpuBudgetMs` | — | `30000` | Default per-cell synchronous CPU budget (ms) |
+| `t3KeepAliveMs` | `PI_CODEMODE_KEEPALIVE_MS` | `1500000` (25m) | Keep-alive follow-up interval in T3 while background jobs run (`0` disables) |
 
 Top-level Pi settings `shellPath`, `images.autoResize`, and `images.blockImages` are also honored.
 

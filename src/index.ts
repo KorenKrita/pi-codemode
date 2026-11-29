@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { CORE_CODEMODE_DESCRIPTION } from "./catalog/index.ts";
 import { extractReachesTools, stripPostludeRawBlocks } from "./source/index.ts";
-import { resolveCodemodeConfig, type RawSettingsLike } from "./pi-adapters/config.ts";
+import { resolveCodemodeConfig, T3_IDLE_CUTOFF_MS, type RawSettingsLike } from "./pi-adapters/config.ts";
 import { SessionController } from "./pi-adapters/session-controller.ts";
 import { checkOwnFileOverrideActive, registerToolOverrides } from "./pi-adapters/tool-overrides.ts";
 
@@ -18,6 +18,7 @@ const CODEMODE_PARAMS = Type.Object({
 
 export interface CreatePiCodemodeOptions {
   settings?: RawSettingsLike;
+  env?: NodeJS.ProcessEnv;
   extensionPathHint?: string;
 }
 
@@ -35,7 +36,7 @@ function readAgentSettingsSync(): RawSettingsLike {
 export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
   return function piCodemodeExtension(pi: ExtensionAPI): { controller: SessionController } {
     const rawSettings = opts.settings ?? readAgentSettingsSync();
-    const config = resolveCodemodeConfig(rawSettings);
+    const config = resolveCodemodeConfig(rawSettings, opts.env);
     const ownToolMarker = Symbol("pi-codemode-override");
     const controller = new SessionController(pi, config, {
       extensionPathHint: opts.extensionPathHint,
@@ -128,6 +129,9 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     });
 
     pi.on("session_start", async (event, ctx) => {
+      if (config.inT3 && config.t3KeepAliveMs >= T3_IDLE_CUTOFF_MS) {
+        ctx.ui?.notify?.("pi-codemode: t3KeepAliveMs >= 30m may fire after T3 Code's 30m idle cutoff", "warning");
+      }
       if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
         await controller.resetForBranchOrSession(ctx);
       } else {
@@ -246,7 +250,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         if (sub === "status") {
           const inv = (await controller.getVarsInventoryLine()) ?? "VM not started (lazy).";
           ctx.ui.notify(
-            `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | ${inv}`,
+            `pi-codemode status | snapshots=${config.snapshots} | undo=${config.undoStorage} | keepAlive=${config.inT3 && config.t3KeepAliveMs > 0 ? `${Math.round(config.t3KeepAliveMs / 60_000)}m` : "off"} | ${inv}`,
             "info",
           );
           return;

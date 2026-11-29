@@ -129,6 +129,10 @@ export class SessionController {
   // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
   private noteContextBusy = false;
   private pendingWakeups: PendingWakeupNotice[] = [];
+  // T3 25-minute idle keepalive while background jobs are running (SPEC §6.4)
+  private lastActivityAt = Date.now();
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private keepAliveInFlight = false;
   constructor(
     pi: ExtensionAPI,
     config: CodemodeConfig,
@@ -180,7 +184,106 @@ export class SessionController {
   }
 
   notifyJobLaunched(jobId: string): void {
+    this.touchActivity();
+    this.ensureKeepAliveTimer();
     this.activeJobLaunchListener?.(jobId);
+  }
+
+  touchActivity(): void {
+    this.lastActivityAt = Date.now();
+  }
+
+  private stopKeepAliveTimer(): void {
+    if (this.keepAliveTimer !== null) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
+  private ensureKeepAliveTimer(): void {
+    if (this.disposed || this.shutdownAbort.signal.aborted) return;
+    if (!this.config.inT3 || !(this.config.t3KeepAliveMs > 0)) return;
+    if (this.keepAliveTimer !== null) return;
+    const pollMs = Math.min(60_000, Math.max(25, Math.floor(this.config.t3KeepAliveMs / 10)));
+    const timer = setInterval(() => {
+      void this.keepAliveTick();
+    }, pollMs);
+    timer.unref?.();
+    this.keepAliveTimer = timer;
+  }
+
+  private async keepAliveTick(): Promise<void> {
+    if (
+      this.disposed ||
+      this.shutdownAbort.signal.aborted ||
+      this.keepAliveInFlight ||
+      !this.config.inT3 ||
+      !(this.config.t3KeepAliveMs > 0)
+    ) {
+      this.stopKeepAliveTimer();
+      return;
+    }
+    if (this.activeCodemodeCallId !== null) {
+      this.lastActivityAt = Date.now();
+      return;
+    }
+    if (this.noteContextBusy) return;
+    if (Date.now() - this.lastActivityAt < this.config.t3KeepAliveMs) return;
+    this.keepAliveInFlight = true;
+    const tickSessionId = this.sessionId;
+    const tickBranchId = this.branchId;
+    const tickManager = this.jobManager;
+    try {
+      const ids = tickManager.scanReceipts();
+      const ancestors = this.getBranchAncestorIds();
+      const snaps = await Promise.all(
+        ids.map((id) => tickManager.status(id, tickBranchId, ancestors).catch(() => null)),
+      );
+      const active = snaps.filter((j): j is NonNullable<typeof j> => Boolean(j && (j.status === "running" || j.status === "starting")));
+      if (
+        this.disposed ||
+        this.shutdownAbort.signal.aborted ||
+        this.sessionId !== tickSessionId ||
+        this.activeCodemodeCallId !== null ||
+        this.noteContextBusy ||
+        Date.now() - this.lastActivityAt < this.config.t3KeepAliveMs
+      ) {
+        return;
+      }
+      if (active.length === 0) {
+        this.stopKeepAliveTimer();
+        return;
+      }
+      this.lastActivityAt = Date.now();
+      const formatElapsed = (ms: number | undefined): string => {
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "0s";
+        const sec = Math.floor(ms / 1000);
+        if (sec < 60) return `${sec}s`;
+        const min = Math.floor(sec / 60);
+        return `${min}m${sec % 60}s`;
+      };
+      const lines = active.map((j) => {
+        const cmd = this.quietJobIds.has(j.jobId) ? "Shell command (quiet)" : j.commandSummary;
+        return `[${j.jobId}] ${cmd} — ${j.status} (${formatElapsed(j.elapsedMs)})`;
+      });
+      this.pi.sendMessage(
+        {
+          customType: "pi-codemode:keepalive",
+          content:
+            `Keep-alive: ${active.length} background job${active.length > 1 ? "s" : ""} still running. ` +
+            "T3 Code stops idle Pi sessions after 30 minutes; this turn keeps the session alive so running jobs are not killed and wakeups can still be delivered. " +
+            "If nothing else needs attention, reply with one short status line and end your turn.\n" +
+            lines.join("\n"),
+          display: true,
+          details: { jobIds: active.map((j) => j.jobId) },
+        },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
+    } catch {
+      // Ignore transient status-probe errors; next tick will retry.
+    } finally {
+      this.keepAliveInFlight = false;
+    }
   }
   getSessionId(): string {
     return this.sessionId;
@@ -714,6 +817,7 @@ export class SessionController {
     const prevOuter = this.activeCodemodeCallId;
     const prevKeepMap = this.currentActiveKeepMap;
     this.activeCodemodeCallId = toolCallId;
+    this.touchActivity();
     this.currentActiveKeepMap = activeKeepMap;
     let result: RunCodemodeCellResult;
     try {
@@ -726,6 +830,7 @@ export class SessionController {
       });
     } finally {
       this.activeCodemodeCallId = prevOuter;
+      this.touchActivity();
       this.currentActiveKeepMap = prevKeepMap;
       if (this.activeCodemodeCallId === null && !this.noteContextBusy) {
         this.flushJobWakeups();
@@ -930,6 +1035,7 @@ export class SessionController {
     ctx: ExtensionContext,
     messageEntryId?: string,
   ): Promise<void> {
+    this.touchActivity();
     this.syncSessionMeta(ctx);
     if (messageEntryId) this.batchLatch.complete(messageEntryId);
     if (this.pendingStagedByCallId.size === 0) return;
@@ -984,6 +1090,7 @@ export class SessionController {
   handleAgentSettled(): void {
     // An interrupted run may settle without emitting turn_end for every batch.
     this.batchLatch.pruneExcept();
+    this.touchActivity();
     this.flushJobWakeups();
   }
 
@@ -1031,10 +1138,12 @@ export class SessionController {
     // syncSessionMeta clears them when the session actually changes.
     this.sessionWakeupAbort.abort();
     this.sessionWakeupAbort = new AbortController();
+    this.touchActivity();
     this.syncSessionMeta(ctx);
   }
 
   async shutdown(): Promise<void> {
+    this.stopKeepAliveTimer();
     this.disposed = true;
     this.shutdownAbort.abort();
     this.sessionWakeupAbort.abort();
