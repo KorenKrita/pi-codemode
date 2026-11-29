@@ -104,8 +104,10 @@ export class SessionController {
     fingerprints?: unknown;
     context?: Parameters<ContinuityCoordinator["prepareCheckpoint"]>[0]["context"];
   } = {};
+  private vmGeneration = 0;
+  private latestCellCallId: string | null = null;
   private lastCheckpoint?: ReusableCheckpoint;
-  private pendingStagedByCallId = new Map<string, PreparedCheckpoint>();
+  private pendingStagedByCallId = new Map<string, { prepared: PreparedCheckpoint; vmGeneration: number }>();
   private sessionKvStore = new Map<string, unknown>();
   private undoStore: UndoStore;
   private jobManager: JobManager;
@@ -222,13 +224,13 @@ export class SessionController {
     if (
       this.disposed ||
       this.shutdownAbort.signal.aborted ||
-      this.keepAliveInFlight ||
       !this.config.inT3 ||
       !(this.config.t3KeepAliveMs > 0)
     ) {
       this.stopKeepAliveTimer();
       return;
     }
+    if (this.keepAliveInFlight) return;
     if (this.activeCodemodeCallId !== null) {
       this.lastActivityAt = Date.now();
       return;
@@ -618,7 +620,10 @@ export class SessionController {
 
   async ensureVmInitialized(
     ctx: ExtensionContext,
-    opts: { skipSnapshotRestore?: boolean } = {},
+    opts: {
+      skipSnapshotRestore?: boolean;
+      inFlightCall?: { assistantEntryId: string; toolCallId: string };
+    } = {},
   ): Promise<VmClient> {
     this.syncSessionMeta(ctx);
     if (this.vm && this.vm.isRunning) {
@@ -627,7 +632,28 @@ export class SessionController {
 
     const vmStartT0 = performance.now();
     const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
-    const branchRefs = this.extractBranchMessageRefs(this.latestBranchEntries);
+    const rawBranchRefs = this.extractBranchMessageRefs(this.latestBranchEntries);
+    const inFlightIsTailAssistant = (() => {
+      if (!opts.inFlightCall) return false;
+      const targetIdx = this.latestBranchEntries.findIndex(
+        (entry) => entry.id === opts.inFlightCall!.assistantEntryId && entry.message?.role === "assistant",
+      );
+      if (targetIdx < 0) return false;
+      // Check unfiltered branch entries so a subsequent text-only assistant turn still blocks exemption.
+      return !this.latestBranchEntries.slice(targetIdx + 1).some((entry) => entry.message?.role === "assistant");
+    })();
+    const branchRefs =
+      opts.inFlightCall && inFlightIsTailAssistant
+        ? rawBranchRefs.flatMap((ref) => {
+            if (ref.role !== "assistant" || ref.entryId !== opts.inFlightCall!.assistantEntryId) {
+              return [ref];
+            }
+            const cut = ref.toolCalls.findIndex((tc) => tc.toolCallId === opts.inFlightCall!.toolCallId);
+            if (cut < 0) return [ref];
+            const priorCalls = ref.toolCalls.slice(0, cut);
+            return priorCalls.length > 0 ? [{ ...ref, toolCalls: priorCalls }] : [];
+          })
+        : rawBranchRefs;
     const init = await this.coordinator.initialize({
       sessionId: this.sessionId,
       keepEntries,
@@ -686,7 +712,10 @@ export class SessionController {
       };
     }
 
-    const vm = await this.ensureVmInitialized(ctx);
+    const vm = await this.ensureVmInitialized(
+      ctx,
+      assistantEntryId ? { inFlightCall: { assistantEntryId, toolCallId } } : undefined,
+    );
     const bannerPrefix = this.initBannerPending;
     this.initBannerPending = null;
 
@@ -872,11 +901,19 @@ export class SessionController {
       }
     }
 
+    this.latestCellCallId = toolCallId;
+
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
-    if (result.cellExec && this.activeContextHash.context && !result.recycleRequested) {
-      const vars = await vm.getVars().catch(() => [] as VarSummary[]);
-      this.cachedVarsInventoryLine = formatVarsInventoryLine(vars);
-      const prep = await this.coordinator.prepareCheckpoint({
+    if (result.cellExec && this.activeContextHash.context && !result.recycleRequested && vm.isRunning) {
+      let vars: VarSummary[] | null = null;
+      try {
+        vars = await vm.getVars();
+      } catch {
+        vars = null;
+      }
+      if (vars !== null && vm.isRunning) {
+        this.cachedVarsInventoryLine = formatVarsInventoryLine(vars);
+        const prep = await this.coordinator.prepareCheckpoint({
         vm,
         sessionId: this.sessionId,
         cellCallId: toolCallId,
@@ -891,8 +928,9 @@ export class SessionController {
         previousCheckpoint: this.lastCheckpoint,
       });
       if (prep.kind === "staged" || prep.kind === "reuse") {
-        this.pendingStagedByCallId.set(toolCallId, prep);
+        this.pendingStagedByCallId.set(toolCallId, { prepared: prep, vmGeneration: this.vmGeneration });
       } else if (prep.kind === "gap") {
+        this.lastCheckpoint = undefined;
         result.text = `${result.text}\n\n[${prep.banner}]`;
       }
 
@@ -926,6 +964,7 @@ export class SessionController {
           { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
         );
       }
+      }
     }
 
     if (result.recycleRequested) {
@@ -955,6 +994,9 @@ export class SessionController {
       if (!helper) {
         return { text: `keep.save failed: helper "${helperName}" is not kept on this branch.`, isError: true };
       }
+      if (signal?.aborted) {
+        return { text: `keep.save("${helperName}") interrupted.`, isError: false };
+      }
       if (typeof ctx.ui?.confirm !== "function") {
         return {
           text: `keep.save("${helperName}") is unavailable in non-interactive mode (no confirmation UI).`,
@@ -965,15 +1007,80 @@ export class SessionController {
         `Save helper "${helperName}" to personal library (~/.pi/agent/codemode/library/)?`,
         helper.source,
       );
+      if (signal?.aborted) {
+        return { text: `keep.save("${helperName}") interrupted.`, isError: false };
+      }
       if (!approved) {
         return { text: `keep.save("${helperName}") cancelled by user.`, isError: false };
       }
       const saved = await this.personalLibrary.save(helperName, helper.source);
+      const refreshed = await this.personalLibrary.loadForVm();
+      const diskIntegrityOk = refreshed.quarantined.length === 0 && refreshed.hash !== undefined;
+      let liveSynced = false;
+      let attemptedLiveMutation = false;
       if (this.vm && this.vm.isRunning) {
-        await installTrackAIntoVm(this.vm, new Map(), [{ name: helperName, source: helper.source, sha256: saved.sha256 }]).catch(() => {});
+        attemptedLiveMutation = true;
+        const helpersToInstall = diskIntegrityOk
+          ? refreshed.helpers
+          : [{ name: helperName, source: helper.source, sha256: saved.sha256 }];
+        try {
+          const installed = await installTrackAIntoVm(this.vm, new Map(), helpersToInstall);
+          if (diskIntegrityOk) {
+            const expectedNames = helpersToInstall.map((h) => h.name);
+            const verified = await this.vm.evalInternal<boolean>(
+              `(() => {
+                const expected = new Set(${JSON.stringify(expectedNames)});
+                const keys = typeof globalThis.__cm_personal_keys === "function"
+                  ? globalThis.__cm_personal_keys()
+                  : Object.getOwnPropertyNames(globalThis.personal);
+                for (const key of keys) {
+                  if (typeof key !== "string" || !expected.has(key)) {
+                    if (typeof globalThis.__cm_delete_personal === "function") {
+                      globalThis.__cm_delete_personal(key);
+                    } else {
+                      return false;
+                    }
+                  }
+                }
+                const remaining = typeof globalThis.__cm_personal_keys === "function"
+                  ? globalThis.__cm_personal_keys()
+                  : Object.getOwnPropertyNames(globalThis.personal);
+                if (remaining.length !== expected.size) return false;
+                for (const name of expected) {
+                  if (typeof globalThis.personal[name] !== "function") return false;
+                }
+                return true;
+              })()`,
+            );
+            liveSynced = installed.quarantined.length === 0 && verified === true;
+          } else {
+            // Disk integrity failed: only install the newly saved helper without pruning already-loaded live helpers.
+            liveSynced = installed.quarantined.length === 0;
+          }
+        } catch {
+          liveSynced = false;
+        }
       }
+      if (this.activeContextHash.context) {
+        if (!diskIntegrityOk || (attemptedLiveMutation && !liveSynced)) {
+          // Partial or failed live sync invalidates the heap against both old and new disk hashes.
+          this.activeContextHash.context = {
+            ...this.activeContextHash.context,
+            personalLibHash: "personal_library_integrity_failed",
+          };
+        } else if (liveSynced) {
+          this.activeContextHash.context = {
+            ...this.activeContextHash.context,
+            personalLibHash: refreshed.hash!,
+          };
+        }
+        // When the VM was not running (no live mutation attempted), keep the prior personalLibHash so restore fails closed.
+      }
+      const liveNote = liveSynced
+        ? `Available as personal.${helperName}.`
+        : "Saved on disk, but live VM personal namespace could not be synchronized; call recycle() to reload.";
       return {
-        text: `Saved helper "${helperName}" to personal library (sha256=${saved.sha256.slice(0, 12)}). Available as personal.${helperName}.`,
+        text: `Saved helper "${helperName}" to personal library (sha256=${saved.sha256.slice(0, 12)}). ${liveNote}`,
         isError: false,
       };
     }
@@ -1093,13 +1200,15 @@ export class SessionController {
       if (!entry?.message || entry.message.role !== "toolResult") continue;
       const callId = entry.message.toolCallId;
       if (!callId) continue;
-      const staged = this.pendingStagedByCallId.get(callId);
-      if (!staged) continue;
+      const stagedEntry = this.pendingStagedByCallId.get(callId);
+      if (!stagedEntry) continue;
       this.pendingStagedByCallId.delete(callId);
 
-      const committed = await this.coordinator.commitCheckpoint(staged, entryId);
+      const committed = await this.coordinator.commitCheckpoint(stagedEntry.prepared, entryId);
       if (committed.kind === "committed") {
-        this.lastCheckpoint = committed.checkpoint;
+        if (stagedEntry.vmGeneration === this.vmGeneration && callId === this.latestCellCallId) {
+          this.lastCheckpoint = committed.checkpoint;
+        }
       } else if (committed.kind === "gap") {
         ctx.ui?.notify?.(
           `pi-codemode checkpoint commit skipped (${committed.reason}): ${committed.banner}`,
@@ -1154,6 +1263,8 @@ export class SessionController {
   }
 
   async recycleVm(ctx: ExtensionContext): Promise<void> {
+    this.vmGeneration++;
+    this.latestCellCallId = null;
     if (this.vm) {
       await this.vm.dispose();
       this.vm = null;
@@ -1170,6 +1281,8 @@ export class SessionController {
   }
 
   async resetForBranchOrSession(ctx: ExtensionContext): Promise<void> {
+    this.vmGeneration++;
+    this.latestCellCallId = null;
     if (this.vm) {
       await this.vm.dispose();
       this.vm = null;

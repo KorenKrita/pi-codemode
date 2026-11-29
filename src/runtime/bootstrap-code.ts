@@ -407,8 +407,21 @@ export const PRELUDE_SOURCE = `
     };
   })();
   defineLocked(globalThis, "__cm_serialize_return", sanitizeGuestReturn, false);
-  defineLocked(globalThis, "__cm_set_personal", (name, fn) => { personalLib[name] = fn; }, false);
+  defineLocked(
+    globalThis,
+    "__cm_set_personal",
+    (name, fn) => {
+      nativeDefProp(personalLib, name, {
+        value: fn,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
+    false,
+  );
   defineLocked(globalThis, "__cm_delete_personal", (name) => { delete personalLib[name]; }, false);
+  defineLocked(globalThis, "__cm_personal_keys", () => Reflect.ownKeys(personalLib), false);
   defineLocked(globalThis, "__cm_def_pub", (fn) => {
     Object.defineProperty(globalThis, "__cellPublish", {
       value: fn,
@@ -1827,6 +1840,9 @@ export const PRELUDE_SOURCE = `
     get(target, prop) { return target[prop]; },
     set() { throw new TypeError("personal library namespace is read-only"); },
     deleteProperty() { throw new TypeError("personal library namespace is read-only"); },
+    defineProperty() { throw new TypeError("personal library namespace is read-only"); },
+    setPrototypeOf() { throw new TypeError("personal library namespace is read-only"); },
+    preventExtensions() { throw new TypeError("personal library namespace is read-only"); },
   });
 
   const parseFindPaths = (rawOut) => {

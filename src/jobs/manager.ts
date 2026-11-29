@@ -649,39 +649,63 @@ export class JobManager {
     return (await this.killWithDisposition(jobId, branchId, branchAncestorIds)).receipt;
   }
 
+  private adoptTerminalReceipt(entry: Entry, existingExit: ExitReceipt, newBranchId: string, auditNote?: string): Adoption {
+    const adoption: Adoption = {
+      fromBranchId: existingExit.ownerBranchId,
+      toBranchId: newBranchId,
+      at: Date.now(),
+      ...(auditNote === undefined ? {} : { note: auditNote }),
+    };
+    const updatedExit: ExitReceipt = {
+      ...existingExit,
+      ownerBranchId: newBranchId,
+      adoptions: [...existingExit.adoptions, adoption],
+    };
+    writeReceipt(join(entry.receiptDir, "exit.json"), updatedExit);
+    const handoff = readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), entry.jobId);
+    if (handoff) {
+      writeReceipt(join(entry.receiptDir, "handoff.json"), {
+        ...handoff,
+        ownerBranchId: newBranchId,
+        adoptions: [...handoff.adoptions, adoption],
+      });
+    }
+    this.forgetWaitTail(entry);
+    entry.ownerBranchId = newBranchId;
+    return adoption;
+  }
+
   async adopt(jobId: string, newBranchId: string, auditNote?: string): Promise<Adoption> {
     const entry = this.requireJob(jobId);
     if (entry.launching) throw new Error("Job handoff is in progress");
     const existingExit = this.exit(entry);
     if (existingExit) {
-      const adoption: Adoption = {
-        fromBranchId: existingExit.ownerBranchId,
-        toBranchId: newBranchId,
-        at: Date.now(),
-        ...(auditNote === undefined ? {} : { note: auditNote }),
-      };
-      const updatedExit: ExitReceipt = {
-        ...existingExit,
-        ownerBranchId: newBranchId,
-        adoptions: [...existingExit.adoptions, adoption],
-      };
-      writeReceipt(join(entry.receiptDir, "exit.json"), updatedExit);
-      const handoff = readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), entry.jobId);
-      if (handoff) {
-        writeReceipt(join(entry.receiptDir, "handoff.json"), {
-          ...handoff,
-          ownerBranchId: newBranchId,
-          adoptions: [...handoff.adoptions, adoption],
-        });
-      }
-      entry.ownerBranchId = newBranchId;
-      return adoption;
+      return this.adoptTerminalReceipt(entry, existingExit, newBranchId, auditNote);
     }
-    const response = await this.control(entry, { type: "adopt", newBranchId, auditNote });
-    if (response.type !== "adopt") throw new Error("Unexpected adoption response");
-    this.forgetWaitTail(entry);
-    entry.ownerBranchId = newBranchId;
-    return response.adoption;
+    try {
+      const response = await this.control(entry, { type: "adopt", newBranchId, auditNote });
+      if (response.type !== "adopt") throw new Error("Unexpected adoption response");
+      this.forgetWaitTail(entry);
+      entry.ownerBranchId = newBranchId;
+      return response.adoption;
+    } catch (error) {
+      const isFinishing = error instanceof Error && error.message === "Job is finishing";
+      if (!(error instanceof ControlUnavailable) && !isFinishing) throw error;
+      let racedExit = this.exit(entry);
+      if (!racedExit) {
+        // Supervisor finish() waits up to 500ms SIGTERM->SIGKILL plus 500ms drain before writing exit.json.
+        const waitMs = isFinishing ? 1_500 : 150;
+        const deadline = performance.now() + waitMs;
+        while (!racedExit && performance.now() < deadline) {
+          await delay(20);
+          racedExit = this.exit(entry);
+        }
+      }
+      if (racedExit) {
+        return this.adoptTerminalReceipt(entry, racedExit, newBranchId, auditNote);
+      }
+      throw error;
+    }
   }
 
   async disposeAllAttached(): Promise<void> {

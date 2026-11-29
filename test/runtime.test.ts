@@ -714,4 +714,69 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("state-machine: concurrent ensureStarted coalesces and old killed child exit does not clobber restarted VM", async () => {
+    const client = new VmClient();
+    try {
+      const [i1, i2] = await Promise.all([client.ensureStarted(), client.ensureStarted()]);
+      expect(i1).toBe(i2);
+      const firstPid = (client as any).child?.pid;
+      expect(typeof firstPid).toBe("number");
+
+      // Kill current child and immediately start a new one before old child's exit event fires
+      client.killChildNow();
+      await client.ensureStarted();
+      const secondPid = (client as any).child?.pid;
+      expect(typeof secondPid).toBe("number");
+      expect(secondPid).not.toBe(firstPid);
+
+      // Give old child's exit event time to arrive; new child must stay alive and usable
+      await new Promise((r) => setTimeout(r, 150));
+      expect(client.isRunning).toBe(true);
+      const res = await client.runCell({ source: "return 42;" });
+      expect(res.ok, res.error).toBe(true);
+      expect(res.value).toBe(42);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("state-machine: late cancel_cell after cell completion does not poison subsequent evalInternal", async () => {
+    const client = new VmClient();
+    try {
+      await client.ensureStarted();
+      const r1 = await client.runCell({ source: "return 1;" });
+      expect(r1.ok).toBe(true);
+
+      // Simulate a late cancel_cell arriving after activeCell already settled
+      client.cancelCurrentCell();
+      await new Promise((r) => setTimeout(r, 50));
+
+      const sum = await client.evalInternal<number>("let s = 0; for (let i = 0; i < 50000; i++) s += i; s");
+      expect(sum).toBe((49999 * 50000) / 2);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  test("state-machine: synchronous ensureStarted failure does not poison startingPromise on retry", async () => {
+    const { mkdtempSync, mkdirSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "pi-cm-vm-retry-"));
+    const missingParent = join(dir, "missing-subdir");
+    const client = new VmClient({ stderrLogPath: join(missingParent, "vm.log") });
+    try {
+      await expect(client.ensureStarted()).rejects.toThrow(/ENOENT/);
+      mkdirSync(missingParent, { recursive: true });
+      const info = await client.ensureStarted();
+      expect(info.jitHealthy).toBe(true);
+      const res = await client.runCell({ source: "return 7;" });
+      expect(res.ok, res.error).toBe(true);
+      expect(res.value).toBe(7);
+    } finally {
+      await client.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

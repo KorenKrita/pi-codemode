@@ -340,3 +340,20 @@ test("launch rejects nonexistent and non-directory cwd with ENOENT/ENOTDIR and r
     toolName: "job",
   });
 });
+
+posix("state-machine: adopt succeeds when called during supervisor finish() teardown window", async () => {
+  // Ignore SIGTERM so stopGroup() spends ~500ms waiting before SIGKILL + writing exit.json
+  const job = await jobs.launch({
+    command: `trap '' TERM; while true; do sleep 0.1; done`,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 0,
+    killAfterMs: 120,
+  });
+  // At t=220ms, killAfterMs (120ms) has triggered finish("timeout"), so supervisor rejects live adopt with "Job is finishing"
+  await delay(220);
+  const adoption = await jobs.adopt(job.jobId, "B", "adopted during teardown");
+  expect(adoption).toMatchObject({ fromBranchId: "A", toBranchId: "B", note: "adopted during teardown" });
+  const exit = readReceipt<ExitReceipt>(receiptPath(job.jobId, "exit.json"));
+  expect(exit).toMatchObject({ ownerBranchId: "B", killedBy: "timeout", adoptions: [adoption] });
+});

@@ -545,6 +545,8 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     cell.settled = true;
     activeCell = null;
     clearPendingCellHandles(cell);
+    Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
+    Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
     safeDeletePublish(targetVm);
     const isOom = /out of memory/i.test(cell.pumpFatalError);
     respond(cell.reqId, true, {
@@ -785,6 +787,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           } else if (/out of memory/i.test(msg)) {
             errorKind = "oom";
           }
+          Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
+          Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
           respond(cmd.reqId, true, {
             ok: false,
             error: msg,
@@ -883,6 +887,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         }
         const cell = activeCell;
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 1);
+        Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
+        Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
         cell.settled = true;
         activeCell = null;
         clearPendingCellHandles(cell);
@@ -1005,6 +1011,10 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
       case "cancel_wakeup": {
         if (vm && activeCell && !activeCell.settled) {
           await finishActiveCellIfReady(vm);
+        } else {
+          // Clear stale cancel bits when cancel_cell arrived after the cell already settled.
+          Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
+          Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
         }
         return;
       }

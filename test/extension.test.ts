@@ -2950,4 +2950,356 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("state-machine: keepAliveTick does not stop keepAliveTimer when keepAliveInFlight overlaps interval", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-ka-overlap-"));
+    try {
+      const mock = createMockPi(dir);
+      const { controller } = createPiCodemodeExtension({
+        settings: { codemode: { baseDir: join(dir, ".cm"), jobRunDir: join(dir, ".r"), t3KeepAliveMs: 60 } },
+        env: { T3_MCP_URL: "http://127.0.0.1:12345" },
+      })(mock.pi);
+      try {
+        const jm = controller.getJobManager();
+        (jm as any).scanReceipts = () => ["deadbeef"];
+        (jm as any).status = async () => {
+          await new Promise((r) => setTimeout(r, 80));
+          return { jobId: "deadbeef", commandSummary: "sleep 100", status: "running", elapsedMs: 1000, reachable: true };
+        };
+        controller.notifyJobLaunched("deadbeef");
+        expect((controller as any).keepAliveTimer).not.toBeNull();
+        // Wait long enough for overlapping tick (pollMs=25ms < status 80ms) AND a second keep-alive message
+        await new Promise((r) => setTimeout(r, 340));
+        expect((controller as any).keepAliveTimer).not.toBeNull();
+        const kaMsgs = mock.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive");
+        expect(kaMsgs.length).toBeGreaterThanOrEqual(2);
+      } finally {
+        await controller.shutdown();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("state-machine: keep.save refreshes personalLibHash for Track B restore and respects AbortSignal", async () => {
+    const { randomBytes } = await import("node:crypto");
+    const { resolveCodemodeConfig, SessionController } = await import("../src/index.ts");
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-keepsave-snap-"));
+    const memKey = randomBytes(32);
+    const keyStore = {
+      available: true,
+      backendName: "memory-test",
+      async getOrCreateKey() { return memKey; },
+      async readKey() { return memKey; },
+      async deleteKey() {},
+    };
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const config = resolveCodemodeConfig(settings);
+    const mock1 = createMockPi(dir, settings);
+    let confirmCalls = 0;
+    const ctrl1 = new SessionController(mock1.pi, config, { keyStore });
+    const ctx1 = {
+      ...mock1.makeCtx(),
+      ui: {
+        confirm: async () => { confirmCalls++; return true; },
+        notify: () => {},
+      },
+    } as any;
+    try {
+      // 1. Pre-aborted keep.save must NOT invoke ctx.ui.confirm
+      mock1.setBranch([
+        { id: "a0", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c0", name: "codemode" }] } },
+      ]);
+      const r0 = await ctrl1.executeCodemodeCall(
+        "c0",
+        `const keptVar = 99; await keep("addOne", (x) => x + 1); return addOne(keptVar);`,
+        undefined,
+        ctx1,
+      );
+      expect(r0.ok, r0.text).toBe(true);
+      mock1.setBranch([
+        ...ctx1.sessionManager.getBranch(),
+        { id: "tr0", type: "message", message: { role: "toolResult", toolCallId: "c0", toolName: "codemode" } },
+      ]);
+      await ctrl1.handleTurnEnd(["tr0"], ctx1);
+
+      // Simulate abort before keep.save confirm via direct terminal control path
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const abortOutcome = await (ctrl1 as any).handleTerminalControl(
+        { kind: "keep_save", args: ["addOne"], publishedOutputs: [], ledgerEntries: [], vars: [] },
+        "c-abort",
+        ctx1,
+        preAborted.signal,
+      );
+      expect(confirmCalls).toBe(0);
+      expect(abortOutcome.text).toContain("interrupted");
+
+      // 2. Normal keep.save updates personalLibHash so checkpoint restores on a new SessionController
+      mock1.setBranch([
+        ...ctx1.sessionManager.getBranch(),
+        { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } },
+      ]);
+      const r1 = await ctrl1.executeCodemodeCall("c1", `await keep.save("addOne");`, undefined, ctx1);
+      expect(r1.ok, r1.text).toBe(true);
+      expect(confirmCalls).toBe(1);
+      mock1.setBranch([
+        ...ctx1.sessionManager.getBranch(),
+        { id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } },
+      ]);
+      await ctrl1.handleTurnEnd(["tr1"], ctx1);
+      const savedBranch = [...ctx1.sessionManager.getBranch()];
+      await ctrl1.shutdown();
+
+      // Fresh SessionController on same branch must restore checkpoint (keptVar === 99), not personalLibHash_mismatch
+      const mock2 = createMockPi(dir, settings);
+      mock2.setBranch([
+        ...savedBranch,
+        { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } },
+      ]);
+      const ctrl2 = new SessionController(mock2.pi, config, { keyStore });
+      try {
+        const r2 = await ctrl2.executeCodemodeCall("c2", `return { keptVar, viaPersonal: personal.addOne(5) };`, undefined, mock2.makeCtx() as any);
+        expect(r2.ok, r2.text).toBe(true);
+        expect(r2.text).toContain("checkpoint restored");
+        expect(r2.text).not.toContain("personalLibHash_mismatch");
+        expect(r2.text).toContain('"keptVar": 99');
+        expect(r2.text).toContain('"viaPersonal": 6');
+      } finally {
+        await ctrl2.shutdown();
+      }
+    } finally {
+      await ctrl1.shutdown().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("state-machine: handleTurnEnd does not restore stale pre-recycle lastCheckpoint after same-turn recycle()", async () => {
+    const { randomBytes } = await import("node:crypto");
+    const { resolveCodemodeConfig, SessionController } = await import("../src/index.ts");
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-recycle-turn-"));
+    const memKey = randomBytes(32);
+    const keyStore = {
+      available: true,
+      backendName: "memory-test",
+      async getOrCreateKey() { return memKey; },
+      async readKey() { return memKey; },
+      async deleteKey() {},
+    };
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const config = resolveCodemodeConfig(settings);
+    const mock = createMockPi(dir, settings);
+    const ctrl = new SessionController(mock.pi, config, { keyStore });
+    const ctx = mock.makeCtx() as any;
+    try {
+      // Single assistant message issuing 2 sequential codemode calls: c1 (stages snapshot) then c2 (recycle)
+      mock.setBranch([
+        {
+          id: "a1",
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "c1", name: "codemode" },
+              { type: "toolCall", id: "c2", name: "codemode" },
+            ],
+          },
+        },
+      ]);
+      const r1 = await ctrl.executeCodemodeCall("c1", `const stale = 123; return stale;`, undefined, ctx);
+      expect(r1.ok, r1.text).toBe(true);
+      const r2 = await ctrl.executeCodemodeCall("c2", `await recycle(); return "ok";`, undefined, ctx);
+      expect(r2.ok, r2.text).toBe(true);
+      mock.setBranch([
+        ...ctx.sessionManager.getBranch(),
+        { id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } },
+        { id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } },
+      ]);
+      await ctrl.handleTurnEnd(["tr1", "tr2"], ctx, "a1");
+      // lastCheckpoint must remain undefined because the live VM was recycled after c1
+      expect((ctrl as any).lastCheckpoint).toBeUndefined();
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("state-machine: keep.save syncs shared personal library, fails closed on frozen personal, and non-tail text assistant blocks in-flight exemption", async () => {
+    const { randomBytes } = await import("node:crypto");
+    const { resolveCodemodeConfig, SessionController } = await import("../src/index.ts");
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-b4b5b7-"));
+    const memKey = randomBytes(32);
+    const keyStore = {
+      available: true,
+      backendName: "memory-test",
+      async getOrCreateKey() { return memKey; },
+      async readKey() { return memKey; },
+      async deleteKey() {},
+    };
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const config = resolveCodemodeConfig(settings);
+
+    // 1. B4: Session B saves `twice`, then Session A saves `inc` -> Session A's VM & cold restore must have BOTH
+    const mockA = createMockPi(dir, settings);
+    const mockB = createMockPi(dir, settings);
+    const ctrlA = new SessionController(mockA.pi, config, { keyStore });
+    const ctrlB = new SessionController(mockB.pi, config, { keyStore });
+    const ctxA = mockA.makeCtx() as any;
+    const ctxB = mockB.makeCtx() as any;
+    try {
+      mockA.setBranch([
+        { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "ca1", name: "codemode" }] } },
+      ]);
+      const ra1 = await ctrlA.executeCodemodeCall("ca1", `const proof = 179; await keep("inc", (x) => x + 1); return proof;`, undefined, ctxA);
+      expect(ra1.ok, ra1.text).toBe(true);
+      mockA.setBranch([
+        ...ctxA.sessionManager.getBranch(),
+        { id: "tra1", type: "message", message: { role: "toolResult", toolCallId: "ca1", toolName: "codemode" } },
+      ]);
+      await ctrlA.handleTurnEnd(["tra1"], ctxA);
+
+      // Session B saves `twice` into the shared personal library
+      mockB.setBranch([
+        { id: "b1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "cb1", name: "codemode" }] } },
+      ]);
+      const rb1 = await ctrlB.executeCodemodeCall("cb1", `await keep("twice", (x) => x * 2); await keep.save("twice");`, undefined, ctxB);
+      expect(rb1.ok, rb1.text).toBe(true);
+
+      // Now Session A saves `inc`; must sync `twice` too before updating personalLibHash
+      mockA.setBranch([
+        ...ctxA.sessionManager.getBranch(),
+        { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "ca2", name: "codemode" }] } },
+      ]);
+      const ra2 = await ctrlA.executeCodemodeCall("ca2", `await keep.save("inc");`, undefined, ctxA);
+      expect(ra2.ok, ra2.text).toBe(true);
+      mockA.setBranch([
+        ...ctxA.sessionManager.getBranch(),
+        { id: "tra2", type: "message", message: { role: "toolResult", toolCallId: "ca2", toolName: "codemode" } },
+      ]);
+      await ctrlA.handleTurnEnd(["tra2"], ctxA);
+      const savedBranch = [...ctxA.sessionManager.getBranch()];
+      await ctrlA.shutdown();
+
+      // Cold restore on Session A's branch must restore proof AND both personal helpers
+      const mockA2 = createMockPi(dir, settings);
+      mockA2.setBranch([
+        ...savedBranch,
+        { id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "ca3", name: "codemode" }] } },
+      ]);
+      const ctrlA2 = new SessionController(mockA2.pi, config, { keyStore });
+      try {
+        const ra3 = await ctrlA2.executeCodemodeCall(
+          "ca3",
+          `return { proof, inc: typeof personal.inc, twice: typeof personal.twice };`,
+          undefined,
+          mockA2.makeCtx() as any,
+        );
+        expect(ra3.ok, ra3.text).toBe(true);
+        expect(ra3.text).toContain("checkpoint restored");
+        expect(ra3.text).toContain('"proof": 179');
+        expect(ra3.text).toContain('"inc": "function"');
+        expect(ra3.text).toContain('"twice": "function"');
+      } finally {
+        await ctrlA2.shutdown();
+      }
+
+      // 2. B7: If a text-only assistant message follows an unpaired call, cold start MUST stay fail-closed
+      const mockB7 = createMockPi(dir, settings);
+      mockB7.setBranch([
+        ...savedBranch,
+        { id: "a-unpaired", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c-replay", name: "codemode" }] } },
+        { id: "a-text", type: "message", message: { role: "assistant", content: [{ type: "text", text: "later text turn" }] } },
+      ]);
+      const ctrlB7 = new SessionController(mockB7.pi, config, { keyStore });
+      try {
+        const rb7 = await ctrlB7.executeCodemodeCall("c-replay", `return typeof proof;`, undefined, mockB7.makeCtx() as any);
+        expect(rb7.ok, rb7.text).toBe(true);
+        expect(rb7.text).toContain("fresh VM (unpaired_codemode_call)");
+        expect(rb7.text).toContain("undefined");
+      } finally {
+        await ctrlB7.shutdown();
+      }
+
+      // 3. B1/B3/A2/INC2: personalProxy rejects freeze/defineProperty tampering AND keep.save prunes helpers removed by another session
+      await ctrlB.personalLibrary.remove("twice");
+      const mockC = createMockPi(dir, settings);
+      const ctrlC = new SessionController(mockC.pi, config, { keyStore });
+      const ctxC = mockC.makeCtx() as any;
+      try {
+        mockC.setBranch([
+          { id: "f1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "cf1", name: "codemode" }] } },
+        ]);
+        const rTamper = await ctrlC.executeCodemodeCall(
+          "cf1",
+          `
+            let freezeBlocked = false;
+            let defPropBlocked = false;
+            try { Object.freeze(personal); } catch { freezeBlocked = true; }
+            try { Object.defineProperty(personal, "inc", { get: () => () => 999, enumerable: true, configurable: true }); } catch { defPropBlocked = true; }
+            return { freezeBlocked, defPropBlocked, hasInc: typeof personal.inc };
+          `,
+          undefined,
+          ctxC,
+        );
+        expect(rTamper.ok, rTamper.text).toBe(true);
+        expect(rTamper.text).toContain('"freezeBlocked": true');
+        expect(rTamper.text).toContain('"defPropBlocked": true');
+        mockC.setBranch([
+          ...ctxC.sessionManager.getBranch(),
+          { id: "trf1", type: "message", message: { role: "toolResult", toolCallId: "cf1", toolName: "codemode" } },
+        ]);
+        await ctrlC.handleTurnEnd(["trf1"], ctxC);
+
+        // Session B removes `inc`, then Session C saves `freshHelper` -> `personal.inc` must be pruned and cold restore must match disk!
+        await ctrlB.personalLibrary.remove("inc");
+        mockC.setBranch([
+          ...ctxC.sessionManager.getBranch(),
+          { id: "f2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "cf2", name: "codemode" }] } },
+        ]);
+        const rf2 = await ctrlC.executeCodemodeCall(
+          "cf2",
+          `const marker = 55; await keep("freshHelper", (x) => x * 10); await keep.save("freshHelper");`,
+          undefined,
+          ctxC,
+        );
+        expect(rf2.ok, rf2.text).toBe(true);
+        expect(rf2.text).toContain("Available as personal.freshHelper.");
+        mockC.setBranch([
+          ...ctxC.sessionManager.getBranch(),
+          { id: "trf2", type: "message", message: { role: "toolResult", toolCallId: "cf2", toolName: "codemode" } },
+        ]);
+        await ctrlC.handleTurnEnd(["trf2"], ctxC);
+        const prunedBranch = [...ctxC.sessionManager.getBranch()];
+        await ctrlC.shutdown();
+
+        const mockC2 = createMockPi(dir, settings);
+        mockC2.setBranch([
+          ...prunedBranch,
+          { id: "f3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "cf3", name: "codemode" }] } },
+        ]);
+        const ctrlC2 = new SessionController(mockC2.pi, config, { keyStore });
+        try {
+          const rf3 = await ctrlC2.executeCodemodeCall(
+            "cf3",
+            `return { marker, inc: typeof personal.inc, fresh: typeof personal.freshHelper };`,
+            undefined,
+            mockC2.makeCtx() as any,
+          );
+          expect(rf3.ok, rf3.text).toBe(true);
+          expect(rf3.text).toContain("checkpoint restored");
+          expect(rf3.text).toContain('"marker": 55');
+          expect(rf3.text).toContain('"inc": "undefined"');
+          expect(rf3.text).toContain('"fresh": "function"');
+        } finally {
+          await ctrlC2.shutdown();
+        }
+      } finally {
+        await ctrlC.shutdown().catch(() => {});
+      }
+    } finally {
+      await ctrlA.shutdown().catch(() => {});
+      await ctrlB.shutdown().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

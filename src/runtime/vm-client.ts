@@ -64,6 +64,7 @@ export interface VmClientOptions {
 }
 
 interface PendingReq {
+  child: ChildProcess;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
 }
@@ -92,6 +93,7 @@ export class VmClient {
     return this.currentKeepCallShadows;
   }
   private pendingReqs = new Map<string, PendingReq>();
+  private startingPromise: Promise<VmInitInfo> | null = null;
   private reqSeq = 1;
   private disposed = false;
 
@@ -129,6 +131,15 @@ export class VmClient {
     return this.initInfo;
   }
 
+  private rejectPendingForChild(target: ChildProcess, reason: string): void {
+    for (const [reqId, req] of this.pendingReqs) {
+      if (req.child === target) {
+        this.pendingReqs.delete(reqId);
+        req.reject(new Error(reason));
+      }
+    }
+  }
+
   async ensureStarted(): Promise<VmInitInfo> {
     if (this.disposed) {
       throw new Error("VmClient has been disposed");
@@ -136,47 +147,84 @@ export class VmClient {
     if (this.child && this.initInfo) {
       return this.initInfo;
     }
-
-    const hostPath = resolvePackageFile("./vm-host.ts", import.meta.url, "src/runtime/vm-host.ts");
-    let logFd: number | null = null;
-    try {
-      const stderrTarget: "ignore" | number = this.stderrLogPath
-        ? (logFd = openSync(this.stderrLogPath, "a", 0o600))
-        : "ignore";
-
-      const child = spawn(this.execPath, [hostPath], {
-        env: scrubVmChildEnv(process.env),
-        stdio: ["ignore", "ignore", stderrTarget, "ipc"],
-        windowsHide: true,
-      });
-
-      this.child = child;
-
-      child.on("message", (msg: HostToParentMessage) => {
-        this.handleChildMessage(msg);
-      });
-
-      child.on("exit", (code, signal) => {
-        const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-        this.child = null;
-        this.initInfo = null;
-        for (const req of this.pendingReqs.values()) {
-          req.reject(new Error(reason));
-        }
-        this.pendingReqs.clear();
-      });
-
-      const info = (await this.sendRequest({
-        type: "init",
-        memoryLimitBytes: this.memoryLimitBytes,
-      })) as VmInitInfo;
-      this.initInfo = info;
-      return info;
-    } finally {
-      if (logFd !== null) {
-        closeSync(logFd);
-      }
+    if (this.startingPromise) {
+      return this.startingPromise;
     }
+
+    let settled = false;
+    let startPromise!: Promise<VmInitInfo>;
+    startPromise = (async (): Promise<VmInitInfo> => {
+      let logFd: number | null = null;
+      let spawned: ChildProcess | null = null;
+      try {
+        const hostPath = resolvePackageFile("./vm-host.ts", import.meta.url, "src/runtime/vm-host.ts");
+        const stderrTarget: "ignore" | number = this.stderrLogPath
+          ? (logFd = openSync(this.stderrLogPath, "a", 0o600))
+          : "ignore";
+
+        const child = spawn(this.execPath, [hostPath], {
+          env: scrubVmChildEnv(process.env),
+          stdio: ["ignore", "ignore", stderrTarget, "ipc"],
+          windowsHide: true,
+        });
+        spawned = child;
+        this.child = child;
+
+        child.on("message", (msg: HostToParentMessage) => {
+          if (this.child !== child) return;
+          this.handleChildMessage(child, msg);
+        });
+
+        child.on("exit", (code, signal) => {
+          const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+          if (this.child === child) {
+            this.child = null;
+            this.initInfo = null;
+          }
+          this.rejectPendingForChild(child, reason);
+        });
+
+        const info = (await this.sendRequestForChild(child, {
+          type: "init",
+          memoryLimitBytes: this.memoryLimitBytes,
+        })) as VmInitInfo;
+        if (this.disposed || this.child !== child) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          throw new Error(this.disposed ? "VmClient has been disposed" : "vm-host was replaced during startup");
+        }
+        this.initInfo = info;
+        return info;
+      } catch (err) {
+        if (spawned && this.child === spawned) {
+          this.child = null;
+          this.initInfo = null;
+          try {
+            spawned.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          this.rejectPendingForChild(spawned, err instanceof Error ? err.message : String(err));
+        }
+        throw err;
+      } finally {
+        settled = true;
+        if (logFd !== null) {
+          closeSync(logFd);
+        }
+        if (this.startingPromise === startPromise) {
+          this.startingPromise = null;
+        }
+      }
+    })();
+
+    if (!settled) {
+      this.startingPromise = startPromise;
+    }
+    return startPromise;
   }
 
   async runCell(options: RunCellOptions): Promise<CellExecResult> {
@@ -334,7 +382,9 @@ export class VmClient {
   }
 
   async getVars(): Promise<VarSummary[]> {
-    await this.ensureStarted();
+    if (this.disposed || !this.child || !this.initInfo) {
+      throw new Error("Cannot read VM variables: VM is not running");
+    }
     return (await this.sendRequest({ type: "get_vars" })) as VarSummary[];
   }
 
@@ -345,7 +395,9 @@ export class VmClient {
   }
 
   async exportSnapshot(): Promise<SnapshotExportResult> {
-    await this.ensureStarted();
+    if (this.disposed || !this.child || !this.initInfo) {
+      throw new Error("Cannot export snapshot: VM is not running");
+    }
     return (await this.sendRequest({ type: "export_snapshot" })) as SnapshotExportResult;
   }
 
@@ -362,37 +414,44 @@ export class VmClient {
   }
 
   killChildNow(): void {
-    if (this.child) {
+    const killed = this.child;
+    this.startingPromise = null;
+    if (killed) {
+      this.child = null;
+      this.initInfo = null;
       try {
-        this.child.kill("SIGKILL");
+        killed.kill("SIGKILL");
       } catch {
         // ignore
       }
-      this.child = null;
-      this.initInfo = null;
+      this.rejectPendingForChild(killed, "vm-host killed (SIGKILL)");
     }
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.startingPromise = null;
     if (this.child) {
       const child = this.child;
       try {
         if (child.connected) {
           await Promise.race([
-            this.sendRequest({ type: "dispose" }).catch(() => {}),
+            this.sendRequestForChild(child, { type: "dispose" }).catch(() => {}),
             new Promise((r) => setTimeout(r, 300)),
           ]);
         }
       } finally {
+        if (this.child === child) {
+          this.child = null;
+          this.initInfo = null;
+        }
         try {
           child.kill("SIGKILL");
         } catch {
           // ignore
         }
-        this.child = null;
-        this.initInfo = null;
+        this.rejectPendingForChild(child, "VmClient has been disposed");
       }
     }
   }
@@ -401,17 +460,24 @@ export class VmClient {
     if (!this.child || !this.child.connected) {
       return Promise.reject(new Error("vm-host IPC channel is not connected"));
     }
+    return this.sendRequestForChild(this.child, msgWithoutReqId);
+  }
+
+  private sendRequestForChild(child: ChildProcess, msgWithoutReqId: Record<string, unknown>): Promise<unknown> {
+    if (!child.connected) {
+      return Promise.reject(new Error("vm-host IPC channel is not connected"));
+    }
     const reqId = `r${this.reqSeq++}`;
     return new Promise((resolve, reject) => {
-      this.pendingReqs.set(reqId, { resolve, reject });
-      this.child!.send({ ...msgWithoutReqId, reqId });
+      this.pendingReqs.set(reqId, { child, resolve, reject });
+      child.send({ ...msgWithoutReqId, reqId });
     });
   }
 
-  private handleChildMessage(msg: HostToParentMessage): void {
+  private handleChildMessage(sourceChild: ChildProcess, msg: HostToParentMessage): void {
     if (msg.type === "response") {
       const pending = this.pendingReqs.get(msg.reqId);
-      if (!pending) return;
+      if (!pending || pending.child !== sourceChild) return;
       this.pendingReqs.delete(msg.reqId);
       if (msg.ok) {
         pending.resolve(msg.payload);
@@ -437,8 +503,8 @@ export class VmClient {
         try {
           const args = JSON.parse(argsJson) as unknown[];
           const result = await this.bridge(op, args);
-          if (this.child && this.child.connected) {
-            this.child.send({
+          if (this.child === sourceChild && sourceChild.connected) {
+            sourceChild.send({
               type: "host_result",
               callId,
               ok: true,
@@ -446,7 +512,7 @@ export class VmClient {
             } satisfies ParentToHostMessage);
           }
         } catch (err) {
-          if (this.child && this.child.connected) {
+          if (this.child === sourceChild && sourceChild.connected) {
             const errorProps: Record<string, unknown> = {};
             if (err && typeof err === "object") {
               const rec = err as Record<string, unknown>;
@@ -467,7 +533,7 @@ export class VmClient {
               }
             }
             const hasProps = Object.keys(errorProps).length > 0;
-            this.child.send({
+            sourceChild.send({
               type: "host_result",
               callId,
               ok: false,
