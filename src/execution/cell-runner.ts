@@ -31,6 +31,7 @@ import {
   ABSENT_PREIMAGE,
   UndoStore,
   applyEdits,
+  classifyFileToolErrorCode,
   computeContentHash,
   inspectTextFormat,
   modify,
@@ -45,6 +46,12 @@ import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { CellWrapError } from "../source/index.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
+import {
+  formatFilteredGrepText,
+  matchesFffGrepPreview,
+  parseStructuredGrepOutput,
+  rebaseExternalFffGrepText,
+} from "./fff-parser.ts";
 import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
 import { concreteSearchFile, exactGrepCursorError, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation, validateRustRegex } from "./search-scope.ts";
 import {
@@ -313,33 +320,8 @@ export class CellRunner {
       } else if (!props.code && preferFallbackCode && fallbackCode) {
         props.code = fallbackCode;
       } else if (!props.code) {
-        // Check anchored errno and message prefixes first so paths containing unrelated
-        // phrases or code tokens (e.g. "ENOTDIR.txt", "exceeds 16 MB cell safety limit") cannot hijack errors.
-        const errnoPrefix = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EINVAL|ELOOP|ENAMETOOLONG|EPERM|EROFS|EMFILE|ENOSPC|EIO):/.exec(txt);
-        if (errnoPrefix) props.code = errnoPrefix[1];
-        else if (/^Working directory not found:|^File not found:/.test(txt)) props.code = "ENOENT";
-        else if (/^Working directory is not a directory:/.test(txt)) props.code = "ENOTDIR";
-        else if (/^Expected \S+, found \S+ for /.test(txt)) props.code = "HASH_MISMATCH";
-        else if (/^(?:File already exists:|Cannot write through dangling symlink)/.test(txt)) props.code = "ALREADY_EXISTS";
-        else if (/^Cannot read "[\s\S]*": path is a directory/.test(txt)) props.code = "EISDIR";
-        else if (/^Cannot read image "[\s\S]*": file has [\s\S]* corrupt or truncated/.test(txt)) props.code = "INVALID_IMAGE";
-        else if (/^Cannot read "[\s\S]*" as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
-        else if (/^File "[\s\S]*" text slice (?:is [^\n]+ \()?exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
-        else if (/images\.blockImages:\s*true/.test(txt)) props.code = "IMAGE_BLOCKED";
-        else if (/as UTF-8 text \(binary or non-UTF-8/.test(txt)) props.code = "INVALID_ENCODING";
-        else if (/exceeds 16 MB cell safety limit/.test(txt)) props.code = "EFBIG";
-        else if (/path is a directory/.test(txt)) props.code = "EISDIR";
-        else if (/file does not exist/.test(txt)) props.code = "ENOENT";
-        else if (/invalid base64/.test(txt)) props.code = "EINVAL";
-        else if (/permission denied/i.test(txt)) props.code = "EACCES";
-        else if (/\bHASH_MISMATCH\b/.test(txt)) props.code = "HASH_MISMATCH";
-        else if (/\bALREADY_EXISTS\b/.test(txt)) props.code = "ALREADY_EXISTS";
-        else if (/\bINVALID_ENCODING\b/.test(txt)) props.code = "INVALID_ENCODING";
-        else if (/\bENOTDIR\b/.test(txt)) props.code = "ENOTDIR";
-        else if (/\bEISDIR\b/.test(txt)) props.code = "EISDIR";
-        else if (/\bENOENT\b/.test(txt)) props.code = "ENOENT";
-        else if (/\bEINVAL\b/.test(txt)) props.code = "EINVAL";
-        else if (/\bEACCES\b/.test(txt)) props.code = "EACCES";
+        const classified = classifyFileToolErrorCode(txt);
+        if (classified) props.code = classified;
         else if (fallbackCode) props.code = fallbackCode;
       }
       Object.assign(err, props);
@@ -1204,11 +1186,10 @@ export class CellRunner {
             ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
             const errProps: Record<string, unknown> = { toolName: "read.hex" };
             const dCode = outcome.details?.code ?? outcome.structuredContent?.code;
-            if (typeof dCode === "string") errProps.code = dCode;
-            else if (/^(?:File not found: |ENOENT:\s)/.test(detail)) errProps.code = "ENOENT";
-            else if (/^(?:Cannot read "[\s\S]*": path is a directory \(use (?:find\(\) or find\.paths\(\)|\$) to list files\)$|EISDIR:\s)/.test(detail)) errProps.code = "EISDIR";
-            else if (/^(?:ELOOP:\s|[\s\S]*: too many symbolic links$)/i.test(detail)) errProps.code = "ELOOP";
-            else if (/^(?:EACCES:\s|EPERM:\s|[\s\S]*: permission denied$)/i.test(detail)) errProps.code = "EACCES";
+            const inferredCode = typeof dCode === "string"
+              ? dCode
+              : classifyFileToolErrorCode(detail, { strict: true });
+            if (inferredCode) errProps.code = inferredCode;
             throw Object.assign(new Error(detail), errProps);
           }
           if (!outcome.structuredContent || typeof outcome.structuredContent.hex !== "string") {
@@ -1424,14 +1405,9 @@ export class CellRunner {
             const eff = ledger.start({ toolName: "modify", op: "modify" });
             const detail = readOutcome.text || `Cannot modify "${filePath}": read denied or failed`;
             const dCode = readOutcome.details?.code ?? readOutcome.structuredContent?.code;
-            let code: string | undefined = typeof dCode === "string" ? dCode : undefined;
-            if (!code) {
-              if (/^(?:File not found: |ENOENT:\s)/.test(detail)) code = "ENOENT";
-              else if (/^(?:Cannot read "[\s\S]*": path is a directory \(use (?:find\(\) or find\.paths\(\)|\$) to list files\)$|EISDIR:\s)/.test(detail)) code = "EISDIR";
-              else if (/^(?:Cannot read "[\s\S]*" as UTF-8 text \(binary or non-UTF-8 file; use read\.hex\(\) for raw bytes\)$|Cannot read image "[\s\S]*": |INVALID_ENCODING:\s)/.test(detail)) code = "INVALID_ENCODING";
-              else if (/^(?:ELOOP:\s|[\s\S]*: too many symbolic links$)/i.test(detail)) code = "ELOOP";
-              else if (/^(?:EACCES:\s|EPERM:\s|[\s\S]*: permission denied$)/i.test(detail)) code = "EACCES";
-            }
+            const code = typeof dCode === "string"
+              ? dCode
+              : classifyFileToolErrorCode(detail, { strict: true, mapCorruptImageToInvalidEncoding: true });
             const msg = code === "EISDIR"
               ? `Cannot modify "${filePath}": path is a directory`
               : code === "ENOENT"
@@ -2913,196 +2889,4 @@ function inspectTextFormatIfUtf8(bytes: Buffer): ReturnType<typeof inspectTextFo
   return inspectTextFormat(bytes);
 }
 
-function isFffHitOrContextLine(line?: string): boolean {
-  return line !== undefined && (/^\s+\d+: ?/.test(line) || /^\s+\d+- ?/.test(line));
-}
 
-function isFffBracketNotice(trimmed: string, nextLine?: string): boolean {
-  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return false;
-  // A real bracketed filename (e.g. "[draft]" or "[No exact matches]") is followed by an FFF hit/context line.
-  if (isFffHitOrContextLine(nextLine)) return false;
-  return (
-    /^\[mode:\s/i.test(trimmed) ||
-    /Continue with cursor="/i.test(trimmed) ||
-    /cursor="[^"]+"\s+to continue/i.test(trimmed) ||
-    /truncated|limit reached|more match(?:es)?|matches-per-file cap|no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)
-  );
-}
-
-function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => string): string {
-  const lines = raw.split(/\r?\n/);
-  let currentFile = "";
-  const out = lines.map((line, idx) => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed === "No matches found") return line;
-    if (
-      !isFffHitOrContextLine(lines[idx + 1]) &&
-      /^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)
-    ) {
-      currentFile = "";
-      return line;
-    }
-    if (/^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.test(trimmed)) return line;
-    if (isFffBracketNotice(trimmed, lines[idx + 1])) {
-      if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) currentFile = "";
-      return line;
-    }
-    if (currentFile && isFffHitOrContextLine(line)) return line;
-    const rebased = rebase(line);
-    currentFile = rebased;
-    return rebased;
-  });
-  return out.join("\n");
-}
-
-function formatFilteredGrepText(
-  matches: Array<{ file: string; line: number; text: string }>,
-  cursor?: string,
-): string {
-  const out: string[] = [];
-  let curFile = "";
-  for (const m of matches) {
-    if (m.file !== curFile) {
-      if (out.length > 0) out.push("");
-      curFile = m.file;
-      out.push(curFile);
-    }
-    out.push(` ${m.line}: ${m.text}`);
-  }
-  if (cursor) {
-    out.push("", `Continue with cursor="${cursor}"`);
-  }
-  return out.join("\n");
-}
-
-function matchesFffGrepPreview(line: string, text: string): boolean {
-  const display = (source: string) => {
-    const trimmed = source.trim();
-    return trimmed.length > 500 ? `${trimmed.slice(0, 500)}...` : trimmed;
-  };
-  if (display(line) === text) return true;
-  // The native engine may first cap the raw line at 512 UTF-8 bytes. Its
-  // trimmed preview then need not have the JS formatter's ellipsis at all.
-  const bytes = Buffer.from(line.slice(0, 513), "utf8");
-  if (bytes.length <= 512) return false;
-  let end = 512;
-  while ((bytes[end]! & 0xc0) === 0x80) end--;
-  return display(bytes.toString("utf8", 0, end)) === text;
-}
-
-function parseStructuredGrepOutput(
-  raw: string,
-  opts: { includeRaw?: boolean; preserveFffHeader?: boolean; fffCwd?: string; collisions?: Map<string, string> } = {},
-): {
-  matches: Array<{ file: string; line: number; text: string }>;
-  suggestions?: Array<{ file: string; line: number; text: string }>;
-  cursor?: string;
-  truncated: boolean;
-  raw?: string;
-} {
-  const matches: Array<{ file: string; line: number; text: string }> = [];
-  const suggestions: Array<{ file: string; line: number; text: string }> = [];
-  let cursor: string | undefined;
-  let truncated = false;
-  let currentFile = "";
-  let inSuggestionSection = false;
-  const fffHitPattern = opts.fffCwd !== undefined || opts.preserveFffHeader ? /^\s+(\d+): ?(.*)$/s : /^\s+(\d+): ?(.*)$/;
-
-  const lines = raw.split(/\r?\n/);
-  for (let idx = 0; idx < lines.length; idx++) {
-    const line = lines[idx]!;
-    const trimmed = line.trim();
-    if (!trimmed || trimmed === "No matches found") continue;
-
-    // Detect opensec-pi-fff fuzzy fallback / suggestion banners so suggestions NEVER become exact matches.
-    if (
-      !isFffHitOrContextLine(lines[idx + 1]) &&
-      /^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)
-    ) {
-      inSuggestionSection = true;
-      currentFile = "";
-      continue;
-    }
-
-    // Only parse cursor/truncation from standalone notice lines (never from matched source code!).
-    const standaloneCursor = /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.exec(trimmed);
-    if (standaloneCursor) {
-      cursor = standaloneCursor[1];
-      truncated = true;
-      continue;
-    }
-    if (isFffBracketNotice(trimmed, lines[idx + 1])) {
-      const embeddedCursor = /Continue with cursor="([^"]+)"/.exec(trimmed);
-      if (embeddedCursor) {
-        cursor = embeddedCursor[1];
-        truncated = true;
-      }
-      if (/truncated|limit reached|more match(?:es)?|matches-per-file cap|Continue with cursor=/i.test(trimmed)) {
-        truncated = true;
-      }
-      if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) {
-        inSuggestionSection = true;
-        currentFile = "";
-      }
-      continue;
-    }
-
-    const bucket = inSuggestionSection ? suggestions : matches;
-
-    // Hashline header: === path ===
-    const hashHeader = /^===\s+(.+?)\s+===$/.exec(trimmed);
-    if (hashHeader) {
-      currentFile = hashHeader[1]!;
-      continue;
-    }
-
-    // Hashline hit: 12:│ abcde│content (preserve leading spaces inside content!)
-    const hashHit = /^\s*(\d+):│\s*[a-z]{5}│(.*)$/.exec(line);
-    if (hashHit && currentFile) {
-      bucket.push({ file: currentFile, line: Number(hashHit[1]), text: hashHit[2]! });
-      continue;
-    }
-    if (/^\s*\d+-│/.test(line)) continue;
-
-    // opensec-pi-fff hit: " 12: content" (preserve content indentation after the single delimiter space!)
-    const fffHit = fffHitPattern.exec(line);
-    if (fffHit && currentFile) {
-      bucket.push({ file: currentFile, line: Number(fffHit[1]), text: fffHit[2]! });
-      continue;
-    }
-    if (/^\s+\d+- ?/.test(line)) continue;
-
-    // Standard ripgrep single-line hit: path/to/file.ts:12:content
-    const rgHit = /^([^:\s][^:]*):(\d+):(.*)$/.exec(line);
-    if (rgHit && !opts.preserveFffHeader) {
-      bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
-      continue;
-    }
-
-    // opensec-pi-fff file header: "src/foo.ts" or "src/foo.ts  [often touched file]"
-    if (opts.preserveFffHeader || (!line.startsWith(" ") && !line.startsWith("\t"))) {
-      let cleaned = line;
-      if (opts.fffCwd !== undefined) {
-        const unannotated = stripFffAnnotation(line);
-        // Suffixes that look like annotations may be part of the actual name.
-        if (unannotated !== line) {
-          if (!concreteSearchFile(line, opts.fffCwd)) cleaned = unannotated;
-          else if (concreteSearchFile(unannotated, opts.fffCwd)) opts.collisions?.set(line, unannotated);
-        }
-      } else if (!opts.preserveFffHeader) {
-        cleaned = trimmed.replace(/\s+\[(?:VERY )?often touched file\]$/, "");
-      }
-      if (cleaned && (opts.preserveFffHeader || !cleaned.includes(": "))) {
-        currentFile = cleaned;
-      }
-    }
-  }
-
-  return {
-    matches,
-    ...(suggestions.length > 0 ? { suggestions } : {}),
-    ...(cursor ? { cursor } : {}),
-    truncated,
-    ...(opts.includeRaw ? { raw } : {}),
-  };
-}

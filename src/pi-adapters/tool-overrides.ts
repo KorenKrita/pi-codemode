@@ -14,13 +14,22 @@ import {
   UndoStore,
   WriteIfError,
   applyEdits,
+  editNotFoundError,
   expandHomePath,
+  makeFileToolError,
+  readBlockedImageError,
+  readCorruptImageError,
+  readDirError,
+  readLimitError,
   readLocalFileWithHash,
+  readNonUtf8Error,
+  readNotFoundError,
   resolvePathSymlinkSafe,
   resolveUndoTargetPath,
   validateImageDecodable,
   validateImageStructure,
   writeIfLocal,
+  writeInvalidBase64Error,
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, sliceTail, type JobManager } from "../jobs/index.ts";
 import { readTextRange } from "../files/read-range.ts";
@@ -57,17 +66,12 @@ const READ_OUTPUT_SCHEMA = Type.Object({
   lineCount: Type.Integer(),
 });
 
-function makeCodedError(message: string, props: Record<string, unknown>): Error {
-  const err = new Error(message);
-  Object.assign(err, props);
-  return err;
-}
-
+const makeCodedError = makeFileToolError;
 
 function decodeStrictBase64(raw: string, path: string): Buffer {
   const cleaned = raw.replace(/[\r\n\t ]+/g, "");
   if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
-    throw makeCodedError(`write.base64("${path}") received invalid base64 data`, { code: "EINVAL", toolName: "write" });
+    throw writeInvalidBase64Error(path);
   }
   return Buffer.from(cleaned, "base64");
 }
@@ -150,14 +154,11 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw err;
       });
       if (st?.isDirectory()) {
-        const listHint = refs.hasFindTool && !refs.hasFindTool()
-          ? "use $ to list files"
-          : "use find() or find.paths() to list files";
-        throw makeCodedError(`Cannot read "${params.path}": path is a directory (${listHint})`, { code: "EISDIR", toolName: errToolName });
+        throw readDirError(params.path, !(refs.hasFindTool && !refs.hasFindTool()), errToolName);
       }
       if (params.hex) {
         if (!st) {
-          throw makeCodedError(`File not found: ${params.path}`, { code: "ENOENT", toolName: "read.hex" });
+          throw readNotFoundError(params.path, "read.hex");
         }
         const start = params.offsetBytes ?? 0;
         const maxBytes = Math.min(params.maxBytes ?? 65536, 1024 * 1024);
@@ -218,15 +219,12 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
       if (imageMime) {
         if (refs.config.images?.blockImages) {
-          throw makeCodedError(`Reading image "${params.path}" is disabled by settings.json (images.blockImages: true)`, { code: "IMAGE_BLOCKED", toolName: "read" });
+          throw readBlockedImageError(params.path);
         }
         const bytes = await readFile(absPath);
         const decoded = await validateImageDecodable(imageMime, bytes);
         if (!decoded.valid) {
-          throw makeCodedError(
-            `Cannot read image "${params.path}": file has ${imageMime} header but decoded bytes are corrupt or truncated (refusing to attach invalid image data)`,
-            { code: "INVALID_IMAGE", toolName: "read" },
-          );
+          throw readCorruptImageError(params.path, imageMime);
         }
         let finalData = bytes.toString("base64");
         let finalMime = imageMime;
@@ -282,13 +280,13 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
       const info = await readLocalFileWithHash(absPath);
       if (!info.exists || info.bytes === null) {
-        throw makeCodedError(`File not found: ${params.path}`, { code: "ENOENT", toolName: "read" });
+        throw readNotFoundError(params.path, "read");
       }
       let rawText: string;
       try {
         rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(info.bytes);
       } catch {
-        throw makeCodedError(`Cannot read "${params.path}" as UTF-8 text (binary or non-UTF-8 file; use read.hex() for raw bytes)`, { code: "INVALID_ENCODING", toolName: "read" });
+        throw readNonUtf8Error(params.path);
       }
       const lines = rawText.split(/\r?\n/);
       let content = rawText;
@@ -301,10 +299,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const contentBytes = Buffer.byteLength(content, "utf8");
       if (contentBytes > MAX_TEXT_SLICE_BYTES) {
         const mb = (contentBytes / (1024 * 1024)).toFixed(1);
-        throw makeCodedError(
-          `File "${params.path}" text slice is ${mb} MB (exceeds 16 MB cell safety limit); pass { offset, limit } to read in pages or use grep().`,
-          { code: "EFBIG", toolName: "read" },
-        );
+        throw readLimitError(params.path, mb);
       }
       return {
         content: [{ type: "text", text: content }],
@@ -473,7 +468,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
 
       const preInfo = await readLocalFileWithHash(absPath);
       if (!preInfo.exists || preInfo.bytes === null) {
-        throw makeCodedError(`Cannot edit "${params.path}": file does not exist`, { code: "ENOENT", toolName: "edit" });
+        throw editNotFoundError(params.path);
       }
 
       let nextContent: string;

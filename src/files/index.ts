@@ -3,3 +3,15 @@ export { ABSENT_PREIMAGE, WriteIfError, applyEdits, computeContentHash, inspectT
 export { modify } from "./modify.ts";
 export { UndoStore, UndoTokenVault, resolveUndoTargetPath, type UndoEntry, type UndoMutation, type UndoStoreOptions, type UndoTarget } from "./undo.ts";
 export { validateImageDecodable, validateImageStructure } from "./image-validate.ts";
+export {
+  classifyFileToolErrorCode,
+  makeFileToolError,
+  readBlockedImageError,
+  readCorruptImageError,
+  readDirError,
+  readLimitError,
+  readNonUtf8Error,
+  readNotFoundError,
+  writeInvalidBase64Error,
+  editNotFoundError,
+} from "./tool-errors.ts";

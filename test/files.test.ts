@@ -7,7 +7,7 @@ import {
   ABSENT_PREIMAGE,
   FileMutationQueue,
   UndoStore,
-  applyEdits,
+  applyEdits, classifyFileToolErrorCode,
   computeContentHash,
   modify,
   readLocalFileWithHash,
@@ -442,5 +442,25 @@ describe("applyEdits structured error codes", () => {
     expect(() => applyEdits("hello", "bad" as unknown as Array<[string, string]>)).toThrow(
       expect.objectContaining({ code: "INVALID_OPTION", toolName: "edit" }),
     );
+  });
+
+  test("classifyFileToolErrorCode preserves strict read.hex/modify and general fallback semantics", () => {
+    expect(classifyFileToolErrorCode("EPERM: operation not permitted", { strict: true })).toBe("EACCES");
+    expect(classifyFileToolErrorCode("ENOTDIR: not a directory", { strict: true })).toBeUndefined();
+    expect(classifyFileToolErrorCode("EMFILE: too many open files", { strict: true })).toBeUndefined();
+    expect(
+      classifyFileToolErrorCode('Reading image "a.png" is disabled by settings.json (images.blockImages: true)', {
+        strict: true,
+        mapCorruptImageToInvalidEncoding: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      classifyFileToolErrorCode('Cannot read image "policy.png": unsupported format', {
+        strict: true,
+        mapCorruptImageToInvalidEncoding: true,
+      }),
+    ).toBe("INVALID_ENCODING");
+    expect(classifyFileToolErrorCode("File not found:x")).toBe("ENOENT");
+    expect(classifyFileToolErrorCode("File not found:")).toBe("ENOENT");
   });
 });

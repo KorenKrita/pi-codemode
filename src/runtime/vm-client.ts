@@ -1,7 +1,22 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { resolvePackageFile } from "../resolve-package-file.ts";
-import { sliceTail } from "../jobs/index.ts";
+
+function sliceUtf8Tail(buffer: Buffer, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let start = Math.max(0, buffer.length - maxBytes);
+  if (start > 0) {
+    while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start++;
+  }
+  let sliced = buffer.subarray(start);
+  let text = sliced.toString("utf8");
+  while (Buffer.byteLength(text, "utf8") > maxBytes && sliced.length > 0) {
+    sliced = sliced.subarray(1);
+    while (sliced.length > 0 && (sliced[0]! & 0xc0) === 0x80) sliced = sliced.subarray(1);
+    text = sliced.toString("utf8");
+  }
+  return text;
+}
 import {
   CellWrapError,
   parseCellOptions,
@@ -522,7 +537,7 @@ export class VmClient {
               if (typeof rec.output === "string") {
                 const outBuf = Buffer.from(rec.output, "utf8");
                 if (outBuf.byteLength > 8192 && !(outBuf.byteLength <= 8208 && rec.output.startsWith("… (truncated)\n"))) {
-                  let tail = sliceTail(outBuf, { bytes: 8192 });
+                  let tail = sliceUtf8Tail(outBuf, 8192);
                   const nl = tail.indexOf("\n");
                   if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
                   errorProps.output = `… (truncated)\n${tail}`;
