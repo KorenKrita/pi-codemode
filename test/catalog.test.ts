@@ -680,9 +680,14 @@ declare const tools: {
     const notesHelp = help("notes", snap);
     expect(notesHelp).toContain("sections?:");
     expect(notesHelp).toContain("reviewed?:");
+    expect(notesHelp).not.toContain("NotesArgs");
     const histHelp = help("history", snap);
     expect(histHelp).toContain("query?:");
     expect(histHelp).toContain("list?:");
+    expect(histHelp).not.toContain("HistoryArgs");
+    const jobsHelp = help("jobs", snap);
+    expect(jobsHelp).toContain("T3 keep-alive");
+    expect(jobsHelp).toContain("PI_CODEMODE_KEEPALIVE_MS");
     const grepHelp = help("grep", snap);
     expect(grepHelp).not.toContain("GrepArgs");
     expect(grepHelp).toContain("structured?");

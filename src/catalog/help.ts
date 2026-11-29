@@ -57,6 +57,7 @@ const TOPICS = {
     "  - Nonzero exit throws EXIT_NONZERO with { code, toolName: 'bash', exitCode, jobId, status, state, output (tail up to 8 KiB), truncated, outputBytes }; timeout/kill throws ETIMEDOUT / EKILLED.",
     "- Output shortcuts: $(cmd).text() | .lines() | .json() -> Promise<string | string[] | any | JobHandle> (.text()/.lines() strip one trailing \\n and do not signal truncation; .json() strips leading BOM and throws TRUNCATED_OUTPUT with truncated/outputBytes if truncated; all three return a running JobHandle if still running past observation window).",
     "- Background jobs: await $(cmd).background({ wake: true | false }) is lazy (must await) and terminal — put .cwd/.timeout/.nothrow/.survive before it. Wakeups arrive coalesced after the current turn ends; observing completion via handle.status()/waitFor() cancels not-yet-queued wakeups while jobs() does not. Use .background({ wake: false }) for guaranteed silent waits.",
+    "- T3 keep-alive: in T3 Code (T3_MCP_URL set), running background jobs automatically trigger a lightweight follow-up every 25 minutes (yielding while pi-note-context is busy; .quiet() jobs are redacted) so T3's 30-minute idle cutoff does not kill jobs or drop wakeups. Configure via codemode.t3KeepAliveMs or PI_CODEMODE_KEEPALIVE_MS (0 disables).",
     "- Return shapes & handles:",
     "  - Plain await $(cmd) -> { jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, signal?, killedBy? } (non-enumerable waitFor/tail/kill/status/adopt + .stdout/.exit_code aliases; do not call .text() on a resolved handle).",
     "  - jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, outputBytes?, truncated?, adoptions } }>>.",
@@ -97,7 +98,7 @@ const GLOBALS = {
   forget: ["forget(name: string): boolean", "Remove a VM binding."],
   grep: ["grep(pattern: string, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? })", "Search file contents (pass literal: true or regex: true explicitly when exact semantics matter; structured: true returns { matches, cursor?, truncated, raw? }; with FFF, limit is a page target — follow cursor until absent). See help(\"files\")."],
   help: ["help(topic?: string)", "List the directory or inspect an exact topic, tool, namespace, or helper."],
-  history: ["history(args: HistoryArgs)", "Query session history."],
+  history: ["history(args?: Record<string, unknown>)", "Query session history."],
   image: ["await image(base64DataUrl: string | { mimeType: string; data: string }): Promise<{ attached: true; mimeType: string }>", "Attach a complete PNG, JPEG, GIF, or WebP image to the cell result. Invalid image data rejects asynchronously with code: 'INVALID_IMAGE', toolName: 'image'; if an input getter throws, the promise rejects with that exception unchanged."],
   job: ["job(id: string)", "Look up a job. An explicit job.waitFor(ms) observes it without applying a new kill deadline."],
   jobs: ["jobs(opts?: { running?: boolean; status?: string })", "List jobs and their state (pass { running: true } for active jobs only)."],
@@ -107,7 +108,7 @@ const GLOBALS = {
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
   new_context: ["new_context(opts?: NewContextOptions)", "Schedule a context switch and end this cell."],
-  notes: ["notes(args: NotesArgs)", "Access session notes."],
+  notes: ["notes(args?: Record<string, unknown>)", "Access session notes."],
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
@@ -1075,6 +1076,8 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     const global = sameDefaultOwner ? globalDocs.get(topic) : undefined;
     const backingTool = toolByName(adapterForTopic.tool, snapshot);
     if (global && backingTool && backingTool.parameters !== undefined) {
+      // Direct adapters (notes/history) already have complete description + signature in toolDoc.
+      if (adapterForTopic.kind === "direct") return toolDoc(backingTool, snapshot);
       return `${global.join("\n")}\n\n${toolDoc(backingTool, snapshot)}`;
     }
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
