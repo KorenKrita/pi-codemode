@@ -360,7 +360,7 @@ export class JobManager {
     void closed.then(() => {
       entry.child = undefined;
       this.forgetWaitTail(entry);
-    });
+    }).catch(() => {});
     this.jobs.set(jobId, entry);
     opts.onJobLaunched?.(jobId);
     const ready = Promise.withResolvers<ReadyMessage>();

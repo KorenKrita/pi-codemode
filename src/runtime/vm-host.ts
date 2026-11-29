@@ -72,12 +72,12 @@ process.on("message", (msg: ParentToHostMessage) => {
   worker.postMessage(msg);
   if (msg.type === "dispose") {
     setTimeout(() => {
-      void worker.terminate().finally(() => process.exit(0));
+      void worker.terminate().catch(() => {}).finally(() => process.exit(0));
     }, 100);
   }
 });
 
 process.on("disconnect", () => {
   Atomics.store(ctrl, CTRL_CANCEL_SLOT, 1);
-  void worker.terminate().finally(() => process.exit(0));
+  void worker.terminate().catch(() => {}).finally(() => process.exit(0));
 });

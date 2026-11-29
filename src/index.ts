@@ -164,9 +164,18 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     // Expose live vars() inventory to pi-note-context during context rollover (SPEC §3.4)
     pi.events?.on?.("pi-codemode:query-vars", (payload: unknown) => {
       if (payload && typeof payload === "object" && typeof (payload as { reply?: unknown }).reply === "function") {
-        void controller.getVarsInventoryLine().then((inv) => {
-          (payload as { reply: (line: string | null) => void }).reply(inv);
-        });
+        void controller.getVarsInventoryLine().then(
+          (inv) => {
+            try {
+              (payload as { reply: (line: string | null) => void }).reply(inv);
+            } catch {}
+          },
+          () => {
+            try {
+              (payload as { reply: (line: string | null) => void }).reply(null);
+            } catch {}
+          },
+        );
       }
     });
     pi.events?.on?.("pi-codemode:query-vars-sync", (payload: unknown) => {
