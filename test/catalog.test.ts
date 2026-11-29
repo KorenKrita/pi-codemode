@@ -570,6 +570,7 @@ declare const tools: {
       getExposure: () => "direct",
       getNamespace: () => undefined,
       getPromptGuidelines: () => [],
+
     });
     expect(bareLoadout.description).toContain("Terminal controls (keep.save)");
     expect(bareLoadout.description).not.toContain("ask_user_question");
@@ -645,5 +646,25 @@ declare const tools: {
     const disabledAdvDoc = help("advisor", renamedSnap);
     expect(disabledAdvDoc).not.toContain("end this cell");
     expect(disabledAdvDoc).toContain("advisor(");
+  });
+
+  test("formats reserved MCP method names with $call and narrows help(files) lead for grep-only hosts", () => {
+    const snap: CatalogSnapshot = {
+      callable: [
+        { name: "grep", description: "Search content", parameters: { type: "object", properties: {} } },
+        { name: "mcp__demo__then", description: "Reserved JS method", parameters: { type: "object", properties: {} } },
+        { name: "mcp__demo__ping", description: "Normal method", parameters: { type: "object", properties: {} } },
+      ],
+    };
+    const filesHelp = help("files", snap);
+    expect(filesHelp).toContain("Use grep to locate content");
+    expect(filesHelp).not.toContain("Use grep, find, or find.paths");
+    const searchHits = searchTools("then", snap, { compact: true }) as Array<{ call: string }>;
+    expect(searchHits[0]?.call).toBe('mcp("demo").$call("then")');
+    const nsStruct = describeNamespace("demo", snap, { structured: true }) as { tools: Array<{ name: string; call: string }> };
+    expect(nsStruct.tools.find((t) => t.name === "then")?.call).toBe('mcp("demo").$call("then")');
+    expect(nsStruct.tools.find((t) => t.name === "ping")?.call).toBe('mcp("demo").ping');
+    const doc = describeTool("demo.then", snap);
+    expect(doc).toContain('mcp("demo").$call("then", args)');
   });
 });

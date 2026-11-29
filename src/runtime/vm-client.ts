@@ -455,7 +455,7 @@ export class VmClient {
               }
               if (typeof rec.output === "string") {
                 const outBuf = Buffer.from(rec.output, "utf8");
-                if (outBuf.byteLength > 8192 && !(outBuf.byteLength <= 8220 && rec.output.startsWith("… (truncated)\n"))) {
+                if (outBuf.byteLength > 8192 && !(outBuf.byteLength <= 8208 && rec.output.startsWith("… (truncated)\n"))) {
                   let tail = sliceTail(outBuf, { bytes: 8192 });
                   const nl = tail.indexOf("\n");
                   if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);

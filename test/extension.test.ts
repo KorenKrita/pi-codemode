@@ -2705,6 +2705,61 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       );
       expect(rRevR2Redact.ok, rRevR2Redact.text).toBe(true);
       expect(JSON.parse(rRevR2Redact.text)).toEqual({ tr: true, ob: 8192, hasRedacted: true, end: true });
+
+      // 25. Pre-existing review-ledger cleanups: redaction-expanded error keeps tail,
+      //     dangling retargeted symlink undo reports SYMLINK_RETARGETED, bad-IHDR >=33B PNG reports INVALID_IMAGE
+      const manySecFile = join(dir, "many-secrets.log");
+      await writeFile(manySecFile, `${"token=demo\n".repeat(1100)}UTF8_END\n`, "utf8");
+      const rManySec = await controller.executeCodemodeCall(
+        "phase2-many-secrets",
+        `try { await $("cat ${manySecFile}; exit 3"); } catch (e) { return { tr: e.truncated, hasEnd: String(e.output).includes("UTF8_END"), bytes: new TextEncoder().encode(String(e.output)).length }; }`,
+        undefined,
+        ctx,
+      );
+      expect(rManySec.ok, rManySec.text).toBe(true);
+      const parsedManySec = JSON.parse(rManySec.text);
+      expect(parsedManySec.tr).toBe(true);
+      expect(parsedManySec.hasEnd).toBe(true);
+      expect(parsedManySec.bytes).toBeLessThanOrEqual(8208);
+
+      const badIhdrPng = join(dir, "bad-ihdr.png");
+      const badPngBytes = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from([0x00, 0x00, 0x00, 0x01, 0x49, 0x48, 0x44, 0x52]),
+        Buffer.alloc(32, 0xff),
+      ]);
+      await writeFile(badIhdrPng, badPngBytes);
+      const rBadIhdr = await controller.executeCodemodeCall(
+        "phase2-bad-ihdr",
+        `try { await read(${JSON.stringify(badIhdrPng)}); return "UNEXPECTED"; } catch (e) { return { code: e.code, toolName: e.toolName }; }`,
+        undefined,
+        ctx,
+      );
+      expect(rBadIhdr.ok, rBadIhdr.text).toBe(true);
+      expect(JSON.parse(rBadIhdr.text)).toEqual({ code: "INVALID_IMAGE", toolName: "read" });
+
+      const symTargetA = join(dir, "sym-target-a.txt");
+      const symLink = join(dir, "sym-dangling-link.txt");
+      await writeFile(symTargetA, "initial\n", "utf8");
+      const { symlink: fsSymlink, unlink: fsUnlink } = await import("node:fs/promises");
+      await fsSymlink(symTargetA, symLink);
+      const rSymWrite = await controller.executeCodemodeCall(
+        "phase2-sym-write",
+        `await write(${JSON.stringify(symLink)}, "updated\\n"); return "ok";`,
+        undefined,
+        ctx,
+      );
+      expect(rSymWrite.ok, rSymWrite.text).toBe(true);
+      await fsUnlink(symLink);
+      await fsSymlink(join(dir, "nonexistent-target-b.txt"), symLink);
+      const rSymUndo = await controller.executeCodemodeCall(
+        "phase2-sym-undo",
+        `try { await undo(${JSON.stringify(symLink)}); return "UNEXPECTED"; } catch (e) { return { code: e.code, toolName: e.toolName }; }`,
+        undefined,
+        ctx,
+      );
+      expect(rSymUndo.ok, rSymUndo.text).toBe(true);
+      expect(JSON.parse(rSymUndo.text)).toEqual({ code: "SYMLINK_RETARGETED", toolName: "undo" });
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

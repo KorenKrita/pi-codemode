@@ -189,10 +189,13 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
   const hasGrep = liveNames.has("grep");
   const hasFind = liveNames.has("find");
   const hasFfind = liveNames.has("ffind") || hasFind;
-  const searchLead =
-    hasGrep || hasFind || hasFfind
-      ? "Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits."
-      : "Use undo or undo.list for tracked edits (use $ for shell content/file search).";
+  const searchLead = hasGrep && (hasFind || hasFfind)
+    ? "Use grep, find, or find.paths to locate content/files, and undo or undo.list for tracked edits."
+    : hasGrep
+      ? "Use grep to locate content, and undo or undo.list for tracked edits (use $ for file listing)."
+      : hasFind || hasFfind
+        ? "Use find or find.paths to locate files, and undo or undo.list for tracked edits (use $ for content search)."
+        : "Use undo or undo.list for tracked edits (use $ for shell content/file search).";
   const findParts = [
     ...(hasFind ? [FILES_FIND_PART] : []),
     ...(hasFfind ? [FILES_FFIND_PART] : []),
@@ -252,6 +255,19 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
   ].join("\n");
 }
 
+const MCP_PROXY_RESERVED = new Set(["then", "toJSON", "constructor", "valueOf", "toString", "inspect", "$tools", "$help", "$schema", "$call"]);
+const VALID_JS_PROP_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function isReservedMcpMethod(method: string): boolean {
+  return MCP_PROXY_RESERVED.has(method) || !VALID_JS_PROP_RE.test(method);
+}
+
+function formatMcpCallExpr(shortNs: string, method: string, withArgs = false): string {
+  if (isReservedMcpMethod(method)) {
+    return withArgs ? `mcp("${shortNs}").$call(${JSON.stringify(method)}, args)` : `mcp("${shortNs}").$call(${JSON.stringify(method)})`;
+  }
+  return withArgs ? `mcp("${shortNs}").${method}(args)` : `mcp("${shortNs}").${method}`;
+}
 function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string | undefined {
   const sName = scriptToolName(tool.name);
   const ns = namespaceOf(tool.name, snapshot);
@@ -261,7 +277,7 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
     const shortMethod = sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
       ? sName.slice(nsScript.length + 2)
       : sName;
-    return `// Call via mcp("${shortNs}").${shortMethod}(args) (or tools.${sName}(args))`;
+    return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true)} (or tools.${sName}(args))`;
   }
   const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
   if (adapter?.global) {
@@ -395,7 +411,7 @@ function resolveToolCallExpr(
     const shortMethod = sName.toLowerCase().startsWith(`${nsScript.toLowerCase()}__`)
       ? sName.slice(nsScript.length + 2)
       : sName;
-    return { call: `mcp("${shortNs}").${shortMethod}` };
+    return { call: formatMcpCallExpr(shortNs, shortMethod) };
   }
   if (Object.hasOwn(WRAPPED_GLOBAL_CALLS, toolName)) {
     return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
@@ -831,13 +847,13 @@ function namespaceDoc(
         if (opts?.namesOnly) {
           return {
             name: method,
-            call: `mcp("${short}").${method}`,
+            call: formatMcpCallExpr(short, method),
           };
         }
         const params = summarizeParamsInline(tool.parameters) || undefined;
         return {
           name: method,
-          call: `mcp("${short}").${method}`,
+          call: formatMcpCallExpr(short, method),
           ...(params ? { params } : {}),
           description: opts?.full ? (tool.description ?? "") : compactFirstSentence(tool.description, 120),
         };

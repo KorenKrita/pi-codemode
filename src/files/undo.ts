@@ -336,6 +336,7 @@ export class UndoStore {
     steps: number;
     currentHash: string;
     currentTargetPath?: string;
+    currentIsSymlink?: boolean;
   }): Promise<string> {
     const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash, currentTargetPath } = opts;
     const filePath = await resolvePathSymlinkSafe(opts.filePath);
@@ -352,7 +353,7 @@ export class UndoStore {
         })
         .slice(-steps);
       if (chain.length !== steps) throw Object.assign(new Error("Not enough undo history for this branch and file"), { code: "UNDO_NO_HISTORY", toolName: "undo" });
-      if (currentHash !== ABSENT_PREIMAGE && currentTargetPath) {
+      if (currentTargetPath && (currentHash !== ABSENT_PREIMAGE || opts.currentIsSymlink)) {
         for (let i = chain.length - 1; i >= 0; i--) {
           const entryMeta = chain[i]!.meta;
           if (entryMeta.targetPath && entryMeta.targetPath !== currentTargetPath) {

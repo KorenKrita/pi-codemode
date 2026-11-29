@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   detectSupportedImageMimeTypeFromFile,
@@ -152,8 +152,16 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
 
       let imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
-      if (!imageMime && st && st.size >= 8 && st.size < 33) {
-        const headBytes = await readFile(absPath).catch(() => null);
+      if (!imageMime && st && st.isFile() && st.size >= 8) {
+        const headBytes = await open(absPath, "r").then(async (fh) => {
+          try {
+            const buf = Buffer.alloc(12);
+            const { bytesRead } = await fh.read(buf, 0, 12, 0);
+            return buf.subarray(0, bytesRead);
+          } finally {
+            await fh.close().catch(() => {});
+          }
+        }, () => null);
         if (
           headBytes &&
           headBytes.length >= 8 &&
@@ -539,7 +547,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         let safeOutput = "";
         let outputClipped = false;
         if (!quiet && output) {
-          const redacted = redactLedgerDetail(output, Math.max(output.length + 64, 4096));
+          const redacted = redactLedgerDetail(output, Math.max(output.length * 4, 65536));
           const redactedBuf = Buffer.from(redacted, "utf8");
           if (redactedBuf.byteLength > 8192) {
             let tail = sliceTail(redactedBuf, { bytes: 8192 });

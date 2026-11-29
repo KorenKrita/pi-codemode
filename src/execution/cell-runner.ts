@@ -481,7 +481,7 @@ export class CellRunner {
                   if (tailTimer !== undefined) clearTimeout(tailTimer);
                 });
                 if (typeof rawTail === "string") {
-                  const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length + 64, 4096));
+                  const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length * 4, 65536));
                   clipped = Buffer.byteLength(redacted, "utf8") > 8192;
                 }
               }
@@ -1329,6 +1329,8 @@ export class CellRunner {
             throw err;
           }
           const currentTargetPath = await resolveUndoTargetPath(abs);
+          let currentIsSymlink = false;
+          try { currentIsSymlink = lstatSync(abs).isSymbolicLink(); } catch {}
           let undoToken: string;
           try {
             undoToken = await this.deps.undoStore.prepareUndo({
@@ -1340,6 +1342,7 @@ export class CellRunner {
               steps,
               currentHash: cur.hash,
               currentTargetPath,
+              currentIsSymlink,
             });
           } catch (err) {
             if (cur.hash === ABSENT_PREIMAGE && this.trashedPaths.has(abs)) {
