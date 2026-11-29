@@ -66,6 +66,7 @@
 2. **整批闩锁（Batch Latch）**：宿主设置绑定到**当前发出请求的 assistant 消息 ID**的 latch flag（由 `execute()` 通过 `ctx.sessionManager.getBranch()` 按当前 `outerToolCallId` 反查已写入分支树的所属 assistant 条目 ID，已核实 `agent-loop.js:325-338` 与 `agent-session.js:818-833` 在调用 `execute()` 前已完成 assistant 消息落盘），锁死同一条 assistant 消息里预先排队的后续同胞 `codemode` 调用（所有到达 `codemode` latch 入口的后续同胞直接返回 `"skipped: control request pending"`；若在顶层终结工具等待期间用户显式触发会话级 abort，Pi 原生会在进入 `execute()` 前直接以 `"Operation aborted"` 终止后续同胞，同样保证零副作用）。**当用户通过 §1.2.4 回退开关将 `ask_user_question`/`advisor`/`new_context` 放回顶层时，`pi-codemode` 同样经由 Pi 的 `tool_execution_end` 钩子确认该顶层工具实际执行过（`durationMs` 有值，包括 0），再按同一 assistant 消息 ID 置位此 Batch Latch**，防止顶层终结调用后同消息内预先排队的 `codemode` 绕过闩锁继续执行。在 `turn_end` 只释放该 assistant 的记录，`agent_settled` 时清理剩余记录；**用户中途排队发来的新输入绝不得解锁旧 assistant 消息尚未执行的同胞调用**。
 3. **宿主接管与原样回显**：宿主先显式调用一次 `globalThis.__cellPublish()` 保存控制请求前已初始化的顶层绑定（见 §2.4），随后结束 guest cell，仍在当前外层 `codemode` 调用内接管执行控制动作，并将结果原样回显到外层输出中。
 4. **独立回退开关**：`ask`、`advisor`、`new_context` 各自提供独立的配置项，若实测某模型收进脚本后显著性下降，可单独将其恢复为顶层工具，无需改动架构。
+5. **可配置适配器表与精简宿主动态裁剪（`codemode.toolAdapters`）**：终结型（`ask_user_question`/`advisor`/`new_context`）与直通型（`notes`/`history`）适配器均由配置表驱动，支持自定义、改名或禁用；在未注册这些工具（或未注册 `grep`/`find`）的精简宿主（如 `barepi`）中，顶层工具描述、全局目录与 `help()` 自动隐藏缺失能力，运行期误调在封格前直接返回 `TOOL_NOT_FOUND`。
 
 各终结原语的具体契约：
 - **`ask(questions)`**：
@@ -234,8 +235,8 @@
 ### 4.3 完整全局助手表与统一 `help(x)`
 除 §1.1 声明卡片中的 12 个核心全局外，沙箱同时提供以下能力（全部可通过 `help()` 索引与 `help("name")` 查阅）：
 - **Shell 与作业**：`$` 链式调用（`.text()`、`.json()`、`.lines()`、`.nothrow()`、`.quiet()`、`.timeout(ms)`、`.waitFor(ms)`、`.cwd(dir)`、`$.raw`）、`jobs()`、`job(id)`。
-- **文件与数据处理**：`read.json(path)`、`read.lines(path)`、`write.json(path, val, opts?)`、`table(rows)`、`preview(val)`、`diff(a, b)`、`_`（上一表达式/常用数据管道辅助）、`raw`（后置原始块冻结对象 / `raw("NAME")`）。
-- **状态与内存治理**：`vars()`、`forget(name)`、`recycle()`、`store(key, val)`、`load(key)`、`keep` / `keep.save`、`undo(path, n?)` / `undo.list()`。
+- **文件与数据处理**：`read.json(path)`、`read.lines(path, ...)`、`read.hex(path, opts?)`、`write.json(path, val, opts?)`、`write.bytes(path, data, opts?)`、`write.base64(path, b64, opts?)`、`trash(path, opts?)`、`table(rows, opts?)`、`preview(val, opts?)`、`diff(oldText, newText, opts?)`（`patch: true` 模式硬上限 4000 行 / 128000 字符，超限抛 `DIFF_TOO_LARGE`）、`_`（上一表达式返回值）、`raw`（后置原始块冻结对象 / `raw("NAME")`）。
+- **状态与内存治理**：`vars()`、`forget(name)` / `forget.all()`、`recycle()`、`store(key, val)` / `store.delete(key)` / `store.keys()` / `store.clear()`、`load(key)`、`keep` / `keep.save`、`undo(path, n?)` / `undo.list(path?)`。
 - **搜索与多模态**：
   - `find`：精确 glob / `fd` 路径检索；
   - `ffind`：封装 `opensec-pi-fff` 模糊 frecency 检索；
@@ -245,7 +246,7 @@
   - `text(val)`、`console.log(...)`、`exit()`、`sleep(ms)`。
 - **统一帮助入口 `help(x)`**：
   - `help()` 返回分类目录索引；
-  - `help(x)` 统一接受工具名、MCP 命名空间名、专题名（`"files"` / `"jobs"` / `"state"` / `"mcp"`）、`keep` 助手名或全局函数名，返回精确签名与用法；
+  - `help(x)` 统一接受工具名、MCP 命名空间名、专题名（`"files"` / `"jobs"` / `"state"` / `"mcp"` / `"output"` / `"options"` / `"shell"`）、`keep` 助手名或全局函数名，返回精确签名与用法；对带 live schema 的适配器全局（如 `notes` / `history`）自动附带底层工具声明，对 JS/Proxy 保留名 MCP 工具统一输出 `mcp("ns").$call("name", args)`；
   - `searchTools`、`describeTool`、`describeNamespace`、`ns.$help` 保留为兼容别名；
   - 参数校验失败时，错误消息直接附带对应工具的 TypeScript 声明；绝不支持空参数调用隐式返回 schema。
 
@@ -265,7 +266,7 @@
 - **`read(path, opts?)`**：
   - 通过带 `outputSchema` 且 `annotations.readOnlyHint: true` 的底层 raw-read 工具返回原始文本与内容哈希；
   - **Fail-closed**：若任意中间件/钩子剥离了 `structuredContent`，立即报错失败，绝不退回解析带装饰的文本输出；
-  - 图片文件直接委托原生 `read` 返回图像块。
+  - 图片文件（PNG/JPEG/GIF/WebP/BMP）在附加前经完整结构与像素解码校验（损坏或截断图像本地以 `INVALID_IMAGE` 拒绝，PNG 魔数对任意 `>= 8` 字节文件均先嗅探）；BMP 解码后自动转 PNG 并回报实际编码字节数与 `originalBytes`。
 - **`edit(path, oldStr, newStr)` / `edit(path, [[old1, new1], ...])`**：支持单次与批量精准替换；批量编辑统一针对**同一份原始 preimage** 匹配定位，若任意两个替换区间发生重叠（overlap）则直接报错拒绝；共享同一哈希校验后端。
 - **`write(path, content)`**：创建或整文件覆写，基于同一哈希校验后端（创建新文件时校验 preimage 为 `"absent"`）。
 - **`modify(path, fn)`**：
@@ -300,6 +301,7 @@
 - **配额、归属与全链校验**：
   - 最多 100 条目 / 50 MiB 总容量，执行**事前体积检查**（写入前计算是否超限并按 FIFO 淘汰或拒绝超大单文件），带独立分支归属标记与单独清理命令 `/codemode undo-purge`。
   - 执行 `undo(path, n)` 前必须**先校验完整 `n` 步哈希链连续吻合**（当前磁盘哈希等于最近一条的 `postHash`，且每条的 `preHash` 串联上一条的 `postHash`；若目标步为文件创建，其 `preHash` 为 `"absent"`，撤销即校验后删除文件）：链上任意处不匹配或外部已改动则整步拒绝覆盖并明确提示（保护协作写入方并检测观察到的外部修改；文档明确说明不宣称操作系统级原子 CAS）。
+  - **多步软链预检**：执行 `undo(path, n)` 前对整条 `n` 步链逐项核对 `targetPath`，若当前路径为已改指的软链（含悬空软链）则拒绝写入并返回 `SYMLINK_RETARGETED`。
   - **防 `NestedCallRecorder` 明文落盘泄漏与受控删除（关键隐私闭环）**：已查证 Pi 的 `NestedCallRecorder.start()`（`core/nested-tool-calls.js:40-52, 98-116`）会把嵌套工具的入参 JSON 复制到外层 `toolResult.nestedCalls` 并随会话明文写入 JSONL。因此 `undo(path, n)` 调用嵌套 `write` 覆写时，**严禁在工具入参中直接传递明文文件前像 `content`**，而是传递一个仅在扩展主进程内有效、用后即焚的一次性引用令牌 `{ path, undoToken, expectedHash }`；`write` 覆写在单次队列内凭 `undoToken` 直接从主进程内存（或现解密的 Keychain 密文）读取目标字节流落盘（或当令牌标记的目标前像为 `"absent"` 时执行受控删除，远程后端缺删除原语则显式拒绝），确保会话 JSONL 中零明文前像泄漏，同时完整保留 `write` 工具名身份与权限语义。
 
 ---
@@ -309,6 +311,7 @@
 ### 6.1 嵌套 `bash` 启动与真实退出语义
 - `$` 通过嵌套 `bash`（`mode: "job"`）启动命令，保留 `bash` 权限门身份与 T3 原生 `command_execution` 子任务渲染。
 - **严禁伪造成功退出码**：由 `pi-codemode` 注册唯一的 job-mode `bash` 覆写（移除 `extensions/bg`），在 job 模式下 `exit_code` 允许缺省（已核实 T3 `adapter.ts` 读取 `structuredContent.exit_code ?? details.exitCode`，缺省时不展示退出码）。当嵌套 `bash` 仅完成后台作业启动并交回控制权时，必须展示 **`launched J7; exit unknown`**（绝不汇报合成的 exit 0）；真实退出状态与退出码由作业终态回执另行发布。
+- **失败输出截尾与报错预算**：非零退出（`EXIT_NONZERO`）在完成敏感信息脱敏后严格按 8192 UTF-8 字节截尾（不破坏多字节字符与行边界），以真实回执字节数与脱敏后字节数为准设置 `err.truncated` / `err.outputBytes`；未捕获的 `Command failed (...)` 报错在较紧 `max_output_tokens` 下由 `boundErrorText()` 保留首行错误头与末尾真实失败行。
 
 ### 6.2 双时钟一策略（Two Clocks + One Policy）
 1. **`.timeout(ms)`（唯一含义 = 硬杀 `killAfterMs`）**：默认 60 分钟，硬上限 4 小时。到期由 supervisor 强制终止整个进程组。
