@@ -56,6 +56,7 @@ export type TelemetryEvent =
       errorKind?: string;
       errorCode?: string;
       failedToolName?: string;
+      errorHead?: string;
       elapsedMs: number;
       nestedCallCount: number;
       outputChars: number;
@@ -138,6 +139,7 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
     case "cell_summary":
       return {
         ...ev,
+        ...(ev.errorHead !== undefined ? { errorHead: sanitizeString(ev.errorHead, 240) } : {}),
         ...(ev.lintWarnings ? { lintWarnings: ev.lintWarnings.slice(0, 10).map((w) => sanitizeString(w, 160)) } : {}),
       };
     case "tool_failure":

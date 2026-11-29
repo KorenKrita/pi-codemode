@@ -64,6 +64,11 @@ if (cells.length > okCells) {
         .map((c) => `${c.errorKind ?? "unknown"}${c.errorCode ? `:${c.errorCode}` : ""}${c.failedToolName ? `@${c.failedToolName}` : ""}`),
     ),
   );
+  const heads = cells.filter((c) => !c.ok && typeof c.errorHead === "string" && c.errorHead.trim()).map((c) => String(c.errorHead));
+  if (heads.length > 0) {
+    console.log("    Recent cell error heads:");
+    for (const h of heads.slice(-5)) console.log(`      - ${h}`);
+  }
 }
 const allLint = cells.flatMap((c) => (Array.isArray(c.lintWarnings) ? c.lintWarnings : []));
 if (allLint.length > 0) {

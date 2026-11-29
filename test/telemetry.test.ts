@@ -323,3 +323,76 @@ describe("Round-2 telemetry & redaction regressions (B5/B11/B12)", () => {
     expect(text).toContain("[REDACTED]");
   });
 });
+
+describe("cell_summary errorHead & wrap-error telemetry", () => {
+  test("records redacted errorHead for guest runtime throws and CellWrapError rejections", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "tel-errhead");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const runner = new CellRunner({
+      sessionId: "sess-errhead",
+      branchId: "br-errhead",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => ({ callable: [] }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      telemetry,
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: false }) }),
+        executeTool: async () => ({ isError: true, immediate: true, text: "not found" }),
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      const r1 = await runner.run({
+        toolCallId: "tc-throw",
+        assistantEntryId: "a-1",
+        source: `throw new Error("Cannot parse id from Bearer secretToken99999999");`,
+      });
+      expect(r1.ok).toBe(false);
+
+      let wrapCaught = false;
+      try {
+        await runner.run({
+          toolCallId: "tc-wrap",
+          assistantEntryId: "a-2",
+          source: `const raw = 123;`,
+        });
+      } catch {
+        wrapCaught = true;
+      }
+      expect(wrapCaught).toBe(true);
+
+      await telemetry.flush();
+    } finally {
+      await vm.dispose();
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    const text = readFileSync(join(telDir, files[0]!), "utf8");
+    expect(text).not.toContain("secretToken99999999");
+    const summaries = text
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>)
+      .filter((e) => e.event === "cell_summary");
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]).toMatchObject({ ok: false, errorKind: "runtime" });
+    expect(summaries[0]!.errorHead).toContain("Cannot parse id from [REDACTED]");
+    expect(summaries[1]).toMatchObject({ ok: false, errorKind: "wrap" });
+    expect(summaries[1]!.errorHead).toContain('reserved host identifier "raw"');
+  });
+});

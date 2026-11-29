@@ -2429,6 +2429,21 @@ export class CellRunner {
         protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
       });
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      emitTel({
+        event: "cell_summary",
+        ok: false,
+        errorKind: err instanceof CellWrapError ? "wrap" : "runtime",
+        errorHead: rawMsg.split(/\r?\n/, 1)[0] ?? "",
+        elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
+        nestedCallCount: ledger.snapshot().length,
+        outputChars: rawMsg.length,
+        truncated: false,
+        lintWarningCount: 0,
+        discardedBindingsCount: 0,
+        argRepairCount: argRepairAttempts,
+        jobPending: false,
+      });
       if (err instanceof CellWrapError) {
         const snippet = formatSourceSnippet(err.line, err.column, true);
         if (snippet && !err.message.includes("\n")) {
@@ -2457,13 +2472,18 @@ export class CellRunner {
       truncated: boolean;
       jobPending: boolean;
       terminalControl?: string;
+      errorHead?: string;
     }) => {
+      const head = !opts.ok
+        ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
+        : "";
       emitTel({
         event: "cell_summary",
         ok: opts.ok,
         ...(!opts.ok && cellExec.errorKind ? { errorKind: cellExec.errorKind } : {}),
         ...(!opts.ok && lastFailedErrorCode ? { errorCode: lastFailedErrorCode } : {}),
         ...(!opts.ok && lastFailedToolName ? { failedToolName: lastFailedToolName } : {}),
+        ...(head ? { errorHead: head } : {}),
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledgerEntries.length,
         outputChars: opts.text.length,
@@ -2513,6 +2533,7 @@ export class CellRunner {
         truncated: joined.includes("[output truncated"),
         jobPending: false,
         terminalControl: kind,
+        ...(termOutcome.isError ? { errorHead: termOutcome.text.split(/\r?\n/, 1)[0] ?? "" } : {}),
       });
       return {
         ok: !termOutcome.isError,
