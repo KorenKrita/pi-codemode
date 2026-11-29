@@ -537,8 +537,6 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   const maxLines = clampInt(opts.maxLines, MAX_DIFF_LINES, 10, 4000);
   const maxTotal = clampInt(opts.maxTotalChars, MAX_DIFF_TOTAL_CHARS, 128, 128_000);
   const formatNotes: string[] = [];
-  let splitA: ReturnType<typeof splitPatchLines>;
-  let splitB: ReturnType<typeof splitPatchLines>;
   if (opts.patch) {
     if (a === b) return "";
     if ([labelA, labelB].some((label) => !label.trim() || /[\0\r\n\t]/.test(label))) {
@@ -550,6 +548,71 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     if ((labelA === "/dev/null" && a !== "") || (labelB === "/dev/null" && b !== "")) {
       throw new Error("A /dev/null patch label requires empty content on that side.");
     }
+  }
+
+  // Reject oversized inputs BEFORE splitting into per-line arrays to prevent OOM on huge or newline-dense inputs.
+  const MAX_DIFF_INPUT_BYTES = 8 * 1024 * 1024;
+  const MAX_DIFF_INPUT_LINES = 100_000;
+  const exceedsBytes =
+    a.length + b.length > MAX_DIFF_INPUT_BYTES ||
+    Buffer.byteLength(a, "utf8") + Buffer.byteLength(b, "utf8") > MAX_DIFF_INPUT_BYTES;
+  if (exceedsBytes) {
+    if (opts.patch) {
+      throw Object.assign(
+        new Error(`Diff inputs exceed ${MAX_DIFF_INPUT_BYTES} bytes; split the diff or run git diff via $.`),
+        { code: "DIFF_TOO_LARGE", toolName: "diff" },
+      );
+    }
+    return capTotalChars(
+      [`--- ${labelA}`, `+++ ${labelB}`, `… (inputs exceed ${MAX_DIFF_INPUT_BYTES} bytes; run git diff via $ for large diffs)`].join("\n"),
+      maxTotal,
+    );
+  }
+
+  // Zero-allocation line-break count (handles LF, CRLF, and bare CR) before any per-line array split.
+  const exceedsNewlines = (() => {
+    let total = 0;
+    for (const s of [a, b]) {
+      const len = s.length;
+      const startIdx = !opts.patch && len > 0 && s.charCodeAt(0) === 0xfeff ? 1 : 0;
+      if (len <= startIdx) continue;
+      const lastCode = s.charCodeAt(len - 1);
+      // Display mode treats trailing \r or \n as ending the final line; patch mode splits on \n only.
+      const endsWithBreak = opts.patch ? lastCode === 10 : lastCode === 10 || lastCode === 13;
+      if (!endsWithBreak) total += 1;
+      for (let i = startIdx; i < len; i++) {
+        const ch = s.charCodeAt(i);
+        if (ch === 10) {
+          total += 1;
+          if (total > MAX_DIFF_INPUT_LINES) return true;
+        } else if (!opts.patch && ch === 13) {
+          // Count bare CR (skip CR immediately followed by LF, which is counted at the LF).
+          if (i + 1 >= len || s.charCodeAt(i + 1) !== 10) {
+            total += 1;
+            if (total > MAX_DIFF_INPUT_LINES) return true;
+          }
+        }
+      }
+      if (total > MAX_DIFF_INPUT_LINES) return true;
+    }
+    return false;
+  })();
+  if (exceedsNewlines) {
+    if (opts.patch) {
+      throw Object.assign(
+        new Error(`Diff inputs exceed ${MAX_DIFF_INPUT_LINES} lines; split the diff or run git diff via $.`),
+        { code: "DIFF_TOO_LARGE", toolName: "diff" },
+      );
+    }
+    return capTotalChars(
+      [`--- ${labelA}`, `+++ ${labelB}`, `… (inputs exceed ${MAX_DIFF_INPUT_LINES} lines; run git diff via $ for large diffs)`].join("\n"),
+      maxTotal,
+    );
+  }
+
+  let splitA: ReturnType<typeof splitPatchLines>;
+  let splitB: ReturnType<typeof splitPatchLines>;
+  if (opts.patch) {
     splitA = splitPatchLines(a);
     splitB = splitPatchLines(b);
   } else {
@@ -567,12 +630,24 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
       formatNotes.push(`# format: bom=${displayA.hasBom ? "yes" : "no"} eol=${displayA.lineEndings} eof_nl=${displayA.trailingNewline ? "yes" : "no"} (unchanged)`);
     }
   }
+
   const linesA = splitA.lines;
   const linesB = splitB.lines;
+  if (linesA.length + linesB.length > MAX_DIFF_INPUT_LINES) {
+    if (opts.patch) {
+      throw Object.assign(
+        new Error(`Diff inputs exceed ${MAX_DIFF_INPUT_LINES} lines; split the diff or run git diff via $.`),
+        { code: "DIFF_TOO_LARGE", toolName: "diff" },
+      );
+    }
+    return [`--- ${labelA}`, `+++ ${labelB}`, ...formatNotes, `… (inputs exceed ${MAX_DIFF_INPUT_LINES} lines; run git diff via $ for large diffs)`].join("\n");
+  }
 
   // Compute LCS table for moderate inputs; fall back to linear prefix/suffix diff on huge texts.
   const maxDpCells = 400_000;
   let ops: Array<{ type: " " | "-" | "+"; text: string }> = [];
+  let skippedPrefix = 0;
+  let suffixTruncated = false;
 
   if (linesA.length * linesB.length <= maxDpCells) {
     const m = linesA.length;
@@ -620,29 +695,45 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     ) {
       suffix++;
     }
-    for (let i = 0; i < prefix; i++) ops.push({ type: " ", text: linesA[i]! });
-    for (let i = prefix; i < linesA.length - suffix; i++) ops.push({ type: "-", text: linesA[i]! });
+    // Keep only bounded leading/trailing context lines instead of allocating ops for the full shared prefix/suffix.
+    // When display mode also needs an EOF newline change and the shared suffix is small enough that a
+    // separate EOF hunk would overlap the main hunk's trailing context, keep the full suffix so they merge cleanly.
+    const keepPrefix = Math.max(ctx, 1);
+    skippedPrefix = Math.max(0, prefix - keepPrefix);
+    const suffixStart = linesA.length - suffix;
+    const mustKeepFullSuffix =
+      !opts.patch && splitA.trailingNewline !== splitB.trailingNewline && suffix <= Math.max(ctx, 1) + ctx;
+    const suffixEnd = mustKeepFullSuffix ? linesA.length : Math.min(linesA.length, suffixStart + Math.max(ctx, 1));
+    suffixTruncated = suffixEnd < linesA.length;
+    for (let i = skippedPrefix; i < prefix; i++) ops.push({ type: " ", text: linesA[i]! });
+    for (let i = prefix; i < suffixStart; i++) ops.push({ type: "-", text: linesA[i]! });
     for (let i = prefix; i < linesB.length - suffix; i++) ops.push({ type: "+", text: linesB[i]! });
-    for (let i = linesA.length - suffix; i < linesA.length; i++) ops.push({ type: " ", text: linesA[i]! });
+    for (let i = suffixStart; i < suffixEnd; i++) ops.push({ type: " ", text: linesA[i]! });
   }
 
-  // If the final line is shared text but trailing-newline state changed, expand it into -/+ ops
+  // If the true final line is shared text in `ops` and trailing-newline state changed, expand it into -/+ ops
   // so unified diff emits standard `\\ No newline at end of file` markers alongside other edits.
-  if (!opts.patch && splitA.trailingNewline !== splitB.trailingNewline && ops.length > 0 && ops[ops.length - 1]!.type === " ") {
+  // When `suffixTruncated` is true, `ops[ops.length - 1]` is a mid-file context line — emit a dedicated EOF hunk below instead.
+  if (!opts.patch && !suffixTruncated && splitA.trailingNewline !== splitB.trailingNewline && ops.length > 0 && ops[ops.length - 1]!.type === " ") {
     const sharedLast = ops.pop()!;
     ops.push({ type: "-", text: sharedLast.text }, { type: "+", text: sharedLast.text });
   }
 
-  const changedIndices = new Set<number>();
-  ops.forEach((op, i) => {
-    if (op.type !== " ") {
-      for (let k = Math.max(0, i - ctx); k <= Math.min(ops.length - 1, i + ctx); k++) {
-        changedIndices.add(k);
-      }
+  // Merge changed intervals directly in O(N) without expanding context indices into a Set.
+  const hunks: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < ops.length; i++) {
+    if (ops[i]!.type === " ") continue;
+    const start = Math.max(0, i - ctx);
+    const end = Math.min(ops.length - 1, i + ctx);
+    const last = hunks[hunks.length - 1];
+    if (last && start <= last.end + 1) {
+      if (end > last.end) last.end = end;
+    } else {
+      hunks.push({ start, end });
     }
-  });
+  }
 
-  if (changedIndices.size === 0) {
+  if (hunks.length === 0) {
     if (splitA.trailingNewline === splitB.trailingNewline && formatNotes.length === 0) {
       return "(no differences)";
     }
@@ -651,8 +742,8 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
 
   // Precompute 1-based line coordinates in A and B for each diff op.
   const coords: Array<{ lineA: number; lineB: number }> = [];
-  let curA = 1;
-  let curB = 1;
+  let curA = 1 + skippedPrefix;
+  let curB = 1 + skippedPrefix;
   for (const op of ops) {
     coords.push({ lineA: curA, lineB: curB });
     if (op.type === " ") {
@@ -662,18 +753,6 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
       curA += 1;
     } else {
       curB += 1;
-    }
-  }
-
-  // Group contiguous included indices into standard unified diff hunks.
-  const hunks: Array<{ start: number; end: number }> = [];
-  for (let i = 0; i < ops.length; i++) {
-    if (!changedIndices.has(i)) continue;
-    const last = hunks[hunks.length - 1];
-    if (last && i === last.end + 1) {
-      last.end = i;
-    } else {
-      hunks.push({ start: i, end: i });
     }
   }
 
@@ -724,6 +803,19 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
         pushLine("\\ No newline at end of file");
       }
     }
+  }
+  if (suffixTruncated && !opts.patch && splitA.trailingNewline !== splitB.trailingNewline && linesA.length > 0 && linesB.length > 0) {
+    const eofCtx = Math.min(ctx, linesA.length - 1, linesB.length - 1);
+    const eofStartA = linesA.length - eofCtx;
+    const eofStartB = linesB.length - eofCtx;
+    pushLine(`@@ -${eofStartA},${eofCtx + 1} +${eofStartB},${eofCtx + 1} @@`);
+    for (let c = eofCtx; c >= 1; c--) {
+      pushLine(` ${linesA[linesA.length - 1 - c]!}`);
+    }
+    pushLine(`-${linesA[linesA.length - 1]!}`);
+    if (!splitA.trailingNewline) pushLine("\\ No newline at end of file");
+    pushLine(`+${linesB[linesB.length - 1]!}`);
+    if (!splitB.trailingNewline) pushLine("\\ No newline at end of file");
   }
   if (opts.patch) return `${out.join("\n")}\n`;
   if (truncatedLines > 0) {

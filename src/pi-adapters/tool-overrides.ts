@@ -46,6 +46,9 @@ const READ_PARAMS = Type.Object({
   path: Type.String({ description: "File path to read" }),
   offset: Type.Optional(Type.Integer({ minimum: 1 })),
   limit: Type.Optional(Type.Integer({ minimum: 1 })),
+  hex: Type.Optional(Type.Boolean({ description: "Read raw byte slice encoded as lowercase hex" })),
+  offsetBytes: Type.Optional(Type.Integer({ minimum: 0 })),
+  maxBytes: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 
 const READ_OUTPUT_SCHEMA = Type.Object({
@@ -126,6 +129,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     });
     return clone;
   };
+  const readParams = tagParams(READ_PARAMS);
   const writeParams = tagParams(WRITE_PARAMS);
   const editParams = tagParams(EDIT_PARAMS);
   // 1. Raw `read` override with outputSchema + readOnlyHint (fail-closed in CellRunner)
@@ -133,14 +137,15 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     name: "read",
     label: "Read",
     description: "Read raw file text with content hash or attach an image file.",
-    parameters: READ_PARAMS,
+    parameters: readParams,
     annotations: { readOnlyHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
+      const errToolName = params.hex ? "read.hex" : "read";
       const st = await stat(absPath).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT") return null;
         if (err && typeof err === "object" && !("toolName" in err)) {
-          Object.assign(err, { toolName: "read" });
+          Object.assign(err, { toolName: errToolName });
         }
         throw err;
       });
@@ -148,7 +153,40 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const listHint = refs.hasFindTool && !refs.hasFindTool()
           ? "use $ to list files"
           : "use find() or find.paths() to list files";
-        throw makeCodedError(`Cannot read "${params.path}": path is a directory (${listHint})`, { code: "EISDIR", toolName: "read" });
+        throw makeCodedError(`Cannot read "${params.path}": path is a directory (${listHint})`, { code: "EISDIR", toolName: errToolName });
+      }
+      if (params.hex) {
+        if (!st) {
+          throw makeCodedError(`File not found: ${params.path}`, { code: "ENOENT", toolName: "read.hex" });
+        }
+        const start = params.offsetBytes ?? 0;
+        const maxBytes = Math.min(params.maxBytes ?? 65536, 1024 * 1024);
+        const fh = await open(absPath, "r");
+        let slice: Buffer;
+        try {
+          const available = Math.max(0, st.size - start);
+          const toRead = Math.min(maxBytes, available);
+          if (toRead === 0) {
+            slice = Buffer.alloc(0);
+          } else {
+            const buf = Buffer.alloc(toRead);
+            const { bytesRead } = await fh.read(buf, 0, toRead, start);
+            slice = buf.subarray(0, bytesRead);
+          }
+        } finally {
+          await fh.close().catch(() => {});
+        }
+        const hex = slice.toString("hex");
+        return {
+          content: [{ type: "text", text: hex }],
+          structuredContent: {
+            hex,
+            bytes: slice.byteLength,
+            totalBytes: st.size,
+            offsetBytes: start,
+          },
+          details: { path: params.path, bytes: slice.byteLength, totalBytes: st.size, offsetBytes: start },
+        };
       }
 
       let imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
@@ -645,7 +683,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
  */
 export function checkOwnFileOverrideActive(
   pi: ExtensionAPI,
-  toolName: "write" | "edit",
+  toolName: "read" | "write" | "edit",
   extensionPathHint?: string,
   ownToolMarker?: symbol,
 ): boolean {

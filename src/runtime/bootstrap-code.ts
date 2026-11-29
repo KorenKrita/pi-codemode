@@ -917,6 +917,10 @@ export const PRELUDE_SOURCE = `
     }
     return cmd;
   };
+  const rawShellTokens = new WeakMap();
+  const _wmHas = WeakMap.prototype.has;
+  const _wmGet = WeakMap.prototype.get;
+  const _wmSet = WeakMap.prototype.set;
   const dollarFn = (first, ...rest) => {
     if (nativeArrayIsArray(first) && nativeHasOwn(first, "raw")) {
       if (nativeArraySome.call(first, (part) => part === undefined)) {
@@ -927,7 +931,10 @@ export const PRELUDE_SOURCE = `
       let cmd = first[0] ?? "";
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
-        const rendered = arg && arg.__cm_raw_shell ? arg.value : shellEscapeArg(arg);
+        const rendered =
+          arg && typeof arg === "object" && _wmHas.call(rawShellTokens, arg)
+            ? _wmGet.call(rawShellTokens, arg)
+            : shellEscapeArg(arg);
         if (nativeStrIndexOf.call(rendered, "\\0") !== -1) {
           const e = new TypeError("Interpolated value in tagged $ template contains a NUL (\\\\0) byte; pass binary data via files or base64");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
@@ -1007,7 +1014,8 @@ export const PRELUDE_SOURCE = `
     return makeShellBuilder(validateShellCmd(first), normalizedOpts);
   };
   dollarFn.raw = (val) => {
-    const marker = { __cm_raw_shell: true, value: String(val) };
+    const textVal = String(val);
+    const marker = { value: textVal };
     const misuse = () => {
       const e = new TypeError(
         '$.raw(val) returns an interpolation token for tagged $ templates — pass it inside a tagged $ template or use $("...").text(), not $.raw("...").text()',
@@ -1019,7 +1027,9 @@ export const PRELUDE_SOURCE = `
     for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "background", "cwd", "survive", "then"]) {
       nativeDefProp(marker, m, { value: misuse, enumerable: false, configurable: false });
     }
-    return Object.freeze(marker);
+    const frozen = Object.freeze(marker);
+    _wmSet.call(rawShellTokens, frozen, textVal);
+    return frozen;
   };
 
   const requirePathArg = (fnName, path) => {

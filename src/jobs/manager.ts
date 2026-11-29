@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
@@ -33,12 +33,22 @@ function fileExists(path: string): boolean {
 }
 
 function findOnPath(exe: string): string | null {
+  if (process.platform === "win32") {
+    // Never invoke Windows `where.exe` (it searches CWD before PATH); scan only absolute PATH entries.
+    const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+    for (const rawDir of pathEnv.split(";")) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+      if (!dir || !/^[A-Za-z]:[\\/]/.test(dir)) continue;
+      const candidate = join(dir, exe);
+      if (fileExists(candidate)) return candidate;
+    }
+    return null;
+  }
   try {
-    const cmd = process.platform === "win32" ? "where" : "which";
-    const res = spawnSync(cmd, [exe], { encoding: "utf8", timeout: 5000, windowsHide: true });
+    const res = spawnSync("which", [exe], { encoding: "utf8", timeout: 5000, windowsHide: true });
     if (res.status === 0 && res.stdout) {
       const first = res.stdout.trim().split(/\r?\n/)[0]?.trim();
-      if (first && (process.platform !== "win32" || fileExists(first))) return first;
+      if (first && isAbsolute(first) && fileExists(first)) return first;
     }
   } catch {
     // ignore lookup failure
@@ -383,9 +393,33 @@ export class JobManager {
     };
     const cancel = async (duringCommit: boolean) => {
       try {
-        if (duringCommit) await this.control(entry, { type: "kill", branchId: opts.branchId, reason: "abort" });
+        if (duringCommit) {
+          try {
+            await this.control(entry, { type: "kill", branchId: opts.branchId, reason: "abort" });
+          } catch {
+            if (this.exit(entry)) return terminalHandle();
+            await delay(50);
+            if (this.exit(entry)) return terminalHandle();
+            await this.control(entry, { type: "kill", branchId: opts.branchId, reason: "abort" });
+          }
+        }
       } catch (error) {
-        if (!this.exit(entry)) throw error;
+        if (!this.exit(entry)) {
+          // If supervisor already committed handoff.json, stdin EOF is ignored: detach cleanly
+          // so disposeAllAttached() won't hang waiting on a survived job's closed promise.
+          const committedHandoff = readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), entry.jobId);
+          if (committedHandoff) {
+            entry.survived = true;
+            child.stdin.end();
+            child.stdout.destroy();
+            child.stderr.destroy();
+            child.unref();
+            throw new Error(
+              `Abort failed after survive handoff committed for job ${entry.jobId}; job may still be running (${error instanceof Error ? error.message : String(error)})`,
+            );
+          }
+          throw error;
+        }
       } finally {
         child.stdin.end();
       }

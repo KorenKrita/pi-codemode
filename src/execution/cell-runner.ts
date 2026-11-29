@@ -93,7 +93,7 @@ export interface NestedToolExecutor {
     isBuiltin?: boolean;
     annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
   } | undefined;
-  isOwnFileOverrideActive(toolName: "write" | "edit"): boolean;
+  isOwnFileOverrideActive(toolName: "read" | "write" | "edit"): boolean;
 }
 
 export interface TerminalControlRequest {
@@ -950,12 +950,14 @@ export class CellRunner {
               rejectSleep(new Error("sleep cancelled"));
               return;
             }
+            let off: () => void = () => {};
             const timer = setTimeout(() => {
               activeTimers.delete(timer);
+              off();
               resolveSleep();
             }, ms);
             activeTimers.add(timer);
-            const off = admission.onClose(() => {
+            off = admission.onClose(() => {
               clearTimeout(timer);
               activeTimers.delete(timer);
               off();
@@ -1174,37 +1176,50 @@ export class CellRunner {
             }
             maxBytes = Math.min(opts.maxBytes, 1024 * 1024);
           }
+          if (!this.deps.nestedTools.isOwnFileOverrideActive("read")) {
+            throw Object.assign(
+              new Error(`Refusing read.hex("${filePath}"): active read tool is not pi-codemode's override.`),
+              { code: "BACKEND_UNSUPPORTED", toolName: "read.hex" },
+            );
+          }
           const eff = ledger.start({ toolName: "read.hex", op: "read.hex" });
-          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          let buf: Buffer;
+          const hexSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
+          let outcome: NestedToolOutcome;
           try {
-            buf = await readFile(abs);
+            outcome = await this.deps.nestedTools.executeTool(
+              "read",
+              { path: filePath, hex: true, offsetBytes: start, maxBytes },
+              hexSignal,
+            );
           } catch (err) {
-            const code = (err as NodeJS.ErrnoException)?.code;
-            if (code === "ENOENT") {
-              ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail: `File not found: ${filePath}` });
-              throw Object.assign(new Error(`File not found: ${filePath}`), { code: "ENOENT", toolName: "read.hex" });
-            }
-            if (code === "EISDIR") {
-              const listHint = liveCatalog().callable.some((t) => t.name === "find")
-                ? "use find() or find.paths() to list files"
-                : "use $ to list files";
-              ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail: `Cannot read "${filePath}": path is a directory` });
-              throw Object.assign(
-                new Error(`Cannot read "${filePath}": path is a directory (${listHint})`),
-                { code: "EISDIR", toolName: "read.hex" },
-              );
-            }
             const detail = err instanceof Error ? err.message : String(err);
             ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
-            if (err && typeof err === "object") {
+            if (err && typeof err === "object" && !("toolName" in err)) {
               Object.assign(err, { toolName: "read.hex" });
             }
             throw err;
           }
-          const slice = maxBytes === 0 ? Buffer.alloc(0) : buf.subarray(start, start + maxBytes);
-          ledger.finish(eff, { status: "ok", detail: `read.hex ${filePath} (${slice.byteLength} bytes)` });
-          return slice.toString("hex");
+          if (outcome.isError) {
+            const detail = outcome.text || `read.hex("${filePath}") failed`;
+            ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
+            const errProps: Record<string, unknown> = { toolName: "read.hex" };
+            const dCode = outcome.details?.code ?? outcome.structuredContent?.code;
+            if (typeof dCode === "string") errProps.code = dCode;
+            else if (/^(?:File not found: |ENOENT:\s)/.test(detail)) errProps.code = "ENOENT";
+            else if (/^(?:Cannot read "[\s\S]*": path is a directory \(use (?:find\(\) or find\.paths\(\)|\$) to list files\)$|EISDIR:\s)/.test(detail)) errProps.code = "EISDIR";
+            else if (/^(?:ELOOP:\s|[\s\S]*: too many symbolic links$)/i.test(detail)) errProps.code = "ELOOP";
+            else if (/^(?:EACCES:\s|EPERM:\s|[\s\S]*: permission denied$)/i.test(detail)) errProps.code = "EACCES";
+            throw Object.assign(new Error(detail), errProps);
+          }
+          if (!outcome.structuredContent || typeof outcome.structuredContent.hex !== "string") {
+            const msg = `Fail-closed read.hex("${filePath}"): structuredContent.hex was missing.`;
+            ledger.finish(eff, { status: "failed", detail: msg });
+            throw Object.assign(new Error(msg), { code: "BACKEND_UNSUPPORTED", toolName: "read.hex" });
+          }
+          const hex = outcome.structuredContent.hex;
+          const byteCount = typeof outcome.structuredContent.bytes === "number" ? outcome.structuredContent.bytes : hex.length / 2;
+          ledger.finish(eff, { status: "ok", detail: `read.hex ${filePath} (${byteCount} bytes)` });
+          return hex;
         }
 
         case "write": {
@@ -1384,33 +1399,66 @@ export class CellRunner {
         case "modify_prepare": {
           checkAdmission("modify", "modify_prepare");
           const filePath = String(args[0] ?? "");
-          if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
+          if (
+            !this.deps.nestedTools.isOwnFileOverrideActive("write") ||
+            !this.deps.nestedTools.isOwnFileOverrideActive("read")
+          ) {
             throw Object.assign(
-              new Error(`Refusing modify("${filePath}"): active write tool is not pi-codemode's override.`),
+              new Error(`Refusing modify("${filePath}"): active read/write tools are not pi-codemode's overrides.`),
               { code: "BACKEND_UNSUPPORTED", toolName: "modify" },
             );
           }
-          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
+          // Enforce Pi's read tool policy hooks BEFORE exposing any file contents to guest code.
+          let readOutcome: NestedToolOutcome;
           try {
-            pre = await readLocalFileWithHash(abs);
+            const readSig = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
+            readOutcome = await this.deps.nestedTools.executeTool("read", { path: filePath }, readSig);
           } catch (err) {
             const eff = ledger.start({ toolName: "modify", op: "modify" });
-            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-              const msg = `Cannot modify "${filePath}": path is a directory`;
-              ledger.finish(eff, { status: "failed", detail: msg });
-              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "modify" });
-            }
-            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+            const msg = err instanceof Error ? err.message : String(err);
+            ledger.finish(eff, { status: "failed", detail: msg });
             if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "modify" });
             throw err;
           }
-          if (!pre.exists || pre.bytes === null) {
-            const msg = `Cannot modify "${filePath}": file does not exist`;
+          if (readOutcome.isError) {
             const eff = ledger.start({ toolName: "modify", op: "modify" });
+            const detail = readOutcome.text || `Cannot modify "${filePath}": read denied or failed`;
+            const dCode = readOutcome.details?.code ?? readOutcome.structuredContent?.code;
+            let code: string | undefined = typeof dCode === "string" ? dCode : undefined;
+            if (!code) {
+              if (/^(?:File not found: |ENOENT:\s)/.test(detail)) code = "ENOENT";
+              else if (/^(?:Cannot read "[\s\S]*": path is a directory \(use (?:find\(\) or find\.paths\(\)|\$) to list files\)$|EISDIR:\s)/.test(detail)) code = "EISDIR";
+              else if (/^(?:Cannot read "[\s\S]*" as UTF-8 text \(binary or non-UTF-8 file; use read\.hex\(\) for raw bytes\)$|Cannot read image "[\s\S]*": |INVALID_ENCODING:\s)/.test(detail)) code = "INVALID_ENCODING";
+              else if (/^(?:ELOOP:\s|[\s\S]*: too many symbolic links$)/i.test(detail)) code = "ELOOP";
+              else if (/^(?:EACCES:\s|EPERM:\s|[\s\S]*: permission denied$)/i.test(detail)) code = "EACCES";
+            }
+            const msg = code === "EISDIR"
+              ? `Cannot modify "${filePath}": path is a directory`
+              : code === "ENOENT"
+                ? `Cannot modify "${filePath}": file does not exist`
+                : detail;
             ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(new Error(msg), { code: "ENOENT", toolName: "modify" });
+            throw Object.assign(new Error(msg), { ...(code ? { code } : {}), toolName: "modify" });
           }
+          if (readOutcome.images?.length) {
+            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            const msg = `Cannot modify "${filePath}": file is a binary image, not UTF-8 text`;
+            ledger.finish(eff, { status: "failed", detail: msg });
+            throw Object.assign(new Error(msg), { code: "INVALID_ENCODING", toolName: "modify" });
+          }
+          if (!readOutcome.structuredContent || typeof readOutcome.structuredContent.content !== "string") {
+            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            const msg = `Fail-closed modify("${filePath}"): read tool did not return structuredContent.content.`;
+            ledger.finish(eff, { status: "failed", detail: msg });
+            throw Object.assign(new Error(msg), { code: "BACKEND_UNSUPPORTED", toolName: "modify" });
+          }
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
+          const preBytes = Buffer.from(readOutcome.structuredContent.content, "utf8");
+          const preHash =
+            typeof readOutcome.structuredContent.hash === "string"
+              ? readOutcome.structuredContent.hash
+              : computeContentHash(preBytes);
+          const pre = { exists: true, bytes: preBytes, hash: preHash };
           // Extract strict UTF-8 LF view without altering original bytes.
           let lfView = "";
           try {

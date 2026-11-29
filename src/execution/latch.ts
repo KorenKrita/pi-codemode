@@ -35,13 +35,18 @@ export class CellAdmissionController {
     this.closed = true;
     this.reason = reason;
     this.detail = detail;
-    for (const listener of this.closeListeners) {
+    const listeners = this.closeListeners.splice(0, this.closeListeners.length);
+    for (const listener of listeners) {
       listener(reason, detail);
     }
     return true;
   }
 
   onClose(listener: (reason: CellCloseReason, detail: string) => void): () => void {
+    if (this.closed) {
+      listener(this.reason ?? "cancelled", this.detail ?? this.reason ?? "cancelled");
+      return () => {};
+    }
     this.closeListeners.push(listener);
     return () => {
       const idx = this.closeListeners.indexOf(listener);

@@ -59,8 +59,15 @@ class MacOsKeychainStore implements KeyStore {
     const freshKey = randomBytes(32);
     const hex = freshKey.toString("hex");
     try {
-      await this.run(["add-generic-password", "-U", "-s", this.service, "-a", this.account, "-w", hex]);
+      // Create-only (no -U): a concurrent Pi process creating the key first must win rather than be overwritten.
+      await this.run(["add-generic-password", "-s", this.service, "-a", this.account, "-w", hex]);
     } catch (err) {
+      const e = err as { code?: unknown; stderr?: string };
+      // exit code 45 = errSecDuplicateItem -> another process created the key first; adopt its key.
+      if (e.code === 45 || (typeof e.stderr === "string" && /already exists/i.test(e.stderr))) {
+        const winner = await this.findKey();
+        if (winner) return winner;
+      }
       throw new KeyStoreUnavailableError(`macOS Keychain could not store key (${keychainFailure(err)})`, "darwin");
     }
 

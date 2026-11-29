@@ -1,12 +1,27 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const EXPECTED_PACKAGE_NAME = "pi-codemode";
 
 function isRealDiskPath(path: string): boolean {
   return path.length > 0 && !path.includes("/$bunfs/") && !path.includes("\\$bunfs\\") && existsSync(path);
+}
+
+function resolveContainedFile(rootDir: string, packageRelative: string): string | null {
+  try {
+    const absRoot = resolve(rootDir);
+    const candidate = resolve(absRoot, packageRelative);
+    if (!isRealDiskPath(candidate)) return null;
+    const realRoot = realpathSync(absRoot);
+    const realCandidate = realpathSync(candidate);
+    const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+    if (realCandidate !== realRoot && !realCandidate.startsWith(prefix)) return null;
+    return realCandidate;
+  } catch {
+    return null;
+  }
 }
 
 function hasExpectedPackageIdentity(rootDir: string): boolean {
@@ -87,23 +102,16 @@ export function resolvePackageFile(localRelative: string, callerMetaUrl: string,
 
   const envRoot = process.env.PI_CODEMODE_ROOT;
   if (envRoot) {
-    const resolvedEnv = resolve(envRoot);
-    const candidate = resolve(resolvedEnv, packageRelative);
-    if (isRealDiskPath(candidate)) return candidate;
+    const contained = resolveContainedFile(envRoot, packageRelative);
+    if (contained) return contained;
   }
 
   const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent");
-  const cwd = process.cwd();
   const candidateRoots: string[] = [];
 
-  // 1. Project-level .pi/settings.json (relative paths resolve against <cwd>/.pi and <cwd>)
-  collectPackageRootsFromSettings(join(cwd, ".pi", "settings.json"), join(cwd, ".pi"), agentDir, candidateRoots);
-  collectPackageRootsFromSettings(join(cwd, ".pi", "settings.json"), cwd, agentDir, candidateRoots);
-
-  // 2. Agent-level settings.json
+  // Only consult user-level agent settings and standard user install locations;
+  // never read untrusted working-directory .pi/settings.json for privileged Bun helper scripts.
   collectPackageRootsFromSettings(join(agentDir, "settings.json"), agentDir, agentDir, candidateRoots);
-
-  // 3. Standard agent install locations
   candidateRoots.push(join(agentDir, "git/github.com/KorenKrita/pi-codemode"));
   candidateRoots.push(join(agentDir, "npm/node_modules/pi-codemode"));
 
@@ -113,8 +121,8 @@ export function resolvePackageFile(localRelative: string, callerMetaUrl: string,
     if (seen.has(absRoot)) continue;
     seen.add(absRoot);
     if (!hasExpectedPackageIdentity(absRoot)) continue;
-    const candidate = resolve(absRoot, packageRelative);
-    if (isRealDiskPath(candidate)) return candidate;
+    const contained = resolveContainedFile(absRoot, packageRelative);
+    if (contained) return contained;
   }
 
   throw new Error(

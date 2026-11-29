@@ -255,6 +255,7 @@ export class UndoStore {
         remainingBytes -= entry.meta.byteLength;
       }
       const staged: Array<{ path: string; backup: string; unlinked: boolean }> = [];
+      let targetCommitted = false;
       try {
         if (this.disk) {
           for (const id of evictions) {
@@ -268,9 +269,24 @@ export class UndoStore {
             stage.unlinked = true;
           }
         }
-        if (commit) await commit();
+        if (commit) {
+          await commit();
+          targetCommitted = true;
+        }
         if (pendingPath !== undefined) await rename(pendingPath, recordPath!);
       } catch (err) {
+        if (targetCommitted) {
+          // Target file has already changed on disk: never unlink pendingPath (it holds the only preimage),
+          // and best-effort restore staged eviction backups so existing undo history remains restorable.
+          if (staged.length > 0) {
+            await Promise.allSettled(
+              staged.map(({ path, backup, unlinked }) =>
+                unlinked ? rename(backup, path) : this.unlinkDiskFile(backup),
+              ),
+            );
+          }
+          throw err;
+        }
         const rollback = staged.map(({ path, backup, unlinked }) =>
           unlinked ? rename(backup, path) : this.unlinkDiskFile(backup));
         if (pendingPath !== undefined) rollback.push(this.unlinkDiskFile(pendingPath));

@@ -99,4 +99,92 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
     expect(linuxStore.available).toBe(false);
     await expect(linuxStore.getOrCreateKey()).rejects.toThrow(KeyStoreUnavailableError);
   });
+
+  test("deepsec: Keychain getOrCreateKey uses create-only add (no -U) and adopts winner on errSecDuplicateItem", async () => {
+    const winningKey = randomBytes(32);
+    const winningHex = winningKey.toString("hex");
+    const seenArgs: string[][] = [];
+    let findCalls = 0;
+    const store = createSystemKeyStore({ platform: "darwin", service: "svc", account: "acct" }, async (args) => {
+      seenArgs.push(args);
+      if (args[0] === "find-generic-password") {
+        findCalls++;
+        if (findCalls === 1) throw { code: 44, stderr: "The specified item could not be found in the keychain." };
+        return { stdout: `${winningHex}\n` };
+      }
+      if (args[0] === "add-generic-password") {
+        expect(args).not.toContain("-U");
+        throw { code: 45, stderr: "The specified item already exists in the keychain." };
+      }
+      throw new Error(`Unexpected command: ${args.join(" ")}`);
+    });
+
+    const adopted = await store.getOrCreateKey();
+    expect(adopted.equals(winningKey)).toBe(true);
+    expect(seenArgs.map((a) => a[0])).toEqual([
+      "find-generic-password",
+      "add-generic-password",
+      "find-generic-password",
+    ]);
+  });
+
+  test("deepsec: withCrossProcessDirLock serializes concurrent access and reclaims dead-PID markers without races", async () => {
+    const { readdir, writeFile } = await import("node:fs/promises");
+    const { createHash } = await import("node:crypto");
+    const { hostname } = await import("node:os");
+    const { withCrossProcessDirLock } = await import("../src/crypto/index.ts");
+    const hostTag = createHash("sha256").update(hostname()).digest("hex").slice(0, 8);
+    const root = await mkdtemp(join(tmpdir(), "pi-cm-lock-"));
+    try {
+      // Dead-PID choosing + ticket markers left behind by crashed processes
+      await writeFile(join(root, `.store.lock.c-999999991-${hostTag}-${Date.now() - 60_000}-dead01`), "");
+      await writeFile(join(root, `.store.lock.t-0000000000000001-999999991-${hostTag}-${Date.now() - 60_000}-dead02`), "");
+      const order: string[] = [];
+      await Promise.all([
+        withCrossProcessDirLock(root, async () => {
+          order.push("a-start");
+          await new Promise((r) => setTimeout(r, 35));
+          order.push("a-end");
+        }),
+        withCrossProcessDirLock(root, async () => {
+          order.push("b-start");
+          await new Promise((r) => setTimeout(r, 15));
+          order.push("b-end");
+        }),
+      ]);
+      expect(order[0]!.slice(0, 1)).toBe(order[1]!.slice(0, 1));
+      expect(order[2]!.slice(0, 1)).toBe(order[3]!.slice(0, 1));
+      expect(await readdir(root)).toEqual([]);
+
+      // Live local PID with an old timestamp (> 120s) must NEVER be preempted
+      const liveMarker = join(root, `.store.lock.t-0000000000000001-${process.pid}-${hostTag}-${Date.now() - 120_000}-cafe01`);
+      await writeFile(liveMarker, "");
+      await expect(
+        withCrossProcessDirLock(root, async () => "should-not-enter", { timeoutMs: 80 }),
+      ).rejects.toThrow(/Timed out waiting for store lock/);
+      await rm(liveMarker, { force: true });
+
+      // 8 concurrent waiters racing to reclaim dead-PID choosing + ticket markers across 10 rounds must maintain maxInside === 1
+      for (let round = 0; round < 10; round++) {
+        await writeFile(join(root, `.store.lock.c-999999991-${hostTag}-${Date.now() - 60_000}-dc${round.toString(16)}`), "");
+        await writeFile(join(root, `.store.lock.t-0000000000000001-999999991-${hostTag}-${Date.now() - 60_000}-da${round.toString(16)}`), "");
+        let inside = 0;
+        let maxInside = 0;
+        await Promise.all(
+          Array.from({ length: 8 }, () =>
+            withCrossProcessDirLock(root, async () => {
+              inside++;
+              if (inside > maxInside) maxInside = inside;
+              await new Promise((r) => setTimeout(r, 8));
+              inside--;
+            }),
+          ),
+        );
+        expect(maxInside).toBe(1);
+        expect(await readdir(root)).toEqual([]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

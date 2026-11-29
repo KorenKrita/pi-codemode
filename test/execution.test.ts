@@ -299,6 +299,11 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
             });
             return { isError: false, text: "wrote", structuredContent: { hash: res.postHash } };
           }
+          if (name === "read") {
+            const p = String((args as Record<string, unknown>).path ?? "");
+            const content = await readFile(p, "utf8");
+            return { isError: false, text: content, structuredContent: { content } };
+          }
           return { isError: false, text: "ok" };
         },
         getToolSchema: () => undefined,
@@ -422,13 +427,25 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
         appendKeepEntry: () => {},
         onTerminalControl: async () => ({ text: "ok" }),
         nestedTools: {
-          isOwnFileOverrideActive: (name) => name === "write",
+          isOwnFileOverrideActive: (name) => name === "write" || name === "read",
           getToolSchema: () => undefined,
           getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
           async executeTool(name, args) {
             const rec = (args ?? {}) as Record<string, unknown>;
             if (name === "read") {
               const p = String(rec.path ?? "");
+              if (rec.hex) {
+                try {
+                  const buf = await readFile(p);
+                  const start = typeof rec.offsetBytes === "number" ? rec.offsetBytes : 0;
+                  const maxBytes = typeof rec.maxBytes === "number" ? rec.maxBytes : 65536;
+                  const slice = maxBytes === 0 ? Buffer.alloc(0) : buf.subarray(start, start + maxBytes);
+                  const hex = slice.toString("hex");
+                  return { text: hex, structuredContent: { hex, bytes: slice.byteLength, totalBytes: buf.byteLength, offsetBytes: start }, isError: false };
+                } catch {
+                  return { text: `File not found: ${p}`, details: { code: "ENOENT" }, isError: true };
+                }
+              }
               try {
                 const content = await readFile(p, "utf8");
                 return { text: content, structuredContent: { content }, isError: false };

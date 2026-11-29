@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   ensurePrivateDir, KeyStoreUnavailableError, openEncryptedGzip, sealEncryptedGzip,
-  writePrivateFileAtomic, type KeyStore,
+  withCrossProcessDirLock, writePrivateFileAtomic, type KeyStore,
 } from "../crypto/index.ts";
 import type { VarSummary, VmArtifactFingerprints, VmMemoryStats } from "../runtime/index.ts";
 
@@ -135,8 +135,11 @@ export class SnapshotStore {
     this.keyStore = keyStore;
   }
 
-  private serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.pending.then(operation);
+  private serialize<T>(operation: () => Promise<T>, crossProcess = true): Promise<T> {
+    const run = crossProcess
+      ? () => withCrossProcessDirLock(this.baseDir, operation)
+      : operation;
+    const next = this.pending.then(run);
     this.pending = next.catch(() => {});
     return next;
   }
@@ -260,6 +263,15 @@ export class SnapshotStore {
 
   findExactRestorableCheckpoint(options: ExactCheckpointOptions): Promise<ExactCheckpointResult> {
     return this.serialize(async () => {
+      // Do not create baseDir or lock files on read-only probes when no snapshot store exists or keystore is unavailable.
+      if (!(await fileExists(this.baseDir)) || !this.keyStore.available) {
+        return this.findExactRestorableCheckpointLocked(options);
+      }
+      return withCrossProcessDirLock(this.baseDir, async () => this.findExactRestorableCheckpointLocked(options));
+    }, false);
+  }
+
+  private async findExactRestorableCheckpointLocked(options: ExactCheckpointOptions): Promise<ExactCheckpointResult> {
       const { branchEntries, sessionId } = options;
       const waiting = new Set<string>();
       const calls = new Set<string>();
@@ -318,7 +330,6 @@ export class SnapshotStore {
         }
       }
       return fail(reason);
-    });
   }
 
   private async files(dir: string) {

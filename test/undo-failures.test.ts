@@ -230,3 +230,24 @@ test("reports that disk changed when history retirement fails after undo", async
     expect(String(err)).not.toContain(record);
   }
 });
+
+test("deepsec: preserves .pending encrypted preimage and restores staged evictions if rename fails after target commit succeeded", async () => {
+  const { directory, filePath, store } = await fixture();
+  await writeFile(filePath, before);
+  const { chmod } = await import("node:fs/promises");
+  const err = await writeIfLocal({
+    filePath,
+    bytes: after,
+    expectedHash: preHash,
+    aroundCommit: (result, commit) =>
+      store.recordMutationAround({ ...result, branchId: "main", filePath }, async () => {
+        await commit();
+        await chmod(directory, 0o500);
+      }),
+  }).catch((e: unknown) => e);
+  await chmod(directory, 0o700);
+  expect(err).toBeInstanceOf(Error);
+  expect(await readFile(filePath)).toEqual(after);
+  const files = await readdir(directory);
+  expect(files.some((f) => f.endsWith(".undo.pending"))).toBe(true);
+});

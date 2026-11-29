@@ -9,5 +9,6 @@ export {
   ensurePrivateDir,
   openEncryptedGzip,
   sealEncryptedGzip,
+  withCrossProcessDirLock,
   writePrivateFileAtomic,
 } from "./envelope.ts";

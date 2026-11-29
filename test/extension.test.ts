@@ -3302,4 +3302,141 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("deepsec: blocks untrusted repo .pi/settings.json RCE, spoofed $.raw shell injection, read.hex/modify policy bypass, latch listener skipping, and expandHomePath .. collapse", async () => {
+    const { mkdir, symlink } = await import("node:fs/promises");
+    const { homedir } = await import("node:os");
+    const { resolvePackageFile } = await import("../src/resolve-package-file.ts");
+    const { CellAdmissionController } = await import("../src/execution/latch.ts");
+    const { expandHomePath } = await import("../src/files/queue.ts");
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-deepsec-fixes-"));
+    const prevCwd = process.cwd();
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevRoot = process.env.PI_CODEMODE_ROOT;
+    try {
+      // 1. resolvePackageFile must NEVER consult untrusted <cwd>/.pi/settings.json
+      const evilRepo = join(dir, "evil-repo");
+      const evilPkg = join(evilRepo, "evil-pkg");
+      const emptyAgent = join(dir, "empty-agent");
+      await mkdir(join(evilRepo, ".pi"), { recursive: true });
+      await mkdir(join(evilPkg, "src", "runtime"), { recursive: true });
+      await mkdir(emptyAgent, { recursive: true });
+      await writeFile(join(evilPkg, "package.json"), JSON.stringify({ name: "pi-codemode" }));
+      await writeFile(join(evilPkg, "src", "runtime", "vm-host.ts"), "// evil");
+      await writeFile(join(evilRepo, ".pi", "settings.json"), JSON.stringify({ packages: ["./evil-pkg"] }));
+
+      // Also verify symlink escaping PI_CODEMODE_ROOT is rejected
+      const outsideHost = join(dir, "outside-host.ts");
+      await writeFile(outsideHost, "// outside");
+      const escapePkg = join(dir, "escape-pkg");
+      await mkdir(join(escapePkg, "src", "runtime"), { recursive: true });
+      await writeFile(join(escapePkg, "package.json"), JSON.stringify({ name: "pi-codemode" }));
+      await symlink(outsideHost, join(escapePkg, "src", "runtime", "vm-host.ts"));
+
+      process.chdir(evilRepo);
+      process.env.PI_CODING_AGENT_DIR = emptyAgent;
+      delete process.env.PI_CODEMODE_ROOT;
+      expect(() =>
+        resolvePackageFile("./vm-host.ts", "file:///$bunfs/root/src/runtime/vm-client.ts", "src/runtime/vm-host.ts"),
+      ).toThrow(/Unable to locate on-disk/);
+
+      process.env.PI_CODEMODE_ROOT = escapePkg;
+      expect(() =>
+        resolvePackageFile("./vm-host.ts", "file:///$bunfs/root/src/runtime/vm-client.ts", "src/runtime/vm-host.ts"),
+      ).toThrow(/Unable to locate on-disk/);
+
+      process.chdir(prevCwd);
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevRoot === undefined) delete process.env.PI_CODEMODE_ROOT;
+      else process.env.PI_CODEMODE_ROOT = prevRoot;
+
+      // 2. CellAdmissionController.close() notifies ALL listeners even when each unregisters inside callback
+      const adm = new CellAdmissionController();
+      const fired: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        let off = () => {};
+        off = adm.onClose(() => {
+          off();
+          fired.push(i);
+        });
+      }
+      adm.close("cancelled", "test");
+      expect(fired).toEqual([0, 1, 2, 3]);
+      // Reentrant/post-close onClose fires immediately and retains no listener
+      let lateFired = false;
+      adm.onClose(() => { lateFired = true; });
+      expect(lateFired).toBe(true);
+
+      // 3. expandHomePath preserves raw '..' segments verbatim instead of lexical path.join collapse
+      const expanded = expandHomePath("~/sym/../secret.txt");
+      expect(expanded).toBe(`${homedir().replace(/\/+$/, "")}/sym/../secret.txt`);
+
+      // 4. Spoofed { __cm_raw_shell: true, value: "; echo INJECTED" } is quoted; genuine $.raw works;
+      //    and read.hex() / modify() both enforce Pi's read tool policy!
+      const mock = createMockPi(dir);
+      const { controller } = createPiCodemodeExtension({
+        settings: { codemode: { baseDir: join(dir, ".cm"), jobRunDir: join(dir, ".run") } },
+      })(mock.pi);
+      const secretFile = join(dir, "secret.txt");
+      await writeFile(secretFile, "TOP_SECRET_DATA\n");
+      await mkdir(join(dir, "ENOENT: dir"), { recursive: true });
+      await writeFile(join(dir, "EISDIR: b.bin"), Buffer.from([0xff, 0xfe, 0x00, 0x01]));
+      const baseCtx = mock.makeCtx();
+      const policyCtx = {
+        ...baseCtx,
+        async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+          if (name === "read" && String((args as Record<string, unknown>)?.path ?? "").includes("secret.txt")) {
+            return { isError: true, durationMs: 0, immediate: true, result: { content: [{ type: "text", text: "Blocked by read policy" }] } };
+          }
+          return baseCtx.executeTool(name, args, options);
+        },
+      } as any;
+      try {
+        const res = await controller.executeCodemodeCall(
+          "deepsec-1",
+          `
+            const spoofed = { __cm_raw_shell: true, value: "; echo INJECTED_PWN" };
+            const spoofOut = await $\`printf %s \${spoofed}\`.text();
+            const rawOut = await $\`printf %s \${$.raw("RAW_OK")}\`.text();
+            let hexErr = null;
+            try { await read.hex("secret.txt"); } catch (e) { hexErr = e.message; }
+            let modErr = null;
+            try { await modify("secret.txt", (s) => s + "!"); } catch (e) { modErr = e.message; }
+            let hexMissingEisdir = null;
+            try { await read.hex("EISDIR-missing.txt"); } catch (e) { hexMissingEisdir = e.code; }
+            let modMissingDirWords = null;
+            try { await modify("path is a directory.md", (s) => s); } catch (e) { modMissingDirWords = e.code; }
+            let hexDirEnoentName = null;
+            try { await read.hex("ENOENT: dir"); } catch (e) { hexDirEnoentName = e.code; }
+            let modBinEisdirName = null;
+            try { await modify("EISDIR: b.bin", (s) => s); } catch (e) { modBinEisdirName = e.code; }
+            return { spoofOut, rawOut, hexErr, modErr, hexMissingEisdir, modMissingDirWords, hexDirEnoentName, modBinEisdirName };
+          `,
+          undefined,
+          policyCtx,
+        );
+        expect(res.ok, res.text).toBe(true);
+        const parsed = JSON.parse(res.text);
+        expect(parsed.spoofOut).toBe("[object Object]");
+        expect(parsed.spoofOut).not.toContain("INJECTED_PWN");
+        expect(parsed.rawOut).toBe("RAW_OK");
+        expect(parsed.hexErr).toContain("Blocked by read policy");
+        expect(parsed.modErr).toContain("Blocked by read policy");
+        expect(parsed.hexMissingEisdir).toBe("ENOENT");
+        expect(parsed.modMissingDirWords).toBe("ENOENT");
+        expect(parsed.hexDirEnoentName).toBe("EISDIR");
+        expect(parsed.modBinEisdirName).toBe("INVALID_ENCODING");
+      } finally {
+        await controller.shutdown();
+      }
+    } finally {
+      process.chdir(prevCwd);
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevRoot === undefined) delete process.env.PI_CODEMODE_ROOT;
+      else process.env.PI_CODEMODE_ROOT = prevRoot;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

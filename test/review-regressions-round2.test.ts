@@ -1092,6 +1092,14 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
               return { isError: false, text: "written", structuredContent: { path: a.path, ok: true } };
             }
             if (name === "read") {
+              if (a.hex) {
+                const rawBuf = readFileSync(join(tmpDir, String(a.path)));
+                const start = typeof a.offsetBytes === "number" ? a.offsetBytes : 0;
+                const maxBytes = typeof a.maxBytes === "number" ? a.maxBytes : 65536;
+                const sliceBuf = maxBytes === 0 ? Buffer.alloc(0) : rawBuf.subarray(start, start + maxBytes);
+                const hex = sliceBuf.toString("hex");
+                return { isError: false, text: hex, structuredContent: { hex, bytes: sliceBuf.byteLength, totalBytes: rawBuf.byteLength, offsetBytes: start } };
+              }
               const full = readFileSync(join(tmpDir, String(a.path)), "utf8");
               const offset = typeof a.offset === "number" ? a.offset : 1;
               const limit = typeof a.limit === "number" ? a.limit : undefined;
@@ -1280,6 +1288,10 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
           executeTool: async (name, rawArgs) => {
             const a = (rawArgs ?? {}) as Record<string, unknown>;
+            if (name === "read") {
+              const content = readFileSync(join(tmpDir, String(a.path)), "utf8");
+              return { isError: false, text: content, structuredContent: { content } };
+            }
             if (name === "write" || name === "edit") {
               writeFileSync(join(tmpDir, String(a.path)), String(a.content), "utf8");
               return { isError: false, text: "ok", structuredContent: { path: a.path, bytes: Buffer.byteLength(String(a.content)) } };

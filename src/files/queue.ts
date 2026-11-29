@@ -5,7 +5,10 @@ import { basename, dirname, join, resolve } from "node:path";
 export function expandHomePath(inputPath: string): string {
   if (inputPath === "~") return homedir();
   if (inputPath.startsWith("~/") || (process.platform === "win32" && inputPath.startsWith("~\\"))) {
-    return join(homedir(), inputPath.slice(2));
+    // Preserve raw '..' segments verbatim so resolvePathSymlinkSafe applies POSIX symlink/.. semantics.
+    const isWin = process.platform === "win32";
+    const home = homedir().replace(isWin ? /[\\/]+$/ : /\/+$/, "");
+    return `${home}${isWin ? "\\" : "/"}${inputPath.slice(2)}`;
   }
   return inputPath;
 }

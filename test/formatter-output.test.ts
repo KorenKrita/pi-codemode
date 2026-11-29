@@ -91,6 +91,55 @@ describe("strict unified diff output", () => {
     expect(() => formatUnifiedDiff("", "added\n".repeat(20), { patch: true, maxLines: 10 })).toThrow(/maxLines/);
     expect(() => formatUnifiedDiff("", "x".repeat(200), { patch: true, maxTotalChars: 128 })).toThrow(/maxTotalChars/);
   });
+
+  test("deepsec: bounds huge diff inputs before per-line allocation and preserves exact line coordinates in prefix/suffix fallback", () => {
+    const huge = "\n".repeat(60_000);
+    expect(() => formatUnifiedDiff(huge, `${huge}x\n`, { patch: true })).toThrow(/DIFF_TOO_LARGE|exceed 100000 lines/);
+    const displayHuge = formatUnifiedDiff(huge, `${huge}x\n`);
+    expect(displayHuge).toContain("exceed 100000 lines");
+
+    const prefix = "keep-line\n".repeat(1200);
+    expectPatchToApply(`${prefix}old-tail\n`, `${prefix}new-tail\n`);
+
+    // 3. Multi-byte UTF-8 input (> 8 MiB bytes even when JS .length < 8M) is rejected by input byte budget
+    const cjk = "汉".repeat(3_000_001); // 9,000,003 UTF-8 bytes
+    expect(() => formatUnifiedDiff(cjk, `${cjk}x`, { patch: true })).toThrow(/DIFF_TOO_LARGE|exceed 8388608 bytes/);
+    expect(formatUnifiedDiff(cjk, `${cjk}x`)).toContain("exceed 8388608 bytes");
+
+    // 4. Display mode fallback with middle edit + EOF newline change does not falsely mark a mid-file context line
+    const lines = Array.from({ length: 800 }, (_, i) => `l${i + 1}`);
+    const aText = `${lines.join("\n")}\n`;
+    const bLines = [...lines];
+    bLines[399] = "l400-changed";
+    const bText = bLines.join("\n"); // no trailing newline
+    const disp = formatUnifiedDiff(aText, bText);
+    expect(disp).toContain("-l400\n+l400-changed");
+    expect(disp).not.toContain("-l403\n+l403");
+    expect(disp).toContain("-l800\n+l800\n\\ No newline at end of file");
+
+    // 5. Bare-CR oversized input is rejected pre-split and early-return display respects maxTotalChars
+    const hugeCr = "\r".repeat(120_001);
+    const capped = formatUnifiedDiff(hugeCr, `${hugeCr}x`, {
+      labelA: "a/" + "long/".repeat(20) + "file.txt",
+      labelB: "b/" + "long/".repeat(20) + "file.txt",
+      maxTotalChars: 128,
+    });
+    expect(capped.length).toBeLessThanOrEqual(128);
+
+    // 6. Display mode fallback with short shared suffix (ctx < suffix <= 2*ctx) merges cleanly with EOF without overlapping hunks
+    const shortSuffixLines = [...lines];
+    shortSuffixLines[794] = "l795-changed";
+    const shortDisp = formatUnifiedDiff(aText, shortSuffixLines.join("\n"), { context: 3 });
+    const hunkHeaders = shortDisp.match(/^@@ .* @@$/gm) ?? [];
+    expect(hunkHeaders).toHaveLength(1);
+    expect(shortDisp).toContain("-l800\n+l800\n\\ No newline at end of file");
+
+    // 7. Display mode treats BOM-only file as 0 lines in pre-split check (100000 + 0 <= 100000)
+    const exact100k = "\r".repeat(100_000);
+    const bomDiff = formatUnifiedDiff(exact100k, "\uFEFF");
+    expect(bomDiff).toContain("# format: BOM added");
+    expect(bomDiff).toContain("@@ -1,100000 +0,0 @@");
+  });
 });
 
 describe("cell display output budget", () => {

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ensurePrivateDir, writePrivateFileAtomic } from "../crypto/index.ts";
+import { ensurePrivateDir, withCrossProcessDirLock, writePrivateFileAtomic } from "../crypto/index.ts";
 import { FileMutationQueue } from "../files/queue.ts";
 import { isKeepIdentifier, validateKeepHelper } from "./keep-ast.ts";
 
@@ -120,59 +120,63 @@ export class PersonalLibraryStore {
     if (!validated.ok) throw new Error(validated.error);
     const entry = { file: `${name}.js`, sha256: validated.sha256, updatedAt: new Date().toISOString() };
     await ensurePrivateDir(this.baseDir);
-    return mutations.run(join(this.baseDir, "manifest.json"), async () => {
-      const manifest = await this.manifest();
-      const path = join(this.baseDir, entry.file);
-      const sourceOnDisk = await this.assertUnsharedSource(name, manifest);
-      const replace = sourceOnDisk !== undefined && manifest.helpers[name] !== undefined;
-      if (replace) {
-        await writePrivateFileAtomic(path, Buffer.from(validated.canonicalSource));
-      } else {
-        // Exclusive creation follows the volume's filename equivalence rules,
-        // including concurrent first saves from another Pi process.
-        const handle = await open(path, "wx", 0o600).catch((err: NodeJS.ErrnoException) => {
-          if (err.code !== "EEXIST") throw err;
-          throw new Error(`Personal helper ${name} conflicts with an existing source file`);
-        });
-        try {
+    return mutations.run(join(this.baseDir, "manifest.json"), () =>
+      withCrossProcessDirLock(this.baseDir, async () => {
+        const manifest = await this.manifest();
+        const path = join(this.baseDir, entry.file);
+        const sourceOnDisk = await this.assertUnsharedSource(name, manifest);
+        const replace = sourceOnDisk !== undefined && manifest.helpers[name] !== undefined;
+        if (replace) {
+          await writePrivateFileAtomic(path, Buffer.from(validated.canonicalSource));
+        } else {
+          // Exclusive creation follows the volume's filename equivalence rules,
+          // including concurrent first saves from another Pi process.
+          const handle = await open(path, "wx", 0o600).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== "EEXIST") throw err;
+            throw new Error(`Personal helper ${name} conflicts with an existing source file`);
+          });
           try {
-            // Creating the source can make another manifest entry's missing path resolve to it.
-            await this.assertUnsharedSource(name, manifest);
-            await handle.writeFile(validated.canonicalSource);
-            await handle.sync();
-          } finally {
-            await handle.close();
+            try {
+              // Creating the source can make another manifest entry's missing path resolve to it.
+              await this.assertUnsharedSource(name, manifest);
+              await handle.writeFile(validated.canonicalSource);
+              await handle.sync();
+            } finally {
+              await handle.close();
+            }
+          } catch (err) {
+            await unlink(path).catch(() => {});
+            throw err;
           }
+        }
+        manifest.helpers[name] = entry;
+        try {
+          await this.writeManifest(manifest);
         } catch (err) {
-          await unlink(path).catch(() => {});
+          if (!replace) await unlink(path).catch(() => {});
           throw err;
         }
-      }
-      manifest.helpers[name] = entry;
-      try {
-        await this.writeManifest(manifest);
-      } catch (err) {
-        if (!replace) await unlink(path).catch(() => {});
-        throw err;
-      }
-      return entry;
-    });
+        return entry;
+      }),
+    );
   }
 
   async remove(name: string): Promise<boolean> {
     await ensurePrivateDir(this.baseDir);
-    return mutations.run(join(this.baseDir, "manifest.json"), async () => {
-      const manifest = await this.manifest();
-      const entry = manifest.helpers[name];
-      if (!entry) return false;
-      await this.assertUnsharedSource(name, manifest);
-      delete manifest.helpers[name];
-      await this.writeManifest(manifest);
-      await unlink(join(this.baseDir, entry.file)).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== "ENOENT") throw err;
-      });
-      return true;
-    });
+    return mutations.run(join(this.baseDir, "manifest.json"), () =>
+      withCrossProcessDirLock(this.baseDir, async () => {
+        const manifest = await this.manifest();
+        const entry = manifest.helpers[name];
+        if (!entry) return false;
+        await this.assertUnsharedSource(name, manifest);
+        delete manifest.helpers[name];
+        await this.writeManifest(manifest);
+        await unlink(join(this.baseDir, entry.file)).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== "ENOENT") throw err;
+        });
+        return true;
+      }),
+    );
   }
 
   async loadForVm() {
