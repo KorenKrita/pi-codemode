@@ -158,6 +158,13 @@ export interface RunCodemodeCellInput {
   defaultWaitForMs?: number;
 }
 
+export interface CodemodeCellFacts {
+  files?: string[];
+  skills?: string[];
+  commits?: string[];
+  answers?: Array<{ question: string; answer: string }>;
+}
+
 export interface RunCodemodeCellResult {
   ok: boolean;
   skippedByLatch?: boolean;
@@ -169,7 +176,34 @@ export interface RunCodemodeCellResult {
   jobPending?: { jobIds: string[] };
   recycleRequested: boolean;
   argRepairNotices?: ArgRepairNotice[];
+  facts?: CodemodeCellFacts;
   cellExec?: CellExecResult;
+}
+
+const FACT_EDIT_TOOLS = new Set(["replace", "replace_match", "insert", "edit", "write"]);
+const FACT_GIT_COMMIT_LINE = /^\[([^\r\n]+?)(?: \(root-commit\))? ([0-9a-f]{4,40})\] ([^\r\n]+)$/gm;
+const FACT_GIT_COMMIT_CMD = /\bgit\b[\s\S]*?\b(?:commit|cherry-pick|revert|am)\b/;
+
+function extractSnapshotPath(snapshotId: unknown): string | undefined {
+  if (typeof snapshotId !== "string" || !snapshotId.includes("|")) return undefined;
+  const parts = snapshotId.split("|");
+  // v2|<canonicalPath>|<mtime>|<size>|<hash>|<lines> — preserve any '|' inside path.
+  if (parts[0] === "v2" && parts.length >= 6) {
+    const p = parts.slice(1, -4).join("|");
+    return p.trim() ? p : undefined;
+  }
+  const p = parts.slice(1).join("|");
+  return p.trim() ? p : undefined;
+}
+const FACT_MAX_FILES = 30;
+const FACT_MAX_COMMITS = 20;
+const FACT_MAX_ANSWERS = 10;
+
+function pushRecentBounded(list: string[], item: string, max: number): void {
+  const idx = list.indexOf(item);
+  if (idx >= 0) list.splice(idx, 1);
+  list.push(item);
+  if (list.length > max) list.splice(0, list.length - max);
 }
 
 interface PreparedModify {
@@ -255,6 +289,91 @@ export class CellRunner {
     let recycleRequested = false;
 
     const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
+    const factFiles: string[] = [];
+    const factSkills: string[] = [];
+    const factCommits: string[] = [];
+    const factAnswers: Array<{ question: string; answer: string }> = [];
+
+    const recordSucceededFact = async (
+      toolName: string,
+      toolArgs: unknown,
+      outcome: NestedToolOutcome,
+      okStatus: "ok" | "detached" | "killed",
+      exitCode: number | null | undefined,
+      runOpts?: { quiet?: boolean },
+    ): Promise<void> => {
+      const argRec =
+        toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)
+          ? (toolArgs as Record<string, unknown>)
+          : undefined;
+      const scPath = typeof outcome.structuredContent?.path === "string" ? outcome.structuredContent.path : undefined;
+      const detailsPath = typeof outcome.details?.path === "string" ? outcome.details.path : undefined;
+      const snapPath = extractSnapshotPath(outcome.details?.snapshotId);
+      const argPath = typeof argRec?.path === "string" ? argRec.path : undefined;
+      const isAbs = (p: string | undefined): p is string =>
+        typeof p === "string" && (p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p));
+      // Prefer canonical absolute tool-reported paths over display paths (e.g. a literal `~` dir) and args.path.
+      const rawPath = isAbs(scPath)
+        ? scPath
+        : isAbs(snapPath)
+          ? snapPath
+          : isAbs(detailsPath)
+            ? detailsPath
+            : argPath ?? snapPath ?? detailsPath ?? scPath;
+      if (FACT_EDIT_TOOLS.has(toolName) && rawPath && rawPath.trim()) {
+        const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
+        pushRecentBounded(factFiles, safePath, FACT_MAX_FILES);
+      } else if (toolName === "read" && rawPath && /(^|\/)SKILL\.md$/.test(rawPath)) {
+        const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
+        pushRecentBounded(factSkills, safePath, FACT_MAX_FILES);
+      } else if (toolName === "bash" && !runOpts?.quiet && argRec?.quiet !== true && okStatus === "ok") {
+        const sc = outcome.structuredContent;
+        const det = outcome.details;
+        const effectiveExit =
+          exitCode !== undefined
+            ? exitCode
+            : typeof det?.exitCode === "number" || det?.exitCode === null
+              ? (det.exitCode as number | null)
+              : undefined;
+        const sigName =
+          typeof sc?.signal === "string" && sc.signal
+            ? sc.signal
+            : typeof det?.signal === "string" && det.signal
+              ? det.signal
+              : undefined;
+        if (sigName || effectiveExit === null || (effectiveExit !== undefined && effectiveExit !== 0)) {
+          return;
+        }
+        const cmd = typeof argRec?.command === "string" ? argRec.command : "";
+        if (FACT_GIT_COMMIT_CMD.test(cmd)) {
+          const rawOut =
+            typeof sc?.output === "string"
+              ? sc.output
+              : outcome.text;
+          for (const m of rawOut.matchAll(FACT_GIT_COMMIT_LINE)) {
+            const line = redactLedgerDetail(`${m[2]} ${m[3]} (${m[1]})`, 200);
+            pushRecentBounded(factCommits, line, FACT_MAX_COMMITS);
+          }
+        }
+      }
+    };
+
+    const buildFacts = (): CodemodeCellFacts | undefined => {
+      if (
+        factFiles.length === 0 &&
+        factSkills.length === 0 &&
+        factCommits.length === 0 &&
+        factAnswers.length === 0
+      ) {
+        return undefined;
+      }
+      return {
+        ...(factFiles.length > 0 ? { files: [...factFiles] } : {}),
+        ...(factSkills.length > 0 ? { skills: [...factSkills] } : {}),
+        ...(factCommits.length > 0 ? { commits: [...factCommits] } : {}),
+        ...(factAnswers.length > 0 ? { answers: [...factAnswers] } : {}),
+      };
+    };
 
     const checkAdmission = (toolName: string, op: string): void => {
       if (!admission.isOpen) {
@@ -413,6 +532,9 @@ export class CellRunner {
           detail,
           jobId,
         });
+        const rawExitCode =
+          exitCode !== undefined ? exitCode : sc?.exitCode === null ? null : undefined;
+        await recordSucceededFact(toolName, normalizedArgs, outcome, okStatus, rawExitCode, runOpts);
         return outcome;
       }
 
@@ -550,6 +672,12 @@ export class CellRunner {
                   detail: redactLedgerDetail(`repaired(${safeChanges.join("; ") || "schema"}): ${baseDetail}`),
                 });
                 recordRepairTel("ok");
+                const replayExit =
+                  typeof replayOutcome.structuredContent?.exitCode === "number" ||
+                  replayOutcome.structuredContent?.exitCode === null
+                    ? (replayOutcome.structuredContent.exitCode as number | null)
+                    : undefined;
+                await recordSucceededFact(toolName, repair.repairedArgs, replayOutcome, "ok", replayExit, runOpts);
                 return replayOutcome;
               }
               const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
@@ -2559,6 +2687,15 @@ export class CellRunner {
         terminalControl: kind,
         ...(termOutcome.isError ? { errorHead: termOutcome.text.split(/\r?\n/, 1)[0] ?? "" } : {}),
       });
+      if (!termOutcome.isError && Array.isArray(termOutcome.details?.answers)) {
+        for (const a of termOutcome.details.answers as Array<{ question?: unknown; answer?: unknown }>) {
+          if (typeof a?.question === "string" && typeof a?.answer === "string") {
+            factAnswers.push({ question: a.question, answer: a.answer });
+            if (factAnswers.length > FACT_MAX_ANSWERS) factAnswers.shift();
+          }
+        }
+      }
+      const termFacts = buildFacts();
       return {
         ok: !termOutcome.isError,
         text: joined,
@@ -2568,6 +2705,7 @@ export class CellRunner {
         terminalControl: { kind, outcome: termOutcome },
         recycleRequested,
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
+        ...(termFacts ? { facts: termFacts } : {}),
         cellExec,
       };
     }
@@ -2588,6 +2726,7 @@ export class CellRunner {
         truncated: joined.includes("[output truncated"),
         jobPending: true,
       });
+      const jobFacts = buildFacts();
       return {
         ok: true,
         text: joined,
@@ -2597,6 +2736,7 @@ export class CellRunner {
         jobPending: { jobIds: launchedJobIds },
         recycleRequested,
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
+        ...(jobFacts ? { facts: jobFacts } : {}),
         cellExec,
       };
     }
@@ -2649,6 +2789,7 @@ export class CellRunner {
       truncated: deliveredText !== finalText || deliveredText.includes("[output truncated"),
       jobPending: false,
     });
+    const cellFacts = buildFacts();
     return {
       ok: cellExec.ok,
       text: deliveredText,
@@ -2657,6 +2798,7 @@ export class CellRunner {
       outputs: cellExec.outputs,
       recycleRequested,
       ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
+      ...(cellFacts ? { facts: cellFacts } : {}),
       cellExec,
     };
   }

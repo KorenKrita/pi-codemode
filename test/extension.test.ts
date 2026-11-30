@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile, chmod } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, chmod , mkdir, realpath, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition, ToolLoadout } from "@earendil-works/pi-coding-agent";
@@ -3436,6 +3436,340 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       else process.env.PI_CODING_AGENT_DIR = prevAgent;
       if (prevRoot === undefined) delete process.env.PI_CODEMODE_ROOT;
       else process.env.PI_CODEMODE_ROOT = prevRoot;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("persists structured cell facts (files, skills, commits, ask answers) on codemode toolResult.details, including partial-error cells and quiet redaction", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-facts-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const codemodeTool = mock.tools.get("codemode");
+    expect(codemodeTool).toBeDefined();
+
+    const baseCtx = mock.makeCtx() as any;
+    const askCtx = {
+      ...baseCtx,
+      tools: [...baseCtx.tools, { name: "ask_user_question", description: "Ask user" }],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        if (name === "ask_user_question") {
+          return {
+            isError: false,
+            durationMs: 1,
+            result: {
+              content: [{ type: "text", text: "User chose Standard" }],
+              details: {
+                cancelled: false,
+                answers: [{ questionIndex: 0, question: "Which tier?", kind: "option", answer: "Standard" }],
+              },
+            },
+          };
+        }
+        return baseCtx.executeTool(name, args, options);
+      },
+    };
+
+    try {
+      await writeFile(join(dir, "SKILL.md"), "# Demo skill\n", "utf8");
+      await writeFile(join(dir, "notes.txt"), "hello\n", "utf8");
+
+      // 1. Read SKILL.md + non-skill file, write/edit/modify files, run git commit & quiet git commit
+      const r1 = await codemodeTool!.execute(
+        "facts-1",
+        {
+          code: `
+            await read("SKILL.md");
+            await read("notes.txt");
+            await write("a.txt", "one\\n");
+            await edit("a.txt", "one", "two");
+            await modify("notes.txt", (s) => s + "world\\n");
+            await $("git init -q && git config user.name Test && git config user.email test@example.com && git add a.txt && git commit -m 'feat: init facts'");
+            await $("git add notes.txt && git commit -m 'chore: quiet commit'").quiet();
+            return "ok";
+          `,
+        },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      const d1 = r1.details as Record<string, any>;
+      expect(d1.ok).toBe(true);
+      expect(d1.facts).toBeDefined();
+      expect(d1.facts.files).toEqual([join(dir, "a.txt"), join(dir, "notes.txt")]);
+      expect(d1.facts.skills).toEqual([join(dir, "SKILL.md")]);
+      expect(d1.facts.commits).toHaveLength(1);
+      expect(d1.facts.commits[0]).toMatch(/^[0-9a-f]{7,40} feat: init facts \(/);
+      expect(d1.facts.answers).toBeUndefined();
+
+      // 2. Partial-error cell: edit succeeds before a later throw -> facts.files still preserved
+      const r2 = await codemodeTool!.execute(
+        "facts-2",
+        {
+          code: `
+            await edit("a.txt", "two", "three");
+            throw new Error("boom after edit");
+          `,
+        },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      const d2 = r2.details as Record<string, any>;
+      expect(d2.ok).toBe(false);
+      expect(d2.facts?.files).toEqual([join(dir, "a.txt")]);
+
+      // 3. Terminal ask() preserves answers on details.facts
+      const r3 = await codemodeTool!.execute(
+        "facts-3",
+        {
+          code: `await ask([{ question: "Which tier?", options: [{ label: "Standard" }] }]);`,
+        },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      const d3 = r3.details as Record<string, any>;
+      expect(d3.ok).toBe(true);
+      expect(d3.facts?.answers).toEqual([{ question: "Which tier?", answer: "Standard" }]);
+
+      // 4. Pure computation cell omits details.facts (no bloat)
+      const r4 = await codemodeTool!.execute("facts-4", { code: `return 1 + 1;` }, undefined, undefined, askCtx);
+      expect((r4.details as Record<string, any>).facts).toBeUndefined();
+
+      // 5. Review B4: direct tools.bash({ quiet: true }) must suppress commit facts
+      const r5 = await codemodeTool!.execute(
+        "facts-5",
+        {
+          code: `
+            await tools.bash({ command: "git commit --allow-empty -m 'secret direct quiet'", quiet: true, waitForMs: 5000 });
+            return "done";
+          `,
+        },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      expect((r5.details as Record<string, any>).ok).toBe(true);
+      expect((r5.details as Record<string, any>).facts).toBeUndefined();
+
+      // 6. Review B5: short core.abbrev SHA (5 chars) and branch containing ']'
+      const r6 = await codemodeTool!.execute(
+        "facts-6",
+        {
+          code: `
+            await $("git -c core.abbrev=5 commit --allow-empty -m 'short sha'");
+            await $("git checkout -q -b 'topic]1' && git commit --allow-empty -m 'bracket branch'");
+            return "ok";
+          `,
+        },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      const d6 = r6.details as Record<string, any>;
+      expect(d6.ok).toBe(true);
+      expect(d6.facts?.commits).toHaveLength(2);
+      expect(d6.facts?.commits[0]).toMatch(/^[0-9a-f]{5} short sha \(/);
+      expect(d6.facts?.commits[1]).toMatch(/^[0-9a-f]{7,40} bracket branch \(topic\]1\)$/);
+
+      // 7. Review B7: symlink + '..' resolves to real target SKILL.md, not lexical sibling
+      await mkdir(join(dir, "real", "deep"), { recursive: true });
+      await writeFile(join(dir, "real", "SKILL.md"), "# Real skill\n", "utf8");
+      await symlink(join(dir, "real", "deep"), join(dir, "link"));
+      const r7 = await codemodeTool!.execute(
+        "facts-7",
+        { code: `return await read("link/../SKILL.md");` },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      const d7 = r7.details as Record<string, any>;
+      expect(d7.ok).toBe(true);
+      expect(d7.facts?.skills).toEqual([await realpath(join(dir, "real", "SKILL.md"))]);
+
+      // 8. Review B1, B6, A6: hashline structuredContent.path, multi-select ask answers, and isError ask exclusion
+      const extCtx = {
+        ...askCtx,
+        tools: [
+          ...askCtx.tools,
+          { name: "insert", description: "Hashline insert" },
+        ],
+        async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+          if (name === "insert") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: "inserted" }],
+                structuredContent: { path: join(dir, "real", "hashline.txt") },
+              },
+            };
+          }
+          if (name === "ask_user_question") {
+            const qs = (args as { questions?: Array<{ question?: string }> })?.questions ?? [];
+            if (qs[0]?.question === "Fail?") {
+              return {
+                isError: true,
+                durationMs: 1,
+                result: {
+                  content: [{ type: "text", text: "error" }],
+                  details: { status: "answered", answers: [{ question: "Fail?", answer: "No" }] },
+                },
+              };
+            }
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: "Targets?=A, B" }],
+                details: {
+                  cancelled: false,
+                  answers: [{ questionIndex: 0, question: "Targets?", kind: "multi", answer: null, selected: ["A", "B"] }],
+                },
+              },
+            };
+          }
+          return askCtx.executeTool(name, args, options);
+        },
+      };
+      const r8a = await codemodeTool!.execute(
+        "facts-8a",
+        { code: `await tools.insert({ anchor: "1:abc", text: "hi" }); return "ok";` },
+        undefined,
+        undefined,
+        extCtx,
+      );
+      expect((r8a.details as Record<string, any>).facts?.files).toEqual([join(dir, "real", "hashline.txt")]);
+
+      const r8b = await codemodeTool!.execute(
+        "facts-8b",
+        { code: `await ask([{ question: "Targets?", multiSelect: true, options: [{ label: "A" }, { label: "B" }] }]);` },
+        undefined,
+        undefined,
+        extCtx,
+      );
+      expect((r8b.details as Record<string, any>).facts?.answers).toEqual([{ question: "Targets?", answer: "A, B" }]);
+
+      const r8c = await codemodeTool!.execute(
+        "facts-8c",
+        { code: `await ask([{ question: "Fail?", options: [{ label: "No" }] }]);` },
+        undefined,
+        undefined,
+        extCtx,
+      );
+      expect((r8c.details as Record<string, any>).facts?.answers).toBeUndefined();
+
+      // 9. Round-2 review regressions: B1 (~ dir + snapshotId), B3 (U+2028 branch), B4 (signal/details exitCode), B11 (pipe in path), INC1 (read-only git diff)
+      const pipeDir = join(dir, "a|b");
+      const tildeDir = join(dir, "~");
+      await mkdir(pipeDir, { recursive: true });
+      await mkdir(tildeDir, { recursive: true });
+      await writeFile(join(pipeDir, "SKILL.md"), "# Pipe skill\n", "utf8");
+      await writeFile(join(tildeDir, "plan.txt"), "alpha\n", "utf8");
+      await writeFile(join(dir, "diff-file.txt"), "[main abcd] fake commit line\nline2\n", "utf8");
+      Bun.spawnSync(["git", "add", "diff-file.txt"], { cwd: dir });
+      Bun.spawnSync(["git", "commit", "-q", "-m", "add diff file"], { cwd: dir });
+      await writeFile(join(dir, "diff-file.txt"), "[main abcd] fake commit line\nline2-edited\n", "utf8");
+
+      const r2Ctx = {
+        ...extCtx,
+        async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+          if (name === "insert" && (args as { anchor?: string })?.anchor === "tilde-anchor") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: "inserted" }],
+                structuredContent: { path: "~/plan.txt" },
+                details: { snapshotId: `v2|${join(tildeDir, "plan.txt")}|1|2|3|4` },
+              },
+            };
+          }
+          if (name === "insert" && (args as { anchor?: string })?.anchor === "pipe-anchor") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: "inserted" }],
+                details: { snapshotId: `v2|${join(pipeDir, "SKILL.md")}|1|2|3|4` },
+              },
+            };
+          }
+          if (name === "bash" && typeof (args as { command?: string })?.command === "string") {
+            const cmd = (args as { command: string }).command;
+            if (cmd.includes("__TEST_U2028_COMMIT__")) {
+              return {
+                isError: false,
+                durationMs: 1,
+                result: {
+                  content: [{ type: "text", text: "[topic\u2028suffix 12345] unicode branch" }],
+                  structuredContent: { status: "exited", exitCode: 0, output: "[topic\u2028suffix 12345] unicode branch\n" },
+                },
+              };
+            }
+            if (cmd.includes("__TEST_SIGTERM_COMMIT__")) {
+              return {
+                isError: false,
+                durationMs: 1,
+                result: {
+                  content: [{ type: "text", text: "[main abcd] signalled" }],
+                  structuredContent: { status: "exited", exitCode: null, signal: "SIGTERM", output: "[main abcd] signalled\n" },
+                },
+              };
+            }
+            if (cmd.includes("__TEST_DECORATED_NONZERO__")) {
+              return {
+                isError: false,
+                durationMs: 1,
+                result: {
+                  content: [{ type: "text", text: "[main abcd] nonzero" }],
+                  details: { exitCode: 1 },
+                },
+              };
+            }
+          }
+          return extCtx.executeTool(name, args, options);
+        },
+      };
+
+      const r9a = await codemodeTool!.execute(
+        "facts-9a",
+        {
+          code: `
+            await tools.insert({ anchor: "tilde-anchor", text: "b" });
+            await tools.insert({ anchor: "pipe-anchor", text: "c" });
+            await read("a|b/SKILL.md");
+            return "ok";
+          `,
+        },
+        undefined,
+        undefined,
+        r2Ctx,
+      );
+      const d9a = r9a.details as Record<string, any>;
+      expect(d9a.facts?.files).toEqual([join(tildeDir, "plan.txt"), join(pipeDir, "SKILL.md")]);
+      expect(d9a.facts?.skills).toEqual([join(pipeDir, "SKILL.md")]);
+
+      const r9b = await codemodeTool!.execute(
+        "facts-9b",
+        {
+          code: `
+            await $("git diff --word-diff=plain -- diff-file.txt").nothrow();
+            await tools.bash({ command: "git commit __TEST_SIGTERM_COMMIT__", nothrow: true });
+            await tools.bash({ command: "git commit __TEST_DECORATED_NONZERO__", nothrow: true });
+            await tools.bash({ command: "git commit __TEST_U2028_COMMIT__" });
+            return "ok";
+          `,
+        },
+        undefined,
+        undefined,
+        r2Ctx,
+      );
+      const d9b = r9b.details as Record<string, any>;
+      expect(d9b.facts?.commits).toEqual(["12345 unicode branch (topic\u2028suffix)"]);
+    } finally {
+      await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
     }
   });

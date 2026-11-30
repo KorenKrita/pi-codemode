@@ -1134,9 +1134,42 @@ export class SessionController {
           ? "interrupted"
           : (resultObj?.details?.status as string | undefined) ??
             (isErr ? "not_displayed" : "answered");
+        const answers =
+          !isErr &&
+          status === "answered" &&
+          resultObj?.details?.cancelled !== true &&
+          Array.isArray(resultObj?.details?.answers)
+            ? (
+                resultObj.details.answers as Array<{
+                  question?: unknown;
+                  answer?: unknown;
+                  selected?: unknown;
+                }>
+              )
+                .map((a) => {
+                  if (typeof a?.question !== "string") return null;
+                  const parts: string[] = [];
+                  if (Array.isArray(a.selected)) {
+                    for (const s of a.selected) {
+                      if (typeof s === "string" && s.trim()) parts.push(s.trim());
+                    }
+                  }
+                  if (typeof a.answer === "string" && a.answer.trim()) {
+                    parts.push(a.answer.trim());
+                  }
+                  const formatted = parts.join(", ");
+                  return formatted ? { question: a.question, answer: formatted } : null;
+                })
+                .filter((a): a is { question: string; answer: string } => a !== null)
+            : [];
         return {
           text: JSON.stringify({ status, dialogId, processEpoch: this.processEpoch, response: text }, null, 2),
-          details: { status, dialogId, processEpoch: this.processEpoch },
+          details: {
+            status,
+            dialogId,
+            processEpoch: this.processEpoch,
+            ...(answers.length > 0 ? { answers } : {}),
+          },
           isError: false,
         };
       } catch (err) {

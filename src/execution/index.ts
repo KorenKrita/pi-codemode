@@ -56,6 +56,7 @@ export {
 } from "./telemetry.ts";
 export {
   CellRunner,
+  type CodemodeCellFacts,
   type CellRunnerDeps,
   type NestedToolExecutor,
   type NestedToolOutcome,

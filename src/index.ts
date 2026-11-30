@@ -100,6 +100,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
             skippedByLatch: res.skippedByLatch ?? false,
             ledgerCount: res.ledger.length,
             jobPending: res.jobPending,
+            ...(res.facts ? { facts: res.facts } : {}),
           },
         };
       },
