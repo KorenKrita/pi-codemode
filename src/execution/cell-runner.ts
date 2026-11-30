@@ -38,6 +38,7 @@ import {
   readLocalFileWithHash,
   expandHomePath,
   resolvePathSymlinkSafe,
+  type StaleFileTracker,
   resolveUndoTargetPath,
   validateImageDecodable,
   validateImageStructure,
@@ -148,6 +149,7 @@ export interface CellRunnerDeps {
   nestedTools: NestedToolExecutor;
   onTerminalControl: TerminalControlHandler;
   onOutput?: (event: CellOutputEvent) => void;
+  staleTracker?: StaleFileTracker;
 }
 
 export interface RunCodemodeCellInput {
@@ -177,6 +179,7 @@ export interface RunCodemodeCellResult {
   recycleRequested: boolean;
   argRepairNotices?: ArgRepairNotice[];
   facts?: CodemodeCellFacts;
+  touchedPaths?: ReadonlySet<string>;
   cellExec?: CellExecResult;
 }
 
@@ -293,6 +296,8 @@ export class CellRunner {
     const factSkills: string[] = [];
     const factCommits: string[] = [];
     const factAnswers: Array<{ question: string; answer: string }> = [];
+    const touchedPaths = new Set<string>();
+    const staleGen = this.deps.staleTracker?.generation;
 
     const recordSucceededFact = async (
       toolName: string,
@@ -323,9 +328,34 @@ export class CellRunner {
       if (FACT_EDIT_TOOLS.has(toolName) && rawPath && rawPath.trim()) {
         const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
         pushRecentBounded(factFiles, safePath, FACT_MAX_FILES);
-      } else if (toolName === "read" && rawPath && /(^|\/)SKILL\.md$/.test(rawPath)) {
+        touchedPaths.add(safePath);
+        const writeHash =
+          typeof outcome.structuredContent?.hash === "string"
+            ? outcome.structuredContent.hash
+            : typeof outcome.details?.hash === "string"
+              ? outcome.details.hash
+              : undefined;
+        if (writeHash === ABSENT_PREIMAGE) {
+          const removed = await this.deps.staleTracker?.recordDeleted(safePath, staleGen);
+          if (removed) for (const k of removed) touchedPaths.add(k);
+        } else {
+          const canonicalKey = await this.deps.staleTracker?.recordWrite(safePath, writeHash, staleGen);
+          if (canonicalKey) touchedPaths.add(canonicalKey);
+        }
+      } else if (toolName === "read" && rawPath && rawPath.trim()) {
         const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
-        pushRecentBounded(factSkills, safePath, FACT_MAX_FILES);
+        if (/(^|\/)SKILL\.md$/.test(rawPath)) {
+          pushRecentBounded(factSkills, safePath, FACT_MAX_FILES);
+        }
+        touchedPaths.add(safePath);
+        const readHash =
+          typeof outcome.structuredContent?.hash === "string"
+            ? outcome.structuredContent.hash
+            : typeof outcome.details?.hash === "string"
+              ? outcome.details.hash
+              : undefined;
+        const canonicalKey = await this.deps.staleTracker?.recordRead(safePath, readHash, staleGen);
+        if (canonicalKey) touchedPaths.add(canonicalKey);
       } else if (toolName === "bash" && !runOpts?.quiet && argRec?.quiet !== true && okStatus === "ok") {
         const sc = outcome.structuredContent;
         const det = outcome.details;
@@ -1328,6 +1358,10 @@ export class CellRunner {
           const hex = outcome.structuredContent.hex;
           const byteCount = typeof outcome.structuredContent.bytes === "number" ? outcome.structuredContent.bytes : hex.length / 2;
           ledger.finish(eff, { status: "ok", detail: `read.hex ${filePath} (${byteCount} bytes)` });
+          const safeHexPath = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => resolvePath(filePath));
+          touchedPaths.add(safeHexPath);
+          const canonicalHex = await this.deps.staleTracker?.recordRead(safeHexPath, undefined, staleGen);
+          if (canonicalHex) touchedPaths.add(canonicalHex);
           return hex;
         }
 
@@ -1682,6 +1716,9 @@ export class CellRunner {
             this.trashedPaths.add(abs);
             const canonicalTrashPath = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => abs);
             this.trashedPaths.add(canonicalTrashPath);
+            touchedPaths.add(canonicalTrashPath);
+            const removed = await this.deps.staleTracker?.recordDeleted(canonicalTrashPath, staleGen);
+            if (removed) for (const k of removed) touchedPaths.add(k);
             ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
             return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
           } catch (err) {
@@ -2706,6 +2743,7 @@ export class CellRunner {
         recycleRequested,
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         ...(termFacts ? { facts: termFacts } : {}),
+        ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         cellExec,
       };
     }
@@ -2737,6 +2775,7 @@ export class CellRunner {
         recycleRequested,
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         ...(jobFacts ? { facts: jobFacts } : {}),
+        ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         cellExec,
       };
     }
@@ -2799,6 +2838,7 @@ export class CellRunner {
       recycleRequested,
       ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
       ...(cellFacts ? { facts: cellFacts } : {}),
+      ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
       cellExec,
     };
   }

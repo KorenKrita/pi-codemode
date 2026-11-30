@@ -3773,4 +3773,215 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("reports stale files modified or deleted externally once at tail, ignoring own edits, pure mtime touch, terminal dialogs, and branch resets", async () => {
+    const { utimes } = await import("node:fs/promises");
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-stale-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const codemodeTool = mock.tools.get("codemode")!;
+    const baseCtx = mock.makeCtx() as any;
+    const askCtx = {
+      ...baseCtx,
+      tools: [...baseCtx.tools, { name: "ask_user_question", description: "Ask user" }],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        if (name === "ask_user_question") {
+          return {
+            isError: false,
+            durationMs: 1,
+            result: {
+              content: [{ type: "text", text: "Yes" }],
+              details: { cancelled: false, answers: [{ questionIndex: 0, question: "Ok?", kind: "option", answer: "Yes" }] },
+            },
+          };
+        }
+        return baseCtx.executeTool(name, args, options);
+      },
+    };
+
+    try {
+      const aPath = join(dir, "a.txt");
+      const bPath = join(dir, "b.txt");
+      const cPath = join(dir, "c.txt");
+      await writeFile(aPath, "alpha\n", "utf8");
+      await writeFile(bPath, "beta\n", "utf8");
+      await writeFile(cPath, "gamma\n", "utf8");
+
+      // 1. Read a.txt, b.txt, c.txt
+      const r1 = await codemodeTool.execute("st-1", { code: `await read("a.txt"); await read("b.txt"); await read("c.txt"); return "read";` }, undefined, undefined, askCtx);
+      expect(r1.content[0]?.type === "text" && r1.content[0].text).toBe("read");
+
+      // 2. Own edit to c.txt + pure mtime touch on a.txt -> no stale notice
+      const r2 = await codemodeTool.execute("st-2", { code: `await edit("c.txt", "gamma", "gamma2"); return "edited";` }, undefined, undefined, askCtx);
+      expect(r2.content[0]?.type === "text" && r2.content[0].text).toBe("edited");
+
+      const future = new Date(Date.now() + 5000);
+      await utimes(aPath, future, future);
+      const r3 = await codemodeTool.execute("st-3", { code: `return "after-touch";` }, undefined, undefined, askCtx);
+      expect(r3.content[0]?.type === "text" && r3.content[0].text).toBe("after-touch");
+
+      // 3. External edit to a.txt and external delete of b.txt; terminal ask() keeps pure JSON dialogEnvelope without dropping stale notice
+      await writeFile(aPath, "alpha-external\n", "utf8");
+      await rm(bPath);
+      const rAsk = await codemodeTool.execute("st-ask", { code: `await ask([{ question: "Ok?", options: [{ label: "Yes" }] }]);` }, undefined, undefined, askCtx);
+      const askText = rAsk.content[0]?.type === "text" ? rAsk.content[0].text : "";
+      expect(() => JSON.parse(askText)).not.toThrow();
+
+      // Next normal cell reports both a.txt (modified) and b.txt (deleted) once
+      const r4 = await codemodeTool.execute("st-4", { code: `return "next";` }, undefined, undefined, askCtx);
+      const r4Text = r4.content[0]?.type === "text" ? r4.content[0].text : "";
+      expect(r4Text).toContain("[Stale files changed on disk since last read:");
+      expect(r4Text).toContain("a.txt (modified)");
+      expect(r4Text).toContain("b.txt (deleted)");
+
+      // 4. Subsequent cell does NOT repeat the notice (baseline refreshed & deleted entry dropped)
+      const r5 = await codemodeTool.execute("st-5", { code: `return "clean";` }, undefined, undefined, askCtx);
+      expect(r5.content[0]?.type === "text" && r5.content[0].text).toBe("clean");
+
+      // 5. Branch/session reset clears tracker so external changes to old files are ignored
+      await controller.resetForBranchOrSession(askCtx);
+      await writeFile(aPath, "alpha-after-reset\n", "utf8");
+      const r6 = await codemodeTool.execute("st-6", { code: `return "post-reset";` }, undefined, undefined, askCtx);
+      expect(r6.content[0]?.type === "text" && r6.content[0].text).toBe("post-reset");
+
+      // 6. Round-1 review regressions:
+      // B2: equal-length overwrite preserving mtime (detected via ctimeMs + hash)
+      const eqPath = join(dir, "eq.txt");
+      await writeFile(eqPath, "one", "utf8");
+      const { stat: fsStat } = await import("node:fs/promises");
+      const stBefore = await fsStat(eqPath);
+      await codemodeTool.execute("st-b2-1", { code: `await read("eq.txt"); return "ok";` }, undefined, undefined, askCtx);
+      await writeFile(eqPath, "two", "utf8");
+      await utimes(eqPath, stBefore.atime, stBefore.mtime);
+      const rB2 = await codemodeTool.execute("st-b2-2", { code: `return "after-b2";` }, undefined, undefined, askCtx);
+      expect(rB2.content[0]?.type === "text" ? rB2.content[0].text : "").toContain("eq.txt (modified)");
+
+      // B3: ancestor dir replaced by regular file (ENOTDIR) -> reported deleted & dropped
+      const subDir = join(dir, "sub");
+      await mkdir(subDir, { recursive: true });
+      await writeFile(join(subDir, "leaf.txt"), "leaf", "utf8");
+      await codemodeTool.execute("st-b3-1", { code: `await read("sub/leaf.txt"); return "ok";` }, undefined, undefined, askCtx);
+      await rm(subDir, { recursive: true, force: true });
+      await writeFile(subDir, "not-a-dir", "utf8");
+      const rB3 = await codemodeTool.execute("st-b3-2", { code: `return "after-b3";` }, undefined, undefined, askCtx);
+      expect(rB3.content[0]?.type === "text" ? rB3.content[0].text : "").toContain("leaf.txt (deleted)");
+      await rm(subDir);
+      await mkdir(subDir, { recursive: true });
+      await writeFile(join(subDir, "leaf.txt"), "rebuilt", "utf8");
+      const rB3b = await codemodeTool.execute("st-b3-3", { code: `return "after-b3-rebuilt";` }, undefined, undefined, askCtx);
+      expect(rB3b.content[0]?.type === "text" ? rB3b.content[0].text : "").toBe("after-b3-rebuilt");
+
+      // B5/B8/A4: symlink alias edits/reads share one canonical identity (no false self-edit stale)
+      const aliasDir = join(dir, "aliasdir");
+      await symlink(dir, aliasDir);
+      await codemodeTool.execute("st-b5-1", { code: `await read("eq.txt"); return "ok";` }, undefined, undefined, askCtx);
+      const rB5 = await codemodeTool.execute("st-b5-2", { code: `await edit("aliasdir/eq.txt", "two", "TWO"); return "ok";` }, undefined, undefined, askCtx);
+      expect(rB5.content[0]?.type === "text" ? rB5.content[0].text : "").toBe("ok");
+
+      // B6/A3: read.hex + pure utimes touch must not false-report modified
+      const binPath = join(dir, "b.bin");
+      await writeFile(binPath, Buffer.from([1, 2, 3, 4]));
+      await codemodeTool.execute("st-b6-1", { code: `await read.hex("b.bin", { offsetBytes: 0, maxBytes: 4 }); return "ok";` }, undefined, undefined, askCtx);
+      const later = new Date(Date.now() + 9000);
+      await utimes(binPath, later, later);
+      const rB6 = await codemodeTool.execute("st-b6-2", { code: `return "after-hex-touch";` }, undefined, undefined, askCtx);
+      expect(rB6.content[0]?.type === "text" ? rB6.content[0].text : "").toBe("after-hex-touch");
+
+      // A4: top-level edit tool in same session refreshes baseline (no false external modified)
+      const topPath = join(dir, "top.txt");
+      await writeFile(topPath, "v1\n", "utf8");
+      await codemodeTool.execute("st-a4-1", { code: `await read("top.txt"); return "ok";` }, undefined, undefined, askCtx);
+      const editTool = mock.tools.get("edit")!;
+      await editTool.execute("top-edit-1", { path: "top.txt", oldText: "v1", newText: "v2" }, undefined, undefined, askCtx);
+      const rA4 = await codemodeTool.execute("st-a4-2", { code: `return "after-top-edit";` }, undefined, undefined, askCtx);
+      expect(rA4.content[0]?.type === "text" ? rA4.content[0].text : "").toBe("after-top-edit");
+
+      // B9 & B10 & A5: unit check on StaleFileTracker LRU write preservation, generation guard, and single-line newline escaping
+      const { StaleFileTracker, formatStaleFilesNotice } = await import("../src/files/index.ts");
+      const tr = new StaleFileTracker(2);
+      const f1 = join(dir, "lru1.txt");
+      const f2 = join(dir, "lru2.txt");
+      const f3 = join(dir, "lru3.txt");
+      await writeFile(f1, "1");
+      await writeFile(f2, "2");
+      await writeFile(f3, "3");
+      await tr.recordRead(f1);
+      await tr.recordRead(f2);
+      await tr.recordWrite(f1); // write must NOT promote f1 ahead of more recently read f2
+      await tr.recordRead(f3); // evicts f1, keeps f2 and f3
+      await writeFile(f1, "1-changed");
+      await writeFile(f2, "2-changed");
+      const lruStale = await tr.checkStale();
+      expect(lruStale.map((s) => s.path)).toEqual([await realpath(f2)]);
+
+      const genBefore = tr.generation;
+      tr.clear();
+      await tr.recordRead(f3, undefined, genBefore); // stale generation callback ignored
+      expect(tr.size).toBe(0);
+
+      expect(formatStaleFilesNotice([{ path: "/tmp/a\nb\u2028c\u2029d.txt", reason: "modified" }])).toBe(
+        "[Stale files changed on disk since last read: /tmp/a\\nb\\u2028c\\u2029d.txt (modified)]",
+      );
+
+      // 7. Round-2 regressions:
+      // B2/A1: undo-delete via symlinked dir alias must remove canonical tracked key (no self-delete false positive)
+      const rU1 = await codemodeTool.execute(
+        "st-u1",
+        { code: `await write("aliasdir/created.txt", "hi"); await read("created.txt"); return "ok";` },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      expect(rU1.content[0]?.type === "text" ? rU1.content[0].text : "").toBe("ok");
+      const rU2 = await codemodeTool.execute(
+        "st-u2",
+        { code: `await undo("aliasdir/created.txt", 1); return "undone";` },
+        undefined,
+        undefined,
+        askCtx,
+      );
+      expect(rU2.content[0]?.type === "text" ? rU2.content[0].text : "").toBe("undone");
+
+      // INC1: recordDeleted on a directory clears tracked descendants under it
+      const td = join(dir, "td");
+      await mkdir(td, { recursive: true });
+      const tdLeaf = join(td, "leaf.txt");
+      await writeFile(tdLeaf, "leaf");
+      const trDir = new StaleFileTracker();
+      await trDir.recordRead(tdLeaf);
+      expect(trDir.size).toBe(1);
+      await trDir.recordDeleted(td);
+      expect(trDir.size).toBe(0);
+
+      // B5: hash recovers after transient unreadable check so subsequent pure touch does not false-report
+      const { chmod } = await import("node:fs/promises");
+      const permPath = join(dir, "perm.bin");
+      await writeFile(permPath, "xyz");
+      const trPerm = new StaleFileTracker();
+      await trPerm.recordRead(permPath);
+      await chmod(permPath, 0o000);
+      await utimes(permPath, new Date(Date.now() + 12000), new Date(Date.now() + 12000));
+      await trPerm.checkStale(); // drops hash transiently on EACCES
+      await chmod(permPath, 0o600);
+      await utimes(permPath, new Date(Date.now() + 14000), new Date(Date.now() + 14000));
+      await trPerm.checkStale(); // recovers hash baseline
+      await utimes(permPath, new Date(Date.now() + 16000), new Date(Date.now() + 16000));
+      expect(await trPerm.checkStale()).toEqual([]);
+
+      // B7: stale generation passed to recordOwnFileMutation cannot overwrite new branch baseline
+      const latePath = join(dir, "late.txt");
+      await writeFile(latePath, "OLD");
+      const oldGen = controller.captureStaleGeneration();
+      await controller.resetForBranchOrSession(askCtx);
+      await codemodeTool.execute("st-b7-1", { code: `await read("late.txt"); return "ok";` }, undefined, undefined, askCtx);
+      await writeFile(latePath, "OLD-BRANCH-LATE");
+      await controller.recordOwnFileMutation(latePath, undefined, oldGen);
+      const rB7 = await codemodeTool.execute("st-b7-2", { code: `return "poll";` }, undefined, undefined, askCtx);
+      expect(rB7.content[0]?.type === "text" ? rB7.content[0].text : "").toContain("late.txt (modified)");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

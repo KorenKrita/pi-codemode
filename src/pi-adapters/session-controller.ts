@@ -42,7 +42,7 @@ import {
   type TerminalControlOutcome,
   type TerminalControlRequest,
 } from "../execution/index.ts";
-import { FileMutationQueue, UndoStore } from "../files/index.ts";
+import { ABSENT_PREIMAGE, FileMutationQueue, StaleFileTracker, UndoStore, formatStaleFilesNotice } from "../files/index.ts";
 import { JobManager } from "../jobs/index.ts";
 import { VmClient, type VarSummary } from "../runtime/index.ts";
 import { PRELUDE_HASH } from "../runtime/bootstrap-code.ts";
@@ -85,6 +85,19 @@ export class SessionController {
   readonly config: CodemodeConfig;
   readonly processEpoch = randomUUID();
   readonly fileQueue = new FileMutationQueue();
+  private readonly staleTracker = new StaleFileTracker();
+
+  captureStaleGeneration(): number {
+    return this.staleTracker.generation;
+  }
+
+  async recordOwnFileMutation(absPath: string, postHash?: string, expectedGen?: number): Promise<void> {
+    if (postHash === ABSENT_PREIMAGE) {
+      await this.staleTracker.recordDeleted(absPath, expectedGen);
+    } else {
+      await this.staleTracker.recordWrite(absPath, postHash, expectedGen);
+    }
+  }
   readonly batchLatch = new AssistantBatchLatch();
   readonly personalLibrary: PersonalLibraryStore;
   readonly snapshotStore: SnapshotStore;
@@ -876,6 +889,7 @@ export class SessionController {
       nestedTools,
       onTerminalControl: (req, termSignal) =>
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),
+      staleTracker: this.staleTracker,
     });
 
     const prevOuter = this.activeCodemodeCallId;
@@ -974,6 +988,13 @@ export class SessionController {
 
     if (bannerPrefix) {
       result.text = `[${bannerPrefix}]\n\n${result.text}`;
+    }
+
+    if (!result.terminalControl && !result.skippedByLatch && this.staleTracker.size > 0) {
+      const stale = await this.staleTracker.checkStale(result.touchedPaths);
+      if (stale.length > 0) {
+        result.text = `${result.text}\n\n${formatStaleFilesNotice(stale)}`;
+      }
     }
 
     return result;
@@ -1324,6 +1345,7 @@ export class SessionController {
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
     this.pendingStagedByCallId.clear();
+    this.staleTracker.clear();
     this.pendingWakeups.length = 0;
     this.watchedWakeupJobs.clear();
     this.watchedWakeupAborts.clear();
@@ -1338,6 +1360,7 @@ export class SessionController {
   async shutdown(): Promise<void> {
     this.stopKeepAliveTimer();
     this.disposed = true;
+    this.staleTracker.clear();
     this.shutdownAbort.abort();
     this.sessionWakeupAbort.abort();
     this.watchedWakeupJobs.clear();

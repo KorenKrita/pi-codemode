@@ -53,6 +53,8 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       getUndoStore: () => controller.getUndoStore(),
       getJobManager: () => controller.getJobManager(),
       onJobLaunched: (jobId) => controller.notifyJobLaunched(jobId),
+      captureMutationGen: () => controller.captureStaleGeneration(),
+      onFileMutated: (absPath, postHash, expectedGen) => controller.recordOwnFileMutation(absPath, postHash, expectedGen),
       hasFindTool: () => controller.hasCallableTool("find"),
       fileQueue: controller.fileQueue,
       config,

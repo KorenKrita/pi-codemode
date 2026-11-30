@@ -45,6 +45,8 @@ export interface OverrideRuntimeRefs {
   getUndoStore: () => UndoStore;
   getJobManager: () => JobManager;
   onJobLaunched?: (jobId: string) => void;
+  captureMutationGen?: () => number;
+  onFileMutated?: (absPath: string, postHash?: string, expectedGen?: number) => Promise<void> | void;
   hasFindTool?: () => boolean;
   fileQueue: FileMutationQueue;
   config: CodemodeConfig;
@@ -352,6 +354,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         }
         const expectedHash = target.expectedHash;
         try {
+          const mutGen = refs.captureMutationGen?.();
           const res = await writeIfLocal({
             filePath: absPath,
             bytes: target.targetBytes,
@@ -375,6 +378,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             },
           });
           const action = target.targetBytes === null ? "deleted" : "restored";
+          await refs.onFileMutated?.(absPath, res.postHash, mutGen);
           return {
             content: [{ type: "text" as const, text: `Undo ${action} ${params.path} (hash=${res.postHash})` }],
             structuredContent: { path: params.path, hash: res.postHash, action } as Record<string, string | number | boolean | null>,
@@ -397,6 +401,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         throw makeCodedError(`write("${params.path}") requires content, contentBase64, or undoToken`, { code: "EINVAL", toolName: "write" });
       }
 
+      const mutGen = refs.captureMutationGen?.();
       const preInfo = await readLocalFileWithHash(absPath);
       const expectedHash = params.expectedHash ?? preInfo.hash;
       const nextBytes = hasBase64 ? decodeStrictBase64(params.contentBase64!, params.path) : Buffer.from(params.content!, "utf8");
@@ -422,6 +427,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         },
       });
 
+      await refs.onFileMutated?.(absPath, res.postHash, mutGen);
       return {
         content: [
           {
@@ -466,6 +472,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const branchId = refs.getBranchId();
       const undoStore = refs.getUndoStore();
 
+      const mutGen = refs.captureMutationGen?.();
       const preInfo = await readLocalFileWithHash(absPath);
       if (!preInfo.exists || preInfo.bytes === null) {
         throw editNotFoundError(params.path);
@@ -509,6 +516,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         },
       });
 
+      await refs.onFileMutated?.(absPath, res.postHash, mutGen);
       return {
         content: [{ type: "text" as const, text: `Edited ${params.path} (${nextBytes.byteLength} bytes)` }],
         structuredContent: {
