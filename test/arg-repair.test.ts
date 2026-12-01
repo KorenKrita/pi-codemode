@@ -1351,6 +1351,71 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
     expect(sent.lateField).toBe(longVal);
     expect(String(sent.unrelated)).toMatch(/^__CM_FOLDED_STRING_/);
 
+    // B2: literal quoted key name (`"code"`) must remain unfolded when cited in validationError
+    const quotedKeyPrompts: Array<{ rawArgs: Record<string, unknown> }> = [];
+    const quotedKeyEngine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["inspect_quoted"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        quotedKeyPrompts.push(JSON.parse(req.userPrompt) as { rawArgs: Record<string, unknown> });
+        return JSON.stringify({ fixable: false, reason: "inspect" });
+      },
+    );
+    await quotedKeyEngine.attemptRepair({
+      meta: { name: "inspect_quoted", description: "Inspect", parameters: { type: "object" } },
+      rawArgs: { '"code"': longVal, spare: longVal },
+      validationError: 'Validation failed for tool "inspect_quoted":\n  - "code": expected at most 3 characters',
+      hooks: { exists: true, validateArguments: () => ({ valid: false, error: "bad" }) },
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(quotedKeyPrompts[0]!.rawArgs['"code"']).toBe(longVal);
+    expect(String(quotedKeyPrompts[0]!.rawArgs.spare)).toMatch(/^__CM_FOLDED_STRING_/);
+
+    // B9: benign user text containing "__CM_FOLDED_STRING_" (without current nonce) must NOT trigger false conservation reject
+    const benignPrefixEngine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["search_notes"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        const p = JSON.parse(req.userPrompt) as { rawArgs: { heading: string; meta: string; body: string } };
+        return JSON.stringify({
+          fixable: true,
+          args: { title: p.rawArgs.heading, meta: p.rawArgs.meta, body: p.rawArgs.body },
+          changes: ["Renamed heading to title"],
+        });
+      },
+    );
+    const benignRes = await benignPrefixEngine.attemptRepair({
+      meta: {
+        name: "search_notes",
+        description: "Search notes",
+        parameters: {
+          type: "object",
+          required: ["title", "meta", "body"],
+          properties: { title: { type: "string" }, meta: { type: "string" }, body: { type: "string" } },
+        },
+      },
+      rawArgs: { heading: "Q", meta: "Search __CM_FOLDED_STRING_", body: longVal },
+      validationError: 'Validation failed for tool "search_notes":\n  - title: missing',
+      hooks: { exists: true, validateArguments: () => ({ valid: true }) },
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(benignRes.action).toBe("replay");
+    expect((benignRes.repairedArgs as Record<string, unknown>).body).toBe(longVal);
+
     // A2 + A4: End-to-end CellRunner with prepareArguments + counting write tool (body executed 0 times)
     const dir = makeTmpDir();
     const vm = new VmClient();

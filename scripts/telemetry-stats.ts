@@ -69,7 +69,7 @@ function classifyCellErrorLabel(c: Record<string, any>): string {
     kind === "runtime" &&
     !c.errorCode &&
     !c.failedToolName &&
-    /^SyntaxError:\s*(?:unexpected token:|unexpected end of|Expected property name|Unexpected end of JSON|JSON\.parse)/i.test(head)
+    /^SyntaxError:\s*(?:unexpected token:|Expected property name|Unexpected end of JSON|JSON\.parse)/i.test(head)
   ) {
     return "runtime:JSON_PARSE(inferred)";
   }

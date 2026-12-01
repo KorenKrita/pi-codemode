@@ -45,6 +45,18 @@ function countUnescapedBackticks(text: string): number {
   return count;
 }
 
+function lastUnescapedBacktickIndex(text: string): number {
+  let last = -1;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] === "`") last = i;
+  }
+  return last;
+}
+
 function buildTemplateSyntaxHint(userLines: string[], line: number, column: number): string | undefined {
   const errLineText = userLines[line - 1] ?? "";
   const prevText = userLines.slice(0, Math.max(0, line - 1)).join("\n");
@@ -54,11 +66,25 @@ function buildTemplateSyntaxHint(userLines: string[], line: number, column: numb
   const hasShellExpansionInTemplate =
     /\$\s*`/.test(errLineText) && /\$\{[^}]*[#%:\-\/!]/.test(errLineText);
   const hasMultipleBackticksOnLine = countUnescapedBackticks(errLineText) >= 2;
-  // Entering the error line inside an unclosed multiline template literal (odd prevBackticks),
-  // having an unclosed backtick at the error column, multiple backticks on the error line,
-  // or shell `${var#...}` expansion inside `$`...`` all point to template-literal collisions.
+
+  // Entering the error line inside an unclosed multiline template literal (odd prevBackticks) signals
+  // a backtick collision UNLESS the template was cleanly closed earlier on the line before a semicolon
+  // starting a separate statement (e.g. `last`; const broken = ;`).
+  let inOrCollidedWithMultilineTemplate = false;
+  if (prevBackticks % 2 === 1) {
+    const closeIdx = lastUnescapedBacktickIndex(errLineUpToCol);
+    if (closeIdx < 0) {
+      inOrCollidedWithMultilineTemplate = true;
+    } else {
+      const afterClose = errLineUpToCol.slice(closeIdx + 1);
+      if (!afterClose.includes(";")) {
+        inOrCollidedWithMultilineTemplate = true;
+      }
+    }
+  }
+
   if (
-    prevBackticks % 2 === 1 ||
+    inOrCollidedWithMultilineTemplate ||
     upToColBackticks % 2 === 1 ||
     hasShellExpansionInTemplate ||
     hasMultipleBackticksOnLine
@@ -399,7 +425,8 @@ export async function remapTranspiledCellError(
   errorText: string,
   tailReturnUserLine: number | null,
 ): Promise<{ errorText: string; mapped: boolean }> {
-  const locMatch = /\(cell line (\d+)(?::(\d+))?(?=(\)|;))/.exec(errorText);
+  // Match only the trailing location suffix appended by vm-worker, never `(cell line ...)` inside user error text.
+  const locMatch = /\(cell line (\d+)(?::(\d+))?(; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(errorText);
   if (!locMatch) return { errorText, mapped: false };
   const bunGlobal = (globalThis as {
     Bun?: {
@@ -426,10 +453,14 @@ export async function remapTranspiledCellError(
   const targetTrimmed = targetTransLine.trim();
   if (!targetTrimmed) return { errorText, mapped: false };
 
-  // Count which occurrence (0-based) of this exact trimmed line it is in transpiledBody
+  // Count both the 0-based occurrence index and total occurrences in transpiledBody.
   let targetOcc = 0;
-  for (let i = 0; i < transLine1 - 1; i++) {
-    if ((transLines[i] ?? "").trim() === targetTrimmed) targetOcc++;
+  let transTotalOcc = 0;
+  for (let i = 0; i < transLines.length; i++) {
+    if ((transLines[i] ?? "").trim() === targetTrimmed) {
+      if (i < transLine1 - 1) targetOcc++;
+      transTotalOcc++;
+    }
   }
 
   try {
@@ -446,17 +477,15 @@ export async function remapTranspiledCellError(
     if (typeof map.mappings !== "string") return { errorText, mapped: false };
     const jsLines = jsText.split(/\r\n|\r|\n/);
 
-    let matchedBuildLine1 = -1;
-    let seenOcc = 0;
+    const buildMatchLines: number[] = [];
     for (let i = 0; i < jsLines.length; i++) {
       if (jsLines[i]!.trim() === targetTrimmed) {
-        if (seenOcc === targetOcc) {
-          matchedBuildLine1 = i + 1;
-          break;
-        }
-        seenOcc++;
+        buildMatchLines.push(i + 1);
       }
     }
+    // If Bun.build eliminated dead-branch duplicates (occurrence count differs), refuse to guess a line.
+    if (buildMatchLines.length !== transTotalOcc) return { errorText, mapped: false };
+    const matchedBuildLine1 = buildMatchLines[targetOcc] ?? -1;
     if (matchedBuildLine1 < 0) return { errorText, mapped: false };
 
     const transIndent = targetTransLine.length - targetTransLine.trimStart().length;
@@ -470,9 +499,10 @@ export async function remapTranspiledCellError(
     // Subtract 1 for PARSE_PREFIX line
     const origUserLine = Math.max(1, pos.origLine - 1);
     const origUserCol = Math.max(1, pos.origCol);
+    const keptSuffix = locMatch[3] ?? "";
     const replacement = locMatch[2]
-      ? `(cell line ${origUserLine}:${origUserCol}`
-      : `(cell line ${origUserLine}`;
+      ? `(cell line ${origUserLine}:${origUserCol}${keptSuffix})`
+      : `(cell line ${origUserLine}${keptSuffix})`;
     const remapped =
       errorText.slice(0, locMatch.index) +
       replacement +

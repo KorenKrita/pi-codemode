@@ -378,6 +378,17 @@ function extractCellLocation(stackText: string | undefined, wrappedSource: strin
   return keptLoc ? `${cellLoc}; in ${keptLoc}` : cellLoc;
 }
 
+function isNativeJsonParseStack(stack: string): boolean {
+  for (const rawLine of stack.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // QuickJS JSON.parse errors have an optional leading `at <input>:line:col` frame immediately followed by `at parse (native)`.
+    if (/^at <input>:\d+:\d+$/.test(line)) continue;
+    return line === "at parse (native)";
+  }
+  return false;
+}
+
 function formatGuestErrorHandle(
   targetVm: QuickJSType,
   errHandle: JSValueHandle,
@@ -387,14 +398,16 @@ function formatGuestErrorHandle(
   let errorCode: string | undefined;
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
-    const infoJson = targetVm
+    // Avoid calling guest globalThis.JSON.stringify, which user code may override or break.
+    const packed = targetVm
       .evalCode(
-        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify({ name: e && typeof e.name === 'string' ? e.name : '', stack: e && typeof e.stack === 'string' ? e.stack : '' }); })()",
+        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; const n = e && typeof e.name === 'string' ? e.name : ''; const s = e && typeof e.stack === 'string' ? e.stack : ''; return n + '\\0' + s; })()",
       )
       .consume((h) => h.toString());
-    const info = JSON.parse(infoJson) as { name?: string; stack?: string };
-    const stack = info.stack ?? "";
-    if (info.name === "SyntaxError" && /^\s*at parse \(native\)/m.test(stack)) {
+    const sepIdx = packed.indexOf("\0");
+    const errName = sepIdx >= 0 ? packed.slice(0, sepIdx) : "";
+    const stack = sepIdx >= 0 ? packed.slice(sepIdx + 1) : "";
+    if (errName === "SyntaxError" && isNativeJsonParseStack(stack)) {
       errorCode = "JSON_PARSE";
     }
     const loc = extractCellLocation(stack, wrappedSource);

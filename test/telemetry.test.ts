@@ -483,6 +483,33 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
       expect(rTerm.ok).toBe(true);
       expect(rTerm.text).toContain("shadowing built-in globals were not persisted: raw");
 
+      // Round-2 B8/A8: SyntaxError thrown inside a JSON.parse reviver must NOT be classified as JSON_PARSE
+      const rReviver = await runner.run({
+        toolCallId: "tc-reviver",
+        assistantEntryId: "a-reviver",
+        source: 'JSON.parse(\'{"n":1.5}\', (_k, v) => { if (typeof v === "number") throw new SyntaxError("expected int"); return v; });',
+      });
+      expect(rReviver.ok).toBe(false);
+
+      // Round-2 B10: Overriding globalThis.JSON.stringify must not drop error line/snippet in pure JS cell
+      const rBrokenJsonStr = await runner.run({
+        toolCallId: "tc-broken-stringify",
+        assistantEntryId: "a-broken-stringify",
+        source: 'const orig = JSON.stringify; JSON.stringify = () => { throw new Error("ser-boom"); }; try { JSON.stringify({}); } finally { JSON.stringify = orig; }',
+      });
+      expect(rBrokenJsonStr.ok).toBe(false);
+      expect(rBrokenJsonStr.text).toContain("cell line 1:");
+
+      // Round-2 B11: Error message containing `(cell line 2)` must still highlight the real trailing location
+      const rMsgCoords = await runner.run({
+        toolCallId: "tc-msg-coords",
+        assistantEntryId: "a-msg-coords",
+        source: 'type Info = string;\nthrow new Error("got (cell line 2) failed");\n42;',
+      });
+      expect(rMsgCoords.ok).toBe(false);
+      expect(rMsgCoords.text).toContain('throw new Error("got (cell line 2) failed")');
+      expect(rMsgCoords.text).not.toContain("> 2 |   42;");
+
       await telemetry.flush();
     } finally {
       await vm.dispose();
@@ -500,5 +527,7 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
     expect(summaries[1]!.errorCode).toBeUndefined();
     expect(summaries[2]).toMatchObject({ ok: false, errorKind: "wrap" });
     expect(summaries[3]).toMatchObject({ ok: true });
+    expect(summaries[4]).toMatchObject({ ok: false, errorKind: "runtime" });
+    expect(summaries[4]!.errorCode).toBeUndefined();
   });
 });

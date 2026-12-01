@@ -316,6 +316,15 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
       expect((err as CellWrapError).hint).toContain("=== raw:NAME ===");
     }
 
+    // B7 (round 2): A cleanly closed multiline template followed by a normal syntax error after `;` must NOT emit raw hint
+    try {
+      wrapCellSource("const doc = `first\nlast`; const broken = ;");
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      expect((err as CellWrapError).hint).toBeUndefined();
+    }
+
     // Plain non-template syntax errors do not emit spurious raw-block hints
     try {
       wrapCellSource("const x = [1, 2;");

@@ -952,15 +952,7 @@ function stripValidationErrorEcho(validationError: string): string {
   return head.trim();
 }
 
-function normalizeErrorPath(rawPath: string): string {
-  let cleaned = rawPath.trim();
-  if (
-    cleaned.length >= 2 &&
-    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
-      (cleaned.startsWith("'") && cleaned.endsWith("'")))
-  ) {
-    cleaned = cleaned.slice(1, -1).trim();
-  }
+function normalizeErrorPathCore(cleaned: string): string {
   if (cleaned.startsWith("/")) {
     return cleaned
       .replace(/^\/+/, "")
@@ -979,9 +971,21 @@ function extractErroredPaths(untrimmedError: string): Set<string> {
   const re = /^\s*-\s+([^:\r\n]+?)\s*:/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(untrimmedError)) !== null) {
-    const norm = normalizeErrorPath(m[1]!);
-    if (!norm || norm === "root" || norm === "(root)") continue;
-    paths.add(norm);
+    const rawTrimmed = m[1]!.trim();
+    const candidates = [rawTrimmed];
+    if (
+      rawTrimmed.length >= 2 &&
+      ((rawTrimmed.startsWith('"') && rawTrimmed.endsWith('"')) ||
+        (rawTrimmed.startsWith("'") && rawTrimmed.endsWith("'")))
+    ) {
+      // Keep both the literal quoted key (for keys containing quotes) and the unquoted form.
+      candidates.push(rawTrimmed.slice(1, -1).trim());
+    }
+    for (const c of candidates) {
+      const norm = normalizeErrorPathCore(c);
+      if (!norm || norm === "root" || norm === "(root)") continue;
+      paths.add(norm);
+    }
   }
   return paths;
 }
@@ -1045,8 +1049,9 @@ function restoreFoldedStrings(
   nonce: string,
   depth = 0,
 ): { restored: unknown; leakedToken: boolean } {
-  const hasLeakedToken = (s: string): boolean =>
-    s.includes(`_${nonce}__`) || s.includes("__CM_FOLDED_STRING_");
+  // Check only against this call's unique nonce (guaranteed absent from rawArgs) so benign user text
+  // that happens to mention "__CM_FOLDED_STRING_" is never rejected as a leaked placeholder.
+  const hasLeakedToken = (s: string): boolean => s.includes(`_${nonce}__`);
 
   const walk = (v: unknown, d: number): { val: unknown; leaked: boolean } => {
     if (v === null || v === undefined) return { val: v, leaked: false };
@@ -1056,7 +1061,7 @@ function restoreFoldedStrings(
       }
       return { val: v, leaked: hasLeakedToken(v) };
     }
-    if (d > 24) return { val: v, leaked: true };
+    if (d > 32) return { val: v, leaked: false };
     if (Array.isArray(v)) {
       let leaked = false;
       const out = v.map((item) => {
