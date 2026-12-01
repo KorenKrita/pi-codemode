@@ -248,6 +248,47 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
     }
   });
 
+  test("strips TypeScript annotations on Acorn SyntaxError fallback while preserving true JS SyntaxErrors", async () => {
+    const tsCell = [
+      "interface Pair { label: string; count: number; }",
+      "type Tag = 'a' | 'b';",
+      "const mustReplace = (src: string, oldStr: string, newStr: string): string => src.replace(oldStr, newStr);",
+      "const tuple = ['x', 'y'] as [string, string];",
+      "const item: Pair = { label: mustReplace(tuple[0], 'x', 'ok'), count: 2 };",
+      "item",
+    ].join("\n");
+
+    const wrapped = wrapCellSource(tsCell);
+    expect(wrapped.declaredBindings.map((b) => b.name)).toEqual(["mustReplace", "tuple", "item"]);
+
+    // Execute in real QuickJS and verify tail return + cross-cell persistence
+    const { vm, runCell } = await createTestHarness();
+    try {
+      const c1 = await runCell(tsCell);
+      expect(c1.ok).toBe(true);
+      if (c1.ok) {
+        expect(c1.value).toEqual({ label: "ok", count: 2 });
+        expect(Object.keys(c1.meta)).toEqual(["mustReplace", "tuple", "item"]);
+      }
+      const c2 = await runCell("return mustReplace(item.label, 'ok', 'done');");
+      expect(c2.ok).toBe(true);
+      if (c2.ok) expect(c2.value).toBe("done");
+    } finally {
+      await vm.dispose();
+    }
+
+    // True JS syntax errors still throw original CellWrapError with accurate line/column
+    try {
+      wrapCellSource("const a = 1;\nconst s = `broken `backtick``;");
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      const cw = err as CellWrapError;
+      expect(cw.line).toBe(2);
+      expect(cw.message).toContain("SyntaxError at line 2:");
+    }
+  });
+
   test("emits advisory lint warning when edit/write/modify receives escaped template literal", () => {
     const clean = wrapCellSource("edit('a.ts', `plain text`, `other`);");
     expect(clean.lintWarnings).toHaveLength(0);

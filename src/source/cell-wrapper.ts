@@ -212,11 +212,56 @@ function collectEscapeLintWarnings(node: AcornNode | null | undefined, warnings:
  * - Stages `globalThis.__cellPublish` to be invoked ONLY by the host after fulfillment or explicit seal.
  * - Rewrites a trailing ExpressionStatement into `return (<expr>);` without adding newlines so `_` captures it.
  */
+function tryStripTypeScriptBody(probeSource: string): string | null {
+  const bunGlobal = (globalThis as {
+    Bun?: {
+      Transpiler?: new (opts: {
+        loader: "ts";
+        deadCodeElimination?: boolean;
+        trimUnusedImports?: boolean;
+      }) => { transformSync(code: string): string };
+    };
+  }).Bun;
+  if (!bunGlobal || typeof bunGlobal.Transpiler !== "function") return null;
+  try {
+    const transpiler = new bunGlobal.Transpiler({
+      loader: "ts",
+      deadCodeElimination: false,
+      trimUnusedImports: false,
+    });
+    const transformed = transpiler.transformSync(probeSource);
+    const parsed = acorn.parse(transformed, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      locations: false,
+    }) as unknown as AcornNode;
+    const body = parsed.body as AcornNode[];
+    if (body.length !== 1 || body[0]?.type !== "ExpressionStatement") return null;
+    const callExpr = body[0]!.expression as AcornNode | undefined;
+    if (!callExpr || callExpr.type !== "CallExpression") return null;
+    const arrowFn = callExpr.callee as AcornNode | undefined;
+    if (!arrowFn || arrowFn.type !== "ArrowFunctionExpression" || !arrowFn.async) return null;
+    const block = arrowFn.body as AcornNode | undefined;
+    if (!block || block.type !== "BlockStatement") return null;
+    const stmts = (block.body as AcornNode[]) ?? [];
+    const firstNonDirective = stmts.findIndex(
+      (s) => !(s.type === "ExpressionStatement" && s.directive === "use strict"),
+    );
+    if (firstNonDirective < 0) return "";
+    const start = stmts[firstNonDirective]!.start;
+    const end = stmts[stmts.length - 1]!.end;
+    return transformed.slice(start, end);
+  } catch {
+    return null;
+  }
+}
+
 export function wrapCellSource(
-  jsSource: string,
+  rawJsSource: string,
   existingBindings: Record<string, BindingKind> = {},
 ): WrapCellResult {
-  const probeSource = `${PARSE_PREFIX}${jsSource}${PARSE_SUFFIX}`;
+  let jsSource = rawJsSource;
+  let probeSource = `${PARSE_PREFIX}${jsSource}${PARSE_SUFFIX}`;
   let program: AcornNode;
   try {
     program = acorn.parse(probeSource, {
@@ -225,19 +270,40 @@ export function wrapCellSource(
       locations: true,
     }) as unknown as AcornNode;
   } catch (err) {
-    const syntaxErr = err as Error & { loc?: { line: number; column: number } };
-    const userLines = jsSource.split(/\r\n|\r|\n|\u2028|\u2029/);
-    const rawLine = syntaxErr.loc ? Math.max(1, syntaxErr.loc.line - 1) : 1;
-    const rawColumn = syntaxErr.loc ? syntaxErr.loc.column + 1 : 1;
-    const clampedToEof = rawLine > userLines.length;
-    const line = clampedToEof ? userLines.length : rawLine;
-    const column = clampedToEof ? (userLines[userLines.length - 1]?.length ?? 0) + 1 : rawColumn;
-    const locSuffix = syntaxErr.loc ? ` (${syntaxErr.loc.line}:${syntaxErr.loc.column})` : "";
-    const cleanMessage =
-      locSuffix && syntaxErr.message.endsWith(locSuffix)
-        ? syntaxErr.message.slice(0, -locSuffix.length)
-        : syntaxErr.message;
-    throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column);
+    const strippedTsBody = tryStripTypeScriptBody(probeSource);
+    if (strippedTsBody !== null) {
+      try {
+        const nextProbe = `${PARSE_PREFIX}${strippedTsBody}${PARSE_SUFFIX}`;
+        program = acorn.parse(nextProbe, {
+          ecmaVersion: "latest",
+          sourceType: "script",
+          locations: true,
+        }) as unknown as AcornNode;
+        jsSource = strippedTsBody;
+        probeSource = nextProbe;
+      } catch {
+        // Fall through to throw the original Acorn SyntaxError with exact user line/column.
+        program = null as unknown as AcornNode;
+      }
+    } else {
+      program = null as unknown as AcornNode;
+    }
+
+    if (!program) {
+      const syntaxErr = err as Error & { loc?: { line: number; column: number } };
+      const userLines = rawJsSource.split(/\r\n|\r|\n|\u2028|\u2029/);
+      const rawLine = syntaxErr.loc ? Math.max(1, syntaxErr.loc.line - 1) : 1;
+      const rawColumn = syntaxErr.loc ? syntaxErr.loc.column + 1 : 1;
+      const clampedToEof = rawLine > userLines.length;
+      const line = clampedToEof ? userLines.length : rawLine;
+      const column = clampedToEof ? (userLines[userLines.length - 1]?.length ?? 0) + 1 : rawColumn;
+      const locSuffix = syntaxErr.loc ? ` (${syntaxErr.loc.line}:${syntaxErr.loc.column})` : "";
+      const cleanMessage =
+        locSuffix && syntaxErr.message.endsWith(locSuffix)
+          ? syntaxErr.message.slice(0, -locSuffix.length)
+          : syntaxErr.message;
+      throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column);
+    }
   }
 
   const exprStmt = (program.body as AcornNode[])[0]!;
