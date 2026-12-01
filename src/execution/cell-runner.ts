@@ -2794,6 +2794,11 @@ export class CellRunner {
           `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`,
         );
       }
+      if (cellExec.shadowedHostGlobals && cellExec.shadowedHostGlobals.length > 0) {
+        sections.push(
+          `Note: cell-local variables shadowing built-in globals were not persisted: ${cellExec.shadowedHostGlobals.join(", ")}`,
+        );
+      }
       if (cellExec.lintWarnings.length > 0) {
         sections.push(
           `Lint hints:\n${cellExec.lintWarnings.map((w) => `- ${w.message}`).join("\n")}`,

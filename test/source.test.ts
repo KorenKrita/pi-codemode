@@ -195,15 +195,57 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
     expect(lines[2]).toBe("throw new Error('boom');");
   });
 
-  test("rejects reserved host globals and __-prefixed identifiers at compile time", () => {
+  test("allows cell-local shadowing of host globals without persisting, while rejecting __-prefixed identifiers", async () => {
     expect(isReservedHostName("read")).toBe(true);
     expect(isReservedHostName("__internal")).toBe(true);
     expect(isReservedHostName("myVar")).toBe(false);
 
-    expect(() => wrapCellSource("const text = 123;")).toThrow(CellWrapError);
+    // __-prefixed internal identifiers remain compile-time errors
     expect(() => wrapCellSource("let __secret = 1;")).toThrow(CellWrapError);
-    expect(() => wrapCellSource("for (var read = 0; read < 1; read++) {}")).toThrow(CellWrapError);
-    expect(() => wrapCellSource("const { a: edit } = obj;")).toThrow(CellWrapError);
+
+    // Host globals can be shadowed locally without entering declaredBindings
+    const wText = wrapCellSource("const text = 123; const ok = text + 1;");
+    expect(wText.declaredBindings.map((b) => b.name)).toEqual(["ok"]);
+    expect(wText.shadowedHostGlobals.map((b) => b.name)).toEqual(["text"]);
+    expect(wText.wrappedSource).not.toContain('__cm_set("text"');
+
+    const wLoop = wrapCellSource("for (var read = 0; read < 1; read++) {}");
+    expect(wLoop.declaredBindings).toEqual([]);
+    expect(wLoop.shadowedHostGlobals.map((b) => b.name)).toEqual(["read"]);
+
+    const wDestruct = wrapCellSource("const { a: edit } = obj;");
+    expect(wDestruct.declaredBindings).toEqual([]);
+    expect(wDestruct.shadowedHostGlobals.map((b) => b.name)).toEqual(["edit"]);
+
+    // keepCallShadows still tracks shadowed host globals so keep() rejects closures capturing them
+    const wKeep = wrapCellSource('const raw = "local"; await keep("fn", () => raw);');
+    expect(wKeep.keepCallShadows.byName.fn?.any).toContain("raw");
+
+    // Real QuickJS execution: non-writable host globals can be shadowed locally without persisting
+    const { vm, runCell } = await createTestHarness();
+    try {
+      vm.evalCode(`
+        Object.defineProperty(globalThis, "raw", { value: () => "host-raw", writable: false, configurable: false });
+        Object.defineProperty(globalThis, "text", { value: () => "host-text", writable: false, configurable: false });
+      `).dispose();
+      const c1 = await runCell('const raw = "local-raw"; const text = 42; const kept = raw + ":" + text; return kept;');
+      expect(c1.ok).toBe(true);
+      if (c1.ok) {
+        expect(c1.value).toBe("local-raw:42");
+        expect(Object.keys(c1.meta)).toEqual(["kept"]);
+      }
+      const c2 = await runCell('return { kept, rawOut: raw(), textOut: text() };');
+      expect(c2.ok).toBe(true);
+      if (c2.ok) {
+        expect(c2.value).toEqual({
+          kept: "local-raw:42",
+          rawOut: "host-raw",
+          textOut: "host-text",
+        });
+      }
+    } finally {
+      await vm.dispose();
+    }
   });
 
   test("emits advisory lint warning when edit/write/modify receives escaped template literal", () => {

@@ -369,7 +369,7 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
         await runner.run({
           toolCallId: "tc-wrap",
           assistantEntryId: "a-2",
-          source: `const raw = 123;`,
+          source: `const __secret = 123;`,
         });
       } catch {
         wrapCaught = true;
@@ -393,6 +393,6 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
     expect(summaries[0]).toMatchObject({ ok: false, errorKind: "runtime" });
     expect(summaries[0]!.errorHead).toContain("Cannot parse id from [REDACTED]");
     expect(summaries[1]).toMatchObject({ ok: false, errorKind: "wrap" });
-    expect(summaries[1]!.errorHead).toContain('reserved host identifier "raw"');
+    expect(summaries[1]!.errorHead).toContain('reserved internal identifier "__secret"');
   });
 });

@@ -73,6 +73,7 @@ export interface CellExecResult {
   discardedBindings: string[];
   outputs: CellOutputEvent[];
   lintWarnings: EscapeLintWarning[];
+  shadowedHostGlobals?: string[];
   memoryStats: VmMemoryStats;
   vmDisposed: boolean;
   exitedEarly: boolean;

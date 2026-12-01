@@ -361,6 +361,9 @@ export class VmClient {
         ...adjusted,
         ...(parsedOpts.options.max_output_tokens !== undefined ? { maxOutputTokens: parsedOpts.options.max_output_tokens } : {}),
         lintWarnings: wrapped.lintWarnings,
+        ...(wrapped.shadowedHostGlobals.length > 0
+          ? { shadowedHostGlobals: wrapped.shadowedHostGlobals.map((b) => b.name) }
+          : {}),
       };
     } finally {
       if (wallTimer) clearTimeout(wallTimer);

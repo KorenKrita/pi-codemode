@@ -34,6 +34,7 @@ export class CellWrapError extends Error {
 export interface WrapCellResult {
   wrappedSource: string;
   declaredBindings: DeclaredBinding[];
+  shadowedHostGlobals: DeclaredBinding[];
   importedNames: string[];
   lintWarnings: EscapeLintWarning[];
   hasTailReturnRewrite: boolean;
@@ -247,16 +248,24 @@ export function wrapCellSource(
   const userStmts = blockBody.slice(1);
 
   const declaredMap = new Map<string, DeclaredBinding>();
+  const shadowedHostMap = new Map<string, DeclaredBinding>();
   const recordDecl = (ident: AcornNode, kind: BindingKind): void => {
     const name = String(ident.name);
     const line = ident.loc ? Math.max(1, ident.loc.start.line - 1) : 1;
     const column = ident.loc ? ident.loc.start.column + 1 : 1;
-    if (isReservedHostName(name)) {
+    if (name.startsWith("__")) {
       throw new CellWrapError(
-        `Cannot declare reserved host identifier "${name}" at line ${line}:${column} ("${name}" is a built-in codemode global; choose another variable name)`,
+        `Cannot declare reserved internal identifier "${name}" at line ${line}:${column} ("__" prefix is reserved by codemode; choose another variable name)`,
         line,
         column,
       );
+    }
+    if (isReservedHostName(name)) {
+      // Allow standard JS lexical shadowing within this cell, but never publish to cross-cell state.
+      if (!shadowedHostMap.has(name)) {
+        shadowedHostMap.set(name, { name, kind, line, column });
+      }
+      return;
     }
     if (!declaredMap.has(name)) {
       declaredMap.set(name, { name, kind, line, column });
@@ -293,10 +302,11 @@ export function wrapCellSource(
   }
 
   const declaredBindings = Array.from(declaredMap.values());
+  const shadowedHostGlobals = Array.from(shadowedHostMap.values());
   const keepByName = new Map<string, { any: Set<string>; nested: Set<string>; indirect: boolean }>();
   const keepFallbackAny = new Set<string>();
   const keepFallbackNested = new Set<string>();
-  const topScopeDecls = new Set<string>(declaredMap.keys());
+  const topScopeDecls = new Set<string>([...declaredMap.keys(), ...shadowedHostMap.keys()]);
   const allCellNestedDecls = new Set<string>();
 
   const collectDirectScopeDecls = (stmts: AcornNode[], into: Set<string>): void => {
@@ -514,6 +524,7 @@ export function wrapCellSource(
   return {
     wrappedSource,
     declaredBindings,
+    shadowedHostGlobals,
     importedNames: importedEntries.map(([name]) => name),
     lintWarnings,
     hasTailReturnRewrite,
