@@ -403,4 +403,102 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
     expect(summaries[2]).toMatchObject({ ok: false, errorKind: "wrap" });
     expect(summaries[2]!.errorHead).toContain('reserved internal identifier "__secret"');
   });
+
+  test("review regressions (B5/B8/B11/A11/A12): TS line remap, native JSON_PARSE without false positives, RawBlockError as wrap, and shadowed note on terminal control", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "telemetry");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const runner = new CellRunner({
+      cwd: dir,
+      sessionId: "sess-reg-2",
+      branchId: "br-reg-2",
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      telemetry,
+      sessionKvStore: new Map(),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      getCatalogSnapshot: () => ({ callable: [{ name: "ask_user_question", description: "Ask user" }] }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: (name) => (name === "ask_user_question" ? { description: "Ask user", parameters: { type: "object" } } : undefined),
+        getValidationHooks: (name) => ({ exists: name === "ask_user_question", validateArguments: () => ({ valid: name === "ask_user_question" }) }),
+        executeTool: async () => ({ isError: true, immediate: true, text: "not found" }),
+      },
+      onTerminalControl: async () => ({ text: "terminal-ok" }),
+    });
+
+    try {
+      // B8 + A11: TS multiline interface + runtime JSON.parse error reports original user line 6 and JSON_PARSE
+      const rTsJson = await runner.run({
+        toolCallId: "tc-ts-json",
+        assistantEntryId: "a-ts-json",
+        source: [
+          "interface A {",
+          "  a: number;",
+          "  b: string;",
+          "}",
+          "const x: number = 1;",
+          'const p = JSON.parse("{bad");',
+        ].join("\n"),
+      });
+      expect(rTsJson.ok).toBe(false);
+      expect(rTsJson.text).toContain("cell line 6:");
+      expect(rTsJson.text).toContain('> 6 | const p = JSON.parse("{bad");');
+
+      // B11: RegExp SyntaxError with JSON.parse in comment must NOT get JSON_PARSE
+      const rRegex = await runner.run({
+        toolCallId: "tc-regex",
+        assistantEntryId: "a-regex",
+        source: 'new RegExp("("); // compare JSON.parse(input)',
+      });
+      expect(rRegex.ok).toBe(false);
+
+      // A12: RawBlockError records errorKind: "wrap"
+      let rawCaught = false;
+      try {
+        await runner.run({
+          toolCallId: "tc-raw-err",
+          assistantEntryId: "a-raw-err",
+          source: "const a = raw.X;\n=== raw:X ===\nunclosed",
+        });
+      } catch {
+        rawCaught = true;
+      }
+      expect(rawCaught).toBe(true);
+
+      // B5: Terminal control cell with shadowed host global still appends shadowed note
+      const rTerm = await runner.run({
+        toolCallId: "tc-term-shadow",
+        assistantEntryId: "a-term-shadow",
+        source: 'const raw = "draft"; await ask([{ question: "Ready?" }]);',
+      });
+      expect(rTerm.ok).toBe(true);
+      expect(rTerm.text).toContain("shadowing built-in globals were not persisted: raw");
+
+      await telemetry.flush();
+    } finally {
+      await vm.dispose();
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    const summaries = readFileSync(join(telDir, files[0]!), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>)
+      .filter((e) => e.event === "cell_summary");
+
+    expect(summaries[0]).toMatchObject({ ok: false, errorKind: "runtime", errorCode: "JSON_PARSE" });
+    expect(summaries[1]).toMatchObject({ ok: false, errorKind: "runtime" });
+    expect(summaries[1]!.errorCode).toBeUndefined();
+    expect(summaries[2]).toMatchObject({ ok: false, errorKind: "wrap" });
+    expect(summaries[3]).toMatchObject({ ok: true });
+  });
 });

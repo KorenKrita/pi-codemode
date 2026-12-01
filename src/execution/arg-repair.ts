@@ -946,26 +946,39 @@ async function defaultLlmCaller(
     : null;
 }
 
-function trimValidationErrorEcho(validationError: string): string {
+function stripValidationErrorEcho(validationError: string): string {
   const echoIdx = validationError.search(/\r?\nReceived arguments:/);
   const head = echoIdx >= 0 ? validationError.slice(0, echoIdx) : validationError;
-  return head.trim().slice(0, 1200);
+  return head.trim();
 }
 
 function normalizeErrorPath(rawPath: string): string {
-  return rawPath
-    .trim()
-    .replace(/^\/+/, "")
+  let cleaned = rawPath.trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (cleaned.startsWith("/")) {
+    return cleaned
+      .replace(/^\/+/, "")
+      .split("/")
+      .map((seg) => seg.replace(/~1/g, "/").replace(/~0/g, "~"))
+      .join(".")
+      .replace(/^\.+|\.+$/g, "");
+  }
+  return cleaned
     .replace(/\[(\d+)\]/g, ".$1")
-    .replace(/\//g, ".")
     .replace(/^\.+|\.+$/g, "");
 }
 
-function extractErroredPaths(trimmedError: string): Set<string> {
+function extractErroredPaths(untrimmedError: string): Set<string> {
   const paths = new Set<string>();
-  const re = /^\s*-\s+([^:\s]+)\s*:/gm;
+  const re = /^\s*-\s+([^:\r\n]+?)\s*:/gm;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(trimmedError)) !== null) {
+  while ((m = re.exec(untrimmedError)) !== null) {
     const norm = normalizeErrorPath(m[1]!);
     if (!norm || norm === "root" || norm === "(root)") continue;
     paths.add(norm);
@@ -984,10 +997,10 @@ function isPathErrored(fieldPath: string, erroredPaths: ReadonlySet<string>): bo
 
 function foldLongStringsForRepair(
   rawArgs: unknown,
-  trimmedError: string,
+  untrimmedError: string,
   rawArgsStr: string,
-): { foldedArgs: unknown; placeholders: Map<string, string> } {
-  const erroredPaths = extractErroredPaths(trimmedError);
+): { foldedArgs: unknown; placeholders: Map<string, string>; nonce: string } {
+  const erroredPaths = extractErroredPaths(untrimmedError);
   const placeholders = new Map<string, string>();
   let nonce = randomUUID().replace(/-/g, "").slice(0, 8);
   while (rawArgsStr.includes(nonce)) {
@@ -1023,25 +1036,53 @@ function foldLongStringsForRepair(
   };
 
   const foldedArgs = walk(rawArgs, "", 0);
-  return { foldedArgs, placeholders };
+  return { foldedArgs, placeholders, nonce };
 }
 
-function restoreFoldedStrings(value: unknown, placeholders: ReadonlyMap<string, string>, depth = 0): unknown {
-  if (depth > 12 || value === null || value === undefined) return value;
-  if (typeof value === "string") {
-    return placeholders.has(value) ? placeholders.get(value)! : value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => restoreFoldedStrings(item, placeholders, depth + 1));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = restoreFoldedStrings(v, placeholders, depth + 1);
+function restoreFoldedStrings(
+  value: unknown,
+  placeholders: ReadonlyMap<string, string>,
+  nonce: string,
+  depth = 0,
+): { restored: unknown; leakedToken: boolean } {
+  const hasLeakedToken = (s: string): boolean =>
+    s.includes(`_${nonce}__`) || s.includes("__CM_FOLDED_STRING_");
+
+  const walk = (v: unknown, d: number): { val: unknown; leaked: boolean } => {
+    if (v === null || v === undefined) return { val: v, leaked: false };
+    if (typeof v === "string") {
+      if (d <= 12 && placeholders.has(v)) {
+        return { val: placeholders.get(v)!, leaked: false };
+      }
+      return { val: v, leaked: hasLeakedToken(v) };
     }
-    return out;
-  }
-  return value;
+    if (d > 24) return { val: v, leaked: true };
+    if (Array.isArray(v)) {
+      let leaked = false;
+      const out = v.map((item) => {
+        const r = walk(item, d + 1);
+        if (r.leaked) leaked = true;
+        return r.val;
+      });
+      return { val: out, leaked };
+    }
+    if (typeof v === "object") {
+      let leaked = false;
+      const out: Record<string, unknown> = {};
+      for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
+        // Object keys must never contain or reuse a folded string placeholder token.
+        if (hasLeakedToken(k)) leaked = true;
+        const r = walk(child, d + 1);
+        if (r.leaked) leaked = true;
+        out[k] = r.val;
+      }
+      return { val: out, leaked };
+    }
+    return { val: v, leaked: false };
+  };
+
+  const res = walk(value, depth);
+  return { restored: res.val, leakedToken: res.leaked };
 }
 
 function makeBoundedSignal(parent: AbortSignal | undefined, timeoutMs: number): {
@@ -1238,7 +1279,7 @@ export class ArgRepairEngine {
     rawArgs: unknown,
     validationError: string,
     parentSignal?: AbortSignal,
-  ): Promise<{ args: unknown; changes: string[] } | { rejectReason: string; decision: "skipped" | "rejected_by_model" | "error" }> {
+  ): Promise<{ args: unknown; changes: string[] } | { rejectReason: string; decision: "skipped" | "rejected_by_model" | "rejected_by_conservation" | "error" }> {
     const schemaStr = JSON.stringify(meta.parameters ?? {});
     if (schemaStr.length > MAX_REPAIR_SCHEMA_CHARS) {
       return { decision: "skipped", rejectReason: "tool schema too large for argument repair" };
@@ -1253,8 +1294,9 @@ export class ArgRepairEngine {
       return { decision: "skipped", rejectReason: "raw arguments too large for argument repair" };
     }
 
-    const trimmedValidationError = trimValidationErrorEcho(validationError);
-    const { foldedArgs, placeholders } = foldLongStringsForRepair(rawArgs, trimmedValidationError, rawArgsStr);
+    const untrimmedError = stripValidationErrorEcho(validationError);
+    const trimmedValidationError = untrimmedError.slice(0, 1200);
+    const { foldedArgs, placeholders, nonce } = foldLongStringsForRepair(rawArgs, untrimmedError, rawArgsStr);
     let foldedArgsStr: string;
     try {
       foldedArgsStr = JSON.stringify(foldedArgs);
@@ -1295,8 +1337,17 @@ export class ArgRepairEngine {
               : "model declined to repair",
         };
       }
-      const restoredArgs =
-        placeholders.size > 0 ? restoreFoldedStrings(parsed.args, placeholders) : parsed.args;
+      let restoredArgs: unknown = parsed.args;
+      if (placeholders.size > 0) {
+        const restored = restoreFoldedStrings(parsed.args, placeholders, nonce);
+        if (restored.leakedToken) {
+          return {
+            decision: "rejected_by_conservation",
+            rejectReason: "conservation guard rejected repair: folded string placeholder token leaked or misused",
+          };
+        }
+        restoredArgs = restored.restored;
+      }
       const changes = Array.isArray(parsed.changes)
         ? parsed.changes
             .filter((c): c is string => typeof c === "string" && c.trim().length > 0)

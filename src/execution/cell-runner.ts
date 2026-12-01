@@ -45,7 +45,7 @@ import {
 } from "../files/index.ts";
 import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
-import { CellWrapError } from "../source/index.ts";
+import { CellOptionsError, CellWrapError, RawBlockError } from "../source/index.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import {
   formatFilteredGrepText,
@@ -2557,8 +2557,8 @@ export class CellRunner {
       }
     });
 
-    const formatSourceSnippet = (lineNum: number, colNum?: number, showCaret = false): string => {
-      const srcLines = source.split(/\r\n|\r|\n|\u2028|\u2029/);
+    const formatSourceSnippet = (lineNum: number, colNum?: number, showCaret = false, snippetSrc = source): string => {
+      const srcLines = snippetSrc.split(/\r\n|\r|\n|\u2028|\u2029/);
       if (lineNum < 1 || lineNum > srcLines.length) return "";
       const startIdx = Math.max(0, lineNum - 2);
       const endIdx = Math.min(srcLines.length - 1, lineNum);
@@ -2619,10 +2619,12 @@ export class CellRunner {
       });
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
+      const isWrapPhaseErr =
+        err instanceof CellWrapError || err instanceof RawBlockError || err instanceof CellOptionsError;
       emitTel({
         event: "cell_summary",
         ok: false,
-        errorKind: err instanceof CellWrapError ? "wrap" : "runtime",
+        errorKind: isWrapPhaseErr ? "wrap" : "runtime",
         errorHead: rawMsg.split(/\r?\n/, 1)[0] ?? "",
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledger.snapshot().length,
@@ -2656,15 +2658,10 @@ export class CellRunner {
     const ledgerEntries = ledger.snapshot();
     const outText = formatCellOutputs(cellExec.outputs);
 
-    const inferRuntimeErrorCode = (head: string): string | undefined => {
-      if (lastFailedErrorCode) return lastFailedErrorCode;
-      if (cellExec.errorKind !== "runtime" || !/^SyntaxError:/i.test(head)) return undefined;
-      const m = /\(cell line (\d+)(?::\d+)?(?:\)|;)/.exec(cellExec.error ?? head);
-      if (!m) return undefined;
-      const lineIdx = Number(m[1]) - 1;
-      const srcLine = source.split(/\r\n|\r|\n|\u2028|\u2029/)[lineIdx] ?? "";
-      return /\bJSON\.parse\s*\(/.test(srcLine) ? "JSON_PARSE" : undefined;
-    };
+    const formatShadowedGlobalsNote = (): string | null =>
+      cellExec.shadowedHostGlobals && cellExec.shadowedHostGlobals.length > 0
+        ? `Note: cell-local variables shadowing built-in globals were not persisted: ${cellExec.shadowedHostGlobals.join(", ")}`
+        : null;
 
     const recordCellSummary = (opts: {
       ok: boolean;
@@ -2677,7 +2674,7 @@ export class CellRunner {
       const head = !opts.ok
         ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
         : "";
-      const effectiveErrorCode = !opts.ok ? inferRuntimeErrorCode(head) : undefined;
+      const effectiveErrorCode = !opts.ok ? (lastFailedErrorCode ?? cellExec.errorCode) : undefined;
       emitTel({
         event: "cell_summary",
         ok: opts.ok,
@@ -2725,6 +2722,10 @@ export class CellRunner {
       if (argRepairNotices.length > 0) {
         sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
       }
+      if (!termOutcome.isError) {
+        const shadowNote = formatShadowedGlobalsNote();
+        if (shadowNote) sections.push(shadowNote);
+      }
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
       const joined = sections.join("\n\n");
@@ -2767,6 +2768,8 @@ export class CellRunner {
       if (argRepairNotices.length > 0) {
         sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
       }
+      const shadowNote = formatShadowedGlobalsNote();
+      if (shadowNote) sections.push(shadowNote);
       const ledgerSummary = ledger.formatSummary();
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
       const joined = sections.join("\n\n");
@@ -2820,7 +2823,12 @@ export class CellRunner {
       const rawErrMsg = cellExec.error ?? "unknown error";
       const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:\)|;)/.exec(rawErrMsg);
       const sourceSnippet = lineMatch
-        ? formatSourceSnippet(Number(lineMatch[1]), lineMatch[2] ? Number(lineMatch[2]) : undefined)
+        ? formatSourceSnippet(
+            Number(lineMatch[1]),
+            lineMatch[2] ? Number(lineMatch[2]) : undefined,
+            false,
+            cellExec.errorSnippetSource ?? source,
+          )
         : "";
       const errMsg = boundErrorText(rawErrMsg, cellExec.maxOutputTokens);
       const discarded =

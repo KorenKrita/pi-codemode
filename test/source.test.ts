@@ -298,6 +298,24 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
       expect((err as CellWrapError).hint).toContain("$(raw.NAME)");
     }
 
+    // B7: User expression `"use strict" as const` must not be swallowed as the wrapper's strict directive
+    const wStrictExpr = wrapCellSource('"use strict" as const');
+    expect(wStrictExpr.hasTailReturnRewrite).toBe(true);
+    expect(wStrictExpr.wrappedSource).toContain('return ("use strict")');
+
+    // B9: Strict-mode-only pure JS violations (e.g. legacy octal `010`) must NOT be silently rewritten by TS fallback
+    expect(() => wrapCellSource("010")).toThrow(/^SyntaxError at line 1:1: Invalid number$/);
+    expect(() => wrapCellSource("with (o) {}")).toThrow(/^SyntaxError at line 1:1:/);
+
+    // B10: Multiline template literal with a single embedded backtick on the error line must still emit raw-block hint
+    try {
+      wrapCellSource("const doc = `Use this command:\n`printf\n  hello`\nfor the example.`;");
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      expect((err as CellWrapError).hint).toContain("=== raw:NAME ===");
+    }
+
     // Plain non-template syntax errors do not emit spurious raw-block hints
     try {
       wrapCellSource("const x = [1, 2;");

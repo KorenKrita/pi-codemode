@@ -65,7 +65,12 @@ function classifyCellErrorLabel(c: Record<string, any>): string {
     if (/raw block|RAW_BLOCK/i.test(head)) return "wrap:raw_block";
     return "wrap:other";
   }
-  if (kind === "runtime" && !c.errorCode && !c.failedToolName && head.startsWith("SyntaxError:")) {
+  if (
+    kind === "runtime" &&
+    !c.errorCode &&
+    !c.failedToolName &&
+    /^SyntaxError:\s*(?:unexpected token:|unexpected end of|Expected property name|Unexpected end of JSON|JSON\.parse)/i.test(head)
+  ) {
     return "runtime:JSON_PARSE(inferred)";
   }
   return `${kind}${c.errorCode ? `:${c.errorCode}` : ""}${c.failedToolName ? `@${c.failedToolName}` : ""}`;

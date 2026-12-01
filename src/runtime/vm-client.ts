@@ -21,6 +21,7 @@ import {
   CellWrapError,
   parseCellOptions,
   stripPostludeRawBlocks,
+  remapTranspiledCellError,
   wrapCellSource,
   type BindingKind,
 } from "../source/index.ts";
@@ -357,13 +358,29 @@ export class VmClient {
               error: `Cell wall timeout exceeded (${wallTimeoutMs} ms); use $(cmd).background({ wake: true }) for long-running work or raise // @options: {"timeout_ms": ...}`,
             }
           : result;
+      let finalAdjusted = adjusted;
+      let errorSnippetSource: string | undefined;
+      if (!adjusted.ok && wrapped.tsTranspiledBody !== undefined && adjusted.error) {
+        const remapped = await remapTranspiledCellError(
+          stripped.jsSource,
+          wrapped.tsTranspiledBody,
+          adjusted.error,
+          wrapped.tailReturnUserLine,
+        );
+        if (remapped.mapped) {
+          finalAdjusted = { ...adjusted, error: remapped.errorText };
+        } else {
+          errorSnippetSource = wrapped.tsTranspiledBody;
+        }
+      }
       return {
-        ...adjusted,
+        ...finalAdjusted,
         ...(parsedOpts.options.max_output_tokens !== undefined ? { maxOutputTokens: parsedOpts.options.max_output_tokens } : {}),
         lintWarnings: wrapped.lintWarnings,
         ...(wrapped.shadowedHostGlobals.length > 0
           ? { shadowedHostGlobals: wrapped.shadowedHostGlobals.map((b) => b.name) }
           : {}),
+        ...(errorSnippetSource !== undefined ? { errorSnippetSource } : {}),
       };
     } finally {
       if (wallTimer) clearTimeout(wallTimer);

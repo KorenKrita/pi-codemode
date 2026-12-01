@@ -69,11 +69,14 @@ export interface CellExecResult {
   value?: unknown;
   error?: string;
   errorKind?: "syntax" | "runtime" | "oom" | "cancelled" | "timeout" | "cpu_budget" | "sealed" | "host_error";
+  errorCode?: string;
   publishedBindings: string[];
   discardedBindings: string[];
   outputs: CellOutputEvent[];
   lintWarnings: EscapeLintWarning[];
   shadowedHostGlobals?: string[];
+  /** Non-null only when TS fallback error could not be remapped to original user lines. */
+  errorSnippetSource?: string;
   memoryStats: VmMemoryStats;
   vmDisposed: boolean;
   exitedEarly: boolean;

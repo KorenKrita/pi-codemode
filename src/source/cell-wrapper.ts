@@ -33,23 +33,36 @@ export class CellWrapError extends Error {
   }
 }
 
-function buildTemplateSyntaxHint(userLines: string[], line: number): string | undefined {
-  const errLineText = userLines[line - 1] ?? "";
-  const prefixText = userLines.slice(0, line).join("\n");
-  // Count unescaped backticks up to the error line; odd count or shell `${...}` expansion on a `$` template line
-  // strongly indicates embedded backticks or bash `${var#...}` colliding with JS template literals.
-  let backtickCount = 0;
-  for (let i = 0; i < prefixText.length; i++) {
-    if (prefixText[i] === "\\") {
+function countUnescapedBackticks(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") {
       i++;
       continue;
     }
-    if (prefixText[i] === "`") backtickCount++;
+    if (text[i] === "`") count++;
   }
+  return count;
+}
+
+function buildTemplateSyntaxHint(userLines: string[], line: number, column: number): string | undefined {
+  const errLineText = userLines[line - 1] ?? "";
+  const prevText = userLines.slice(0, Math.max(0, line - 1)).join("\n");
+  const prevBackticks = countUnescapedBackticks(prevText);
+  const errLineUpToCol = errLineText.slice(0, Math.max(0, column));
+  const upToColBackticks = prevBackticks + countUnescapedBackticks(errLineUpToCol);
   const hasShellExpansionInTemplate =
     /\$\s*`/.test(errLineText) && /\$\{[^}]*[#%:\-\/!]/.test(errLineText);
-  const hasMultipleBackticksOnLine = (errLineText.match(/(?<!\\)`/g)?.length ?? 0) >= 2;
-  if (backtickCount % 2 === 1 || hasShellExpansionInTemplate || hasMultipleBackticksOnLine) {
+  const hasMultipleBackticksOnLine = countUnescapedBackticks(errLineText) >= 2;
+  // Entering the error line inside an unclosed multiline template literal (odd prevBackticks),
+  // having an unclosed backtick at the error column, multiple backticks on the error line,
+  // or shell `${var#...}` expansion inside `$`...`` all point to template-literal collisions.
+  if (
+    prevBackticks % 2 === 1 ||
+    upToColBackticks % 2 === 1 ||
+    hasShellExpansionInTemplate ||
+    hasMultipleBackticksOnLine
+  ) {
     return "Hint: if embedding text with backticks or ${...} (e.g. Markdown, prompts, inline scripts, or shell parameter expansion), put it in a postlude === raw:NAME === block and reference raw.NAME (or $(raw.NAME) for shell).";
   }
   return undefined;
@@ -64,6 +77,8 @@ export interface WrapCellResult {
   hasTailReturnRewrite: boolean;
   /** 1-indexed user line where `return (...)` was injected, if any (column shifts by +8). */
   tailReturnUserLine: number | null;
+  /** Present only when TypeScript fallback stripping was used; holds the stripped JS body. */
+  tsTranspiledBody?: string;
   /** Scoped shadowed declarations visible at each keep() call site (prevents false rejects from sibling scopes). */
   keepCallShadows: {
     byName: Record<string, { any: string[]; nested: string[] }>;
@@ -236,7 +251,26 @@ function collectEscapeLintWarnings(node: AcornNode | null | undefined, warnings:
  * - Stages `globalThis.__cellPublish` to be invoked ONLY by the host after fulfillment or explicit seal.
  * - Rewrites a trailing ExpressionStatement into `return (<expr>);` without adding newlines so `_` captures it.
  */
-function tryStripTypeScriptBody(probeSource: string): string | null {
+const TS_BODY_SENTINEL = "__cm_ts_body_start__";
+const NON_STRICT_PARSE_PREFIX = "(async () => {\n";
+
+function isStrictModeOnlyJsError(rawJsSource: string): boolean {
+  // If the code parses cleanly as non-strict JavaScript with Acorn, it contains no TypeScript syntax;
+  // the original error was a strict-mode JS violation (e.g. legacy octal 010, with-statement) that must fail.
+  try {
+    acorn.parse(`${NON_STRICT_PARSE_PREFIX}${rawJsSource}${PARSE_SUFFIX}`, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      locations: false,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryStripTypeScriptBody(rawJsSource: string): string | null {
+  if (isStrictModeOnlyJsError(rawJsSource)) return null;
   const bunGlobal = (globalThis as {
     Bun?: {
       Transpiler?: new (opts: {
@@ -253,7 +287,10 @@ function tryStripTypeScriptBody(probeSource: string): string | null {
       deadCodeElimination: false,
       trimUnusedImports: false,
     });
-    const transformed = transpiler.transformSync(probeSource);
+    // Use an explicit call sentinel before user code so user expressions like `"use strict" as const`
+    // are never mistaken for the wrapper's own strict-mode directive.
+    const tsProbe = `${PARSE_PREFIX}${TS_BODY_SENTINEL}();\n${rawJsSource}${PARSE_SUFFIX}`;
+    const transformed = transpiler.transformSync(tsProbe);
     const parsed = acorn.parse(transformed, {
       ecmaVersion: "latest",
       sourceType: "script",
@@ -268,15 +305,181 @@ function tryStripTypeScriptBody(probeSource: string): string | null {
     const block = arrowFn.body as AcornNode | undefined;
     if (!block || block.type !== "BlockStatement") return null;
     const stmts = (block.body as AcornNode[]) ?? [];
-    const firstNonDirective = stmts.findIndex(
-      (s) => !(s.type === "ExpressionStatement" && s.directive === "use strict"),
+    const sentinelIdx = stmts.findIndex(
+      (s) =>
+        s.type === "ExpressionStatement" &&
+        (s.expression as AcornNode | undefined)?.type === "CallExpression" &&
+        ((s.expression as AcornNode).callee as AcornNode | undefined)?.type === "Identifier" &&
+        ((s.expression as AcornNode).callee as AcornNode).name === TS_BODY_SENTINEL,
     );
-    if (firstNonDirective < 0) return "";
-    const start = stmts[firstNonDirective]!.start;
+    if (sentinelIdx < 0) return null;
+    if (sentinelIdx + 1 >= stmts.length) return "";
+    const start = stmts[sentinelIdx + 1]!.start;
     const end = stmts[stmts.length - 1]!.end;
     return transformed.slice(start, end);
   } catch {
     return null;
+  }
+}
+
+const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const VLQ_MAP = new Int8Array(128).fill(-1);
+for (let i = 0; i < VLQ_CHARS.length; i++) VLQ_MAP[VLQ_CHARS.charCodeAt(i)] = i;
+
+interface SourceMapSegment {
+  genCol: number;
+  origLine: number;
+  origCol: number;
+}
+
+function decodeSourceMapSegments(mappings: string): SourceMapSegment[][] {
+  const genLines = mappings.split(";");
+  let origLine = 0;
+  let origCol = 0;
+  return genLines.map((lineStr) => {
+    const out: SourceMapSegment[] = [];
+    let genCol = 0;
+    for (const seg of lineStr ? lineStr.split(",") : []) {
+      if (!seg) continue;
+      let i = 0;
+      const fields: number[] = [];
+      while (i < seg.length) {
+        let val = 0;
+        let shift = 0;
+        let cont = true;
+        while (cont && i < seg.length) {
+          const code = seg.charCodeAt(i++);
+          const digit = code < 128 ? VLQ_MAP[code]! : -1;
+          if (digit < 0) return out;
+          cont = (digit & 32) !== 0;
+          val |= (digit & 31) << shift;
+          shift += 5;
+        }
+        const neg = (val & 1) === 1;
+        val >>= 1;
+        fields.push(neg ? -val : val);
+      }
+      genCol += fields[0] ?? 0;
+      if (fields.length >= 4) {
+        origLine += fields[2]!;
+        origCol += fields[3]!;
+        out.push({ genCol, origLine: origLine + 1, origCol: origCol + 1 });
+      }
+    }
+    return out;
+  });
+}
+
+function lookupOriginalPosition(
+  segmentsByLine: SourceMapSegment[][],
+  genLine1: number,
+  genCol1: number,
+): { origLine: number; origCol: number } | null {
+  const segs = segmentsByLine[genLine1 - 1];
+  if (!segs || segs.length === 0) return null;
+  const targetCol0 = Math.max(0, genCol1 - 1);
+  let best: SourceMapSegment | null = null;
+  for (const s of segs) {
+    if (s.genCol <= targetCol0) best = s;
+    else break;
+  }
+  if (!best || (best.genCol === 0 && segs.length > 1 && targetCol0 > 0)) {
+    best = segs.find((s) => s.genCol > 0) ?? segs[0]!;
+  }
+  return best ? { origLine: best.origLine, origCol: best.origCol } : null;
+}
+
+/**
+ * Remaps `(cell line L:C)` in a runtime error produced by a TS-fallback cell back to the
+ * original user line/column via an in-memory Bun.build source map. Only invoked on TS runtime errors.
+ */
+export async function remapTranspiledCellError(
+  rawUserSource: string,
+  transpiledBody: string,
+  errorText: string,
+  tailReturnUserLine: number | null,
+): Promise<{ errorText: string; mapped: boolean }> {
+  const locMatch = /\(cell line (\d+)(?::(\d+))?(?=(\)|;))/.exec(errorText);
+  if (!locMatch) return { errorText, mapped: false };
+  const bunGlobal = (globalThis as {
+    Bun?: {
+      build?: (opts: {
+        entrypoints: string[];
+        files: Record<string, string>;
+        sourcemap: "linked";
+        minify: boolean;
+      }) => Promise<{ success: boolean; outputs: Array<{ text(): Promise<string> }> }>;
+    };
+  }).Bun;
+  if (!bunGlobal || typeof bunGlobal.build !== "function") {
+    return { errorText, mapped: false };
+  }
+
+  const transLine1 = Number(locMatch[1]);
+  let transCol1 = locMatch[2] ? Number(locMatch[2]) : 1;
+  if (tailReturnUserLine !== null && transLine1 === tailReturnUserLine && transCol1 > 8) {
+    transCol1 -= 8;
+  }
+  const transLines = transpiledBody.split(/\r\n|\r|\n|\u2028|\u2029/);
+  const targetTransLine = transLines[transLine1 - 1];
+  if (targetTransLine === undefined) return { errorText, mapped: false };
+  const targetTrimmed = targetTransLine.trim();
+  if (!targetTrimmed) return { errorText, mapped: false };
+
+  // Count which occurrence (0-based) of this exact trimmed line it is in transpiledBody
+  let targetOcc = 0;
+  for (let i = 0; i < transLine1 - 1; i++) {
+    if ((transLines[i] ?? "").trim() === targetTrimmed) targetOcc++;
+  }
+
+  try {
+    const probeSrc = `${PARSE_PREFIX}${rawUserSource}${PARSE_SUFFIX}`;
+    const built = await bunGlobal.build({
+      entrypoints: ["/virtual/cell.ts"],
+      files: { "/virtual/cell.ts": probeSrc },
+      sourcemap: "linked",
+      minify: false,
+    });
+    if (!built.success || built.outputs.length < 2) return { errorText, mapped: false };
+    const [jsText, mapText] = await Promise.all([built.outputs[0]!.text(), built.outputs[1]!.text()]);
+    const map = JSON.parse(mapText) as { mappings?: string };
+    if (typeof map.mappings !== "string") return { errorText, mapped: false };
+    const jsLines = jsText.split(/\r\n|\r|\n/);
+
+    let matchedBuildLine1 = -1;
+    let seenOcc = 0;
+    for (let i = 0; i < jsLines.length; i++) {
+      if (jsLines[i]!.trim() === targetTrimmed) {
+        if (seenOcc === targetOcc) {
+          matchedBuildLine1 = i + 1;
+          break;
+        }
+        seenOcc++;
+      }
+    }
+    if (matchedBuildLine1 < 0) return { errorText, mapped: false };
+
+    const transIndent = targetTransLine.length - targetTransLine.trimStart().length;
+    const buildLine = jsLines[matchedBuildLine1 - 1]!;
+    const buildIndent = buildLine.length - buildLine.trimStart().length;
+    const adjustedBuildCol1 = Math.max(1, transCol1 - transIndent + buildIndent);
+
+    const segments = decodeSourceMapSegments(map.mappings);
+    const pos = lookupOriginalPosition(segments, matchedBuildLine1, adjustedBuildCol1);
+    if (!pos) return { errorText, mapped: false };
+    // Subtract 1 for PARSE_PREFIX line
+    const origUserLine = Math.max(1, pos.origLine - 1);
+    const origUserCol = Math.max(1, pos.origCol);
+    const replacement = locMatch[2]
+      ? `(cell line ${origUserLine}:${origUserCol}`
+      : `(cell line ${origUserLine}`;
+    const remapped =
+      errorText.slice(0, locMatch.index) +
+      replacement +
+      errorText.slice(locMatch.index + locMatch[0].length);
+    return { errorText: remapped, mapped: true };
+  } catch {
+    return { errorText, mapped: false };
   }
 }
 
@@ -286,6 +489,7 @@ export function wrapCellSource(
 ): WrapCellResult {
   let jsSource = rawJsSource;
   let probeSource = `${PARSE_PREFIX}${jsSource}${PARSE_SUFFIX}`;
+  let tsTranspiledBody: string | undefined;
   let program: AcornNode;
   try {
     program = acorn.parse(probeSource, {
@@ -294,7 +498,7 @@ export function wrapCellSource(
       locations: true,
     }) as unknown as AcornNode;
   } catch (err) {
-    const strippedTsBody = tryStripTypeScriptBody(probeSource);
+    const strippedTsBody = tryStripTypeScriptBody(rawJsSource);
     if (strippedTsBody !== null) {
       try {
         const nextProbe = `${PARSE_PREFIX}${strippedTsBody}${PARSE_SUFFIX}`;
@@ -305,6 +509,7 @@ export function wrapCellSource(
         }) as unknown as AcornNode;
         jsSource = strippedTsBody;
         probeSource = nextProbe;
+        tsTranspiledBody = strippedTsBody;
       } catch {
         // Fall through to throw the original Acorn SyntaxError with exact user line/column.
         program = null as unknown as AcornNode;
@@ -326,7 +531,7 @@ export function wrapCellSource(
         locSuffix && syntaxErr.message.endsWith(locSuffix)
           ? syntaxErr.message.slice(0, -locSuffix.length)
           : syntaxErr.message;
-      const hint = buildTemplateSyntaxHint(userLines, line);
+      const hint = buildTemplateSyntaxHint(userLines, line, column);
       throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column, hint);
     }
   }
@@ -620,6 +825,7 @@ export function wrapCellSource(
     lintWarnings,
     hasTailReturnRewrite,
     tailReturnUserLine,
+    ...(tsTranspiledBody !== undefined ? { tsTranspiledBody } : {}),
     keepCallShadows,
   };
 }

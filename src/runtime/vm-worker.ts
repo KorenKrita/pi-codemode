@@ -378,18 +378,28 @@ function extractCellLocation(stackText: string | undefined, wrappedSource: strin
   return keptLoc ? `${cellLoc}; in ${keptLoc}` : cellLoc;
 }
 
-function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle, wrappedSource: string): string {
+function formatGuestErrorHandle(
+  targetVm: QuickJSType,
+  errHandle: JSValueHandle,
+  wrappedSource: string,
+): { message: string; errorCode?: string } {
   const base = errHandle.toString() || "Unknown guest error";
+  let errorCode: string | undefined;
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
-    const stack = targetVm
+    const infoJson = targetVm
       .evalCode(
-        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return e && typeof e.stack === 'string' ? e.stack : ''; })()",
+        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify({ name: e && typeof e.name === 'string' ? e.name : '', stack: e && typeof e.stack === 'string' ? e.stack : '' }); })()",
       )
       .consume((h) => h.toString());
+    const info = JSON.parse(infoJson) as { name?: string; stack?: string };
+    const stack = info.stack ?? "";
+    if (info.name === "SyntaxError" && /^\s*at parse \(native\)/m.test(stack)) {
+      errorCode = "JSON_PARSE";
+    }
     const loc = extractCellLocation(stack, wrappedSource);
     if (loc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(base)) {
-      return `${base} (${loc})`;
+      return { message: `${base} (${loc})`, ...(errorCode ? { errorCode } : {}) };
     }
   } catch {
     try {
@@ -398,7 +408,7 @@ function formatGuestErrorHandle(targetVm: QuickJSType, errHandle: JSValueHandle,
       // Ignore cleanup failure on OOM/disposed VM.
     }
   }
-  return base;
+  return { message: base, ...(errorCode ? { errorCode } : {}) };
 }
 
 function safeDeletePublish(targetVm: QuickJSType): void {
@@ -636,12 +646,15 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   // Rejected: check exit() sentinel
   let isExit = false;
   let errText = "Cell rejected";
+  let errCode: string | undefined;
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", settled.error);
     isExit = targetVm.evalCode("Boolean(globalThis.__cm_is_exit_sentinel(globalThis.__cm_tmp_err))").consume((h) => h.toBoolean());
     targetVm.evalCode("delete globalThis.__cm_tmp_err;").dispose();
     if (!isExit) {
-      errText = formatGuestErrorHandle(targetVm, settled.error, cell.wrappedSource);
+      const formatted = formatGuestErrorHandle(targetVm, settled.error, cell.wrappedSource);
+      errText = formatted.message;
+      errCode = formatted.errorCode;
     }
   } finally {
     settled.error.dispose();
@@ -682,6 +695,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     ok: false,
     error: errText,
     errorKind: isOom ? "oom" : "runtime",
+    ...(errCode ? { errorCode: errCode } : {}),
     publishedBindings: [],
     discardedBindings: cell.declaredNames,
     outputs: cell.outputs,

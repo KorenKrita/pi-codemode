@@ -1270,4 +1270,181 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
     });
     expect(captured[2]!.rawArgs.doc).toBe(longDoc);
   });
+
+  test("review regressions (B1/B3/A1/A2/A4): blocks placeholder key leak, handles spaced/slashed/late error paths, and never auto-replays write tools in CellRunner", async () => {
+    const longVal = "Detailed paragraph content.\n".repeat(20); // > 500 chars
+    const seenPrompts: Array<{ rawArgs: Record<string, unknown> }> = [];
+
+    // B1: model reuses folded token as an object key -> must be rejected by conservation
+    const keyLeakEngine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["count_pages"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        const parsed = JSON.parse(req.userPrompt) as { rawArgs: { pages: Record<string, string>; label: string } };
+        const token = parsed.rawArgs.pages.intro!;
+        return JSON.stringify({
+          fixable: true,
+          args: { title: parsed.rawArgs.label, pages: { [token]: token } },
+          changes: ["renamed label and leaked token into key"],
+        });
+      },
+    );
+    const keyLeakRes = await keyLeakEngine.attemptRepair({
+      meta: {
+        name: "count_pages",
+        description: "Count pages",
+        parameters: {
+          type: "object",
+          required: ["title", "pages"],
+          properties: { title: { type: "string" }, pages: { type: "object", additionalProperties: { type: "string" } } },
+        },
+      },
+      rawArgs: { pages: { intro: longVal }, label: "guide" },
+      validationError: 'Validation failed for tool "count_pages":\n  - title: missing',
+      hooks: { exists: true, validateArguments: () => ({ valid: true }) },
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(keyLeakRes.action).toBe("none");
+    expect(keyLeakRes.decision).toBe("rejected_by_conservation");
+
+    // B3 + A1: paths with spaces, slashes, quotes, or appearing past 1200 chars in validationError are NOT folded
+    const pathEngine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["inspect_fields"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        seenPrompts.push(JSON.parse(req.userPrompt) as { rawArgs: Record<string, unknown> });
+        return JSON.stringify({ fixable: false, reason: "inspect only" });
+      },
+    );
+    const manyErrors = Array.from({ length: 60 }, (_, i) => `  - filler_${i}: expected integer, got string`).join("\n");
+    await pathEngine.attemptRepair({
+      meta: { name: "inspect_fields", description: "Inspect", parameters: { type: "object", properties: {} } },
+      rawArgs: {
+        "my body": longVal,
+        items: [{ "Next steps": longVal, "input/output": longVal }],
+        lateField: longVal,
+        unrelated: longVal,
+      },
+      validationError: `Validation failed for tool "inspect_fields":\n  - my body: too long\n  - items.0.Next steps: bad\n  - items.0.input/output: bad\n${manyErrors}\n  - lateField: bad`,
+      hooks: { exists: true, validateArguments: () => ({ valid: false, error: "bad" }) },
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(seenPrompts).toHaveLength(1);
+    const sent = seenPrompts[0]!.rawArgs as Record<string, any>;
+    expect(sent["my body"]).toBe(longVal);
+    expect(sent.items[0]["Next steps"]).toBe(longVal);
+    expect(sent.items[0]["input/output"]).toBe(longVal);
+    expect(sent.lateField).toBe(longVal);
+    expect(String(sent.unrelated)).toMatch(/^__CM_FOLDED_STRING_/);
+
+    // A2 + A4: End-to-end CellRunner with prepareArguments + counting write tool (body executed 0 times)
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+    const writeBodyCalls: unknown[] = [];
+    const prepareCalls: unknown[] = [];
+
+    const writeSchema = {
+      type: "object",
+      required: ["title", "body"],
+      additionalProperties: false,
+      properties: { title: { type: "string" }, body: { type: "string" } },
+    };
+    const e2eEngine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: ["publish_doc"],
+      },
+      async (req) => {
+        const p = JSON.parse(req.userPrompt) as { rawArgs: { heading: string; body: string } };
+        return JSON.stringify({
+          fixable: true,
+          args: { title: p.rawArgs.heading, body: p.rawArgs.body },
+          changes: ["Renamed heading to title"],
+        });
+      },
+    );
+
+    const runner = new CellRunner({
+      cwd: dir,
+      sessionId: "sess-a2-a4",
+      branchId: "br-1",
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      argRepair: e2eEngine,
+      sessionKvStore: new Map(),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      getCatalogSnapshot: () => ({
+        callable: [{ name: "publish_doc", description: "Publish document", parameters: writeSchema }],
+      }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: (name) => (name === "publish_doc" ? { description: "Publish document", parameters: writeSchema } : undefined),
+        getValidationHooks: (name) => ({
+          exists: name === "publish_doc",
+          prepareArguments: (a) => {
+            prepareCalls.push(a);
+            return a;
+          },
+          validateArguments: (a) => {
+            const rec = a as Record<string, unknown>;
+            return typeof rec?.title === "string" && rec?.body === longVal && Object.keys(rec).length === 2
+              ? { valid: true }
+              : { valid: false, error: 'Validation failed for tool "publish_doc":\n  - title: missing' };
+          },
+        }),
+        executeTool: async (_name, args) => {
+          const rec = args as Record<string, unknown>;
+          if (typeof rec?.title === "string" && typeof rec?.body === "string" && Object.keys(rec).length === 2) {
+            writeBodyCalls.push(args);
+            return { isError: false, text: "PUBLISHED" };
+          }
+          return {
+            isError: true,
+            immediate: true,
+            text: `Validation failed for tool "publish_doc":\n  - title: missing\n\nReceived arguments:\n${JSON.stringify(args)}`,
+          };
+        },
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      const r = await runner.run({
+        toolCallId: "tc-write-fold",
+        assistantEntryId: "a-write-fold",
+        source: `await tools.publish_doc({ heading: "Draft", body: ${JSON.stringify(longVal)} });`,
+      });
+      expect(r.ok).toBe(false);
+      expect(writeBodyCalls).toHaveLength(0);
+      expect(prepareCalls.length).toBeGreaterThan(0);
+      expect(r.text).toContain("Suggested repaired arguments");
+    } finally {
+      await vm.dispose();
+    }
+  });
 });
