@@ -22,13 +22,37 @@ export interface EscapeLintWarning {
 export class CellWrapError extends Error {
   readonly line: number;
   readonly column: number;
+  readonly hint?: string;
 
-  constructor(message: string, line: number, column: number) {
+  constructor(message: string, line: number, column: number, hint?: string) {
     super(message);
     this.name = "CellWrapError";
     this.line = line;
     this.column = column;
+    if (hint) this.hint = hint;
   }
+}
+
+function buildTemplateSyntaxHint(userLines: string[], line: number): string | undefined {
+  const errLineText = userLines[line - 1] ?? "";
+  const prefixText = userLines.slice(0, line).join("\n");
+  // Count unescaped backticks up to the error line; odd count or shell `${...}` expansion on a `$` template line
+  // strongly indicates embedded backticks or bash `${var#...}` colliding with JS template literals.
+  let backtickCount = 0;
+  for (let i = 0; i < prefixText.length; i++) {
+    if (prefixText[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (prefixText[i] === "`") backtickCount++;
+  }
+  const hasShellExpansionInTemplate =
+    /\$\s*`/.test(errLineText) && /\$\{[^}]*[#%:\-\/!]/.test(errLineText);
+  const hasMultipleBackticksOnLine = (errLineText.match(/(?<!\\)`/g)?.length ?? 0) >= 2;
+  if (backtickCount % 2 === 1 || hasShellExpansionInTemplate || hasMultipleBackticksOnLine) {
+    return "Hint: if embedding text with backticks or ${...} (e.g. Markdown, prompts, inline scripts, or shell parameter expansion), put it in a postlude === raw:NAME === block and reference raw.NAME (or $(raw.NAME) for shell).";
+  }
+  return undefined;
 }
 
 export interface WrapCellResult {
@@ -302,7 +326,8 @@ export function wrapCellSource(
         locSuffix && syntaxErr.message.endsWith(locSuffix)
           ? syntaxErr.message.slice(0, -locSuffix.length)
           : syntaxErr.message;
-      throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column);
+      const hint = buildTemplateSyntaxHint(userLines, line);
+      throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column, hint);
     }
   }
 

@@ -55,14 +55,26 @@ console.log(`=== pi-codemode telemetry (last ${days}d | ${events.length} events 
 console.log(
   `\n[1] Cells: ${cells.length} total | ${okCells} ok (${cells.length ? ((okCells / cells.length) * 100).toFixed(1) : "0.0"}%) | ${truncCells} truncated`,
 );
+function classifyCellErrorLabel(c: Record<string, any>): string {
+  const kind = String(c.errorKind ?? "unknown");
+  const head = String(c.errorHead ?? "");
+  if (kind === "wrap") {
+    if (head.includes("Cannot declare reserved internal identifier")) return "wrap:reserved_internal";
+    if (head.includes("Cannot declare reserved host identifier")) return "wrap:reserved_host";
+    if (head.startsWith("SyntaxError")) return "wrap:syntax";
+    if (/raw block|RAW_BLOCK/i.test(head)) return "wrap:raw_block";
+    return "wrap:other";
+  }
+  if (kind === "runtime" && !c.errorCode && !c.failedToolName && head.startsWith("SyntaxError:")) {
+    return "runtime:JSON_PARSE(inferred)";
+  }
+  return `${kind}${c.errorCode ? `:${c.errorCode}` : ""}${c.failedToolName ? `@${c.failedToolName}` : ""}`;
+}
+
 if (cells.length > okCells) {
   console.log(
     "    Top cell errors:",
-    topCounts(
-      cells
-        .filter((c) => !c.ok)
-        .map((c) => `${c.errorKind ?? "unknown"}${c.errorCode ? `:${c.errorCode}` : ""}${c.failedToolName ? `@${c.failedToolName}` : ""}`),
-    ),
+    topCounts(cells.filter((c) => !c.ok).map(classifyCellErrorLabel)),
   );
   const heads = cells.filter((c) => !c.ok && typeof c.errorHead === "string" && c.errorHead.trim()).map((c) => String(c.errorHead));
   if (heads.length > 0) {

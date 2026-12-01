@@ -2635,8 +2635,9 @@ export class CellRunner {
       });
       if (err instanceof CellWrapError) {
         const snippet = formatSourceSnippet(err.line, err.column, true);
-        if (snippet && !err.message.includes("\n")) {
-          throw new CellWrapError(`${err.message}${snippet}`, err.line, err.column);
+        const hintSuffix = err.hint ? `\n${err.hint}` : "";
+        if ((snippet || hintSuffix) && !err.message.includes("\n")) {
+          throw new CellWrapError(`${err.message}${snippet}${hintSuffix}`, err.line, err.column, err.hint);
         }
       }
       throw err;
@@ -2655,6 +2656,16 @@ export class CellRunner {
     const ledgerEntries = ledger.snapshot();
     const outText = formatCellOutputs(cellExec.outputs);
 
+    const inferRuntimeErrorCode = (head: string): string | undefined => {
+      if (lastFailedErrorCode) return lastFailedErrorCode;
+      if (cellExec.errorKind !== "runtime" || !/^SyntaxError:/i.test(head)) return undefined;
+      const m = /\(cell line (\d+)(?::\d+)?(?:\)|;)/.exec(cellExec.error ?? head);
+      if (!m) return undefined;
+      const lineIdx = Number(m[1]) - 1;
+      const srcLine = source.split(/\r\n|\r|\n|\u2028|\u2029/)[lineIdx] ?? "";
+      return /\bJSON\.parse\s*\(/.test(srcLine) ? "JSON_PARSE" : undefined;
+    };
+
     const recordCellSummary = (opts: {
       ok: boolean;
       text: string;
@@ -2666,11 +2677,12 @@ export class CellRunner {
       const head = !opts.ok
         ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
         : "";
+      const effectiveErrorCode = !opts.ok ? inferRuntimeErrorCode(head) : undefined;
       emitTel({
         event: "cell_summary",
         ok: opts.ok,
         ...(!opts.ok && cellExec.errorKind ? { errorKind: cellExec.errorKind } : {}),
-        ...(!opts.ok && lastFailedErrorCode ? { errorCode: lastFailedErrorCode } : {}),
+        ...(!opts.ok && effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
         ...(!opts.ok && lastFailedToolName ? { failedToolName: lastFailedToolName } : {}),
         ...(head ? { errorHead: head } : {}),
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),

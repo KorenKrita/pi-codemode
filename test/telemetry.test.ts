@@ -364,6 +364,13 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
       });
       expect(r1.ok).toBe(false);
 
+      const rJson = await runner.run({
+        toolCallId: "tc-json",
+        assistantEntryId: "a-json",
+        source: `const parsed = JSON.parse("not-json");`,
+      });
+      expect(rJson.ok).toBe(false);
+
       let wrapCaught = false;
       try {
         await runner.run({
@@ -389,10 +396,11 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, any>)
       .filter((e) => e.event === "cell_summary");
-    expect(summaries).toHaveLength(2);
+    expect(summaries).toHaveLength(3);
     expect(summaries[0]).toMatchObject({ ok: false, errorKind: "runtime" });
     expect(summaries[0]!.errorHead).toContain("Cannot parse id from [REDACTED]");
-    expect(summaries[1]).toMatchObject({ ok: false, errorKind: "wrap" });
-    expect(summaries[1]!.errorHead).toContain('reserved internal identifier "__secret"');
+    expect(summaries[1]).toMatchObject({ ok: false, errorKind: "runtime", errorCode: "JSON_PARSE" });
+    expect(summaries[2]).toMatchObject({ ok: false, errorKind: "wrap" });
+    expect(summaries[2]!.errorHead).toContain('reserved internal identifier "__secret"');
   });
 });

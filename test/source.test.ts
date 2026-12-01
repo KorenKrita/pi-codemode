@@ -277,7 +277,7 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
       await vm.dispose();
     }
 
-    // True JS syntax errors still throw original CellWrapError with accurate line/column
+    // True JS syntax errors still throw original CellWrapError with accurate line/column and raw-block hint
     try {
       wrapCellSource("const a = 1;\nconst s = `broken `backtick``;");
       throw new Error("expected CellWrapError");
@@ -286,6 +286,25 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
       const cw = err as CellWrapError;
       expect(cw.line).toBe(2);
       expect(cw.message).toContain("SyntaxError at line 2:");
+      expect(cw.hint).toContain("=== raw:NAME ===");
+    }
+
+    // Shell parameter expansion inside $`...` also attaches the raw-block hint
+    try {
+      wrapCellSource('await $`echo "${d#/tmp/}"`;');
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      expect((err as CellWrapError).hint).toContain("$(raw.NAME)");
+    }
+
+    // Plain non-template syntax errors do not emit spurious raw-block hints
+    try {
+      wrapCellSource("const x = [1, 2;");
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      expect((err as CellWrapError).hint).toBeUndefined();
     }
   });
 
