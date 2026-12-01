@@ -1113,4 +1113,161 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
     expect(rNotes.action).toBe("suggest");
     expect(rNotes.risk).toBe("write");
   });
+
+  test("folds unrelated long strings before calling LLM repair and restores them verbatim", async () => {
+    const longBody = "第一段详细说明。".repeat(300); // > 2400 chars
+    const seenPrompts: string[] = [];
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: ["dispatch_job"],
+      },
+      async (req) => {
+        seenPrompts.push(req.userPrompt);
+        const input = JSON.parse(req.userPrompt) as { rawArgs: Record<string, unknown>; validationError: string };
+        return JSON.stringify({
+          fixable: true,
+          args: {
+            title: input.rawArgs.heading,
+            body: input.rawArgs.body,
+          },
+          changes: ["Renamed heading to title"],
+        });
+      },
+    );
+
+    const schema = {
+      type: "object",
+      required: ["title", "body"],
+      additionalProperties: false,
+      properties: {
+        title: { type: "string" },
+        body: { type: "string" },
+      },
+    };
+    const hooks = {
+      exists: true,
+      validateArguments: (a: unknown) => {
+        const rec = a as Record<string, unknown>;
+        return typeof rec?.title === "string" && rec?.body === longBody
+          ? { valid: true }
+          : { valid: false, error: "missing title" };
+      },
+    };
+
+    const res = await engine.attemptRepair({
+      meta: { name: "dispatch_job", description: "Dispatch background job", parameters: schema },
+      rawArgs: {
+        heading: "Rewrite section",
+        body: longBody,
+      },
+      validationError: `Validation failed for tool "dispatch_job":\n  - title: missing\n\nReceived arguments:\n{"body":${JSON.stringify(longBody)}}`,
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+
+    expect(seenPrompts).toHaveLength(1);
+    const sent = JSON.parse(seenPrompts[0]!) as { rawArgs: Record<string, unknown>; validationError: string };
+    expect(typeof sent.rawArgs.body).toBe("string");
+    expect(String(sent.rawArgs.body)).toMatch(/^__CM_FOLDED_STRING_0_[0-9a-f]{8}__$/);
+    expect(sent.validationError).not.toContain("Received arguments:");
+    expect(seenPrompts[0]!.length).toBeLessThan(1200);
+    expect(res.action).toBe("suggest");
+    expect((res.repairedArgs as Record<string, unknown>).body).toBe(longBody);
+    expect((res.repairedArgs as Record<string, unknown>).title).toBe("Rewrite section");
+  });
+
+  test("restores renamed folded long string, does not fold errored or JSON-container strings, and blocks tampered tokens", async () => {
+    const longDoc = "Long markdown content with `code` and details.\n".repeat(40); // ~1880 chars
+    const longJson = JSON.stringify({ nested: "x".repeat(400) });
+    const captured: Array<{ rawArgs: Record<string, unknown> }> = [];
+    let mode: "rename" | "tamper" = "rename";
+
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["analyze_doc"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        const input = JSON.parse(req.userPrompt) as { rawArgs: Record<string, unknown> };
+        captured.push(input);
+        if (mode === "tamper") {
+          return JSON.stringify({
+            fixable: true,
+            args: { document: `${String(input.rawArgs.doc)}_tampered`, extra: input.rawArgs.extra },
+            changes: ["tampered"],
+          });
+        }
+        return JSON.stringify({
+          fixable: true,
+          args: { document: input.rawArgs.doc, extra: input.rawArgs.extra },
+          changes: ["Renamed doc to document"],
+        });
+      },
+    );
+
+    const schema = {
+      type: "object",
+      required: ["document"],
+      additionalProperties: false,
+      properties: {
+        document: { type: "string" },
+        extra: { type: "string" },
+      },
+    };
+    const hooks = {
+      exists: true,
+      validateArguments: (a: unknown) => {
+        const rec = a as Record<string, unknown>;
+        return typeof rec?.document === "string" ? { valid: true } : { valid: false, error: "missing document" };
+      },
+    };
+
+    // 1. Folded string can be renamed and auto-replayed with byte-identical restoration
+    const okRes = await engine.attemptRepair({
+      meta: { name: "analyze_doc", description: "Analyze document", parameters: schema },
+      rawArgs: { doc: longDoc, extra: longJson },
+      validationError: 'Validation failed for tool "analyze_doc":\n  - document: missing',
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(okRes.action).toBe("replay");
+    expect((okRes.repairedArgs as Record<string, unknown>).document).toBe(longDoc);
+    // JSON-container string was NOT folded so the model can still inspect/unpack it
+    expect(captured[0]!.rawArgs.extra).toBe(longJson);
+    expect(String(captured[0]!.rawArgs.doc)).toMatch(/^__CM_FOLDED_STRING_0_[0-9a-f]{8}__$/);
+
+    // 2. If the model tampers with a placeholder token, restoration skips it and conservation rejects
+    mode = "tamper";
+    const tamperRes = await engine.attemptRepair({
+      meta: { name: "analyze_doc", description: "Analyze document", parameters: schema },
+      rawArgs: { doc: longDoc, extra: "ok" },
+      validationError: 'Validation failed for tool "analyze_doc":\n  - document: missing',
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(tamperRes.action).toBe("none");
+    expect(tamperRes.decision).toBe("rejected_by_conservation");
+
+    // 3. A long string whose path is directly cited in validationError is NOT folded
+    mode = "rename";
+    await engine.attemptRepair({
+      meta: { name: "analyze_doc", description: "Analyze document", parameters: schema },
+      rawArgs: { doc: longDoc, extra: "ok" },
+      validationError: 'Validation failed for tool "analyze_doc":\n  - doc: must match pattern',
+      hooks,
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(captured[2]!.rawArgs.doc).toBe(longDoc);
+  });
 });

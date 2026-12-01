@@ -111,6 +111,7 @@ const REPAIR_SYSTEM_PROMPT = [
   "4. NEVER coerce out-of-bounds values (limit=0, line=-5), ambiguous bare unit numbers (timeout=5000 when unit is unspecified), lossy sub-second rounding (ms=250 -> 1s), or non-synonym invalid enums.",
   "5. You MAY: rename clear synonyms (including Chinese keys), pack/unwrap nesting (e.g. flat runAt -> schedule:{type:'once',runAt}, flat Task/Next -> sections:{...}, flat query -> search_query:[{q}]), parse JSON-encoded object strings, wrap single item into array, split structured anchors (file.jsonl#L88 -> session+line), convert EXPLICIT lossless units (timeoutMs:15000 -> timeoutSeconds:15, intervalSeconds:120 -> everyMs:120000), expand unambiguous enum abbreviations (asc -> ascending), coerce stringified numbers/booleans, and invert exact benign boolean antonyms (excludeHidden:true -> showHidden:false).",
   "6. Preserve every string value (UUIDs, URLs, query params, Chinese text) byte-for-byte unless explicitly splitting an anchor.",
+  "7. Any token matching __CM_FOLDED_STRING_<index>_<hex>__ is an opaque placeholder for a long string omitted for brevity. Keep every placeholder token verbatim in its target field (you may rename or move the field holding it, but NEVER alter, split, truncate, or drop the token).",
   'Respond ONLY with raw JSON (no markdown fences): {"fixable": true, "args": {...}, "changes": ["..."]} OR {"fixable": false, "reason": "..."}.',
 ].join("\n");
 
@@ -123,6 +124,8 @@ const CLASSIFY_SYSTEM_PROMPT = [
 
 const MAX_REPAIR_SCHEMA_CHARS = 16_000;
 const MAX_REPAIR_ARGS_CHARS = 8_000;
+const MAX_RAW_ARGS_BEFORE_FOLD_CHARS = 256_000;
+const LONG_STRING_FOLD_THRESHOLD = 256;
 const CLASSIFY_CACHE_VERSION = 1;
 const MAX_CACHE_ENTRIES = 512;
 
@@ -943,6 +946,104 @@ async function defaultLlmCaller(
     : null;
 }
 
+function trimValidationErrorEcho(validationError: string): string {
+  const echoIdx = validationError.search(/\r?\nReceived arguments:/);
+  const head = echoIdx >= 0 ? validationError.slice(0, echoIdx) : validationError;
+  return head.trim().slice(0, 1200);
+}
+
+function normalizeErrorPath(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/\[(\d+)\]/g, ".$1")
+    .replace(/\//g, ".")
+    .replace(/^\.+|\.+$/g, "");
+}
+
+function extractErroredPaths(trimmedError: string): Set<string> {
+  const paths = new Set<string>();
+  const re = /^\s*-\s+([^:\s]+)\s*:/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(trimmedError)) !== null) {
+    const norm = normalizeErrorPath(m[1]!);
+    if (!norm || norm === "root" || norm === "(root)") continue;
+    paths.add(norm);
+  }
+  return paths;
+}
+
+function isPathErrored(fieldPath: string, erroredPaths: ReadonlySet<string>): boolean {
+  if (!fieldPath || erroredPaths.size === 0) return false;
+  if (erroredPaths.has(fieldPath)) return true;
+  for (const errPath of erroredPaths) {
+    if (fieldPath.startsWith(`${errPath}.`)) return true;
+  }
+  return false;
+}
+
+function foldLongStringsForRepair(
+  rawArgs: unknown,
+  trimmedError: string,
+  rawArgsStr: string,
+): { foldedArgs: unknown; placeholders: Map<string, string> } {
+  const erroredPaths = extractErroredPaths(trimmedError);
+  const placeholders = new Map<string, string>();
+  let nonce = randomUUID().replace(/-/g, "").slice(0, 8);
+  while (rawArgsStr.includes(nonce)) {
+    nonce = randomUUID().replace(/-/g, "").slice(0, 8);
+  }
+
+  let nextIdx = 0;
+  const walk = (value: unknown, path: string, depth: number): unknown => {
+    if (depth > 12 || value === null || value === undefined) return value;
+    if (typeof value === "string") {
+      if (
+        value.length >= LONG_STRING_FOLD_THRESHOLD &&
+        !isPathErrored(path, erroredPaths) &&
+        tryParseJsonContainer(value) === undefined
+      ) {
+        const token = `__CM_FOLDED_STRING_${nextIdx++}_${nonce}__`;
+        placeholders.set(token, value);
+        return token;
+      }
+      return value;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), depth + 1));
+    }
+    if (typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = walk(v, path ? `${path}.${k}` : k, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  };
+
+  const foldedArgs = walk(rawArgs, "", 0);
+  return { foldedArgs, placeholders };
+}
+
+function restoreFoldedStrings(value: unknown, placeholders: ReadonlyMap<string, string>, depth = 0): unknown {
+  if (depth > 12 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return placeholders.has(value) ? placeholders.get(value)! : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => restoreFoldedStrings(item, placeholders, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = restoreFoldedStrings(v, placeholders, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
 function makeBoundedSignal(parent: AbortSignal | undefined, timeoutMs: number): {
   signal: AbortSignal;
   cleanup: () => void;
@@ -1148,7 +1249,19 @@ export class ArgRepairEngine {
     } catch {
       return { decision: "skipped", rejectReason: "raw arguments are not JSON-serializable" };
     }
-    if (!rawArgsStr || rawArgsStr.length > MAX_REPAIR_ARGS_CHARS) {
+    if (!rawArgsStr || rawArgsStr.length > MAX_RAW_ARGS_BEFORE_FOLD_CHARS) {
+      return { decision: "skipped", rejectReason: "raw arguments too large for argument repair" };
+    }
+
+    const trimmedValidationError = trimValidationErrorEcho(validationError);
+    const { foldedArgs, placeholders } = foldLongStringsForRepair(rawArgs, trimmedValidationError, rawArgsStr);
+    let foldedArgsStr: string;
+    try {
+      foldedArgsStr = JSON.stringify(foldedArgs);
+    } catch {
+      return { decision: "skipped", rejectReason: "raw arguments are not JSON-serializable" };
+    }
+    if (!foldedArgsStr || foldedArgsStr.length > MAX_REPAIR_ARGS_CHARS) {
       return { decision: "skipped", rejectReason: "raw arguments too large for argument repair" };
     }
 
@@ -1156,8 +1269,8 @@ export class ArgRepairEngine {
       tool: meta.name,
       description: meta.description,
       schema: meta.parameters,
-      rawArgs,
-      validationError: validationError.slice(0, 1200),
+      rawArgs: foldedArgs,
+      validationError: trimmedValidationError,
     });
     const bounded = makeBoundedSignal(parentSignal, this.config.timeoutMs);
     try {
@@ -1182,13 +1295,15 @@ export class ArgRepairEngine {
               : "model declined to repair",
         };
       }
+      const restoredArgs =
+        placeholders.size > 0 ? restoreFoldedStrings(parsed.args, placeholders) : parsed.args;
       const changes = Array.isArray(parsed.changes)
         ? parsed.changes
             .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
             .slice(0, 6)
             .map((c) => redactLedgerDetail(c, 200))
         : [];
-      return { args: parsed.args, changes };
+      return { args: restoredArgs, changes };
     } catch (err) {
       return { decision: "error", rejectReason: err instanceof Error ? err.message : String(err) };
     } finally {
