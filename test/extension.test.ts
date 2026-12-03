@@ -4242,4 +4242,46 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("codemode schema exposes optional description parameter alongside code and executes with or without it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-desc-"));
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings, extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    try {
+      const ctx = mock.makeCtx() as any;
+      const codemodeTool = mock.tools.get("codemode")!;
+      const params = codemodeTool.parameters as {
+        properties?: Record<string, { type?: string; description?: string }>;
+        required?: string[];
+      };
+      expect(params.properties?.description?.type).toBe("string");
+      expect(params.properties?.code?.type).toBe("string");
+      expect(params.required).toEqual(["code"]);
+      expect(Object.keys(params.properties ?? {})[0]).toBe("description");
+
+      const withDesc = await codemodeTool.execute(
+        "desc-1",
+        { description: "Return sum of two numbers", code: "return 2 + 3;" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(withDesc.isError).toBe(false);
+      expect(withDesc.content[0]?.type === "text" ? withDesc.content[0].text : "").toContain("5");
+
+      const withoutDesc = await codemodeTool.execute(
+        "desc-2",
+        { code: "return 6 * 7;" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(withoutDesc.isError).toBe(false);
+      expect(withoutDesc.content[0]?.type === "text" ? withoutDesc.content[0].text : "").toContain("42");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

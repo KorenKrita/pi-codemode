@@ -10,6 +10,12 @@ import { SessionController } from "./pi-adapters/session-controller.ts";
 import { checkOwnFileOverrideActive, registerToolOverrides } from "./pi-adapters/tool-overrides.ts";
 
 const CODEMODE_PARAMS = Type.Object({
+  description: Type.Optional(
+    Type.String({
+      description:
+        "Short one-line summary of what this cell does (recommended; shown in UI and logs).",
+    }),
+  ),
   code: Type.String({
     description:
       "Raw JavaScript async cell body (no code fences). Optional postlude raw blocks (=== raw:NAME === ... === end:NAME ===) may follow after the JS.",
