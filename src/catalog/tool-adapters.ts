@@ -51,7 +51,7 @@ export const DEFAULT_TOOL_ADAPTERS: readonly ToolAdapterSpec[] = [
     inject: "none",
     responseFormat: "appendVars",
     fallbackKey: "topLevelNewContext",
-    stateDoc: "- await new_context(opts?): previews/paginates a context outline or submits a handoff to schedule rollover (appends live vars only when scheduled); submit in a standalone cell",
+    stateDoc: "- await new_context(opts?): terminal control (seals cell); previews an outline (returns draftId) or submits a handoff in a separate standalone cell",
   },
   {
     tool: "notes",

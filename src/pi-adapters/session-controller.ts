@@ -1233,7 +1233,7 @@ export class SessionController {
       const varInventory = formatVarsInventoryList(req.vars, false) || "none";
       return {
         text: shouldAppendVars
-          ? `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`
+          ? `${text}\n[Live VM variables at rollover (verify with vars() after resume or branch switch): ${varInventory}]`
           : text,
         isError: isErr,
       };
