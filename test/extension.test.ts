@@ -4284,4 +4284,60 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("new_context terminal adapter checks structured details.status before falling back to legacy refused regex", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-newctx-status-"));
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings, extensionPathHint: "/test/pi-codemode" })(mock.pi);
+    try {
+      let mode: "outline" | "scheduled" | "legacy-ok" | "legacy-refused" = "outline";
+      mock.pi.registerTool({
+        name: "new_context",
+        label: "New Context",
+        description: "mock new_context",
+        parameters: { type: "object", properties: {} } as any,
+        async execute() {
+          return { content: [{ type: "text", text: "" }], details: {} };
+        },
+      });
+      const ctx = mock.makeCtx() as any;
+      ctx.executeTool = async (name: string) => {
+        if (name !== "new_context") throw new Error("unexpected tool " + name);
+        if (mode === "outline") {
+          return { result: { content: [{ type: "text", text: "[pi-curate outline] draftId=d-1" }], details: { status: "outline" } }, isError: false };
+        }
+        if (mode === "scheduled") {
+          return { result: { content: [{ type: "text", text: "rollover scheduled: window #1 -> #2" }], details: { status: "scheduled" } }, isError: false };
+        }
+        if (mode === "legacy-ok") {
+          return { result: { content: [{ type: "text", text: "rollover scheduled: legacy" }], details: {} }, isError: false };
+        }
+        return { result: { content: [{ type: "text", text: "new_context refused: stale" }], details: {} }, isError: false };
+      };
+      const codemodeTool = mock.tools.get("codemode")!;
+
+      const rOutline = await codemodeTool.execute("nc-1", { code: "const v = 1; return await new_context();" }, undefined, undefined, ctx);
+      const tOutline = rOutline.content[0]?.type === "text" ? rOutline.content[0].text : "";
+      expect(tOutline).toContain("[pi-curate outline]");
+      expect(tOutline).not.toContain("Live VM variables at rollover");
+
+      mode = "scheduled";
+      const rSched = await codemodeTool.execute("nc-2", { code: "const v2 = 2; return await new_context({ draftId: 'd-1' });" }, undefined, undefined, ctx);
+      const tSched = rSched.content[0]?.type === "text" ? rSched.content[0].text : "";
+      expect(tSched).toContain("rollover scheduled:");
+      expect(tSched).toContain("Live VM variables at rollover");
+
+      mode = "legacy-ok";
+      const rLegOk = await codemodeTool.execute("nc-3", { code: "return await new_context();" }, undefined, undefined, ctx);
+      expect(rLegOk.content[0]?.type === "text" ? rLegOk.content[0].text : "").toContain("Live VM variables at rollover");
+
+      mode = "legacy-refused";
+      const rLegRef = await codemodeTool.execute("nc-4", { code: "return await new_context();" }, undefined, undefined, ctx);
+      expect(rLegRef.content[0]?.type === "text" ? rLegRef.content[0].text : "").not.toContain("Live VM variables at rollover");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1214,12 +1214,16 @@ export class SessionController {
     const isErr = Boolean((outcome as { isError?: boolean }).isError);
 
     if (adapter.responseFormat === "appendVars") {
-      const refused = isErr || /^new_context\s+refused\b/i.test(text.trim());
+      const status = typeof resultObj?.details?.status === "string" ? resultObj.details.status : undefined;
+      const shouldAppendVars =
+        status !== undefined
+          ? !isErr && status === "scheduled"
+          : !isErr && !/^new_context\s+refused\b/i.test(text.trim());
       const varInventory = formatVarsInventoryList(req.vars, false) || "none";
       return {
-        text: refused
-          ? text
-          : `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`,
+        text: shouldAppendVars
+          ? `${text}\n[Live VM variables at rollover (volatile unless Track B enabled): ${varInventory}]`
+          : text,
         isError: isErr,
       };
     }
