@@ -296,7 +296,7 @@ export class SessionController {
             "If nothing else needs attention, reply with one short status line and end your turn.\n" +
             lines.join("\n"),
           display: true,
-          details: { jobIds: active.map((j) => j.jobId) },
+          details: { piKind: "heartbeat", jobIds: active.map((j) => j.jobId) },
         },
         { triggerTurn: true, deliverAs: "followUp" },
       );

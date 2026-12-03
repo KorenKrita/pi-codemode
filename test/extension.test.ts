@@ -2898,6 +2898,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         const kaMsgs = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive");
         expect(kaMsgs.length).toBeGreaterThanOrEqual(1);
         expect(kaMsgs[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+        expect(kaMsgs[0]!.msg.details?.piKind).toBe("heartbeat");
         expect(kaMsgs[0]!.msg.content).toContain(jid);
         expect(kaMsgs[0]!.msg.content).toContain("Shell command (quiet)");
         expect(kaMsgs[0]!.msg.content).not.toContain("secret-cmd");
