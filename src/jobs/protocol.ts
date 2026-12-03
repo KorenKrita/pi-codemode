@@ -10,7 +10,11 @@ export type KillReason = "host_exit" | "timeout" | "requested" | "abort" | "supe
 export const DEFAULT_KILL_AFTER_MS = 3600_000;
 export const MAX_KILL_AFTER_MS = 14_400_000;
 export const DEFAULT_WAIT_FOR_MS = 45_000;
+export const TIMEOUT_WAIT_GRACE_MS = 5_000;
+export const MAX_TIMEOUT_LINKED_WAIT_MS = 30 * 60 * 1000;
 export const MAX_TAIL_BYTES = 64 * 1024;
+export const HEAD_CAPTURE_BYTES = 16 * 1024;
+export const MAX_OUTPUT_LOG_BYTES = 16 * MAX_TAIL_BYTES;
 
 export interface JobMetadata {
   jobId: string;
@@ -90,6 +94,7 @@ export interface ExitReceipt extends JobMetadata {
   adoptions: Adoption[];
   outputBytes?: number;
   truncated?: boolean;
+  logWrapped?: boolean;
 }
 
 export function resolveControlEndpoint(runDir: string, jobId: string): string {
@@ -205,12 +210,109 @@ export function sliceTail(buffer: Buffer, { lines, bytes = MAX_TAIL_BYTES }: Tai
   }
   let sliced = buffer.subarray(start);
   let text = sliced.toString("utf8");
-  while (Buffer.byteLength(text, "utf8") > limit && sliced.length > 0) {
-    sliced = sliced.subarray(1);
-    while (sliced.length > 0 && (sliced[0]! & 0xc0) === 0x80) {
-      sliced = sliced.subarray(1);
+  let byteLen = Buffer.byteLength(text, "utf8");
+  while (byteLen > limit && sliced.length > 0) {
+    // Invalid bytes expand to 3-byte U+FFFD each; advance proportionally to avoid O(N^2) re-decoding.
+    const step = Math.max(1, Math.ceil((byteLen - limit) / 3));
+    let drop = Math.min(sliced.length, step);
+    while (drop < sliced.length && (sliced[drop]! & 0xc0) === 0x80) {
+      drop++;
     }
+    sliced = sliced.subarray(drop);
     text = sliced.toString("utf8");
+    byteLen = Buffer.byteLength(text, "utf8");
   }
   return text;
+}
+
+export function sliceHead(buffer: Buffer, maxBytes: number): string {
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.trunc(maxBytes)) : MAX_TAIL_BYTES;
+  if (limit === 0 || buffer.length === 0) return "";
+  let end = Math.min(buffer.length, limit);
+  if (end < buffer.length) {
+    // Walk back to the start of the last UTF-8 sequence touching `end` so we never split a multi-byte char.
+    let i = end - 1;
+    let steps = 0;
+    while (i > 0 && steps < 3 && (buffer[i]! & 0xc0) === 0x80) {
+      i--;
+      steps++;
+    }
+    const lead = buffer[i]!;
+    const seqLen =
+      lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+    if (i + seqLen > end) {
+      end = i;
+    }
+  }
+  let sliced = buffer.subarray(0, end);
+  let text = sliced.toString("utf8");
+  let byteLen = Buffer.byteLength(text, "utf8");
+  while (byteLen > limit && sliced.length > 0) {
+    // Invalid bytes expand to 3-byte U+FFFD each; shrink proportionally so pathological buffers stay fast.
+    const step = Math.max(1, Math.ceil((byteLen - limit) / 3));
+    sliced = sliced.subarray(0, Math.max(0, sliced.length - step));
+    text = sliced.toString("utf8");
+    byteLen = Buffer.byteLength(text, "utf8");
+  }
+  return text;
+}
+
+export interface MiddleTruncateOptions {
+  totalBytes: number;
+  maxBytes?: number;
+  outputLogPath?: string;
+  logWrapped?: boolean;
+}
+
+export function formatMiddleTruncatedOutput(
+  headBuf: Buffer,
+  tailBuf: Buffer,
+  opts: MiddleTruncateOptions,
+): string {
+  const maxBytes = opts.maxBytes ?? MAX_TAIL_BYTES;
+  const totalBytes = Math.max(opts.totalBytes, headBuf.length, tailBuf.length);
+  if (totalBytes <= maxBytes && tailBuf.length === totalBytes) {
+    return sliceTail(tailBuf, { bytes: maxBytes });
+  }
+  const buildMarker = (omittedBytes: number): string => {
+    if (opts.outputLogPath) {
+      return opts.logWrapped
+        ? `… [${omittedBytes} bytes omitted; output exceeded 1 MiB log cap, rolled tail log: ${opts.outputLogPath}] …`
+        : `… [${omittedBytes} bytes omitted; full log (${totalBytes} bytes): ${opts.outputLogPath}] …`;
+    }
+    return `… [${omittedBytes} bytes omitted of ${totalBytes} bytes] …`;
+  };
+
+  // Reserve worst-case marker bytes (including surrounding newlines) so the final string stays <= maxBytes.
+  const maxMarkerBytes = Buffer.byteLength(`\n${buildMarker(totalBytes)}\n`, "utf8");
+  const availBytes = Math.max(0, maxBytes - maxMarkerBytes);
+  if (availBytes === 0) {
+    return sliceTail(tailBuf, { bytes: maxBytes });
+  }
+
+  const headBudget = headBuf.length > 0 ? Math.min(HEAD_CAPTURE_BYTES, Math.floor(availBytes / 4)) : 0;
+  let headText = headBudget > 0 ? sliceHead(headBuf, headBudget) : "";
+  if (headText && headBuf.length > Buffer.byteLength(headText, "utf8")) {
+    const lastNl = headText.lastIndexOf("\n");
+    if (lastNl >= 0 && lastNl >= Math.floor(headText.length / 2)) {
+      headText = headText.slice(0, lastNl + 1);
+    }
+  }
+  const headUsedBytes = Buffer.byteLength(headText, "utf8");
+
+  const tailBudget = Math.max(0, availBytes - headUsedBytes);
+  let tailText = tailBudget > 0 ? sliceTail(tailBuf, { bytes: tailBudget }) : "";
+  if (tailText && tailBuf.length > Buffer.byteLength(tailText, "utf8")) {
+    const firstNl = tailText.indexOf("\n");
+    if (firstNl >= 0 && firstNl < 256 && firstNl < tailText.length - 1) {
+      tailText = tailText.slice(firstNl + 1);
+    }
+  }
+  const tailUsedBytes = Buffer.byteLength(tailText, "utf8");
+
+  const omittedBytes = Math.max(0, totalBytes - headUsedBytes - tailUsedBytes);
+  const marker = buildMarker(omittedBytes);
+  const leadSep = headText && !headText.endsWith("\n") ? "\n" : "";
+  const trailSep = tailText && !tailText.startsWith("\n") ? "\n" : "";
+  return `${headText}${leadSep}${marker}${trailSep}${tailText}`;
 }

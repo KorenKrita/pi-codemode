@@ -850,6 +850,7 @@ export class SessionController {
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId, opts) => this.watchJobForWakeup(jobId, opts),
       onJobMarkQuiet: (jobId) => this.markJobQuiet(jobId),
+      isJobQuiet: (jobId) => this.quietJobIds.has(jobId),
       onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
       registerActiveJobLaunchListener: (cb) => {
         this.activeJobLaunchListener = cb;

@@ -779,4 +779,66 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("extendDefaultWallTimeout extends default cell wall deadline without overriding explicit // @options timeout_ms", async () => {
+    const client = new VmClient({
+      defaultWallTimeoutMs: 180,
+      bridge: async (op, args) => {
+        if (op === "sleep") {
+          const waitMs = Number(args[0] ?? 0);
+          client.extendDefaultWallTimeout(waitMs + 400);
+          await new Promise((r) => setTimeout(r, waitMs));
+          return undefined;
+        }
+        throw new Error(`unexpected op ${op}`);
+      },
+    });
+    try {
+      await client.ensureStarted();
+      // Default 180ms wall timeout is extended so a 320ms host wait succeeds
+      const okRes = await client.runCell({
+        source: `await sleep(320); return "extended-ok";`,
+      });
+      expect(okRes.ok, okRes.error).toBe(true);
+      expect(okRes.value).toBe("extended-ok");
+
+      // Explicit // @options: {"timeout_ms": 120} is strictly enforced and NOT extended
+      const cappedRes = await client.runCell({
+        source: `// @options: {"timeout_ms": 120}\nawait sleep(400); return "should-not-complete";`,
+      });
+      expect(cappedRes.ok).toBe(false);
+      expect(cappedRes.errorKind).toBe("timeout");
+
+      // Wall-clock extension uses monotonic clock and is immune to Date.now() forward/backward jumps (B3/B4)
+      const origDateNow = Date.now;
+      let skew = 0;
+      Date.now = () => origDateNow() + skew;
+      try {
+        let calls = 0;
+        const origBridge = (client as unknown as { bridge: (op: string, args: unknown[]) => Promise<unknown> }).bridge;
+        client.setBridge(async (op, args) => {
+          if (op === "sleep") {
+            calls++;
+            if (calls === 1) {
+              expect(client.extendDefaultWallTimeout(1200)).toBe(true);
+              skew = 600_000; // jump calendar clock forward 10 minutes
+              expect(client.extendDefaultWallTimeout(50)).toBe(false); // must NOT shorten existing monotonic deadline
+            }
+            await new Promise((r) => setTimeout(r, Number(args[0] ?? 0)));
+            return undefined;
+          }
+          return origBridge(op, args);
+        });
+        const monoRes = await client.runCell({
+          source: `await sleep(300); return "mono-ok";`,
+        });
+        expect(monoRes.ok, monoRes.error).toBe(true);
+        expect(monoRes.value).toBe("mono-ok");
+      } finally {
+        Date.now = origDateNow;
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
 });

@@ -112,6 +112,7 @@ export class VmClient {
   private startingPromise: Promise<VmInitInfo> | null = null;
   private reqSeq = 1;
   private disposed = false;
+  private activeWallExtender: ((minRemainingMs: number) => boolean) | null = null;
 
   constructor(options: VmClientOptions = {}) {
     this.execPath = options.execPath ?? process.execPath;
@@ -141,6 +142,18 @@ export class VmClient {
 
   get isRunning(): boolean {
     return this.child !== null && !this.disposed;
+  }
+
+  /**
+   * Extends the default wall-clock timeout for the currently running cell when an explicit
+   * shell `.timeout(ms)` or `.waitFor(ms)` legitimately needs longer than the default 120s.
+   * Never overrides an explicit `// @options: {"timeout_ms": ...}` or `options.wallTimeoutMs`.
+   */
+  extendDefaultWallTimeout(minRemainingMs: number): boolean {
+    if (!this.activeWallExtender || !Number.isFinite(minRemainingMs) || minRemainingMs <= 0) {
+      return false;
+    }
+    return this.activeWallExtender(minRemainingMs);
   }
 
   get info(): VmInitInfo | null {
@@ -316,7 +329,9 @@ export class VmClient {
     }
     this.currentKeepCallShadows = wrapped.keepCallShadows;
     const cpuBudgetMs = options.cpuBudgetMs ?? this.defaultCpuBudgetMs;
+    const explicitWallTimeout = options.wallTimeoutMs !== undefined || parsedOpts.options.timeout_ms !== undefined;
     const wallTimeoutMs = options.wallTimeoutMs ?? parsedOpts.options.timeout_ms ?? this.defaultWallTimeoutMs;
+    const MAX_WALL_EXTENSION_MS = 30 * 60 * 1000 + 30_000;
 
     const onAbort = (): void => {
       this.cancelCurrentCell();
@@ -328,6 +343,36 @@ export class VmClient {
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let wallTimedOut = false;
+    const cellStartedAt = performance.now();
+    let effectiveWallTimeoutMs = wallTimeoutMs;
+    let wallDeadline = wallTimeoutMs > 0 ? cellStartedAt + wallTimeoutMs : 0;
+
+    const armWallTimer = (delayMs: number): void => {
+      if (wallTimer) clearTimeout(wallTimer);
+      wallTimer = setTimeout(() => {
+        wallTimedOut = true;
+        this.cancelCurrentCell();
+        // Hard SIGKILL fallback if worker refuses to exit within 2s after cancel.
+        killTimer = setTimeout(() => {
+          this.killChildNow();
+        }, 2_000);
+      }, delayMs);
+    };
+
+    if (!explicitWallTimeout && wallTimeoutMs > 0) {
+      this.activeWallExtender = (minRemainingMs: number): boolean => {
+        if (wallTimedOut) return false;
+        const now = performance.now();
+        const clampedRemaining = Math.min(Math.trunc(minRemainingMs), MAX_WALL_EXTENSION_MS);
+        const maxAbsoluteDeadline = cellStartedAt + MAX_WALL_EXTENSION_MS;
+        const targetDeadline = Math.min(now + clampedRemaining, maxAbsoluteDeadline);
+        if (targetDeadline <= wallDeadline) return false;
+        wallDeadline = targetDeadline;
+        effectiveWallTimeoutMs = Math.max(effectiveWallTimeoutMs, Math.round(wallDeadline - cellStartedAt));
+        armWallTimer(Math.max(1, Math.ceil(wallDeadline - now)));
+        return true;
+      };
+    }
 
     try {
       const execPromise = this.sendRequest({
@@ -339,14 +384,7 @@ export class VmClient {
       }) as Promise<CellExecResult>;
 
       if (wallTimeoutMs > 0) {
-        wallTimer = setTimeout(() => {
-          wallTimedOut = true;
-          this.cancelCurrentCell();
-          // Hard SIGKILL fallback if worker refuses to exit within 2s after cancel.
-          killTimer = setTimeout(() => {
-            this.killChildNow();
-          }, 2_000);
-        }, wallTimeoutMs);
+        armWallTimer(wallTimeoutMs);
       }
 
       const result = await execPromise;
@@ -355,7 +393,7 @@ export class VmClient {
           ? {
               ...result,
               errorKind: "timeout" as const,
-              error: `Cell wall timeout exceeded (${wallTimeoutMs} ms); use $(cmd).background({ wake: true }) for long-running work or raise // @options: {"timeout_ms": ...}`,
+              error: `Cell wall timeout exceeded (${effectiveWallTimeoutMs} ms); use $(cmd).background({ wake: true }) for long-running work or raise // @options: {"timeout_ms": ...}`,
             }
           : result;
       let finalAdjusted = adjusted;
@@ -383,6 +421,7 @@ export class VmClient {
         ...(errorSnippetSource !== undefined ? { errorSnippetSource } : {}),
       };
     } finally {
+      this.activeWallExtender = null;
       if (wallTimer) clearTimeout(wallTimer);
       if (killTimer) clearTimeout(killTimer);
       if (options.signal) options.signal.removeEventListener("abort", onAbort);
@@ -551,7 +590,7 @@ export class VmClient {
             const errorProps: Record<string, unknown> = {};
             if (err && typeof err === "object") {
               const rec = err as Record<string, unknown>;
-              for (const key of ["code", "exitCode", "jobId", "status", "state", "killedBy", "signal", "toolName", "expectedHash", "actualHash", "truncated", "outputBytes"] as const) {
+              for (const key of ["code", "exitCode", "jobId", "status", "state", "killedBy", "signal", "toolName", "expectedHash", "actualHash", "truncated", "outputBytes", "outputLogPath"] as const) {
                 if (rec[key] !== undefined) errorProps[key] = rec[key];
               }
               if (typeof rec.output === "string") {

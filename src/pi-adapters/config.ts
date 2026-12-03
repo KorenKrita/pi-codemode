@@ -193,8 +193,8 @@ export function resolveCodemodeConfig(
     baseDir,
     jobRunDir,
     defaultWaitForMs:
-      typeof cm.defaultWaitForMs === "number" && cm.defaultWaitForMs > 0
-        ? cm.defaultWaitForMs
+      typeof cm.defaultWaitForMs === "number" && Number.isFinite(cm.defaultWaitForMs) && cm.defaultWaitForMs > 0
+        ? Math.min(Math.trunc(cm.defaultWaitForMs), 2_147_483_647)
         : 45_000,
     defaultCpuBudgetMs:
       typeof cm.defaultCpuBudgetMs === "number" && cm.defaultCpuBudgetMs > 0

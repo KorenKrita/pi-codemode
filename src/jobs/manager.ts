@@ -7,10 +7,11 @@ import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
-  checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint,
-  sliceTail, validateKillAfterMs, writeReceipt, type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt,
-  type HandoffReceipt, type JobMetadata, type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage,
-  type TailOptions,
+  checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
+  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, validateKillAfterMs,
+  writeReceipt,
+  type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
+  type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions,
 } from "./protocol.ts";
 
 function summarizeCommand(command: string): string {
@@ -109,6 +110,8 @@ export interface JobSnapshot {
 export type WaitResult = { outcome: "finished" | "pending" | "cancelled" } & JobSnapshot & {
   receipt?: ExitReceipt;
   tail?: string;
+  output?: string;
+  outputLogPath?: string;
 };
 
 type ControlCommand = ControlRequest extends infer R ? R extends ControlRequest ? Omit<R, "token"> : never : never;
@@ -271,8 +274,28 @@ export class JobManager {
     const result: WaitResult = { outcome: "finished", ...this.terminal(entry, receipt, owned) };
     if (owned) {
       result.receipt = receipt;
+      const logPath = join(entry.receiptDir, "output.log");
+      if (fileExists(logPath)) {
+        result.outputLogPath = logPath;
+      }
       try {
-        result.tail = this.readOutputLog(entry);
+        const tailBuf = this.readOutputLogTailBytes(entry);
+        const tailText = sliceTail(tailBuf);
+        result.tail = tailText;
+        if (receipt.truncated) {
+          const effectiveLogWrapped = Boolean(
+            receipt.logWrapped ||
+              (typeof receipt.outputBytes === "number" && receipt.outputBytes > MAX_OUTPUT_LOG_BYTES),
+          );
+          const headBuf = this.readHeadBytes(entry, receipt, effectiveLogWrapped);
+          result.output = formatMiddleTruncatedOutput(headBuf, tailBuf, {
+            totalBytes: receipt.outputBytes ?? tailBuf.length,
+            outputLogPath: result.outputLogPath,
+            logWrapped: effectiveLogWrapped,
+          });
+        } else {
+          result.output = tailText;
+        }
       } catch {
         // A missing or unreadable log must not hide the exit receipt.
       }
@@ -496,16 +519,75 @@ export class JobManager {
       : this.snapshot(entry, "unknown", false, undefined, this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds));
   }
 
-  private readOutputLog(entry: Entry, opts?: TailOptions): string {
+  private readOutputLogTailBytes(entry: Entry): Buffer {
     const fd = openSync(join(entry.receiptDir, "output.log"), "r");
     try {
       const size = fstatSync(fd).size;
       const bytes = Buffer.alloc(Math.min(size, MAX_TAIL_BYTES));
       const count = readSync(fd, bytes, 0, bytes.length, size - bytes.length);
-      return sliceTail(bytes.subarray(0, count), opts);
+      return bytes.subarray(0, count);
     } finally {
       closeSync(fd);
     }
+  }
+
+  private readHeadBytes(entry: Entry, _receipt: ExitReceipt, logWrapped: boolean): Buffer {
+    const srcPath = logWrapped
+      ? join(entry.receiptDir, "head.log")
+      : join(entry.receiptDir, "output.log");
+    try {
+      const fd = openSync(srcPath, "r");
+      try {
+        const size = fstatSync(fd).size;
+        const bytes = Buffer.alloc(Math.min(size, HEAD_CAPTURE_BYTES));
+        const count = readSync(fd, bytes, 0, bytes.length, 0);
+        return bytes.subarray(0, count);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return Buffer.alloc(0);
+    }
+  }
+
+  private readOutputLog(entry: Entry, opts?: TailOptions): string {
+    return sliceTail(this.readOutputLogTailBytes(entry), opts);
+  }
+
+  async getOutputLogPath(
+    jobId: string,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): Promise<string | undefined> {
+    let entry: Entry;
+    try {
+      entry = this.requireJob(jobId);
+    } catch {
+      return undefined;
+    }
+    let ownerBranchId: string;
+    const exit = this.exit(entry);
+    if (exit) {
+      ownerBranchId = exit.ownerBranchId;
+    } else {
+      ownerBranchId = entry.ownerBranchId;
+      try {
+        const response = await this.control(entry, { type: "status" });
+        if (response.type === "status") {
+          entry.ownerBranchId = response.ownerBranchId;
+          ownerBranchId = response.ownerBranchId;
+        }
+      } catch (error) {
+        if (!(error instanceof ControlUnavailable)) throw error;
+        const racedExit = this.exit(entry);
+        if (racedExit) ownerBranchId = racedExit.ownerBranchId;
+      }
+    }
+    if (!this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds)) {
+      return undefined;
+    }
+    const logPath = join(entry.receiptDir, "output.log");
+    return fileExists(logPath) ? logPath : undefined;
   }
 
   async tail(

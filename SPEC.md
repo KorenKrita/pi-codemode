@@ -311,11 +311,13 @@
 ### 6.1 嵌套 `bash` 启动与真实退出语义
 - `$` 通过嵌套 `bash`（`mode: "job"`）启动命令，保留 `bash` 权限门身份与 T3 原生 `command_execution` 子任务渲染。
 - **严禁伪造成功退出码**：由 `pi-codemode` 注册唯一的 job-mode `bash` 覆写（移除 `extensions/bg`），在 job 模式下 `exit_code` 允许缺省（已核实 T3 `adapter.ts` 读取 `structuredContent.exit_code ?? details.exitCode`，缺省时不展示退出码）。当嵌套 `bash` 仅完成后台作业启动并交回控制权时，必须展示 **`launched J7; exit unknown`**（绝不汇报合成的 exit 0）；真实退出状态与退出码由作业终态回执另行发布。
-- **失败输出截尾与报错预算**：非零退出（`EXIT_NONZERO`）在完成敏感信息脱敏后严格按 8192 UTF-8 字节截尾（不破坏多字节字符与行边界），以真实回执字节数与脱敏后字节数为准设置 `err.truncated` / `err.outputBytes`；未捕获的 `Command failed (...)` 报错在较紧 `max_output_tokens` 下由 `boundErrorText()` 保留首行错误头与末尾真实失败行。
+- **输出截断（留头留尾 + 落盘日志路径）与报错预算**：
+  - 正常/nothrow 返回在输出超过 64 KiB 时，按留头（约 16 KiB）+ 省略提示（含省略字节数与可读的 `outputLogPath`）+ 留尾（约 47 KiB）截断，总字节仍不超过 64 KiB，同时在返回对象上附带 `outputLogPath`（仅当前拥有者分支可见、`.quiet()` 下不暴露）；`output.log` 在 1 MiB 以内保留完整输出，超过 1 MiB 滚动为末尾 64 KiB 并另存 16 KiB `head.log` 且在回执标记 `logWrapped: true`。`handle.tail()` 保持纯尾语义不变。
+  - 非零退出（`EXIT_NONZERO`）在完成敏感信息脱敏后严格按 8192 UTF-8 字节截尾（不破坏多字节字符与行边界），以真实回执字节数与脱敏后字节数为准设置 `err.truncated` / `err.outputBytes`（并在非 quiet 时附带 `err.outputLogPath`）；未捕获的截断报错在摘要后附带日志路径提示，在较紧 `max_output_tokens` 下由 `boundErrorText()` 保留首行错误头与末尾真实失败行。
 
 ### 6.2 双时钟一策略（Two Clocks + One Policy）
-1. **`.timeout(ms)`（唯一含义 = 硬杀 `killAfterMs`）**：默认 60 分钟，硬上限 4 小时。到期由 supervisor 强制终止整个进程组。
-2. **`.waitFor(ms)`（观察预算 `waitForMs`）**：默认 45 秒。
+1. **`.timeout(ms)`（硬杀 `killAfterMs` + 同步等待窗联动）**：默认 60 分钟，硬上限 4 小时。到期由 supervisor 强制终止整个进程组。在未显式指定 `.waitFor()` / `.background()` 时，显式 `.timeout(ms)` 同时将本次同步观察窗抬升至 `max(defaultWaitForMs, min(timeoutMs + 5s, 30 min))`，并在未显式设置 `// @options: {"timeout_ms": ...}` 时同步顺延默认 120 秒 cell 墙钟上限（总上限 30m30s）。
+2. **`.waitFor(ms)`（观察预算 `waitForMs`）**：默认 45 秒；显式 `.waitFor(ms)`（含 `handle.waitFor(ms)`）超过默认观察窗时同样在未设 `// @options: {"timeout_ms": ...}` 时顺延默认 cell 墙钟上限。
    - **立即后台启动**：`await $(cmd).background({ wake: true })` 立即交回句柄，不封口，完成时请求在原会话的相应分支触发一次后续轮次；若调用方在通知投递前按作业 ID 或句柄查到该作业已结束，不重复通知。`jobs()` 只列状态，不撤销任何完成通知。`wake: false` 只交回句柄，后续查询或短等待也不会自动唤醒。`wake` 必须是布尔值；可先链式设置 `cwd`、`timeout` 和 `survive`。宿主退出后的存活策略与通知分开。
    - **兼容的显式 `.waitFor(0)`（启动时不登记完成唤醒）**：立即返回作业句柄，**不封口**当前 cell，脚本可继续执行后续逻辑；
    - **隐式默认观察预算到期**：**fail-closed 封口**当前 cell 后续所有副作用，宿主先调用一次 `globalThis.__cellPublish()` 保存封口前已初始化的绑定（见 §2.4），随后返回 `job_pending` 及本 cell 已启动的全部 job ID 列表；

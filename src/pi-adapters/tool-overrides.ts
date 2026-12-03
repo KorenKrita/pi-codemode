@@ -566,7 +566,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           jobId: handle.jobId,
           status: initial.status === "running" ? "running" : "detached",
           ...(handle.detached ? { detached: true } : {}),
-          output: initial.tail ?? "",
+          output: params.quiet ? "" : (initial.tail ?? ""),
         };
         return {
           content: [{ type: "text" as const, text }],
@@ -580,7 +580,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
 
       const exitCode = initial.receipt?.exitCode ?? null;
-      const output = initial.tail ?? "";
+      const tailOutput = initial.tail ?? "";
+      const output = initial.output ?? tailOutput;
       const killedBy = initial.receipt?.killedBy;
       const signalName = initial.receipt?.signal;
       const wasKilled = initial.status === "killed" || Boolean(killedBy) || Boolean(signalName);
@@ -594,8 +595,8 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const quiet = Boolean(params.quiet);
         let safeOutput = "";
         let outputClipped = false;
-        if (!quiet && output) {
-          let rawForRedaction = output;
+        if (!quiet && tailOutput) {
+          let rawForRedaction = tailOutput;
           let droppedLeadingFragment = false;
           if (initial.receipt?.truncated) {
             const firstNl = rawForRedaction.indexOf("\n");
@@ -639,12 +640,15 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             output: quiet ? "" : safeOutput,
             truncated: Boolean(initial.receipt?.truncated) || outputClipped,
             ...(typeof initial.receipt?.outputBytes === "number" ? { outputBytes: initial.receipt.outputBytes } : {}),
+            ...(initial.receipt?.logWrapped ? { logWrapped: true } : {}),
+            ...(!quiet && initial.outputLogPath ? { outputLogPath: initial.outputLogPath } : {}),
             ...(killedBy ? { killedBy } : {}),
             ...(initial.receipt?.signal ? { signal: initial.receipt.signal } : {}),
           },
         );
       }
 
+      const visibleOutput = params.quiet ? "" : output;
       const structured: Record<string, string | number | boolean | null> = {
         jobId: handle.jobId,
         status: initial.status,
@@ -656,15 +660,17 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
               killedBy: initial.receipt?.killedBy ?? null,
             }
           : {}),
-        output,
+        output: visibleOutput,
         truncated: Boolean(initial.receipt?.truncated),
         ...(typeof initial.receipt?.outputBytes === "number" ? { outputBytes: initial.receipt.outputBytes } : {}),
+        ...(initial.receipt?.logWrapped ? { logWrapped: true } : {}),
+        ...(!params.quiet && initial.outputLogPath ? { outputLogPath: initial.outputLogPath } : {}),
       };
       const completion = wasKilled
         ? `(${["terminated", killedBy ?? (initial.status === "killed" ? "killed" : undefined), signalName].filter(Boolean).join(": ")})`
         : `(exited ${exitCode ?? "unknown"})`;
       return {
-        content: [{ type: "text" as const, text: output || completion }],
+        content: [{ type: "text" as const, text: params.quiet ? `${completion} (quiet)` : (visibleOutput || completion) }],
         structuredContent: structured,
         details: {
           jobId: handle.jobId,

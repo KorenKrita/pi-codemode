@@ -5,8 +5,8 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  checkSurviveSupport, encodeJsonLine, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail,
-  validateKillAfterMs, writeReceipt,
+  checkSurviveSupport, encodeJsonLine, HEAD_CAPTURE_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES,
+  readJsonLines, resolveControlEndpoint, sliceTail, validateKillAfterMs, writeReceipt,
   type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
   type JobMetadata, type KillReason, type ParentMessage, type Policy, type SupervisorInit, type SupervisorMessage,
 } from "./protocol.ts";
@@ -32,9 +32,11 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   const emit = (msg: SupervisorMessage) => process.stdout.write(encodeJsonLine(msg));
   let policy: Policy = "attached";
   let handoff: HandoffReceipt | undefined;
+  let head = Buffer.alloc(0);
   let output = Buffer.alloc(0);
   let outputRevision = 0;
   let logBytes = 0;
+  let logWrapped = false;
   let totalOutputBytes = 0;
   let parentClosed = false;
   let shutdown: Promise<ExitReceipt> | undefined;
@@ -126,10 +128,18 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
         await drained;
         clearTimeout(drainTimer);
       }
+      if (logWrapped && head.length > 0) {
+        try {
+          writeFileSync(join(receiptDir, "head.log"), head, { mode: 0o600 });
+        } catch {
+          // Best-effort head capture must never block exit receipt creation.
+        }
+      }
       const receipt: ExitReceipt = {
         ...metadata, ...terminal, killedBy: stopping, elapsedMs: elapsed(), finishedAt: Date.now(), adoptions,
         outputBytes: totalOutputBytes,
         truncated: totalOutputBytes > MAX_TAIL_BYTES,
+        ...(logWrapped ? { logWrapped: true } : {}),
       };
       writeReceipt(join(receiptDir, "exit.json"), receipt);
       return receipt;
@@ -181,13 +191,18 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
 
   function capture(chunk: Buffer) {
     totalOutputBytes += chunk.length;
+    if (head.length < HEAD_CAPTURE_BYTES && chunk.length > 0) {
+      const need = HEAD_CAPTURE_BYTES - head.length;
+      head = head.length === 0 ? Buffer.from(chunk.subarray(0, need)) : Buffer.concat([head, chunk.subarray(0, need)]);
+    }
     const suffix = chunk.subarray(Math.max(0, chunk.length - MAX_TAIL_BYTES));
     output = Buffer.concat([output.subarray(Math.max(0, output.length + suffix.length - MAX_TAIL_BYTES)), suffix]);
     outputRevision++;
     try {
-      if (logBytes + chunk.length > 16 * MAX_TAIL_BYTES) {
+      if (logBytes + chunk.length > MAX_OUTPUT_LOG_BYTES) {
         writeFileSync(outputLogPath, output);
         logBytes = output.length;
+        logWrapped = true;
       } else {
         appendFileSync(outputLogPath, chunk);
         logBytes += chunk.length;

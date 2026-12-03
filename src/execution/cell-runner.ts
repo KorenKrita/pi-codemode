@@ -43,7 +43,12 @@ import {
   validateImageDecodable,
   validateImageStructure,
 } from "../files/index.ts";
-import { DEFAULT_WAIT_FOR_MS, type JobManager } from "../jobs/index.ts";
+import {
+  DEFAULT_WAIT_FOR_MS,
+  MAX_TIMEOUT_LINKED_WAIT_MS,
+  TIMEOUT_WAIT_GRACE_MS,
+  type JobManager,
+} from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { CellOptionsError, CellWrapError, RawBlockError } from "../source/index.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
@@ -131,6 +136,7 @@ export interface CellRunnerDeps {
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string, opts?: { quiet?: boolean }) => void;
   onJobMarkQuiet?: (jobId: string) => void;
+  isJobQuiet?: (jobId: string) => boolean;
   onJobCancelWakeup?: (jobId: string) => void;
   registerActiveJobLaunchListener?: (cb: ((jobId: string) => void) | null) => void;
   cwd: string;
@@ -282,6 +288,14 @@ export class CellRunner {
     let argRepairAttempts = 0;
     let lastFailedToolName: string | undefined;
     let lastFailedErrorCode: string | undefined;
+    const failedBashLogs = new Map<string, { path: string; wrapped: boolean }>();
+    const localQuietJobIds = new Set<string>();
+    const markQuietJob = (jobId: string): void => {
+      localQuietJobIds.add(jobId);
+      this.deps.onJobMarkQuiet?.(jobId);
+    };
+    const isQuietJob = (jobId: string): boolean =>
+      localQuietJobIds.has(jobId) || Boolean(this.deps.isJobQuiet?.(jobId));
     const preparedModifies = new Map<string, PreparedModify>();
     const launchedJobIds: string[] = [];
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -289,6 +303,7 @@ export class CellRunner {
     const adapters = this.deps.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
     let pendingTerminal: { kind: TerminalControlKind; adapter?: ToolAdapterSpec; args: unknown[] } | null = null;
     let jobPendingSeal = false;
+    let sealedWaitForMs = defaultWaitForMs;
     let recycleRequested = false;
 
     const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
@@ -448,6 +463,10 @@ export class CellRunner {
       else if (typeof det?.truncated === "boolean") props.truncated = det.truncated;
       if (typeof sc?.outputBytes === "number") props.outputBytes = sc.outputBytes;
       else if (typeof det?.outputBytes === "number") props.outputBytes = det.outputBytes;
+      if (typeof sc?.outputLogPath === "string") props.outputLogPath = sc.outputLogPath;
+      else if (typeof det?.outputLogPath === "string") props.outputLogPath = det.outputLogPath;
+      if (typeof sc?.logWrapped === "boolean") props.logWrapped = sc.logWrapped;
+      else if (typeof det?.logWrapped === "boolean") props.logWrapped = det.logWrapped;
       if (typeof det?.code === "string") props.code = det.code;
       if (typeof sc?.code === "string") props.code = sc.code;
       const txt = outcome.text;
@@ -816,8 +835,18 @@ export class CellRunner {
       });
       if (toolName === "bash") {
         const rec = structuredErr as unknown as Record<string, unknown>;
+        const isQuietBash = Boolean(runOpts?.quiet || (normalizedArgs && typeof normalizedArgs === "object" && (normalizedArgs as Record<string, unknown>).quiet === true));
+        if (isQuietBash) {
+          delete rec.outputLogPath;
+        }
         const failedJobId = typeof rec.jobId === "string" ? rec.jobId : errJobId;
-        if (failedJobId && (rec.truncated === undefined || rec.outputBytes === undefined)) {
+        if (isQuietBash && failedJobId) {
+          markQuietJob(failedJobId);
+        }
+        if (
+          failedJobId &&
+          (rec.truncated === undefined || rec.outputBytes === undefined || (!isQuietBash && rec.outputLogPath === undefined))
+        ) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const snap = await Promise.race([
             this.deps.jobManager
@@ -833,6 +862,17 @@ export class CellRunner {
             const receiptBytes = typeof snap.receipt.outputBytes === "number" ? snap.receipt.outputBytes : undefined;
             if (rec.outputBytes === undefined && receiptBytes !== undefined) {
               rec.outputBytes = receiptBytes;
+            }
+            if (rec.logWrapped === undefined && snap.receipt.logWrapped) {
+              rec.logWrapped = true;
+            }
+            if (!isQuietBash && rec.outputLogPath === undefined) {
+              const logPath = await this.deps.jobManager.getOutputLogPath?.(
+                failedJobId,
+                this.deps.branchId,
+                this.deps.branchAncestorIds,
+              );
+              if (logPath) rec.outputLogPath = logPath;
             }
             if (rec.truncated === undefined) {
               let clipped = Boolean(snap.receipt.truncated);
@@ -866,6 +906,9 @@ export class CellRunner {
           } else if (rec.truncated === undefined && typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
             rec.truncated = true;
           }
+        }
+        if (!isQuietBash && failedJobId && typeof rec.outputLogPath === "string" && rec.truncated === true) {
+          failedBashLogs.set(failedJobId, { path: rec.outputLogPath, wrapped: Boolean(rec.logWrapped) });
         }
       }
       throw structuredErr;
@@ -1140,6 +1183,18 @@ export class CellRunner {
             return triggerTerminalControl(termKind, [toolArgs], terminalAdapter);
           }
           const outcome = await runNestedTool(toolName, "tool", toolArgs, undefined, extraOpts);
+          if (
+            toolName === "bash" &&
+            toolArgs &&
+            typeof toolArgs === "object" &&
+            (toolArgs as Record<string, unknown>).quiet === true
+          ) {
+            const sc = outcome.structuredContent;
+            const det = outcome.details;
+            const jid =
+              typeof sc?.jobId === "string" ? sc.jobId : typeof det?.jobId === "string" ? det.jobId : undefined;
+            if (jid) markQuietJob(jid);
+          }
           return unwrapToolOutcome(outcome);
         }
 
@@ -1818,7 +1873,14 @@ export class CellRunner {
         case "shell": {
           const cfg = (args[0] ?? {}) as ShellBuilderConfig;
           const explicitWaitFor = cfg.waitForMs !== undefined;
-          const waitForMs = cfg.waitForMs ?? defaultWaitForMs;
+          const timeoutLinkedWait =
+            cfg.timeoutMs !== undefined && !explicitWaitFor && cfg.backgroundWake === undefined
+              ? Math.max(defaultWaitForMs, Math.min(cfg.timeoutMs + TIMEOUT_WAIT_GRACE_MS, MAX_TIMEOUT_LINKED_WAIT_MS))
+              : undefined;
+          const waitForMs = cfg.waitForMs ?? timeoutLinkedWait ?? defaultWaitForMs;
+          if ((timeoutLinkedWait !== undefined || (explicitWaitFor && waitForMs > 0)) && waitForMs > 0) {
+            this.deps.vm.extendDefaultWallTimeout?.(waitForMs + 15_000);
+          }
           const outcome = await runNestedTool(
             "bash",
             "shell",
@@ -1840,9 +1902,13 @@ export class CellRunner {
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
           if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
           if (cfg.quiet && jobId) {
-            this.deps.onJobMarkQuiet?.(jobId);
+            markQuietJob(jobId);
           }
-          const safeSc = cfg.quiet && sc && typeof sc === "object" ? { ...sc, output: "" } : sc;
+          const safeSc = (() => {
+            if (!cfg.quiet || !sc || typeof sc !== "object") return sc;
+            const { outputLogPath: _dropLogPath, ...rest } = sc as Record<string, unknown>;
+            return { ...rest, output: "" };
+          })();
 
           const status = sc.status as string | undefined;
           const pending = status === "running" || status === "detached";
@@ -1866,6 +1932,7 @@ export class CellRunner {
               admission.close("wait_for_seal", `job_pending:${jobId ?? "unknown"}`);
               ledger.abandonAllInFlight("implicit waitFor budget expired");
               jobPendingSeal = true;
+              sealedWaitForMs = waitForMs;
               await this.deps.vm.sealCurrentCell("wait_for_seal");
               return new Promise<never>(() => {});
             }
@@ -1877,11 +1944,22 @@ export class CellRunner {
           if (cfg.mode === "json") {
             if (sc.truncated) {
               const bytesInfo = typeof sc.outputBytes === "number" ? ` (${sc.outputBytes} bytes)` : "";
+              const logPath = typeof sc.outputLogPath === "string" ? sc.outputLogPath : undefined;
+              const logHint =
+                logPath && !sc.logWrapped
+                  ? `full log: ${logPath} (use read.json(${JSON.stringify(logPath)}))`
+                  : "redirect to a file and use read.json()";
               throw Object.assign(
                 new Error(
-                  `bash .json(): output exceeded the 64 KiB tail cap${bytesInfo} and was truncated; redirect to a file and use read.json()`,
+                  `bash .json(): output exceeded the 64 KiB cap${bytesInfo} and was truncated; ${logHint}`,
                 ),
-                { code: "TRUNCATED_OUTPUT", toolName: "bash", truncated: true, outputBytes: sc.outputBytes },
+                {
+                  code: "TRUNCATED_OUTPUT",
+                  toolName: "bash",
+                  truncated: true,
+                  outputBytes: sc.outputBytes,
+                  ...(logPath ? { outputLogPath: logPath } : {}),
+                },
               );
             }
             try {
@@ -1900,7 +1978,7 @@ export class CellRunner {
             return wrapShell("value", trimmed === "" ? [] : trimmed.split(/\r?\n/));
           }
           if (cfg.quiet && sc && typeof sc === "object") {
-            return { ...sc, output: "" };
+            return safeSc;
           }
           return sc;
         }
@@ -1946,6 +2024,9 @@ export class CellRunner {
           } else {
             ms = Math.trunc(args[1]);
           }
+          if (args[1] !== undefined && ms > 0) {
+            this.deps.vm.extendDefaultWallTimeout?.(ms + 15_000);
+          }
           const waitRes = await this.deps.jobManager.waitFor(
             jobId,
             ms,
@@ -1953,14 +2034,27 @@ export class CellRunner {
             this.deps.branchId,
             this.deps.branchAncestorIds,
           );
+          const quietJob = isQuietJob(jobId);
           if (waitRes.outcome !== "finished") {
-            this.deps.onJobWatchForWakeup?.(jobId);
+            this.deps.onJobWatchForWakeup?.(jobId, quietJob ? { quiet: true } : undefined);
           } else {
             this.deps.onJobCancelWakeup?.(jobId);
             if (waitRes.status === "killed") {
               const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId });
               ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
             }
+          }
+          if (quietJob) {
+            // Preserve handle.waitFor() readability of captured tail without leaking outputLogPath or path-bearing markers.
+            const { outputLogPath: _dropLogPath, tail: rawTail, output: _dropMiddle, ...rest } = waitRes;
+            return compactJobSnapshot({
+              ...rest,
+              ...(rawTail !== undefined ? { output: rawTail } : {}),
+            });
+          }
+          if (waitRes.output !== undefined) {
+            const { tail: _dupTail, ...rest } = waitRes;
+            return compactJobSnapshot(rest);
           }
           return compactJobSnapshot(waitRes);
         }
@@ -2764,7 +2858,7 @@ export class CellRunner {
     if (jobPendingSeal) {
       const sections: string[] = [];
       if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
-      sections.push(`job_pending: implicit observation budget (${defaultWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
+      sections.push(`job_pending: implicit observation budget (${sealedWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
       if (argRepairNotices.length > 0) {
         sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
       }
@@ -2831,11 +2925,16 @@ export class CellRunner {
           )
         : "";
       const errMsg = boundErrorText(rawErrMsg, cellExec.maxOutputTokens);
+      const failedJobHeaderMatch = /^(?:Error:\s*)?Command failed \(job=([^,\n)]+)/.exec(rawErrMsg);
+      const matchedBashLog = failedJobHeaderMatch?.[1] ? failedBashLogs.get(failedJobHeaderMatch[1]) : undefined;
+      const logPathNote = matchedBashLog
+        ? `\n${matchedBashLog.wrapped ? "Rolled tail output log" : "Full output log"}: ${matchedBashLog.path}`
+        : "";
       const discarded =
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
-      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${discarded}`);
+      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${discarded}`);
       if (argRepairNotices.length > 0) {
         sections.push(
           `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`,
@@ -2846,7 +2945,7 @@ export class CellRunner {
     }
 
     const finalText = sections.join("\n\n") || "(no output)";
-    const deliveredText = cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens) : finalText;
+    const deliveredText = cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens, true) : finalText;
     recordCellSummary({
       ok: cellExec.ok,
       text: deliveredText,
@@ -2949,16 +3048,50 @@ function isReadOnlyLedgerToolCall(
 }
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 
-function boundGuestText(text: string, maxOutputTokens?: number): string {
-  if (maxOutputTokens !== undefined && maxOutputTokens > 0) {
-    const charBudget = Math.max(128, Math.floor(maxOutputTokens * 4));
-    if (text.length <= charBudget) return text;
-    const notice = `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`;
+function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false): string {
+  const charBudget =
+    maxOutputTokens !== undefined && maxOutputTokens > 0
+      ? Math.max(128, Math.floor(maxOutputTokens * 4))
+      : DEFAULT_MAX_OUTPUT_CHARS;
+  if (text.length <= charBudget) return text;
+  const noticeCore =
+    maxOutputTokens !== undefined && maxOutputTokens > 0
+      ? `… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`
+      : `… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
+  if (!keepTail) {
+    const notice = `\n${noticeCore}`;
     return sliceCodePointsAtOffsets(text, 0, Math.max(0, charBudget - notice.length)) + notice;
   }
-  if (text.length <= DEFAULT_MAX_OUTPUT_CHARS) return text;
-  const notice = `\n… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
-  return sliceCodePointsAtOffsets(text, 0, Math.max(0, DEFAULT_MAX_OUTPUT_CHARS - notice.length)) + notice;
+  const notice = `\n${noticeCore}\n`;
+  const avail = Math.max(0, charBudget - notice.length);
+  if (avail < 32) {
+    return sliceCodePointsAtOffsets(text, 0, avail) + `\n${noticeCore}`;
+  }
+  // Keep head (~18K under default 48K cap so a 16 KiB bash head + omission path stays intact) and tail.
+  const baseHeadChars =
+    maxOutputTokens !== undefined && maxOutputTokens > 0
+      ? Math.floor(avail * 0.4)
+      : Math.min(18_000, Math.floor(avail * 0.4));
+  const baseTailChars = avail - baseHeadChars;
+  let effectiveNotice = notice;
+  let effectiveAvail = avail;
+  const omittedSlice = text.slice(baseHeadChars, Math.max(baseHeadChars, text.length - baseTailChars));
+  const logMarkerMatch = /… \[\d+ bytes omitted; [^\n]+?output\.log\] …/.exec(omittedSlice);
+  if (logMarkerMatch) {
+    const candidateNotice = `\n${noticeCore}\n${logMarkerMatch[0]}\n`;
+    if (charBudget - candidateNotice.length >= 64) {
+      effectiveNotice = candidateNotice;
+      effectiveAvail = charBudget - candidateNotice.length;
+    }
+  }
+  const headChars =
+    maxOutputTokens !== undefined && maxOutputTokens > 0
+      ? Math.floor(effectiveAvail * 0.4)
+      : Math.min(18_000, Math.floor(effectiveAvail * 0.4));
+  const tailChars = effectiveAvail - headChars;
+  const head = sliceCodePointsAtOffsets(text, 0, headChars);
+  const tail = tailChars > 0 ? sliceCodePointsAtOffsets(text, text.length - tailChars, text.length) : "";
+  return `${head}${effectiveNotice}${tail}`;
 }
 
 function boundErrorText(text: string, maxOutputTokens?: number): string {

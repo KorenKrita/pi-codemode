@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { checkSurviveSupport, JobManager, resolveControlEndpoint, type ExitReceipt, type HandoffReceipt } from "../src/jobs/index.ts";
-import { encodeJsonLine, readJsonLines, writeReceipt, type SupervisorInit, type SupervisorMessage } from "../src/jobs/protocol.ts";
+import { encodeJsonLine, formatMiddleTruncatedOutput, MAX_TAIL_BYTES, readJsonLines, sliceHead, sliceTail, writeReceipt, type SupervisorInit, type SupervisorMessage } from "../src/jobs/protocol.ts";
 
 let runDir: string;
 let jobs: JobManager;
@@ -356,4 +356,116 @@ posix("state-machine: adopt succeeds when called during supervisor finish() tear
   expect(adoption).toMatchObject({ fromBranchId: "A", toBranchId: "B", note: "adopted during teardown" });
   const exit = readReceipt<ExitReceipt>(receiptPath(job.jobId, "exit.json"));
   expect(exit).toMatchObject({ ownerBranchId: "B", killedBy: "timeout", adoptions: [adoption] });
+});
+
+test("sliceHead and formatMiddleTruncatedOutput preserve UTF-8 boundaries, head/tail, and log path hint", () => {
+  const utf8 = Buffer.from("界界界ABC", "utf8"); // 3+3+3+3 = 12 bytes
+  expect(sliceHead(utf8, 1)).toBe("");
+  expect(sliceHead(utf8, 2)).toBe("");
+  expect(sliceHead(utf8, 3)).toBe("界");
+  expect(sliceHead(utf8, 5)).toBe("界");
+  expect(sliceHead(utf8, 10)).toBe("界界界A");
+
+  const headBuf = Buffer.from("HEAD_LINE_1\n" + "h".repeat(120) + "\nHEAD_LINE_2\n", "utf8");
+  const tailBuf = Buffer.from("TAIL_LINE_1\n" + "t".repeat(120) + "\nTAIL_FINAL\n", "utf8");
+  const fullHint = formatMiddleTruncatedOutput(headBuf, tailBuf, {
+    totalBytes: 200_000,
+    maxBytes: 300,
+    outputLogPath: "/tmp/job/output.log",
+    logWrapped: false,
+  });
+  expect(Buffer.byteLength(fullHint, "utf8")).toBeLessThanOrEqual(300);
+  expect(fullHint).toContain("HEAD_LINE_1");
+  expect(fullHint).toContain("TAIL_FINAL");
+  expect(fullHint).toContain("full log (200000 bytes): /tmp/job/output.log");
+
+  const wrappedHint = formatMiddleTruncatedOutput(headBuf, tailBuf, {
+    totalBytes: 2_000_000,
+    maxBytes: 300,
+    outputLogPath: "/tmp/job/output.log",
+    logWrapped: true,
+  });
+  expect(Buffer.byteLength(wrappedHint, "utf8")).toBeLessThanOrEqual(300);
+  expect(wrappedHint).toContain("HEAD_LINE_1");
+  expect(wrappedHint).toContain("TAIL_FINAL");
+  expect(wrappedHint).toContain("output exceeded 1 MiB log cap");
+
+  // Invalid-byte stream stays bounded and avoids O(N^2) in both sliceHead and sliceTail (A5/B7)
+  const invalid = Buffer.alloc(64 * 1024, 0xff);
+  const t0 = performance.now();
+  const slicedInvalidHead = sliceHead(invalid, 16 * 1024);
+  const slicedInvalidTail = sliceTail(invalid, { bytes: 32 * 1024 });
+  const invalidElapsedMs = performance.now() - t0;
+  expect(Buffer.byteLength(slicedInvalidHead, "utf8")).toBeLessThanOrEqual(16 * 1024);
+  expect(Buffer.byteLength(slicedInvalidTail, "utf8")).toBeLessThanOrEqual(32 * 1024);
+  expect(invalidElapsedMs).toBeLessThan(200);
+
+  // Non-truncated input never duplicates head and tail
+  const small = Buffer.from("only-once\n", "utf8");
+  expect(formatMiddleTruncatedOutput(small, small, { totalBytes: small.length, maxBytes: 1024 })).toBe("only-once\n");
+});
+
+posix("middle-truncated output keeps head+tail and full outputLogPath (<=1 MiB) and head.log fallback (>1 MiB)", async () => {
+  // 1. 90 KiB output (between 64 KiB and 1 MiB): output.log has full content
+  const midJob = await jobs.launch({
+    command: `python3 -c 'import sys; sys.stdout.write("MID_HEAD_MARKER\\n"); sys.stdout.write("M"*60000 + "\\nMID_CENTER_SECRET\\n" + "N"*60000 + "\\n"); sys.stdout.write("MID_TAIL_MARKER\\n")'`,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(midJob.initial.outcome).toBe("finished");
+  expect(midJob.initial.receipt?.truncated).toBe(true);
+  expect(midJob.initial.receipt?.logWrapped).toBeUndefined();
+  expect(midJob.initial.outputLogPath).toBe(receiptPath(midJob.jobId, "output.log"));
+  expect(Buffer.byteLength(midJob.initial.output ?? "", "utf8")).toBeLessThanOrEqual(MAX_TAIL_BYTES);
+  expect(midJob.initial.output).toContain("MID_HEAD_MARKER");
+  expect(midJob.initial.output).toContain("MID_TAIL_MARKER");
+  expect(midJob.initial.output).toContain("full log");
+  expect(midJob.initial.output).toContain(midJob.initial.outputLogPath!);
+  // Middle marker is omitted from preview but preserved in full disk log
+  expect(midJob.initial.output).not.toContain("MID_CENTER_SECRET");
+  expect(readFileSync(midJob.initial.outputLogPath!, "utf8")).toContain("MID_CENTER_SECRET");
+  // handle.tail() stays pure-tail (no head marker)
+  expect(await midJob.tail({ lines: 2 })).toContain("MID_TAIL_MARKER");
+  expect(await midJob.tail({ lines: 2 })).not.toContain("MID_HEAD_MARKER");
+  // Other branches must not see outputLogPath
+  const foreignWait = await jobs.waitFor(midJob.jobId, 200, undefined, "B");
+  expect(foreignWait.outputLogPath).toBeUndefined();
+  expect(foreignWait.output).toBeUndefined();
+
+  // 2. > 1 MiB output: output.log stays <= 1 MiB, head.log preserves head marker
+  const bigJob = await jobs.launch({
+    command: `python3 -c 'import sys; sys.stdout.write("BIG_HEAD_MARKER\\n"); sys.stdout.write(("x"*1023 + "\\n") * 1200); sys.stdout.write("BIG_TAIL_MARKER\\n")'`,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(bigJob.initial.outcome).toBe("finished");
+  expect(bigJob.initial.receipt?.truncated).toBe(true);
+  expect(bigJob.initial.receipt?.logWrapped).toBe(true);
+  expect(statSync(receiptPath(bigJob.jobId, "output.log")).size).toBeLessThanOrEqual(1024 * 1024);
+  expect(existsSync(receiptPath(bigJob.jobId, "head.log"))).toBe(true);
+  expect(Buffer.byteLength(bigJob.initial.output ?? "", "utf8")).toBeLessThanOrEqual(MAX_TAIL_BYTES);
+  expect(bigJob.initial.output).toContain("BIG_HEAD_MARKER");
+  expect(bigJob.initial.output).toContain("BIG_TAIL_MARKER");
+  expect(bigJob.initial.output).toContain("output exceeded 1 MiB log cap, rolled tail log:");
+});
+
+posix("getOutputLogPath refreshes live ownerBranchId after adopt by another manager (B11)", async () => {
+  const job = await jobs.launch({
+    command: "echo live-adopt; sleep 30",
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 0,
+    survive: true,
+  });
+  const peer = new JobManager({ runDir });
+  try {
+    await peer.adopt(job.jobId, "B", "transfer ownership");
+    expect(await peer.getOutputLogPath(job.jobId, "B")).toBe(receiptPath(job.jobId, "output.log"));
+    expect(await jobs.getOutputLogPath(job.jobId, "B")).toBe(receiptPath(job.jobId, "output.log"));
+    expect(await jobs.getOutputLogPath(job.jobId, "A")).toBeUndefined();
+  } finally {
+    await peer.kill(job.jobId, "B").catch(() => {});
+  }
 });

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile, chmod , mkdir, realpath, symlink } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition, ToolLoadout } from "@earendil-works/pi-coding-agent";
-import { createPiCodemodeExtension } from "../src/index.ts";
+import { createPiCodemodeExtension, resolveCodemodeConfig } from "../src/index.ts";
 
 // Import Pi's REAL NestedCallRecorder to verify A12/B11 zero-plaintext-preimage guarantee!
 const { NestedCallRecorder } = (await import(
@@ -3979,6 +3979,264 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await controller.recordOwnFileMutation(latePath, undefined, oldGen);
       const rB7 = await codemodeTool.execute("st-b7-2", { code: `return "poll";` }, undefined, undefined, askCtx);
       expect(rB7.content[0]?.type === "text" ? rB7.content[0].text : "").toContain("late.txt (modified)");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("explicit .timeout(ms) links sync wait window past defaultWaitForMs and middle-truncates >64 KiB output with outputLogPath", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-timeout-trunc-"));
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        defaultWaitForMs: 150,
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+      },
+    };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const codemodeTool = mock.tools.get("codemode")!;
+    const ctx = mock.makeCtx() as any;
+
+    try {
+      // 1. Without .timeout(), command longer than defaultWaitForMs (150ms) seals with job_pending
+      const rSealed = await codemodeTool.execute(
+        "tl-seal",
+        { code: `const r = await $("sleep 0.35; echo NEVER_REACHED"); return r.output;` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const sealedText = rSealed.content[0]?.type === "text" ? rSealed.content[0].text : "";
+      expect(sealedText).toContain("job_pending: implicit observation budget (150ms) expired");
+
+      // 2. With .timeout(1200) (no .waitFor()), sync wait window lifts automatically and returns full result
+      const rLinked = await codemodeTool.execute(
+        "tl-linked-ok",
+        { code: `const r = await $("sleep 0.35; printf LINKED_DONE").timeout(1200); return { code: r.exitCode, out: r.output };` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const linkedParsed = JSON.parse(rLinked.content[0]?.type === "text" ? rLinked.content[0].text : "{}");
+      expect(linkedParsed).toEqual({ code: 0, out: "LINKED_DONE" });
+
+      // 3. With .timeout(300) when command exceeds 300ms (still > defaultWaitForMs=150ms), throws ETIMEDOUT rather than job_pending
+      const rTimedOut = await codemodeTool.execute(
+        "tl-etimedout",
+        { code: `try { await $("sleep 5").timeout(300); return { ok: true }; } catch (e) { return { code: e.code, killedBy: e.killedBy }; }` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const timedOutParsed = JSON.parse(rTimedOut.content[0]?.type === "text" ? rTimedOut.content[0].text : "{}");
+      expect(timedOutParsed).toEqual({ code: "ETIMEDOUT", killedBy: "timeout" });
+
+      // 4. Explicit .waitFor(50) overrides .timeout(1200) linkage and returns running handle without sealing
+      const rExplicitWait = await codemodeTool.execute(
+        "tl-explicit-wait",
+        { code: `const h = await $("sleep 0.4; echo EXP").timeout(1200).waitFor(50); const done = await h.waitFor(2000); return { initialState: h.state, finalOutcome: done.outcome, out: done.output.trim(), hasDupTail: Object.keys(done).includes("tail"), tailFn: typeof done.tail };` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const expWaitParsed = JSON.parse(rExplicitWait.content[0]?.type === "text" ? rExplicitWait.content[0].text : "{}");
+      expect(expWaitParsed).toEqual({ initialState: "running", finalOutcome: "finished", out: "EXP", hasDupTail: false, tailFn: "function" });
+
+      // 5. Explicit // @options: {"timeout_ms": 80} is NOT bypassed by .timeout(1200)
+      const rHardCap = await codemodeTool.execute(
+        "tl-hard-cap",
+        { code: `// @options: {"timeout_ms": 80}\nawait $("sleep 0.5").timeout(1200);` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const hardCapText = rHardCap.content[0]?.type === "text" ? rHardCap.content[0].text : "";
+      expect(hardCapText).toContain("Cell wall timeout exceeded");
+
+      // 6. >64 KiB output: middle-truncated head+tail + readable outputLogPath, JSON TRUNCATED_OUTPUT carries logPath, quiet omits logPath
+      const rBig = await codemodeTool.execute(
+        "tl-big-out",
+        {
+          code: `
+            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"HEAD_TOKEN\\\\n\\"); sys.stdout.write(\\"A\\"*60000 + \\"\\\\nMIDDLE_NEEDLE\\\\n\\" + \\"B\\"*60000 + \\"\\\\n\\"); sys.stdout.write(\\"TAIL_TOKEN\\\\n\\")'";
+            const ok = await $(cmd);
+            const fullText = await read(ok.outputLogPath);
+            const quiet = await $(cmd).quiet();
+            const directQuiet = await tools.bash({ command: cmd, quiet: true, waitForMs: 5000 });
+            let jsonErr;
+            try { await $(cmd).json(); } catch (e) { jsonErr = { code: e.code, logPath: e.outputLogPath, msg: String(e.message) }; }
+            let nzErr;
+            try { await $(cmd + "; exit 7"); } catch (e) { nzErr = { code: e.code, truncated: e.truncated, logPath: e.outputLogPath }; }
+            return {
+              truncated: ok.truncated,
+              hasHead: ok.output.includes("HEAD_TOKEN"),
+              hasTail: ok.output.includes("TAIL_TOKEN"),
+              previewHasMiddle: ok.output.includes("MIDDLE_NEEDLE"),
+              hasLogHint: ok.output.includes(ok.outputLogPath),
+              fullHasMiddle: fullText.includes("MIDDLE_NEEDLE"),
+              quietHasLogPath: "outputLogPath" in quiet,
+              quietOutput: quiet.output,
+              directQuietHasLogPath: Boolean(directQuiet && typeof directQuiet === "object" && "outputLogPath" in directQuiet),
+              directQuietOutput: directQuiet && typeof directQuiet === "object" ? directQuiet.output : String(directQuiet),
+              jsonErr,
+              nzErr,
+            };
+          `,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const bigParsed = JSON.parse(rBig.content[0]?.type === "text" ? rBig.content[0].text : "{}");
+      expect(bigParsed.truncated).toBe(true);
+      expect(bigParsed.hasHead).toBe(true);
+      expect(bigParsed.hasTail).toBe(true);
+      expect(bigParsed.previewHasMiddle).toBe(false);
+      expect(bigParsed.hasLogHint).toBe(true);
+      expect(bigParsed.fullHasMiddle).toBe(true);
+      expect(bigParsed.quietHasLogPath).toBe(false);
+      expect(bigParsed.quietOutput).toBe("");
+      expect(bigParsed.directQuietHasLogPath).toBe(false);
+      expect(bigParsed.directQuietOutput).toBe("");
+      expect(bigParsed.jsonErr.code).toBe("TRUNCATED_OUTPUT");
+      expect(typeof bigParsed.jsonErr.logPath).toBe("string");
+      expect(bigParsed.jsonErr.msg).toContain(bigParsed.jsonErr.logPath);
+      expect(bigParsed.nzErr.code).toBe("EXIT_NONZERO");
+      expect(bigParsed.nzErr.truncated).toBe(true);
+      expect(typeof bigParsed.nzErr.logPath).toBe("string");
+
+      // 7. Uncaught truncated EXIT_NONZERO appends "Full output log: <path>" to the cell error summary,
+      //    matches only the failing header jobId (never an unrelated jobId printed in stderr), and preserves rethrown first error (B12)
+      const rUncaught = await codemodeTool.execute(
+        "tl-uncaught-log",
+        { code: `await $("python3 -c 'import sys; sys.stdout.write(\\"X\\"*10000 + \\"\\\\nBOOM\\\\n\\"); sys.exit(9)'");` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const uncaughtText = rUncaught.content[0]?.type === "text" ? rUncaught.content[0].text : "";
+      expect(uncaughtText).toContain("Full output log:");
+      expect(uncaughtText).toContain("output.log");
+
+      const rMisleadingJobId = await codemodeTool.execute(
+        "tl-b12-mislead",
+        {
+          code: `
+            let firstId = "";
+            try { await $("python3 -c 'import sys; sys.stdout.write(\\"X\\"*10000); sys.exit(2)'"); } catch (e) { firstId = e.jobId; }
+            await $("printf 'see job=" + firstId + "\\n'; exit 5");
+          `,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const misleadText = rMisleadingJobId.content[0]?.type === "text" ? rMisleadingJobId.content[0].text : "";
+      expect(misleadText).not.toContain("Full output log:");
+
+      const rRethrowFirst = await codemodeTool.execute(
+        "tl-b12-rethrow",
+        {
+          code: `
+            let firstErr;
+            try { await $("python3 -c 'import sys; sys.stdout.write(\\"X\\"*10000); sys.exit(2)'"); } catch (e) { firstErr = e; }
+            try { await $("python3 -c 'import sys; sys.stdout.write(\\"Y\\"*10000); sys.exit(3)'"); } catch {}
+            throw firstErr;
+          `,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const rethrowText = rRethrowFirst.content[0]?.type === "text" ? rRethrowFirst.content[0].text : "";
+      expect(rethrowText).toContain("Full output log:");
+
+      // 8. Quiet job observed via subsequent handle.waitFor() omits outputLogPath and path-bearing markers (B10)
+      const rQuietLater = await codemodeTool.execute(
+        "tl-b10-quiet-wait",
+        {
+          code: `
+            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"Q_HEAD\\\\n\\" + \\"q\\"*80000 + \\"\\\\nQ_TAIL\\\\n\\")'";
+            const qh = await $(cmd).quiet().waitFor(0);
+            const done = await qh.waitFor(5000);
+            return {
+              hasLogPath: "outputLogPath" in done,
+              hasPathMarker: String(done.output).includes("output.log"),
+              hasTail: String(done.output).includes("Q_TAIL"),
+            };
+          `,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(JSON.parse(rQuietLater.content[0]?.type === "text" ? rQuietLater.content[0].text : "{}")).toEqual({
+        hasLogPath: false,
+        hasPathMarker: false,
+        hasTail: true,
+      });
+
+      // 9. Returning >48K middle-truncated $(cmd).text() preserves head, outputLogPath marker, AND tail under default 48K guest cap
+      const rDirectText = await codemodeTool.execute(
+        "tl-direct-text-48k",
+        {
+          code: `return await $("python3 -c 'import sys; sys.stdout.write(\\"DIRECT_HEAD\\\\n\\"); sys.stdout.write(\\"A\\"*60000 + \\"\\\\nMIDDLE\\\\n\\" + \\"B\\"*60000 + \\"\\\\n\\"); sys.stdout.write(\\"DIRECT_TAIL\\\\n\\")'").text();`,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const directText = rDirectText.content[0]?.type === "text" ? rDirectText.content[0].text : "";
+      expect(directText.length).toBeLessThanOrEqual(48_000);
+      expect(directText).toContain("DIRECT_HEAD");
+      expect(directText).toContain("output.log");
+      expect(directText).toContain("DIRECT_TAIL");
+
+      // 10. Preceding text() + >48K middle-truncated $(cmd).text() still preserves head, output.log marker, AND tail (R2 B4/A8)
+      const rPrefixedText = await codemodeTool.execute(
+        "tl-prefixed-48k",
+        {
+          code: `text("phase-1: " + "p".repeat(4096)); return await $("python3 -c 'import sys; sys.stdout.write(\\"PRE_HEAD\\\\n\\"); sys.stdout.write(\\"A\\"*60000 + \\"\\\\nMIDDLE\\\\n\\" + \\"B\\"*60000 + \\"\\\\n\\"); sys.stdout.write(\\"PRE_TAIL\\\\n\\")'").text();`,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const prefixedText = rPrefixedText.content[0]?.type === "text" ? rPrefixedText.content[0].text : "";
+      expect(prefixedText.length).toBeLessThanOrEqual(48_000);
+      expect(prefixedText).toContain("phase-1:");
+      expect(prefixedText).toContain("PRE_HEAD");
+      expect(prefixedText).toContain("output.log");
+      expect(prefixedText).toContain("PRE_TAIL");
+
+      // 11. Failed quiet job observed afterward via job(id).waitFor() still strips outputLogPath & path-bearing marker (R2 A5/B2)
+      const rFailedQuiet = await codemodeTool.execute(
+        "tl-failed-quiet-wait",
+        {
+          code: `
+            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"QF_HEAD\\\\n\\" + \\"q\\"*80000 + \\"\\\\nQF_TAIL\\\\n\\"); sys.exit(4)'";
+            let id = "";
+            try { await $(cmd).quiet(); } catch (e) { id = e.jobId; }
+            const d = await job(id).waitFor(5000);
+            return { hasLogPath: "outputLogPath" in d, hasMarker: String(d.output).includes("output.log"), hasTail: String(d.output).includes("QF_TAIL") };
+          `,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(JSON.parse(rFailedQuiet.content[0]?.type === "text" ? rFailedQuiet.content[0].text : "{}")).toEqual({
+        hasLogPath: false,
+        hasMarker: false,
+        hasTail: true,
+      });
+
+      // 12. Oversized defaultWaitForMs in settings is clamped to max valid int32 waitForMs (R2 B1)
+      const clampedCfg = resolveCodemodeConfig({ codemode: { defaultWaitForMs: 2_147_483_648 } });
+      expect(clampedCfg.defaultWaitForMs).toBe(2_147_483_647);
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
