@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type {
@@ -152,6 +154,7 @@ export class SessionController {
   private lastActivityAt = Date.now();
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private keepAliveInFlight = false;
+  private storagePruneScheduled = false;
   constructor(
     pi: ExtensionAPI,
     config: CodemodeConfig,
@@ -556,6 +559,14 @@ export class SessionController {
     }
     this.branchId = sm.getLeafId?.() ?? "root";
     this.latestBranchEntries = sm.getBranch?.() ?? [];
+    if (!this.storagePruneScheduled && !this.disposed) {
+      this.storagePruneScheduled = true;
+      const activeSeg = sanitizeSessionSegment(this.sessionId);
+      void Promise.allSettled([
+        pruneExpiredSessionDirs({ rootDir: join(this.config.baseDir, "jobs"), activeSegment: activeSeg, checkLiveJobs: true }),
+        pruneExpiredSessionDirs({ rootDir: join(this.config.baseDir, "undo"), activeSegment: activeSeg, checkLiveJobs: false }),
+      ]);
+    }
   }
 
   extractBranchHistoricalTools(entries: readonly RawBranchEntry[]): string[] {
@@ -1403,4 +1414,117 @@ function formatVarsInventoryList(
 function formatVarsInventoryLine(vars: readonly VarSummary[]): string | null {
   const list = formatVarsInventoryList(vars, true);
   return list ? `Live codemode VM variables: ${list}` : null;
+}
+
+export const STORAGE_RETENTION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isPidAlive(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists under another user; only ESRCH proves it is gone.
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+async function inspectDirNewestMtime(dirPath: string, depth: number): Promise<number> {
+  let newest = 0;
+  try {
+    const st = await lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return Number.POSITIVE_INFINITY;
+    newest = st.mtimeMs;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+  let entries;
+  try {
+    entries = await readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+  for (const ent of entries) {
+    const full = join(dirPath, ent.name);
+    try {
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) return Number.POSITIVE_INFINITY;
+      if (st.mtimeMs > newest) newest = st.mtimeMs;
+      if (st.isDirectory() && depth > 0) {
+        const sub = await inspectDirNewestMtime(full, depth - 1);
+        if (sub > newest) newest = sub;
+      }
+    } catch {
+      return Number.POSITIVE_INFINITY;
+    }
+  }
+  return newest;
+}
+
+async function hasLiveSurvivingJob(sessionJobsDir: string): Promise<boolean> {
+  let jobDirs;
+  try {
+    jobDirs = await readdir(sessionJobsDir, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  for (const ent of jobDirs) {
+    if (!ent.isDirectory()) continue;
+    const jobDir = join(sessionJobsDir, ent.name);
+    const handoffPath = join(jobDir, "handoff.json");
+    const exitPath = join(jobDir, "exit.json");
+    if (!existsSync(handoffPath) || existsSync(exitPath)) continue;
+    try {
+      const raw = await readFile(handoffPath, "utf8");
+      const firstLine = raw.split(/\r?\n/).find((l) => l.trim().length > 0);
+      if (!firstLine) return true;
+      const parsed = JSON.parse(firstLine) as { supervisorPid?: unknown; pid?: unknown; childPid?: unknown };
+      if (isPidAlive(parsed.supervisorPid) || isPidAlive(parsed.pid) || isPidAlive(parsed.childPid)) {
+        return true;
+      }
+    } catch {
+      // Conservative: keep unreadable in-flight handoff receipts.
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Best-effort cleanup of expired per-session subdirectories under `jobs/` or `undo/`.
+ * Never touches `activeSegment`, symlinks, directories modified within `ttlMs`,
+ * or job directories containing a still-running surviving job.
+ */
+export async function pruneExpiredSessionDirs(opts: {
+  rootDir: string;
+  activeSegment: string;
+  ttlMs?: number;
+  nowMs?: number;
+  checkLiveJobs?: boolean;
+}): Promise<number> {
+  const ttlMs = opts.ttlMs ?? STORAGE_RETENTION_TTL_MS;
+  const cut = (opts.nowMs ?? Date.now()) - ttlMs;
+  let entries;
+  try {
+    entries = await readdir(opts.rootDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const ent of entries) {
+    if (ent.name === opts.activeSegment) continue;
+    const full = join(opts.rootDir, ent.name);
+    try {
+      const st = await lstat(full);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      const newest = await inspectDirNewestMtime(full, 2);
+      if (newest > cut) continue;
+      if (opts.checkLiveJobs && (await hasLiveSurvivingJob(full))) continue;
+      await rm(full, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      // Best-effort cleanup: ignore transient concurrent removals.
+    }
+  }
+  return removed;
 }

@@ -79,6 +79,7 @@ export interface SnapshotStoreOptions {
 }
 
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const STAGED_TTL_MS = 60 * 60 * 1000;
 const GLOBAL_CAP_BYTES = 1024 ** 3;
 const MAX_PER_SESSION = 3;
 const DIGEST_BYTES = 32;
@@ -360,7 +361,9 @@ export class SnapshotStore {
   }
 
   private async prune(key: Buffer, preferredImage: string, preferredMapping?: string): Promise<void> {
-    const cut = Date.now() - TTL_MS;
+    const now = Date.now();
+    const cut = now - TTL_MS;
+    const stagedCut = now - STAGED_TTL_MS;
     const mappings = await this.readMappings(key);
     const referenced = new Set(mappings.filter(({ mapping }) => Math.min(mapping.committedAt, mapping.blobCreatedAt) > cut)
       .map(({ mapping }) => this.blobName(mapping.sessionId, mapping.blobNonce)));
@@ -375,7 +378,8 @@ export class SnapshotStore {
     for (const file of images) {
       const session = file.name.slice(0, 64);
       const count = sessions.get(session) ?? 0;
-      if (file.mtime <= cut || size + file.size > GLOBAL_CAP_BYTES ||
+      const expired = file.dir === "staged" ? file.mtime <= stagedCut : file.mtime <= cut;
+      if (expired || size + file.size > GLOBAL_CAP_BYTES ||
           (file.dir === "blobs" && (!referenced.has(file.name) || count >= MAX_PER_SESSION))) {
         await removeFile(file.path);
       } else {

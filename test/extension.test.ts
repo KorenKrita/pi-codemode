@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile, chmod , mkdir, realpath, symlink } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile, chmod, mkdir, realpath, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition, ToolLoadout } from "@earendil-works/pi-coding-agent";
 import { createPiCodemodeExtension, resolveCodemodeConfig } from "../src/index.ts";
+import { pruneExpiredSessionDirs } from "../src/pi-adapters/session-controller.ts";
 
 // Import Pi's REAL NestedCallRecorder to verify A12/B11 zero-plaintext-preimage guarantee!
 const { NestedCallRecorder } = (await import(
@@ -4338,6 +4339,68 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rLegRef.content[0]?.type === "text" ? rLegRef.content[0].text : "").not.toContain("Live VM variables at rollover");
     } finally {
       await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("pruneExpiredSessionDirs removes >7d inactive jobs/undo dirs while protecting active session, recent dirs, and live surviving jobs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-prune-dirs-"));
+    try {
+      const jobsRoot = join(dir, "jobs");
+      const undoRoot = join(dir, "undo");
+      const nowMs = Date.now();
+      const oldDate = new Date(nowMs - 8 * 24 * 60 * 60 * 1000);
+      const freshDate = new Date(nowMs - 2 * 24 * 60 * 60 * 1000);
+
+      // 1. Old completed job session -> should be pruned
+      const oldJobDir = join(jobsRoot, "sess-old", "job1");
+      await mkdir(oldJobDir, { recursive: true });
+      await writeFile(join(oldJobDir, "exit.json"), '{"exitCode":0}\n');
+      await utimes(join(oldJobDir, "exit.json"), oldDate, oldDate);
+      await utimes(oldJobDir, oldDate, oldDate);
+      await utimes(join(jobsRoot, "sess-old"), oldDate, oldDate);
+
+      // 2. Old active session -> must NOT be pruned
+      const activeJobDir = join(jobsRoot, "sess-active", "job1");
+      await mkdir(activeJobDir, { recursive: true });
+      await writeFile(join(activeJobDir, "exit.json"), '{"exitCode":0}\n');
+      await utimes(join(activeJobDir, "exit.json"), oldDate, oldDate);
+      await utimes(activeJobDir, oldDate, oldDate);
+      await utimes(join(jobsRoot, "sess-active"), oldDate, oldDate);
+
+      // 3. Old session with a LIVE surviving job (handoff.json pointing to current process.pid, no exit.json) -> must NOT be pruned
+      const liveJobDir = join(jobsRoot, "sess-live", "job1");
+      await mkdir(liveJobDir, { recursive: true });
+      await writeFile(join(liveJobDir, "handoff.json"), JSON.stringify({ supervisorPid: process.pid }) + "\n");
+      await utimes(join(liveJobDir, "handoff.json"), oldDate, oldDate);
+      await utimes(liveJobDir, oldDate, oldDate);
+      await utimes(join(jobsRoot, "sess-live"), oldDate, oldDate);
+
+      // 4. Recent session -> must NOT be pruned
+      const freshJobDir = join(jobsRoot, "sess-fresh", "job1");
+      await mkdir(freshJobDir, { recursive: true });
+      await writeFile(join(freshJobDir, "exit.json"), '{"exitCode":0}\n');
+      await utimes(join(freshJobDir, "exit.json"), freshDate, freshDate);
+
+      // 5. Undo dirs: old pruned, active kept
+      await mkdir(join(undoRoot, "sess-old"), { recursive: true });
+      await writeFile(join(undoRoot, "sess-old", "a.undo"), "old");
+      await utimes(join(undoRoot, "sess-old", "a.undo"), oldDate, oldDate);
+      await utimes(join(undoRoot, "sess-old"), oldDate, oldDate);
+
+      await mkdir(join(undoRoot, "sess-active"), { recursive: true });
+      await writeFile(join(undoRoot, "sess-active", "b.undo"), "act");
+      await utimes(join(undoRoot, "sess-active", "b.undo"), oldDate, oldDate);
+      await utimes(join(undoRoot, "sess-active"), oldDate, oldDate);
+
+      const jobsRemoved = await pruneExpiredSessionDirs({ rootDir: jobsRoot, activeSegment: "sess-active", nowMs, checkLiveJobs: true });
+      const undoRemoved = await pruneExpiredSessionDirs({ rootDir: undoRoot, activeSegment: "sess-active", nowMs, checkLiveJobs: false });
+
+      expect(jobsRemoved).toBe(1);
+      expect(undoRemoved).toBe(1);
+      expect((await readdir(jobsRoot)).sort()).toEqual(["sess-active", "sess-fresh", "sess-live"]);
+      expect((await readdir(undoRoot)).sort()).toEqual(["sess-active"]);
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

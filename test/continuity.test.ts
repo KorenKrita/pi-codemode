@@ -469,4 +469,33 @@ describe("Track B", () => {
     await lockedStore.purgeAll();
     for (const dir of ["staged", "blobs", "mappings"]) expect(await readdir(join(root, dir))).toEqual([]);
   }));
+
+  test("prunes orphan staged snapshots older than 1 hour while keeping committed blobs younger than 7 days", async () => {
+    await withTemp(async (root) => {
+      const store = new SnapshotStore({ baseDir: join(root, "snap"), keyStore });
+      await commit(store, "committed-2h", "sess-a");
+      await store.stageSnapshot({
+        sessionId: "sess-a",
+        invocationNonce: "orphan-2h",
+        metadata: { ...metadata, cellCallId: "orphan-2h" },
+        snapshotBytes: Buffer.from("orphan-heap"),
+      });
+
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const blobs = await readdir(join(root, "snap", "blobs"));
+      const stagedBefore = await readdir(join(root, "snap", "staged"));
+      expect(blobs).toHaveLength(1);
+      expect(stagedBefore).toHaveLength(1);
+
+      await utimes(join(root, "snap", "blobs", blobs[0]!), twoHoursAgo, twoHoursAgo);
+      await utimes(join(root, "snap", "staged", stagedBefore[0]!), twoHoursAgo, twoHoursAgo);
+
+      await commit(store, "fresh", "sess-b");
+
+      const stagedAfter = await readdir(join(root, "snap", "staged"));
+      const blobsAfter = await readdir(join(root, "snap", "blobs"));
+      expect(stagedAfter).toEqual([]);
+      expect(blobsAfter).toHaveLength(2);
+    });
+  });
 });
