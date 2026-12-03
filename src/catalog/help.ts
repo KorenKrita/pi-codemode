@@ -107,7 +107,7 @@ const GLOBALS = {
   mcp: ["mcp(name: string)", TOPICS.mcp],
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
-  new_context: ["new_context(opts?: NewContextOptions)", "Schedule a context switch and end this cell."],
+  new_context: ["new_context(opts?: NewContextOptions)", "Preview/paginate a context outline or submit a handoff to schedule a context rollover and seal this cell."],
   notes: ["notes(args?: Record<string, unknown>)", "Access session notes."],
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
