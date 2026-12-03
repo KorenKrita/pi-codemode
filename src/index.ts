@@ -128,14 +128,18 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     pi.on("agent_settled", () => {
       controller.handleAgentSettled();
     });
-    // Listen to pi-note-context idleTidy busy/idle signals (SPEC §1.5 & §6.4)
-    pi.events?.on?.("pi-note-context:busy", () => {
-      controller.setNoteContextBusy(true);
-    });
-    pi.events?.on?.("pi-note-context:idle", () => {
-      controller.setNoteContextBusy(false);
+    // Listen to pi-curate busy/idle signals (with legacy pi-note-context fallback; SPEC §1.5 & §6.4)
+    const onRolloverBusy = () => {
+      controller.setCurateBusy(true);
+    };
+    const onRolloverIdle = () => {
+      controller.setCurateBusy(false);
       controller.flushJobWakeups();
-    });
+    };
+    pi.events?.on?.("pi-curate:busy", onRolloverBusy);
+    pi.events?.on?.("pi-curate:idle", onRolloverIdle);
+    pi.events?.on?.("pi-note-context:busy", onRolloverBusy);
+    pi.events?.on?.("pi-note-context:idle", onRolloverIdle);
 
     pi.on("session_start", async (event, ctx) => {
       if (config.inT3 && config.t3KeepAliveMs >= T3_IDLE_CUTOFF_MS) {
@@ -174,7 +178,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       return { customInstructions: existing ? `${existing}\n\n${inv}` : inv };
     });
 
-    // Expose live vars() inventory to pi-note-context during context rollover (SPEC §3.4)
+    // Expose live vars() inventory to pi-curate / pi-note-context during context rollover (SPEC §3.4)
     pi.events?.on?.("pi-codemode:query-vars", (payload: unknown) => {
       if (payload && typeof payload === "object" && typeof (payload as { reply?: unknown }).reply === "function") {
         void controller.getVarsInventoryLine().then(

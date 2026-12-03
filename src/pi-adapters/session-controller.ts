@@ -145,8 +145,8 @@ export class SessionController {
   private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
   private initBannerPending: string | null = null;
 
-  // Coordination with pi-note-context idleTidy (SPEC §1.5 & §6.4)
-  private noteContextBusy = false;
+  // Coordination with pi-curate (and legacy pi-note-context) rollover/idleTidy (SPEC §1.5 & §6.4)
+  private curateBusy = false;
   private pendingWakeups: PendingWakeupNotice[] = [];
   // T3 25-minute idle keepalive while background jobs are running (SPEC §6.4)
   private lastActivityAt = Date.now();
@@ -248,7 +248,7 @@ export class SessionController {
       this.lastActivityAt = Date.now();
       return;
     }
-    if (this.noteContextBusy) return;
+    if (this.curateBusy) return;
     if (Date.now() - this.lastActivityAt < this.config.t3KeepAliveMs) return;
     this.keepAliveInFlight = true;
     const tickSessionId = this.sessionId;
@@ -266,7 +266,7 @@ export class SessionController {
         this.shutdownAbort.signal.aborted ||
         this.sessionId !== tickSessionId ||
         this.activeCodemodeCallId !== null ||
-        this.noteContextBusy ||
+        this.curateBusy ||
         Date.now() - this.lastActivityAt < this.config.t3KeepAliveMs
       ) {
         return;
@@ -471,8 +471,8 @@ export class SessionController {
     }
   }
 
-  setNoteContextBusy(busy: boolean): void {
-    this.noteContextBusy = busy;
+  setCurateBusy(busy: boolean): void {
+    this.curateBusy = busy;
   }
 
   enqueueJobWakeup(notice: PendingWakeupNotice): void {
@@ -485,13 +485,13 @@ export class SessionController {
     if (tagged.sessionId !== this.sessionId) return;
     if (this.suppressedWakeupJobs.has(tagged.jobId)) return;
     this.pendingWakeups.push(tagged);
-    if (!this.noteContextBusy && this.activeCodemodeCallId === null) {
+    if (!this.curateBusy && this.activeCodemodeCallId === null) {
       this.flushJobWakeups();
     }
   }
 
   /**
-   * Drains queued job completion wakeups ONLY when pi-note-context reports idle
+   * Drains queued job completion wakeups ONLY when pi-curate / pi-note-context reports idle
    * AND no codemode cell is actively running (eliminating load-order deadlock on
    * TIDY_CONTINUE and mid-cell waitFor() observation races, SPEC §1.5 & §6.4).
    */
@@ -499,7 +499,7 @@ export class SessionController {
     if (
       this.disposed ||
       this.shutdownAbort.signal.aborted ||
-      this.noteContextBusy ||
+      this.curateBusy ||
       this.activeCodemodeCallId !== null ||
       this.pendingWakeups.length === 0
     ) {
@@ -911,7 +911,7 @@ export class SessionController {
       this.activeCodemodeCallId = prevOuter;
       this.touchActivity();
       this.currentActiveKeepMap = prevKeepMap;
-      if (this.activeCodemodeCallId === null && !this.noteContextBusy) {
+      if (this.activeCodemodeCallId === null && !this.curateBusy) {
         this.flushJobWakeups();
       }
     }

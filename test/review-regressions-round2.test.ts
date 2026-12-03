@@ -583,10 +583,10 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(treeRes?.customInstructions).toContain("Live codemode VM variables:");
 
       // B4-INC1 / A8: wakeups filtered by branch/session and cleared on reset/shutdown
-      controller.setNoteContextBusy(true);
+      controller.setCurateBusy(true);
       controller.enqueueJobWakeup({ jobId: "j-other", text: "stale", sessionId: "sess-1", ownerBranchId: "sibling-branch" });
       controller.enqueueJobWakeup({ jobId: "j-mine", text: "ok", sessionId: "sess-1", ownerBranchId: "leaf-1" });
-      controller.setNoteContextBusy(false);
+      controller.setCurateBusy(false);
       const flushed = controller.flushJobWakeups();
       expect(flushed).toBe(1);
       expect(sentMessages.map((m) => m.msg.details.jobId)).toEqual(["j-mine"]);

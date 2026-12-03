@@ -350,7 +350,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         expect(bad.text).toContain("wake must be a boolean");
         expect(bad.ledger.some(e => e.toolName === "bash")).toBe(false);
       }
-      mock.eventsBus.emit("pi-note-context:busy");
+      mock.eventsBus.emit("pi-curate:busy");
       const launched = await cell("launch", `const silent = await $('sleep 0.1; echo silent').background({wake:false});
         const probe = await job(silent.jobId).waitFor(1);
         const old = await $('echo legacy').waitFor(0);
@@ -366,7 +366,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const until = Date.now() + 3_000;
       do {
         await Bun.sleep(20);
-        mock.eventsBus.emit("pi-note-context:idle");
+        mock.eventsBus.emit("pi-curate:idle");
       } while (!mock.sentMessages.length && Date.now() < until);
       const settled = await cell("settled", "return [await silent.waitFor(1000), await old.waitFor(1000)]");
       expect(settled.ok, settled.text).toBe(true);
@@ -434,7 +434,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     });
   }
 
-  test("sole job-mode bash override emits 'launched <id>; exit unknown' with exit_code omitted, and pi-note-context:idle drains wakeups", async () => {
+  test("sole job-mode bash override emits 'launched <id>; exit unknown' with exit_code omitted, and pi-curate:idle drains wakeups", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-bash-"));
     const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
     const mock = createMockPi(dir, settings);
@@ -453,17 +453,17 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect((res.structuredContent as Record<string, unknown>).exit_code).toBeUndefined();
       expect((res.details as Record<string, unknown>).exitCode).toBeUndefined();
 
-      // Verify pi-note-context busy/idle coordination never drops or deadlocks job wakeup
-      mock.eventsBus.emit("pi-note-context:busy");
+      // Verify pi-curate busy/idle coordination never drops or deadlocks job wakeup
+      mock.eventsBus.emit("pi-curate:busy");
       controller.enqueueJobWakeup({ jobId: "J1", text: "Job J1 finished" });
       expect(mock.sentMessages).toHaveLength(0);
 
-      // Even if agent_settled fires while note-context is still busy, wakeup stays queued
+      // Even if agent_settled fires while pi-curate is still busy, wakeup stays queued
       await mock.emitEvent("agent_settled", { type: "agent_settled", aborted: false }, mock.makeCtx());
       expect(mock.sentMessages).toHaveLength(0);
 
-      // When pi-note-context transitions to idle and emits pi-note-context:idle, wakeup delivers immediately!
-      mock.eventsBus.emit("pi-note-context:idle");
+      // When pi-curate transitions to idle and emits pi-curate:idle, wakeup delivers immediately!
+      mock.eventsBus.emit("pi-curate:idle");
       expect(mock.sentMessages).toHaveLength(1);
       expect(mock.sentMessages[0]!.msg.content).toBe("Job J1 finished");
     } finally {
@@ -2874,7 +2874,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
-  test("T3 25-minute keepalive fires while background jobs run, respects pi-note-context busy & quiet redaction, and stays off outside T3 or when disabled", async () => {
+  test("T3 25-minute keepalive fires while background jobs run, respects pi-curate busy & quiet redaction, and stays off outside T3 or when disabled", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cm-t3-keepalive-"));
     try {
       // 1. Inside T3 (T3_MCP_URL set) with short test interval: fires keepalive while job runs and stops when job ends
@@ -2902,13 +2902,13 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         expect(kaMsgs[0]!.msg.content).toContain("Shell command (quiet)");
         expect(kaMsgs[0]!.msg.content).not.toContain("secret-cmd");
 
-        // While pi-note-context is busy, keepalive must NOT fire
-        mockT3.eventsBus.emit("pi-note-context:busy");
+        // While pi-curate is busy, keepalive must NOT fire
+        mockT3.eventsBus.emit("pi-curate:busy");
         const countBeforeBusy = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length;
         await new Promise((r) => setTimeout(r, 150));
         const countDuringBusy = mockT3.sentMessages.filter((m) => m.msg?.customType === "pi-codemode:keepalive").length;
         expect(countDuringBusy).toBe(countBeforeBusy);
-        mockT3.eventsBus.emit("pi-note-context:idle");
+        mockT3.eventsBus.emit("pi-curate:idle");
 
         // Wait for job to exit and verify keepalive stops firing
         await new Promise((r) => setTimeout(r, 250));
