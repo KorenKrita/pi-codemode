@@ -187,4 +187,46 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test("caches Keychain key with defensive copy, coalesces concurrent reads, and invalidates on deleteKey/invalidateCache", async () => {
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+    let currentHex = key1.toString("hex");
+    let findCount = 0;
+    const store = createSystemKeyStore({ platform: "darwin", service: "svc-cache", account: "acct-cache" }, async (args) => {
+      if (args[0] === "find-generic-password") {
+        findCount++;
+        await new Promise((r) => setTimeout(r, 10));
+        return { stdout: `${currentHex}\n` };
+      }
+      if (args[0] === "delete-generic-password") {
+        currentHex = key2.toString("hex");
+        return { stdout: "" };
+      }
+      throw new Error(`Unexpected command: ${args.join(" ")}`);
+    });
+
+    const [a, b] = await Promise.all([store.getOrCreateKey(), store.getOrCreateKey()]);
+    expect(findCount).toBe(1);
+    expect(a.equals(key1)).toBe(true);
+    expect(b.equals(key1)).toBe(true);
+
+    // Mutating returned buffer must not corrupt cached key
+    a.fill(0);
+    const c = await store.getOrCreateKey();
+    expect(findCount).toBe(1);
+    expect(c.equals(key1)).toBe(true);
+
+    // invalidateCache forces fresh lookup
+    store.invalidateCache?.();
+    const d = await store.getOrCreateKey();
+    expect(findCount).toBe(2);
+    expect(d.equals(key1)).toBe(true);
+
+    // deleteKey invalidates cache and picks up rotated key
+    await store.deleteKey();
+    const e = await store.getOrCreateKey();
+    expect(findCount).toBe(3);
+    expect(e.equals(key2)).toBe(true);
+  });
 });

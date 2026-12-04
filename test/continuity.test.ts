@@ -498,4 +498,65 @@ describe("Track B", () => {
       expect(blobsAfter).toHaveLength(2);
     });
   });
+
+  test("staged precompressedBoundGzip roundtrips and rejects on-disk tampering despite in-memory receipt", async () => {
+    await withTemp(async (root) => {
+      const { compressGzipLevel1 } = await import("../src/crypto/index.ts");
+      const { computeSnapshotMetadataHash } = await import("../src/continuity/snapshot-store.ts");
+      const { readFile, writeFile } = await import("node:fs/promises");
+      const store = new SnapshotStore({ baseDir: join(root, "snap"), keyStore });
+
+      // 1. Valid precompressed fast-path roundtrip
+      const rawHeap = Buffer.from("precompressed-heap-payload");
+      const m1 = { ...metadata, cellCallId: "pre-1" };
+      const bound1 = Buffer.concat([Buffer.from(computeSnapshotMetadataHash(m1), "hex"), rawHeap]);
+      await store.stageSnapshot({
+        sessionId: "sess-pre",
+        invocationNonce: "nonce-pre-1",
+        metadata: m1,
+        precompressedBoundGzip: compressGzipLevel1(bound1),
+      });
+      await store.commitSnapshotMapping({
+        ...m1,
+        sessionId: "sess-pre",
+        branchEntryId: "entry-pre-1",
+        invocationNonce: "nonce-pre-1",
+      });
+      const found = await store.findExactRestorableCheckpoint({
+        branchEntries: [
+          { role: "assistant", entryId: "asst-1", toolCalls: [{ toolCallId: "pre-1", name: "codemode" }] },
+          { role: "toolResult", entryId: "entry-pre-1", toolCallId: "pre-1" },
+        ],
+        sessionId: "sess-pre",
+        expectedFingerprints: m1.fingerprints,
+        expectedRewriterHash: m1.rewriterHash,
+        expectedBranchHelpersHash: m1.branchHelpersHash,
+        expectedPersonalLibHash: m1.personalLibHash,
+        expectedTrustContext: m1.trustContext,
+      });
+      expect(found.ok).toBe(true);
+      if (found.ok) expect(Buffer.from(found.snapshotBytes).equals(rawHeap)).toBe(true);
+
+      // 2. Tampering staged file on disk invalidates SHA-256 receipt and fails authentication
+      const m2 = { ...metadata, cellCallId: "pre-2" };
+      await store.stageSnapshot({
+        sessionId: "sess-pre",
+        invocationNonce: "nonce-pre-2",
+        metadata: m2,
+        snapshotBytes: Buffer.from("authentic-heap"),
+      });
+      const stagedPath = join(root, "snap", "staged", "nonce-pre-2.enc");
+      const diskBytes = await readFile(stagedPath);
+      diskBytes[diskBytes.length - 1] = diskBytes[diskBytes.length - 1]! ^ 0xff;
+      await writeFile(stagedPath, diskBytes);
+      await expect(
+        store.commitSnapshotMapping({
+          ...m2,
+          sessionId: "sess-pre",
+          branchEntryId: "entry-pre-2",
+          invocationNonce: "nonce-pre-2",
+        }),
+      ).rejects.toThrow(/authentication failed/i);
+    });
+  });
 });

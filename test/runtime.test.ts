@@ -841,4 +841,42 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client.dispose();
     }
   });
+
+  test("direct restoreSnapshot works without prior ensureStarted and cachedMeta stays accurate across forget/evalInternal/restore", async () => {
+    const client1 = new VmClient();
+    const client2 = new VmClient();
+    try {
+      await client1.ensureStarted();
+      const r1 = await client1.runCell({
+        source: `
+          const base = 10;
+          let count = 1;
+          const inc = () => ++count;
+          return inc();
+        `,
+      });
+      expect(r1.ok).toBe(true);
+      expect(r1.value).toBe(2);
+      expect(r1.vars?.map((v) => v.name)).toContain("base");
+      expect(r1.meta?.base).toBe("const");
+      expect(r1.meta?.count).toBe("let");
+
+      // forgetVar must invalidate cachedMeta so redeclaring `base` works cleanly
+      expect(await client1.forgetVar("base")).toBe(true);
+      const r2 = await client1.runCell({ source: `const base = 99; return base + count;` });
+      expect(r2.ok, r2.error).toBe(true);
+      expect(r2.value).toBe(101);
+
+      // Export & restore directly onto an unstarted VmClient (no ensureStarted() first)
+      const snap = await client1.exportSnapshot();
+      const restored = await client2.restoreSnapshot(Buffer.from(snap.snapshotBase64, "base64"));
+      expect(restored.vars.map((v) => v.name)).toContain("base");
+      const r3 = await client2.runCell({ source: `return { base, next: inc() };` });
+      expect(r3.ok, r3.error).toBe(true);
+      expect(r3.value).toEqual({ base: 99, next: 3 });
+    } finally {
+      await client1.dispose();
+      await client2.dispose();
+    }
+  });
 });
