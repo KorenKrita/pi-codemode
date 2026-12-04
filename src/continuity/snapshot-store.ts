@@ -131,10 +131,26 @@ async function fileExists(path: string): Promise<boolean> {
   return stat(path).then(() => true, (err: unknown) => { if (isMissing(err)) return false; throw err; });
 }
 
+interface StagedReceipt {
+  sessionId: string;
+  keyDigest: string;
+  blobMetadataHash: string;
+  blobSha256: string;
+}
+
+interface CachedMappingEntry {
+  mtime: number;
+  size: number;
+  keyDigest: string;
+  mapping: Mapping;
+}
+
 export class SnapshotStore {
   readonly baseDir: string;
   private readonly keyStore: KeyStore;
   private pending: Promise<unknown> = Promise.resolve();
+  private readonly stagedReceipts = new Map<string, StagedReceipt>();
+  private readonly mappingCache = new Map<string, CachedMappingEntry>();
 
   constructor({ baseDir = join(homedir(), ".pi", "agent", "codemode", "snap"), keyStore }: SnapshotStoreOptions) {
     this.baseDir = baseDir;
@@ -194,10 +210,21 @@ export class SnapshotStore {
       const sealed = precompressedBoundGzip
         ? sealEncryptedPrecompressedGzip(precompressedBoundGzip, key, aad)
         : sealEncryptedGzip(Buffer.concat([Buffer.from(metadataHash(metadata), "hex"), snapshotBytes!]), key, aad);
+      const fileBytes = Buffer.concat([Buffer.from(hash(sessionId), "hex"), sealed]);
       await ensurePrivateDir(this.baseDir);
-      await writePrivateFileAtomic(path, Buffer.concat([Buffer.from(hash(sessionId), "hex"), sealed]));
+      await writePrivateFileAtomic(path, fileBytes, { sync: false });
       await this.prune(key, path);
       if (!await fileExists(path)) throw new Error("Staged snapshot exceeds retention limits");
+      if (this.stagedReceipts.size >= 32) {
+        const oldest = this.stagedReceipts.keys().next().value;
+        if (oldest !== undefined) this.stagedReceipts.delete(oldest);
+      }
+      this.stagedReceipts.set(invocationNonce, {
+        sessionId,
+        keyDigest: createHash("sha256").update(key).digest("hex"),
+        blobMetadataHash: metadataHash(metadata),
+        blobSha256: createHash("sha256").update(fileBytes).digest("hex"),
+      });
     });
   }
 
@@ -228,9 +255,20 @@ export class SnapshotStore {
         const staged = this.staged(invocationNonce);
         const blobDir = join(this.baseDir, "blobs");
         const blob = join(blobDir, this.blobName(sessionId, invocationNonce));
-        const bound = this.openBlob(await readFile(staged), key, sessionId, invocationNonce);
-        if (bound.subarray(0, DIGEST_BYTES).toString("hex") !== mapping.blobMetadataHash) {
-          throw new Error("Staged snapshot metadata does not match the mapping");
+        const stagedBytes = await readFile(staged);
+        const receipt = this.stagedReceipts.get(invocationNonce);
+        this.stagedReceipts.delete(invocationNonce);
+        const receiptValid =
+          receipt !== undefined &&
+          receipt.sessionId === sessionId &&
+          receipt.blobMetadataHash === mapping.blobMetadataHash &&
+          receipt.keyDigest === createHash("sha256").update(key).digest("hex") &&
+          receipt.blobSha256 === createHash("sha256").update(stagedBytes).digest("hex");
+        if (!receiptValid) {
+          const bound = this.openBlob(stagedBytes, key, sessionId, invocationNonce);
+          if (bound.subarray(0, DIGEST_BYTES).toString("hex") !== mapping.blobMetadataHash) {
+            throw new Error("Staged snapshot metadata does not match the mapping");
+          }
         }
         mapping.blobCreatedAt = (await stat(staged)).mtimeMs;
         if (mapping.blobCreatedAt <= Date.now() - TTL_MS) throw new Error("Staged snapshot has expired");
@@ -239,7 +277,11 @@ export class SnapshotStore {
         moved = { staged, blob };
       }
       try {
-        await writePrivateFileAtomic(target, sealEncryptedGzip(Buffer.from(json(mapping)), key, json(["snapshot-mapping-v1", name])));
+        await writePrivateFileAtomic(
+          target,
+          sealEncryptedGzip(Buffer.from(json(mapping)), key, json(["snapshot-mapping-v1", name])),
+          { sync: false },
+        );
       } catch (err) {
         if (moved) await rename(moved.blob, moved.staged);
         throw err;
@@ -355,15 +397,30 @@ export class SnapshotStore {
 
   private async readMappings(key: Buffer, sessionId?: string) {
     const all = await this.files("mappings");
+    const keyDigest = createHash("sha256").update(key).digest("hex");
+    if (sessionId === undefined) {
+      const liveNames = new Set(all.map((f) => f.name));
+      for (const cachedName of this.mappingCache.keys()) {
+        if (!liveNames.has(cachedName)) this.mappingCache.delete(cachedName);
+      }
+    }
     const filtered = sessionId !== undefined
       ? all.filter((file) => file.name.startsWith(`${hash(sessionId)}-`))
       : all;
     const loaded = await Promise.all(
       filtered.map(async (file) => {
+        const cached = this.mappingCache.get(file.name);
+        if (cached && cached.mtime === file.mtime && cached.size === file.size && cached.keyDigest === keyDigest) {
+          return { file, mapping: cached.mapping };
+        }
         try {
           const mapping = await this.readMapping(file.name, key);
-          if (file.name === this.mappingName(mapping.sessionId, mapping.branchEntryId)) return { file, mapping };
+          if (file.name === this.mappingName(mapping.sessionId, mapping.branchEntryId)) {
+            this.mappingCache.set(file.name, { mtime: file.mtime, size: file.size, keyDigest, mapping });
+            return { file, mapping };
+          }
         } catch {
+          this.mappingCache.delete(file.name);
           // An unauthenticated record is not a retention root.
         }
         return undefined;

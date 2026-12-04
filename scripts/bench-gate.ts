@@ -147,7 +147,7 @@ async function benchExtension(snapshots: "off" | "on") {
   };
 
   const ext = createPiCodemodeExtension({
-    settings: { codemode: { snapshots, storageDir: tmp, telemetry: { enabled: false } } },
+    settings: { codemode: { snapshots, baseDir: tmp, telemetry: { enabled: false } } },
     env: {},
   });
   const { controller } = ext(pi);
@@ -250,7 +250,7 @@ async function benchExtension(snapshots: "off" | "on") {
     const tools2 = new Map<string, any>();
     const pi2: any = { ...pi, registerTool(t: any) { tools2.set(t.name, t); }, on() {} };
     const { controller: controller2 } = createPiCodemodeExtension({
-      settings: { codemode: { snapshots: "on", storageDir: tmp, telemetry: { enabled: false } } },
+      settings: { codemode: { snapshots: "on", baseDir: tmp, telemetry: { enabled: false } } },
       env: {},
     })(pi2);
     await controller2.resetForBranchOrSession(ctx);

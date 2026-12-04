@@ -130,7 +130,11 @@ export async function ensurePrivateDir(dirPath: string): Promise<void> {
 /**
  * Atomically writes a private file with `0600` permissions inside a `0700` parent directory.
  */
-export async function writePrivateFileAtomic(filePath: string, data: Buffer | Uint8Array): Promise<void> {
+export async function writePrivateFileAtomic(
+  filePath: string,
+  data: Buffer | Uint8Array,
+  options: { sync?: boolean } = {},
+): Promise<void> {
   const dir = dirname(filePath);
   await ensurePrivateDir(dir);
   const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}`);
@@ -138,7 +142,9 @@ export async function writePrivateFileAtomic(filePath: string, data: Buffer | Ui
   try {
     handle = await open(tmpPath, "wx", 0o600);
     await handle.writeFile(data);
-    await handle.sync();
+    if (options.sync !== false) {
+      await handle.sync();
+    }
     await handle.close();
     handle = undefined;
     if (process.platform !== "win32") {
