@@ -172,7 +172,14 @@ function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
   try {
     const cacheDir = dirname(cachePath);
     const codemodeDir = dirname(cacheDir);
-    if (!isSafeOwnedPrivateDir(codemodeDir, false) || !isSafeOwnedPrivateDir(cacheDir, true)) return null;
+    const agentDir = dirname(codemodeDir);
+    if (
+      !isSafeOwnedPrivateDir(agentDir, false) ||
+      !isSafeOwnedPrivateDir(codemodeDir, false) ||
+      !isSafeOwnedPrivateDir(cacheDir, true)
+    ) {
+      return null;
+    }
     const st = lstatSync(cachePath);
     if (!st.isFile() || st.isSymbolicLink()) return null;
     if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;

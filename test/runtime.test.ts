@@ -902,6 +902,21 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(statSync(targetDir).mode & 0o777).toBe(0o755);
       expect(readdirSync(targetDir)).toEqual([]);
 
+      // B3: symlinked PI_CODING_AGENT_DIR root must be refused on both read and write (falls back cleanly to fresh VM)
+      const realAgentRoot = join(tmpRoot, "real-agent-root");
+      mkdirSync(join(realAgentRoot, "codemode", "cache"), { recursive: true, mode: 0o700 });
+      const linkedAgentRoot = join(tmpRoot, "linked-agent-root");
+      symlinkSync(realAgentRoot, linkedAgentRoot);
+      process.env.PI_CODING_AGENT_DIR = linkedAgentRoot;
+      const cLinked = new VmClient();
+      try {
+        await cLinked.ensureStarted();
+        expect(readdirSync(join(realAgentRoot, "codemode", "cache"))).toEqual([]);
+      } finally {
+        await cLinked.dispose();
+        process.env.PI_CODING_AGENT_DIR = fakeAgent;
+      }
+
       // A7: mutating returned result.meta must not corrupt VmClient cachedMeta
       const rConst = await c1.runCell({ source: `const k = 10; return k;` });
       expect(rConst.ok).toBe(true);
