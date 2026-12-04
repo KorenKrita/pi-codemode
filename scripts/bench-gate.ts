@@ -95,7 +95,6 @@ async function benchVmClient() {
   // Fresh client restores after teardown
   const client2 = new VmClient({ bridge: async () => ({ ok: true }) });
   const tRest0 = performance.now();
-  await client2.ensureStarted();
   await client2.restoreSnapshot(snapBytes);
   const restoreColdPlusSnapMs = Number((performance.now() - tRest0).toFixed(2));
   const rCheck = await client2.runCell({ source: `return JSON.stringify({ same: c1 === c2, next: c2() });` });

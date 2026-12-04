@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { Deferred, JSValueHandle, QuickJS as QuickJSType, QuickJSOptions } from "quickjs-wasi";
 import type { BindingKind } from "../source/index.ts";
 import { PRELUDE_HASH, PRELUDE_SOURCE } from "./bootstrap-code.ts";
@@ -121,6 +122,78 @@ function compressGzipL1(buf: Uint8Array): Buffer {
     return Buffer.from(Bun.gzipSync(view, { level: 1 }));
   }
   return gzipSync(buf, { level: 1 });
+}
+
+function decompressGzip(buf: Uint8Array): Uint8Array {
+  if (typeof Bun !== "undefined" && typeof Bun.gunzipSync === "function") {
+    const view: Uint8Array<ArrayBuffer> = buf.buffer instanceof ArrayBuffer
+      ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+      : new Uint8Array(buf);
+    return Bun.gunzipSync(view);
+  }
+  return gunzipSync(buf);
+}
+
+function getPreludeCachePath(): string | null {
+  if (process.env.PI_CODEMODE_PRELUDE_CACHE === "0") return null;
+  if (process.platform === "win32") return null;
+  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const key = createHash("sha256")
+    .update(JSON.stringify([qjsPkg.version, WASM_HASH, EXTENSION_HASHES, PRELUDE_HASH]))
+    .digest("hex")
+    .slice(0, 24);
+  return join(agentDir, "codemode", "cache", `prelude-${key}.snap.gz`);
+}
+
+function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
+  try {
+    const dirStat = lstatSync(dirname(cachePath));
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return null;
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) return null;
+    if ((dirStat.mode & 0o077) !== 0) return null;
+    const st = lstatSync(cachePath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
+    if ((st.mode & 0o077) !== 0) return null;
+    const raw = readFileSync(cachePath);
+    if (raw.byteLength <= 32) return null;
+    const storedHash = raw.subarray(0, 32);
+    const payload = raw.subarray(32);
+    const actualHash = createHash("sha256").update(payload).digest();
+    if (!storedHash.equals(actualHash)) return null;
+    return decompressGzip(payload);
+  } catch {
+    return null;
+  }
+}
+
+function tryWriteVerifiedPreludeCache(cachePath: string, snapBytes: Uint8Array): void {
+  const dir = dirname(cachePath);
+  let tmpPath = "";
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const gz = compressGzipL1(snapBytes);
+    const digest = createHash("sha256").update(gz).digest();
+    const out = Buffer.concat([digest, gz]);
+    tmpPath = join(dir, `.tmp-prelude-${process.pid}-${randomBytes(6).toString("hex")}`);
+    const fd = openSync(tmpPath, "wx", 0o600);
+    try {
+      writeFileSync(fd, out);
+    } finally {
+      closeSync(fd);
+    }
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, cachePath);
+  } catch {
+    if (tmpPath) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 // Active cell state
@@ -785,15 +858,40 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
 
-        vm = await QuickJS.create({
-          wasm: WASM_BYTES,
-          extensions: LOADED_EXTENSIONS,
-          memoryLimit: cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES,
-          interruptHandler: createInterruptHandler(),
-        });
-
-        registerHostCallbacks(vm, false);
-        vm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
+        const cachePath = getPreludeCachePath();
+        const cachedSnapBytes = cachePath ? tryReadVerifiedPreludeCache(cachePath) : null;
+        let restoredFromCache = false;
+        if (cachedSnapBytes) {
+          try {
+            vm = await QuickJS.restore(QuickJS.deserializeSnapshot(cachedSnapBytes), {
+              wasm: WASM_BYTES,
+              extensions: LOADED_EXTENSIONS,
+              memoryLimit: cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES,
+              interruptHandler: createInterruptHandler(),
+            });
+            registerHostCallbacks(vm, true);
+            restoredFromCache = true;
+          } catch {
+            vm = null;
+          }
+        }
+        if (!restoredFromCache || !vm) {
+          vm = await QuickJS.create({
+            wasm: WASM_BYTES,
+            extensions: LOADED_EXTENSIONS,
+            memoryLimit: cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES,
+            interruptHandler: createInterruptHandler(),
+          });
+          registerHostCallbacks(vm, false);
+          vm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
+          if (cachePath) {
+            try {
+              tryWriteVerifiedPreludeCache(cachePath, QuickJS.serializeSnapshot(vm.snapshot()));
+            } catch {
+              // Non-fatal: cache is purely an optimization.
+            }
+          }
+        }
 
         // Warmed JIT self-check (120k loop: ~6ms under JIT vs >60ms interpreted)
         const t0 = performance.now();

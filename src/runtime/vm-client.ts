@@ -171,6 +171,39 @@ export class VmClient {
     }
   }
 
+  private spawnHostChild(): { child: ChildProcess; logFd: number | null } {
+    let logFd: number | null = null;
+    const hostPath = resolvePackageFile("./vm-host.ts", import.meta.url, "src/runtime/vm-host.ts");
+    const stderrTarget: "ignore" | number = this.stderrLogPath
+      ? (logFd = openSync(this.stderrLogPath, "a", 0o600))
+      : "ignore";
+
+    const child = spawn(this.execPath, [hostPath], {
+      env: scrubVmChildEnv(process.env),
+      stdio: ["ignore", "ignore", stderrTarget, "ipc"],
+      windowsHide: true,
+    });
+    this.child = child;
+
+    child.on("message", (msg: HostToParentMessage) => {
+      if (this.child !== child) return;
+      this.handleChildMessage(child, msg);
+    });
+
+    child.on("exit", (code, signal) => {
+      const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+      if (this.child === child) {
+        this.child = null;
+        this.initInfo = null;
+        this.cachedMeta = null;
+        this.lastAllToolsJson = null;
+      }
+      this.rejectPendingForChild(child, reason);
+    });
+
+    return { child, logFd };
+  }
+
   async ensureStarted(): Promise<VmInitInfo> {
     if (this.disposed) {
       throw new Error("VmClient has been disposed");
@@ -188,42 +221,17 @@ export class VmClient {
       let logFd: number | null = null;
       let spawned: ChildProcess | null = null;
       try {
-        const hostPath = resolvePackageFile("./vm-host.ts", import.meta.url, "src/runtime/vm-host.ts");
-        const stderrTarget: "ignore" | number = this.stderrLogPath
-          ? (logFd = openSync(this.stderrLogPath, "a", 0o600))
-          : "ignore";
+        const res = this.spawnHostChild();
+        spawned = res.child;
+        logFd = res.logFd;
 
-        const child = spawn(this.execPath, [hostPath], {
-          env: scrubVmChildEnv(process.env),
-          stdio: ["ignore", "ignore", stderrTarget, "ipc"],
-          windowsHide: true,
-        });
-        spawned = child;
-        this.child = child;
-
-        child.on("message", (msg: HostToParentMessage) => {
-          if (this.child !== child) return;
-          this.handleChildMessage(child, msg);
-        });
-
-        child.on("exit", (code, signal) => {
-          const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-          if (this.child === child) {
-            this.child = null;
-            this.initInfo = null;
-            this.cachedMeta = null;
-            this.lastAllToolsJson = null;
-          }
-          this.rejectPendingForChild(child, reason);
-        });
-
-        const info = (await this.sendRequestForChild(child, {
+        const info = (await this.sendRequestForChild(spawned, {
           type: "init",
           memoryLimitBytes: this.memoryLimitBytes,
         })) as VmInitInfo;
-        if (this.disposed || this.child !== child) {
+        if (this.disposed || this.child !== spawned) {
           try {
-            child.kill("SIGKILL");
+            spawned.kill("SIGKILL");
           } catch {
             // ignore
           }
@@ -497,20 +505,60 @@ export class VmClient {
     snapshotBytes: Uint8Array,
     memoryLimitBytes?: number,
   ): Promise<{ fingerprints: VmArtifactFingerprints; memoryStats: VmMemoryStats; vars: VarSummary[] }> {
-    await this.ensureStarted();
+    if (this.disposed) {
+      throw new Error("VmClient has been disposed");
+    }
+    let logFd: number | null = null;
+    let spawnedDirectly: ChildProcess | null = null;
+    if (!this.child) {
+      const s = this.spawnHostChild();
+      spawnedDirectly = s.child;
+      logFd = s.logFd;
+    } else if (this.startingPromise) {
+      await this.startingPromise;
+    }
     this.cachedMeta = null;
-    const res = (await this.sendRequest({
-      type: "restore_snapshot",
-      snapshotBase64: Buffer.from(snapshotBytes).toString("base64"),
-      memoryLimitBytes: memoryLimitBytes ?? this.memoryLimitBytes,
-    })) as {
-      fingerprints: VmArtifactFingerprints;
-      memoryStats: VmMemoryStats;
-      vars: VarSummary[];
-      meta?: Record<string, BindingKind>;
-    };
-    this.cachedMeta = res.meta ?? null;
-    return { fingerprints: res.fingerprints, memoryStats: res.memoryStats, vars: res.vars };
+    this.lastAllToolsJson = null;
+    try {
+      const targetChild = spawnedDirectly ?? this.child!;
+      const res = (await this.sendRequestForChild(targetChild, {
+        type: "restore_snapshot",
+        snapshotBase64: Buffer.from(snapshotBytes).toString("base64"),
+        memoryLimitBytes: memoryLimitBytes ?? this.memoryLimitBytes,
+      })) as {
+        fingerprints: VmArtifactFingerprints;
+        memoryStats: VmMemoryStats;
+        vars: VarSummary[];
+        meta?: Record<string, BindingKind>;
+      };
+      if (this.disposed || this.child !== targetChild) {
+        throw new Error(this.disposed ? "VmClient has been disposed" : "vm-host was replaced during restore");
+      }
+      if (!this.initInfo) {
+        this.initInfo = {
+          jitWarmupMs: 0,
+          jitHealthy: true,
+          fingerprints: res.fingerprints,
+          memoryStats: res.memoryStats,
+        };
+      }
+      this.cachedMeta = res.meta ?? null;
+      return { fingerprints: res.fingerprints, memoryStats: res.memoryStats, vars: res.vars };
+    } catch (err) {
+      if (spawnedDirectly && this.child === spawnedDirectly) {
+        this.child = null;
+        this.initInfo = null;
+        try {
+          spawnedDirectly.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        this.rejectPendingForChild(spawnedDirectly, err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    } finally {
+      if (logFd !== null) closeSync(logFd);
+    }
   }
 
   killChildNow(): void {
