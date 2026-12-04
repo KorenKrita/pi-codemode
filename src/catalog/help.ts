@@ -107,7 +107,7 @@ const GLOBALS = {
   mcp: ["mcp(name: string)", TOPICS.mcp],
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
-  new_context: ["new_context(opts?: { draftId?: string; page?: number; keepSections?: string[]; sections?: Record<string, string>; keep?: string[]; items?: Array<{ id?: string; label: string; body: string; sources: string[] }>; userRequested?: boolean })", "Terminal control (seals this cell). Call new_context() to preview an outline and get draftId; submit in a separate standalone cell with { draftId, keepSections?, sections?, keep?, items? }."],
+  new_context: ["new_context(opts: Record<string, unknown>)", "Terminal control (seals this cell). Schedules a structured context rollover; call describeTool(\"new_context\") for the active pi-curate version's exact parameters."],
   notes: ["notes(args?: Record<string, unknown>)", "Access session notes."],
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
@@ -1076,8 +1076,9 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     const global = sameDefaultOwner ? globalDocs.get(topic) : undefined;
     const backingTool = toolByName(adapterForTopic.tool, snapshot);
     if (global && backingTool && backingTool.parameters !== undefined) {
-      // Direct adapters (notes/history) already have complete description + signature in toolDoc.
+      // Direct adapters (notes/history) and new_context already carry complete live description + schema in toolDoc.
       if (adapterForTopic.kind === "direct") return toolDoc(backingTool, snapshot);
+      if (adapterForTopic.tool === "new_context") return `Terminal control (seals this cell).\n\n${toolDoc(backingTool, snapshot)}`;
       return `${global.join("\n")}\n\n${toolDoc(backingTool, snapshot)}`;
     }
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
