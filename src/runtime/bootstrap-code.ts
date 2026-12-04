@@ -270,6 +270,193 @@ export const PRELUDE_SOURCE = `
     nativeDefProp(list, "toJSON", { value: undefined, enumerable: false, configurable: true });
     return nativeStringify(list);
   }, false);
+  const PORTABLE_TAG = "__cm_pt";
+  const PORTABLE_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const encodeU8B64 = (bytes) => {
+    let out = "";
+    const len = bytes.length;
+    for (let i = 0; i < len; i += 3) {
+      const a = bytes[i];
+      const hasB = i + 1 < len;
+      const hasC = i + 2 < len;
+      const b = hasB ? bytes[i + 1] : 0;
+      const c = hasC ? bytes[i + 2] : 0;
+      const t = (a << 16) | (b << 8) | c;
+      out += PORTABLE_B64[(t >> 18) & 63] + PORTABLE_B64[(t >> 12) & 63] + (hasB ? PORTABLE_B64[(t >> 6) & 63] : "=") + (hasC ? PORTABLE_B64[t & 63] : "=");
+    }
+    return out;
+  };
+  const decodeU8B64 = (str) => {
+    const clean = nativeStrReplace.call(String(str), /=+$/, "");
+    const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
+    let o = 0;
+    for (let i = 0; i < clean.length; i += 4) {
+      const c0 = PORTABLE_B64.indexOf(clean[i]);
+      const c1 = PORTABLE_B64.indexOf(clean[i + 1]);
+      const c2 = i + 2 < clean.length ? PORTABLE_B64.indexOf(clean[i + 2]) : 0;
+      const c3 = i + 3 < clean.length ? PORTABLE_B64.indexOf(clean[i + 3]) : 0;
+      if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new Error("Invalid base64");
+      const t = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+      out[o++] = (t >> 16) & 255;
+      if (i + 2 < clean.length) out[o++] = (t >> 8) & 255;
+      if (i + 3 < clean.length) out[o++] = t & 255;
+    }
+    return out;
+  };
+  const UNPORTABLE = Symbol("unportable");
+  const encodePortableVal = (val, depth, seen) => {
+    if (depth > 32) return UNPORTABLE;
+    if (val === null || typeof val === "string" || typeof val === "boolean") return val;
+    if (val === undefined) return { [PORTABLE_TAG]: "undef" };
+    if (typeof val === "number") {
+      if (Number.isNaN(val)) return { [PORTABLE_TAG]: "num", v: "NaN" };
+      if (!nativeNumberIsFinite(val)) return { [PORTABLE_TAG]: "num", v: val > 0 ? "Inf" : "-Inf" };
+      if (Object.is(val, -0)) return { [PORTABLE_TAG]: "num", v: "-0" };
+      return val;
+    }
+    if (typeof val === "bigint") return { [PORTABLE_TAG]: "bigint", v: val.toString() };
+    if (typeof val !== "object") return UNPORTABLE;
+    if (nativeSetHas.call(seen, val)) return UNPORTABLE;
+    if (val instanceof Date) return { [PORTABLE_TAG]: "date", v: val.getTime() };
+    if (val instanceof RegExp) return { [PORTABLE_TAG]: "regexp", s: val.source, f: val.flags };
+    if (val instanceof Uint8Array && nativeGetPrototypeOf(val) === Uint8Array.prototype) {
+      return { [PORTABLE_TAG]: "u8", v: encodeU8B64(val) };
+    }
+    nativeSetAdd.call(seen, val);
+    try {
+      if (val instanceof Map) {
+        const entries = [];
+        for (const [mk, mv] of val.entries()) {
+          const ek = encodePortableVal(mk, depth + 1, seen);
+          const ev = encodePortableVal(mv, depth + 1, seen);
+          if (ek === UNPORTABLE || ev === UNPORTABLE) return UNPORTABLE;
+          nativeArrayPush.call(entries, [ek, ev]);
+        }
+        return { [PORTABLE_TAG]: "map", entries };
+      }
+      if (val instanceof Set) {
+        const values = [];
+        for (const sv of val.values()) {
+          const ev = encodePortableVal(sv, depth + 1, seen);
+          if (ev === UNPORTABLE) return UNPORTABLE;
+          nativeArrayPush.call(values, ev);
+        }
+        return { [PORTABLE_TAG]: "set", values };
+      }
+      if (nativeArrayIsArray(val)) {
+        const out = [];
+        for (let i = 0; i < val.length; i++) {
+          const desc = nativeGetOwnPropDesc(val, i);
+          if (!desc || !("value" in desc)) return UNPORTABLE;
+          const ev = encodePortableVal(desc.value, depth + 1, seen);
+          if (ev === UNPORTABLE) return UNPORTABLE;
+          nativeArrayPush.call(out, ev);
+        }
+        return out;
+      }
+      const proto = nativeGetPrototypeOf(val);
+      if (proto !== Object.prototype && proto !== null) return UNPORTABLE;
+      const keys = nativeObjectKeys(val);
+      const needsEscape = proto === null || nativeHasOwn(val, PORTABLE_TAG);
+      if (needsEscape) {
+        const entries = [];
+        for (const k of keys) {
+          const desc = nativeGetOwnPropDesc(val, k);
+          if (!desc || !("value" in desc)) return UNPORTABLE;
+          const ev = encodePortableVal(desc.value, depth + 1, seen);
+          if (ev === UNPORTABLE) return UNPORTABLE;
+          nativeArrayPush.call(entries, [k, ev]);
+        }
+        return { [PORTABLE_TAG]: proto === null ? "nullObj" : "escObj", entries };
+      }
+      const out = Object.create(null);
+      for (const k of keys) {
+        const desc = nativeGetOwnPropDesc(val, k);
+        if (!desc || !("value" in desc)) return UNPORTABLE;
+        const ev = encodePortableVal(desc.value, depth + 1, seen);
+        if (ev === UNPORTABLE) return UNPORTABLE;
+        nativeDefProp(out, k, { value: ev, enumerable: true, writable: true, configurable: true });
+      }
+      return out;
+    } finally {
+      nativeSetDelete.call(seen, val);
+    }
+  };
+  const decodePortableVal = (val) => {
+    if (val === null || typeof val !== "object") return val;
+    if (nativeArrayIsArray(val)) return nativeArrayMap.call(val, decodePortableVal);
+    if (nativeHasOwn(val, PORTABLE_TAG)) {
+      const tag = val[PORTABLE_TAG];
+      if (tag === "undef") return undefined;
+      if (tag === "num") return val.v === "NaN" ? NaN : val.v === "Inf" ? Infinity : val.v === "-Inf" ? -Infinity : -0;
+      if (tag === "bigint") return BigInt(val.v);
+      if (tag === "date") return new Date(val.v);
+      if (tag === "regexp") return new RegExp(val.s, val.f);
+      if (tag === "u8") return decodeU8B64(val.v);
+      if (tag === "map") return new Map(nativeArrayMap.call(val.entries, ([k, v]) => [decodePortableVal(k), decodePortableVal(v)]));
+      if (tag === "set") return new Set(nativeArrayMap.call(val.values, decodePortableVal));
+      if (tag === "nullObj" || tag === "escObj") {
+        const obj = tag === "nullObj" ? Object.create(null) : {};
+        for (const [k, v] of val.entries) {
+          nativeDefProp(obj, k, { value: decodePortableVal(v), enumerable: true, writable: true, configurable: true });
+        }
+        return obj;
+      }
+    }
+    const obj = {};
+    for (const k of nativeObjectKeys(val)) {
+      nativeDefProp(obj, k, { value: decodePortableVal(val[k]), enumerable: true, writable: true, configurable: true });
+    }
+    return obj;
+  };
+  defineLocked(globalThis, "__cm_export_portable_json", (maxBytes = 4 * 1024 * 1024) => {
+    const entries = [];
+    const dropped = [];
+    let used = 32;
+    for (const name of nativeObjectKeys(meta).sort()) {
+      if (nativeHasOwn(keptGlobals, name)) continue;
+      const encoded = encodePortableVal(ns[name], 0, new Set());
+      if (encoded === UNPORTABLE) {
+        nativeArrayPush.call(dropped, name);
+        continue;
+      }
+      const item = { name, kind: meta[name], v: encoded };
+      const piece = nativeStringify(item);
+      if (typeof piece !== "string" || used + piece.length + 2 > maxBytes) {
+        nativeArrayPush.call(dropped, name);
+        continue;
+      }
+      used += piece.length + 1;
+      nativeArrayPush.call(entries, item);
+    }
+    nativeDefProp(entries, "toJSON", { value: undefined, enumerable: false, configurable: true });
+    nativeDefProp(dropped, "toJSON", { value: undefined, enumerable: false, configurable: true });
+    return nativeStringify({ v: 1, entries, dropped });
+  }, false);
+  defineLocked(globalThis, "__cm_import_portable_json", (jsonStr) => {
+    const parsed = nativeParse(String(jsonStr));
+    if (!parsed || parsed.v !== 1 || !nativeArrayIsArray(parsed.entries)) {
+      throw new Error("Invalid portable state payload");
+    }
+    const VALID_KINDS = new Set(["const", "let", "var", "function", "class"]);
+    const imported = [];
+    for (const item of parsed.entries) {
+      if (!item || typeof item.name !== "string" || !item.name || item.name.startsWith("__")) continue;
+      if (nativeHasOwn(keptGlobals, item.name)) continue;
+      if (typeof globalsMap === "object" && nativeHasOwn(globalsMap, item.name)) continue;
+      if (!nativeSetHas.call(VALID_KINDS, item.kind)) continue;
+      try {
+        ns[item.name] = decodePortableVal(item.v);
+        meta[item.name] = item.kind;
+        nativeArrayPush.call(imported, item.name);
+      } catch {
+        // Skip malformed entry without aborting remaining portable bindings.
+      }
+    }
+    nativeDefProp(imported, "toJSON", { value: undefined, enumerable: false, configurable: true });
+    return nativeStringify({ imported });
+  }, false);
+
   defineLocked(globalThis, "__cm_set_raw", (blocksJson) => {
     const obj = Object.create(null);
     const parsed = JSON.parse(blocksJson);

@@ -707,7 +707,7 @@ export class SessionController {
       this.initBannerPending = init.banner;
     } else {
       this.lastCheckpoint = undefined;
-      if (init.lostVarNames.length > 0 || init.quarantined.length > 0) {
+      if (init.lostVarNames.length > 0 || (init.migratedVarNames?.length ?? 0) > 0 || init.quarantined.length > 0) {
         this.initBannerPending = init.banner;
       }
     }
@@ -959,6 +959,9 @@ export class SessionController {
         this.pendingStagedByCallId.set(toolCallId, { prepared: prep, vmGeneration: this.vmGeneration });
       } else if (prep.kind === "gap") {
         this.lastCheckpoint = undefined;
+        if (prep.fallbackPrepared) {
+          this.pendingStagedByCallId.set(toolCallId, { prepared: prep.fallbackPrepared, vmGeneration: this.vmGeneration });
+        }
         result.text = `${result.text}\n\n[${prep.banner}]`;
       }
 
@@ -1278,7 +1281,7 @@ export class SessionController {
 
       const committed = await this.coordinator.commitCheckpoint(stagedEntry.prepared, entryId);
       if (committed.kind === "committed") {
-        if (stagedEntry.vmGeneration === this.vmGeneration && callId === this.latestCellCallId) {
+        if (stagedEntry.vmGeneration === this.vmGeneration && callId === this.latestCellCallId && !stagedEntry.prepared.dataOnly) {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {

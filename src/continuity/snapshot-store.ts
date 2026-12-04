@@ -33,6 +33,8 @@ export interface StageSnapshotOptions {
   invocationNonce: string;
   snapshotBytes?: Uint8Array;
   precompressedBoundGzip?: Uint8Array;
+  portableDataJson?: string;
+  dataOnly?: boolean;
   metadata: SnapshotMetadata;
   keyStore?: KeyStore;
 }
@@ -42,6 +44,8 @@ export interface CommitSnapshotMappingOptions extends SnapshotMetadata {
   branchEntryId: string;
   invocationNonce: string;
   cleanReuseOfNonce?: string;
+  dataOnly?: boolean;
+  dataOnlyReason?: string;
 }
 
 export type BranchMessageRef =
@@ -59,9 +63,28 @@ export interface ExactCheckpointOptions {
   expectedTrustContext: unknown;
 }
 
+export interface PortableFallbackCheckpoint {
+  payloadJson: string;
+  branchEntryId: string;
+  invocationNonce: string;
+}
+
 export type ExactCheckpointResult =
-  | { ok: true; snapshotBytes: Uint8Array; vars: readonly VarSummary[]; branchEntryId: string; invocationNonce: string; memoryStats: VmMemoryStats }
-  | { ok: false; reason: string; lostVarNames: string[] };
+  | {
+      ok: true;
+      snapshotBytes: Uint8Array;
+      vars: readonly VarSummary[];
+      branchEntryId: string;
+      invocationNonce: string;
+      memoryStats: VmMemoryStats;
+      portableDataJson?: string;
+    }
+  | {
+      ok: false;
+      reason: string;
+      lostVarNames: string[];
+      portableFallback?: PortableFallbackCheckpoint;
+    };
 
 interface Mapping extends SnapshotMetadata {
   sessionId: string;
@@ -72,6 +95,8 @@ interface Mapping extends SnapshotMetadata {
   blobMetadataHash: string;
   blobCreatedAt: number;
   committedAt: number;
+  dataOnly?: boolean;
+  dataOnlyReason?: string;
 }
 
 export interface SnapshotStoreOptions {
@@ -192,18 +217,68 @@ export class SnapshotStore {
     return `${hash(sessionId)}-${hash(branchEntryId)}.enc`;
   }
 
+  private portableStaged(nonce: string): string {
+    const file = `${nonce}.enc`;
+    if (!STAGED_NAME.test(file)) throw new Error("Invalid snapshot invocation nonce");
+    return join(this.baseDir, "portable", "staged", file);
+  }
+
+  private portableBlobPath(sessionId: string, nonce: string): string {
+    return join(this.baseDir, "portable", "blobs", this.blobName(sessionId, nonce));
+  }
+
   private openBlob(bytes: Buffer, key: Buffer, sessionId: string, nonce: string): Buffer {
     if (bytes.subarray(0, DIGEST_BYTES).toString("hex") !== hash(sessionId)) throw new Error("Snapshot session mismatch");
     return openEncryptedGzip(bytes.subarray(DIGEST_BYTES), key, json(["snapshot-blob-v1", sessionId, nonce]));
   }
 
+  private openPortableBlob(bytes: Buffer, key: Buffer, sessionId: string, nonce: string): Buffer {
+    if (bytes.subarray(0, DIGEST_BYTES).toString("hex") !== hash(sessionId)) throw new Error("Snapshot session mismatch");
+    return openEncryptedGzip(bytes.subarray(DIGEST_BYTES), key, json(["snapshot-portable-v1", sessionId, nonce]));
+  }
+
+  private async readPortableData(mapping: Mapping, key: Buffer): Promise<string | undefined> {
+    const p = this.portableBlobPath(mapping.sessionId, mapping.blobNonce);
+    try {
+      const st = await stat(p);
+      if (st.mtimeMs <= Date.now() - TTL_MS) return undefined;
+      const bytes = await readFile(p);
+      const bound = this.openPortableBlob(bytes, key, mapping.sessionId, mapping.blobNonce);
+      if (bound.subarray(0, DIGEST_BYTES).toString("hex") !== mapping.blobMetadataHash) return undefined;
+      return bound.subarray(DIGEST_BYTES).toString("utf8");
+    } catch {
+      return undefined;
+    }
+  }
+
   stageSnapshot(options: StageSnapshotOptions): Promise<void> {
     return this.serialize(async () => {
-      const { sessionId, invocationNonce, metadata, snapshotBytes, precompressedBoundGzip } = options;
+      const { sessionId, invocationNonce, metadata, snapshotBytes, precompressedBoundGzip, portableDataJson, dataOnly } = options;
       const key = await this.key(options.keyStore);
       if (options.keyStore && options.keyStore !== this.keyStore && !key.equals(await this.key())) {
         throw new Error("Staging and mapping must use the same snapshot key");
       }
+      await ensurePrivateDir(this.baseDir);
+      const mHashBuf = Buffer.from(metadataHash(metadata), "hex");
+      const sessHashBuf = Buffer.from(hash(sessionId), "hex");
+
+      if (dataOnly) {
+        if (!portableDataJson) throw new Error("Refusing to stage empty data-only snapshot");
+        const pPath = this.portableStaged(invocationNonce);
+        if (await fileExists(pPath) || await fileExists(this.portableBlobPath(sessionId, invocationNonce))) {
+          throw new Error("Snapshot invocation nonce already staged or committed");
+        }
+        const pSealed = sealEncryptedGzip(
+          Buffer.concat([mHashBuf, Buffer.from(portableDataJson, "utf8")]),
+          key,
+          json(["snapshot-portable-v1", sessionId, invocationNonce]),
+        );
+        await writePrivateFileAtomic(pPath, Buffer.concat([sessHashBuf, pSealed]), { sync: false });
+        await this.prune(key, pPath);
+        if (!await fileExists(pPath)) throw new Error("Staged snapshot exceeds retention limits");
+        return;
+      }
+
       const path = this.staged(invocationNonce);
       if (await fileExists(path) || await fileExists(join(this.baseDir, "blobs", this.blobName(sessionId, invocationNonce)))) {
         throw new Error("Snapshot invocation nonce already staged or committed");
@@ -216,10 +291,22 @@ export class SnapshotStore {
       const aad = json(["snapshot-blob-v1", sessionId, invocationNonce]);
       const sealed = precompressedBoundGzip
         ? sealEncryptedPrecompressedGzip(precompressedBoundGzip, key, aad)
-        : sealEncryptedGzip(Buffer.concat([Buffer.from(metadataHash(metadata), "hex"), snapshotBytes!]), key, aad);
-      const fileBytes = Buffer.concat([Buffer.from(hash(sessionId), "hex"), sealed]);
-      await ensurePrivateDir(this.baseDir);
+        : sealEncryptedGzip(Buffer.concat([mHashBuf, snapshotBytes!]), key, aad);
+      const fileBytes = Buffer.concat([sessHashBuf, sealed]);
       await writePrivateFileAtomic(path, fileBytes, { sync: false });
+      if (portableDataJson) {
+        try {
+          const pPath = this.portableStaged(invocationNonce);
+          const pSealed = sealEncryptedGzip(
+            Buffer.concat([mHashBuf, Buffer.from(portableDataJson, "utf8")]),
+            key,
+            json(["snapshot-portable-v1", sessionId, invocationNonce]),
+          );
+          await writePrivateFileAtomic(pPath, Buffer.concat([sessHashBuf, pSealed]), { sync: false });
+        } catch {
+          // Optional sidecar must never block primary binary snapshot staging.
+        }
+      }
       await this.prune(key, path);
       if (!await fileExists(path)) throw new Error("Staged snapshot exceeds retention limits");
       if (this.stagedReceipts.size >= 32) {
@@ -237,20 +324,36 @@ export class SnapshotStore {
 
   commitSnapshotMapping(options: CommitSnapshotMappingOptions): Promise<void> {
     return this.serialize(async () => {
-      const { sessionId, branchEntryId, invocationNonce, cleanReuseOfNonce, ...metadata } = options;
+      const { sessionId, branchEntryId, invocationNonce, cleanReuseOfNonce, dataOnly, dataOnlyReason, ...metadata } = options;
       const key = await this.key();
       const name = this.mappingName(sessionId, branchEntryId);
       const target = join(this.baseDir, "mappings", name);
       const mapping: Mapping = {
         ...metadata, sessionId, branchEntryId, invocationNonce, blobNonce: invocationNonce,
         blobMetadataHash: metadataHash(metadata), blobCreatedAt: 0, committedAt: Date.now(),
+        ...(dataOnly ? { dataOnly: true, ...(dataOnlyReason ? { dataOnlyReason } : {}) } : {}),
       };
       let moved: { staged: string; blob: string } | undefined;
-      if (cleanReuseOfNonce !== undefined) {
+      let movedPortable: { staged: string; blob: string } | undefined;
+      if (dataOnly) {
+        const pStaged = this.portableStaged(invocationNonce);
+        const pBlobDir = join(this.baseDir, "portable", "blobs");
+        const pBlob = this.portableBlobPath(sessionId, invocationNonce);
+        const pBytes = await readFile(pStaged);
+        const bound = this.openPortableBlob(pBytes, key, sessionId, invocationNonce);
+        if (bound.subarray(0, DIGEST_BYTES).toString("hex") !== mapping.blobMetadataHash) {
+          throw new Error("Staged snapshot metadata does not match the mapping");
+        }
+        mapping.blobCreatedAt = (await stat(pStaged)).mtimeMs;
+        if (mapping.blobCreatedAt <= Date.now() - TTL_MS) throw new Error("Staged snapshot has expired");
+        await ensurePrivateDir(pBlobDir);
+        await rename(pStaged, pBlob);
+        movedPortable = { staged: pStaged, blob: pBlob };
+      } else if (cleanReuseOfNonce !== undefined) {
         if (invocationNonce === cleanReuseOfNonce) throw new Error("Reuse requires a fresh invocation nonce");
         const previous = (await this.readMappings(key, sessionId)).find((entry) =>
           entry.mapping.invocationNonce === cleanReuseOfNonce)?.mapping;
-        if (!previous || mismatch(previous, metadata) || json(previous.vars) !== json(metadata.vars) ||
+        if (!previous || previous.dataOnly || mismatch(previous, metadata) || json(previous.vars) !== json(metadata.vars) ||
             await this.blobExpired(previous)) {
           throw new Error("No compatible checkpoint for clean-cell reuse");
         }
@@ -282,6 +385,26 @@ export class SnapshotStore {
         await ensurePrivateDir(blobDir);
         await rename(staged, blob);
         moved = { staged, blob };
+
+        // Promote optional portable sidecar if staged alongside binary snapshot.
+        const pStaged = this.portableStaged(invocationNonce);
+        if (await fileExists(pStaged)) {
+          try {
+            const pBytes = await readFile(pStaged);
+            const pBound = this.openPortableBlob(pBytes, key, sessionId, invocationNonce);
+            if (pBound.subarray(0, DIGEST_BYTES).toString("hex") === mapping.blobMetadataHash) {
+              const pBlobDir = join(this.baseDir, "portable", "blobs");
+              const pBlob = this.portableBlobPath(sessionId, invocationNonce);
+              await ensurePrivateDir(pBlobDir);
+              await rename(pStaged, pBlob);
+              movedPortable = { staged: pStaged, blob: pBlob };
+            } else {
+              await removeFile(pStaged);
+            }
+          } catch {
+            await removeFile(pStaged);
+          }
+        }
       }
       try {
         await writePrivateFileAtomic(
@@ -291,9 +414,13 @@ export class SnapshotStore {
         );
       } catch (err) {
         if (moved) await rename(moved.blob, moved.staged);
+        if (movedPortable) await rename(movedPortable.blob, movedPortable.staged).catch(() => {});
         throw err;
       }
-      await this.prune(key, join(this.baseDir, "blobs", this.blobName(sessionId, mapping.blobNonce)), target);
+      const preferred = dataOnly
+        ? this.portableBlobPath(sessionId, mapping.blobNonce)
+        : join(this.baseDir, "blobs", this.blobName(sessionId, mapping.blobNonce));
+      await this.prune(key, preferred, target);
       if (!await fileExists(target)) throw new Error("Snapshot mapping exceeds retention limits");
     });
   }
@@ -371,17 +498,46 @@ export class SnapshotStore {
           continue;
         }
         if (entry !== latest || unpaired) return fail(reason, mapping.vars);
+        const trustMatches = json(mapping.trustContext) === json(options.expectedTrustContext);
+        if (!trustMatches) return fail("trustContext_mismatch", mapping.vars);
+        if (mapping.dataOnly) {
+          if (Math.min(mapping.committedAt, mapping.blobCreatedAt) <= Date.now() - TTL_MS) {
+            return fail("checkpoint_expired", mapping.vars);
+          }
+          const payloadJson = await this.readPortableData(mapping, key);
+          return {
+            ok: false,
+            reason: mapping.dataOnlyReason ?? "memory_hard_cap",
+            lostVarNames: mapping.vars.map((v) => v.name),
+            ...(payloadJson
+              ? { portableFallback: { payloadJson, branchEntryId: mapping.branchEntryId, invocationNonce: mapping.invocationNonce } }
+              : {}),
+          };
+        }
         const changed = mismatch(mapping, {
           fingerprints: options.expectedFingerprints, rewriterHash: options.expectedRewriterHash,
           branchHelpersHash: options.expectedBranchHelpersHash, personalLibHash: options.expectedPersonalLibHash,
           trustContext: options.expectedTrustContext,
         });
-        if (changed) return fail(`${changed}_mismatch`, mapping.vars);
+        if (changed) {
+          const expired = Math.min(mapping.committedAt, mapping.blobCreatedAt) <= Date.now() - TTL_MS;
+          const payloadJson = expired ? undefined : await this.readPortableData(mapping, key);
+          return {
+            ok: false,
+            reason: `${changed}_mismatch`,
+            lostVarNames: mapping.vars.map((v) => v.name),
+            ...(payloadJson
+              ? { portableFallback: { payloadJson, branchEntryId: mapping.branchEntryId, invocationNonce: mapping.invocationNonce } }
+              : {}),
+          };
+        }
         try {
           if (await this.blobExpired(mapping)) return fail("checkpoint_expired", mapping.vars);
           const snapshotBytes = await this.readBlob(mapping, key);
+          const portableDataJson = await this.readPortableData(mapping, key);
           return { ok: true, snapshotBytes, vars: mapping.vars, branchEntryId: mapping.branchEntryId,
-            invocationNonce: mapping.invocationNonce, memoryStats: mapping.memoryStats };
+            invocationNonce: mapping.invocationNonce, memoryStats: mapping.memoryStats,
+            ...(portableDataJson ? { portableDataJson } : {}) };
         } catch (err) {
           return fail(isMissing(err) ? "blob_missing" : "blob_authentication_failed", mapping.vars);
         }
@@ -394,7 +550,7 @@ export class SnapshotStore {
       if (isMissing(err)) return [];
       throw err;
     });
-    const pattern = dir === "staged" ? STAGED_NAME : COMMITTED_NAME;
+    const pattern = dir === "staged" || dir === join("portable", "staged") ? STAGED_NAME : COMMITTED_NAME;
     return (await Promise.all(entries.filter((entry) => entry.isFile() && pattern.test(entry.name)).map(async (entry) => {
       const path = join(this.baseDir, dir, entry.name);
       const stats = await stat(path).catch((err: unknown) => { if (!isMissing(err)) throw err; });
@@ -448,51 +604,84 @@ export class SnapshotStore {
     const cut = now - TTL_MS;
     const stagedCut = now - STAGED_TTL_MS;
     const mappings = await this.readMappings(key);
-    const referenced = new Set(mappings.filter(({ mapping }) => Math.min(mapping.committedAt, mapping.blobCreatedAt) > cut)
+    const liveMappings = mappings.filter(({ mapping }) => Math.min(mapping.committedAt, mapping.blobCreatedAt) > cut);
+    const referencedBinary = new Set(liveMappings.filter(({ mapping }) => !mapping.dataOnly)
       .map(({ mapping }) => this.blobName(mapping.sessionId, mapping.blobNonce)));
-    const [staged, blobs, records] = await Promise.all([this.files("staged"), this.files("blobs"), this.files("mappings")]);
-    const images = [...staged, ...blobs].sort((a, b) =>
+    const referencedDataOnly = new Set(liveMappings.filter(({ mapping }) => mapping.dataOnly)
+      .map(({ mapping }) => this.blobName(mapping.sessionId, mapping.blobNonce)));
+    const [staged, blobs, records, pStaged, pBlobs] = await Promise.all([
+      this.files("staged"),
+      this.files("blobs"),
+      this.files("mappings"),
+      this.files(join("portable", "staged")),
+      this.files(join("portable", "blobs")),
+    ]);
+    const dataOnlyBlobs = pBlobs.filter((f) => referencedDataOnly.has(f.name));
+    const sidecarBlobs = pBlobs.filter((f) => !referencedDataOnly.has(f.name));
+    const images = [...staged, ...pStaged, ...blobs, ...dataOnlyBlobs].sort((a, b) =>
       Number(b.path === preferredImage) - Number(a.path === preferredImage) || b.mtime - a.mtime);
-    const keptBlobs = new Set<string>();
+    const keptBinaryBlobs = new Set<string>();
+    const keptDataOnlyBlobs = new Set<string>();
     const keptMappings = new Map(mappings.map(({ file, mapping }) => [file.name, mapping]));
     const sessions = new Map<string, number>();
     let size = 0;
-    // Allocate space for actual heap images first. Aliases do not count toward the per-session image cap.
+    // Allocate space for actual heap/data-only images first. Aliases do not count toward the per-session image cap.
     for (const file of images) {
+      const isStaged = file.dir === "staged" || file.dir === join("portable", "staged");
+      const isBinaryBlob = file.dir === "blobs";
+      const isDataOnlyBlob = file.dir === join("portable", "blobs");
       const session = file.name.slice(0, 64);
       const count = sessions.get(session) ?? 0;
-      const expired = file.dir === "staged" ? file.mtime <= stagedCut : file.mtime <= cut;
+      const expired = isStaged ? file.mtime <= stagedCut : file.mtime <= cut;
+      const unreferenced = (isBinaryBlob && !referencedBinary.has(file.name)) || (isDataOnlyBlob && !referencedDataOnly.has(file.name));
       if (expired || size + file.size > GLOBAL_CAP_BYTES ||
-          (file.dir === "blobs" && (!referenced.has(file.name) || count >= MAX_PER_SESSION))) {
+          (!isStaged && (unreferenced || count >= MAX_PER_SESSION))) {
         await removeFile(file.path);
       } else {
         size += file.size;
-        if (file.dir === "blobs") {
-          keptBlobs.add(file.name);
+        if (isBinaryBlob) {
+          keptBinaryBlobs.add(file.name);
+          sessions.set(session, count + 1);
+        } else if (isDataOnlyBlob) {
+          keptDataOnlyBlobs.add(file.name);
           sessions.set(session, count + 1);
         }
       }
     }
-    const mappedBlobs = new Set<string>();
+    const mappedBinary = new Set<string>();
+    const mappedDataOnly = new Set<string>();
     for (const file of records.sort((a, b) =>
       Number(b.path === preferredMapping) - Number(a.path === preferredMapping) || b.mtime - a.mtime)) {
       const mapping = keptMappings.get(file.name);
       const blob = mapping && this.blobName(mapping.sessionId, mapping.blobNonce);
-      if (!mapping || Math.min(mapping.committedAt, mapping.blobCreatedAt) <= cut || !blob || !keptBlobs.has(blob) || size + file.size > GLOBAL_CAP_BYTES) {
+      const hasBacking = mapping && blob && (mapping.dataOnly ? keptDataOnlyBlobs.has(blob) : keptBinaryBlobs.has(blob));
+      if (!mapping || Math.min(mapping.committedAt, mapping.blobCreatedAt) <= cut || !hasBacking || size + file.size > GLOBAL_CAP_BYTES) {
         await removeFile(file.path);
       } else {
         size += file.size;
-        mappedBlobs.add(blob);
+        if (mapping.dataOnly) mappedDataOnly.add(blob!);
+        else mappedBinary.add(blob!);
       }
     }
-    for (const blob of keptBlobs) {
-      if (!mappedBlobs.has(blob)) await removeFile(join(this.baseDir, "blobs", blob));
+    for (const blob of keptBinaryBlobs) {
+      if (!mappedBinary.has(blob)) await removeFile(join(this.baseDir, "blobs", blob));
+    }
+    for (const blob of keptDataOnlyBlobs) {
+      if (!mappedDataOnly.has(blob)) await removeFile(join(this.baseDir, "portable", "blobs", blob));
+    }
+    // Keep portable sidecars only while their owning binary blob is retained and within global cap.
+    for (const file of sidecarBlobs) {
+      if (!mappedBinary.has(file.name) || file.mtime <= cut || size + file.size > GLOBAL_CAP_BYTES) {
+        await removeFile(file.path);
+      } else {
+        size += file.size;
+      }
     }
   }
 
   purgeAll(): Promise<void> {
     return this.serialize(async () => {
-      for (const dir of ["staged", "blobs", "mappings"]) {
+      for (const dir of ["staged", "blobs", "mappings", join("portable", "staged"), join("portable", "blobs")]) {
         for (const file of await this.files(dir)) await removeFile(file.path);
       }
     });
@@ -501,20 +690,22 @@ export class SnapshotStore {
   purgeSession(sessionId: string): Promise<void> {
     return this.serialize(async () => {
       const session = hash(sessionId);
-      for (const dir of ["blobs", "mappings"]) {
+      for (const dir of ["blobs", "mappings", join("portable", "blobs")]) {
         for (const file of await this.files(dir)) {
           if (file.name.startsWith(`${session}-`)) await removeFile(file.path);
         }
       }
-      for (const file of await this.files("staged")) {
-        // Only a session hash is stored outside the authenticated envelope, for keyless purging.
-        const handle = await open(file.path, "r");
-        try {
-          const prefix = Buffer.alloc(DIGEST_BYTES);
-          await handle.read(prefix, 0, DIGEST_BYTES, 0);
-          if (prefix.toString("hex") === session) await removeFile(file.path);
-        } finally {
-          await handle.close();
+      for (const stagedDir of ["staged", join("portable", "staged")]) {
+        for (const file of await this.files(stagedDir)) {
+          // Only a session hash is stored outside the authenticated envelope, for keyless purging.
+          const handle = await open(file.path, "r");
+          try {
+            const prefix = Buffer.alloc(DIGEST_BYTES);
+            await handle.read(prefix, 0, DIGEST_BYTES, 0);
+            if (prefix.toString("hex") === session) await removeFile(file.path);
+          } finally {
+            await handle.close();
+          }
         }
       }
     });

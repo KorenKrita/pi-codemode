@@ -57,7 +57,7 @@ interface InitializedVm {
 
 export type ContinuityInitResult = InitializedVm & (
   | { kind: "restored"; branchEntryId: string; checkpoint: ReusableCheckpoint }
-  | { kind: "fresh"; reason: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[] }
+  | { kind: "fresh"; reason: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[]; migratedVarNames?: string[] }
 );
 
 export interface PrepareCheckpointOptions extends CellQuiescence {
@@ -80,6 +80,8 @@ export interface PreparedCheckpoint {
   invocationNonce: string;
   metadata: SnapshotMetadata;
   cleanReuseOfNonce?: string;
+  dataOnly?: boolean;
+  dataOnlyReason?: string;
 }
 
 export interface CheckpointGap {
@@ -88,6 +90,7 @@ export interface CheckpointGap {
   cellCallId: string;
   vars: readonly VarSummary[];
   banner: string;
+  fallbackPrepared?: PreparedCheckpoint;
 }
 
 function listVars(names: readonly string[]): string {
@@ -128,6 +131,7 @@ export class ContinuityCoordinator {
       let reason = options.skipSnapshotRestore ? "recycled" : "snapshots_off";
       let lostVarNames: string[] = [];
       let unknownLoss = false;
+      let portableFallbackJson: string | undefined;
       if (!options.skipSnapshotRestore && this.snapshotMode === "on") {
         if (!this.store) reason = "snapshot_store_unavailable";
         else if (personal.quarantined.length > 0) {
@@ -151,6 +155,7 @@ export class ContinuityCoordinator {
             } catch {
               reason = "vm_restore_failed";
               lostVarNames = checkpoint.vars.map((v) => v.name);
+              portableFallbackJson = checkpoint.portableDataJson;
               await vm.dispose();
               vm = createVm();
               info = await vm.ensureStarted();
@@ -159,6 +164,7 @@ export class ContinuityCoordinator {
           } else {
             reason = checkpoint.reason;
             lostVarNames = checkpoint.lostVarNames;
+            portableFallbackJson = checkpoint.portableFallback?.payloadJson;
           }
         }
       }
@@ -170,15 +176,38 @@ export class ContinuityCoordinator {
       const preservedBranchNames = new Set(
         [...branch.keys()].filter((name) => !quarantinedBranchNames.has(name)),
       );
+      let migratedVarNames: string[] = [];
+      if (portableFallbackJson && !unknownLoss) {
+        try {
+          const mig = await vm.importPortableData(portableFallbackJson);
+          migratedVarNames = mig.imported;
+          if (migratedVarNames.length > 0 && lostVarNames.length > 0) {
+            const migSet = new Set(migratedVarNames);
+            lostVarNames = lostVarNames.filter((name) => !migSet.has(name));
+          }
+        } catch {
+          // Best-effort portable migration must never block fresh VM startup.
+        }
+      }
       if (preservedBranchNames.size > 0 && lostVarNames.length > 0) {
         lostVarNames = lostVarNames.filter((name) => !preservedBranchNames.has(name));
       }
       const skipped = quarantined.map((item) => "scope" in item
         ? "personal library index (all personal helpers unavailable)"
         : `${item.track} helper ${JSON.stringify(item.name)}`);
-      return { kind: "fresh", vm, info, context, reason, lostVarNames, quarantined,
-        banner: `fresh VM (${reason}); lost variables: ${unknownLoss ? "unknown" : listVars(lostVarNames)}.` +
-          (skipped.length ? ` Quarantined: ${skipped.join(", ")}.` : "") };
+      const migratedSegment = migratedVarNames.length > 0 ? ` migrated data variables: ${listVars(migratedVarNames)};` : "";
+      return {
+        kind: "fresh",
+        vm,
+        info,
+        context,
+        reason,
+        lostVarNames,
+        ...(migratedVarNames.length > 0 ? { migratedVarNames } : {}),
+        quarantined,
+        banner: `fresh VM (${reason});${migratedSegment} lost variables: ${unknownLoss ? "unknown" : listVars(lostVarNames)}.` +
+          (skipped.length ? ` Quarantined: ${skipped.join(", ")}.` : ""),
+      };
     } catch (err) {
       await vm.dispose();
       throw err;
@@ -191,8 +220,37 @@ export class ContinuityCoordinator {
     const { vm, sessionId, cellCallId, invocationNonce, memoryStats, vars, context, previousCheckpoint } = options;
     if (!this.store) return gap(cellCallId, vars, "snapshot_store_unavailable");
     if (context.personalLibHash === personalLibraryIntegrityFailed) return gap(cellCallId, vars, personalLibraryIntegrityFailed);
+    const tryStageDataOnlyFallback = async (reason: string, stats: VmMemoryStats, curVars: readonly VarSummary[]): Promise<PreparedCheckpoint | undefined> => {
+      if (!options.bridgeSealed || !options.guestQuiescent || !this.store) return undefined;
+      try {
+        const portable = await vm.exportPortableData();
+        const fallbackNonce = `${invocationNonce}-data`;
+        const metadata: SnapshotMetadata = { ...context, cellCallId, memoryStats: stats, vars: portable.vars.length ? portable.vars : curVars };
+        await this.store.stageSnapshot({
+          sessionId,
+          invocationNonce: fallbackNonce,
+          metadata,
+          portableDataJson: portable.payloadJson,
+          dataOnly: true,
+        });
+        return { kind: "staged", sessionId, invocationNonce: fallbackNonce, dataOnly: true, dataOnlyReason: reason, metadata };
+      } catch {
+        return undefined;
+      }
+    };
     const oversized = bloatReason(memoryStats);
-    if (oversized) return gap(cellCallId, vars, oversized, " Use recycle() to reclaim memory.");
+    if (oversized) {
+      const fallbackPrepared = await tryStageDataOnlyFallback(oversized, memoryStats, vars);
+      const g = gap(
+        cellCallId,
+        vars,
+        oversized,
+        fallbackPrepared
+          ? " Portable data fallback staged; use recycle() to reclaim memory."
+          : " Use recycle() to reclaim memory.",
+      );
+      return fallbackPrepared ? { ...g, fallbackPrepared } : g;
+    }
     if (!options.bridgeSealed || !options.guestQuiescent) return gap(cellCallId, vars, options.nonQuiescentReason ?? "not_quiescent");
     if (cleanCellCheck(options) && previousCheckpoint) {
       return { kind: "reuse", sessionId, invocationNonce, cleanReuseOfNonce: previousCheckpoint.invocationNonce,
@@ -203,7 +261,18 @@ export class ContinuityCoordinator {
       const provisionalHash = computeSnapshotMetadataHash(provisional);
       const exported = await vm.exportSnapshot({ metadataHashHex: provisionalHash, reuseLastStats: true });
       const reason = bloatReason(exported.memoryStats);
-      if (reason) return gap(cellCallId, exported.vars, reason, " Use recycle() to reclaim memory.");
+      if (reason) {
+        const fallbackPrepared = await tryStageDataOnlyFallback(reason, exported.memoryStats, exported.vars);
+        const g = gap(
+          cellCallId,
+          exported.vars,
+          reason,
+          fallbackPrepared
+            ? " Portable data fallback staged; use recycle() to reclaim memory."
+            : " Use recycle() to reclaim memory.",
+        );
+        return fallbackPrepared ? { ...g, fallbackPrepared } : g;
+      }
       const metadata: SnapshotMetadata = { ...context, fingerprints: exported.fingerprints,
         cellCallId, memoryStats: exported.memoryStats, vars: exported.vars };
       const hashMatches = computeSnapshotMetadataHash(metadata) === provisionalHash;
@@ -227,6 +296,7 @@ export class ContinuityCoordinator {
         invocationNonce,
         metadata,
         ...(precompressed ? { precompressedBoundGzip: precompressed } : { snapshotBytes: rawSnapshotBytes }),
+        ...(exported.portableDataJson ? { portableDataJson: exported.portableDataJson } : {}),
       });
       return { kind: "staged", sessionId, invocationNonce, metadata };
     } catch (err) {
@@ -237,10 +307,17 @@ export class ContinuityCoordinator {
   async commitCheckpoint(prepared: PreparedCheckpoint, branchEntryId: string): Promise<
     { kind: "committed"; checkpoint: ReusableCheckpoint } | CheckpointGap
   > {
-    const { sessionId, invocationNonce, cleanReuseOfNonce, metadata } = prepared;
+    const { sessionId, invocationNonce, cleanReuseOfNonce, dataOnly, dataOnlyReason, metadata } = prepared;
     if (!this.store) return gap(metadata.cellCallId, metadata.vars, "snapshot_store_unavailable");
     try {
-      await this.store.commitSnapshotMapping({ ...metadata, sessionId, invocationNonce, branchEntryId, cleanReuseOfNonce });
+      await this.store.commitSnapshotMapping({
+        ...metadata,
+        sessionId,
+        invocationNonce,
+        branchEntryId,
+        cleanReuseOfNonce,
+        ...(dataOnly ? { dataOnly: true, ...(dataOnlyReason ? { dataOnlyReason } : {}) } : {}),
+      });
       return { kind: "committed", checkpoint: { invocationNonce, vars: metadata.vars } };
     } catch (err) {
       return gap(metadata.cellCallId, metadata.vars, err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_commit_failed");

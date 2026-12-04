@@ -649,4 +649,214 @@ describe("Track B", () => {
       }
     });
   });
+
+  test("portable fallback migrates rich data across upgrade/rewriter mismatch and memory_hard_cap while dropping closures, guarding getters, and blocking trustContext/unpaired leaks", async () => {
+    await withTemp(async (root) => {
+      const snapDir = join(root, "snap");
+      const store = new SnapshotStore({ baseDir: snapDir, keyStore });
+      const coord = new ContinuityCoordinator({ snapshots: "on", snapshotStore: store });
+
+      // 1. Capture rich data + closure + throwing getter + literal __cm_pt key + null-proto obj
+      const init1 = await coord.initialize({
+        sessionId: "sess-port",
+        branchEntries: [],
+        keepEntries: [set("keptAdd", "(x) => x + 1")],
+        rewriterHash: "rev-v1",
+        trustContext: { scope: "trusted" },
+      });
+      try {
+        const r1 = await init1.vm.runCell({
+          source: `
+            globalThis.__getterHit = 0;
+            const num = 42;
+            const big = 9007199254740993123n;
+            const specials = [NaN, Infinity, -Infinity, undefined, null];
+            const dt = new Date("2026-12-04T10:00:00.000Z");
+            const re = /abc\\d+/gi;
+            const u8 = new Uint8Array([1, 2, 254, 255]);
+            const mp = new Map([["k1", { nested: [1, 2] }]]);
+            const st = new Set(["a", "b"]);
+            const esc = { __cm_pt: "literal-value", ok: true };
+            const nullObj = Object.assign(Object.create(null), { x: 9 });
+            const clos = (() => { let c = 0; return () => ++c; })();
+            const getterTrap = Object.defineProperty({}, "boom", {
+              enumerable: true,
+              get() { globalThis.__getterHit++; return "bad"; },
+            });
+            return clos();
+          `,
+        });
+        expect(r1.ok, r1.error).toBe(true);
+        const prep1 = await coord.prepareCheckpoint({
+          vm: init1.vm,
+          sessionId: "sess-port",
+          cellCallId: "c1",
+          invocationNonce: "n1",
+          context: init1.context,
+          memoryStats: r1.memoryStats,
+          vars: r1.vars ?? [],
+          bridgeSealed: true,
+          guestQuiescent: true,
+        });
+        expect(prep1.kind).toBe("staged");
+        if (prep1.kind === "staged") {
+          const comm1 = await coord.commitCheckpoint(prep1, "result-c1");
+          expect(comm1.kind).toBe("committed");
+        }
+        // Getter must NEVER have been invoked during portable export
+        const getterHits = await init1.vm.evalInternal<number>("globalThis.__getterHit");
+        expect(getterHits).toBe(0);
+      } finally {
+        await init1.vm.dispose();
+      }
+
+      const branch1 = [assistant("c1"), result("c1")];
+
+      // 2. Simulate plugin upgrade (rewriterHash changed rev-v1 -> rev-v2): rich data migrates, closure & getterTrap dropped, keptAdd preserved
+      const init2 = await coord.initialize({
+        sessionId: "sess-port",
+        branchEntries: branch1,
+        keepEntries: [set("keptAdd", "(x) => x + 1")],
+        rewriterHash: "rev-v2",
+        trustContext: { scope: "trusted" },
+      });
+      try {
+        expect(init2.kind).toBe("fresh");
+        if (init2.kind === "fresh") {
+          expect(init2.reason).toBe("rewriterHash_mismatch");
+          expect(init2.migratedVarNames).toEqual(expect.arrayContaining(["num", "big", "specials", "dt", "re", "u8", "mp", "st", "esc", "nullObj"]));
+          expect(init2.lostVarNames).toEqual(expect.arrayContaining(["clos", "getterTrap"]));
+          expect(init2.lostVarNames).not.toContain("num");
+          expect(init2.lostVarNames).not.toContain("keptAdd");
+          expect(init2.banner).toContain("migrated data variables:");
+        }
+        const check = await init2.vm.runCell({
+          source: `
+            return {
+              num,
+              bigStr: big.toString(),
+              nanOk: Number.isNaN(specials[0]),
+              infOk: specials[1] === Infinity && specials[2] === -Infinity && specials[3] === undefined && specials[4] === null,
+              dtIso: dt.toISOString(),
+              reOk: re instanceof RegExp && re.source === "abc\\\\d+" && re.flags === "gi",
+              u8Arr: [...u8],
+              mpVal: mp.get("k1").nested,
+              stHas: st.has("b"),
+              esc,
+              nullProtoOk: Object.getPrototypeOf(nullObj) === null && nullObj.x === 9,
+              closType: typeof clos,
+              trapType: typeof getterTrap,
+              keptRes: keptAdd(10),
+            };
+          `,
+        });
+        expect(check.ok, check.error).toBe(true);
+        expect(check.value).toEqual({
+          num: 42,
+          bigStr: "9007199254740993123",
+          nanOk: true,
+          infOk: true,
+          dtIso: "2026-12-04T10:00:00.000Z",
+          reOk: true,
+          u8Arr: [1, 2, 254, 255],
+          mpVal: [1, 2],
+          stHas: true,
+          esc: { __cm_pt: "literal-value", ok: true },
+          nullProtoOk: true,
+          closType: "undefined",
+          trapType: "undefined",
+          keptRes: 11,
+        });
+
+        // 3. Simulate memory_hard_cap: prepareCheckpoint returns gap WITH fallbackPrepared; committing & restarting migrates data cleanly
+        const hardCapPrep = await coord.prepareCheckpoint({
+          vm: init2.vm,
+          sessionId: "sess-port",
+          cellCallId: "c2",
+          invocationNonce: "n2",
+          context: init2.context,
+          memoryStats: { ...memory, linearMemoryBytes: 70 * 1024 * 1024, exceedsHardCap: true },
+          vars: check.vars ?? [],
+          bridgeSealed: true,
+          guestQuiescent: true,
+        });
+        expect(hardCapPrep.kind).toBe("gap");
+        if (hardCapPrep.kind !== "gap" || !hardCapPrep.fallbackPrepared) {
+          throw new Error("Expected gap with fallbackPrepared");
+        }
+        expect(hardCapPrep.banner).toContain("checkpoint skipped (memory_hard_cap)");
+        expect(hardCapPrep.banner).toContain("recycle()");
+        const comm2 = await coord.commitCheckpoint(hardCapPrep.fallbackPrepared, "result-c2");
+        expect(comm2.kind).toBe("committed");
+      } finally {
+        await init2.vm.dispose();
+      }
+
+      // Restart after memory_hard_cap dataOnly commit
+      const branch2 = [...branch1, assistant("c2"), result("c2")];
+      const init3 = await coord.initialize({
+        sessionId: "sess-port",
+        branchEntries: branch2,
+        keepEntries: [set("keptAdd", "(x) => x + 1")],
+        rewriterHash: "rev-v2",
+        trustContext: { scope: "trusted" },
+      });
+      try {
+        expect(init3.kind).toBe("fresh");
+        if (init3.kind === "fresh") {
+          expect(init3.reason).toBe("memory_hard_cap");
+          expect(init3.migratedVarNames).toContain("num");
+        }
+        const r3 = await init3.vm.runCell({ source: `return { num, kept: keptAdd(1) };` });
+        expect(r3.ok).toBe(true);
+        expect(r3.value).toEqual({ num: 42, kept: 2 });
+      } finally {
+        await init3.vm.dispose();
+      }
+
+      // 4. Security boundaries: trustContext_mismatch and unpaired_codemode_call MUST NOT migrate portable data
+      const initWrongTrust = await coord.initialize({
+        sessionId: "sess-port",
+        branchEntries: branch2,
+        keepEntries: [],
+        rewriterHash: "rev-v2",
+        trustContext: { scope: "untrusted" },
+      });
+      try {
+        expect(initWrongTrust.kind).toBe("fresh");
+        if (initWrongTrust.kind === "fresh") {
+          expect(initWrongTrust.reason).toBe("trustContext_mismatch");
+          expect(initWrongTrust.migratedVarNames).toBeUndefined();
+        }
+        const rT = await initWrongTrust.vm.runCell({ source: `return typeof num;` });
+        expect(rT.value).toBe("undefined");
+      } finally {
+        await initWrongTrust.vm.dispose();
+      }
+
+      const initUnpaired = await coord.initialize({
+        sessionId: "sess-port",
+        branchEntries: [...branch2, assistant("c3-unpaired")],
+        keepEntries: [],
+        rewriterHash: "rev-v2",
+        trustContext: { scope: "trusted" },
+      });
+      try {
+        expect(initUnpaired.kind).toBe("fresh");
+        if (initUnpaired.kind === "fresh") {
+          expect(initUnpaired.reason).toBe("unpaired_codemode_call");
+          expect(initUnpaired.migratedVarNames).toBeUndefined();
+        }
+        const rU = await initUnpaired.vm.runCell({ source: `return typeof num;` });
+        expect(rU.value).toBe("undefined");
+      } finally {
+        await initUnpaired.vm.dispose();
+      }
+
+      // 5. purgeSession removes portable blobs & staged files cleanly
+      await store.purgeSession("sess-port");
+      expect(await readdir(join(snapDir, "portable", "blobs"))).toEqual([]);
+      expect(await readdir(join(snapDir, "portable", "staged"))).toEqual([]);
+    });
+  });
 });

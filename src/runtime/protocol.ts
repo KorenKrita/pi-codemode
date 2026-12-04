@@ -89,6 +89,7 @@ export interface CellExecResult {
 export interface SnapshotExportResult {
   snapshotBase64: string;
   snapshotGzipBase64?: string;
+  portableDataJson?: string;
   memoryStats: VmMemoryStats;
   fingerprints: VmArtifactFingerprints;
   vars: VarSummary[];
@@ -121,6 +122,8 @@ export type WorkerCommand =
   | { type: "set_all_tools"; reqId: string; toolsJson: string }
   | { type: "set_adapter_globals"; reqId: string; namesJson: string }
   | { type: "export_snapshot"; reqId: string; metadataHashHex?: string; reuseLastStats?: boolean }
+  | { type: "export_portable_data"; reqId: string; maxBytes?: number }
+  | { type: "import_portable_data"; reqId: string; payloadJson: string }
   | { type: "restore_snapshot"; reqId: string; snapshotBase64: string; memoryLimitBytes?: number }
   | { type: "cancel_wakeup" }
   | { type: "dispose"; reqId: string };

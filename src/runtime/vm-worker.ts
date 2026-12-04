@@ -107,6 +107,16 @@ function readVarsSafe(targetVm: QuickJSType): VarSummary[] | undefined {
   }
 }
 
+function readPortableDataSafe(targetVm: QuickJSType, maxBytes = 4 * 1024 * 1024): string | undefined {
+  try {
+    return targetVm
+      .evalCode(`globalThis.__cm_export_portable_json(${Math.max(1024, Math.trunc(maxBytes))})`)
+      .consume((h) => h.toString());
+  } catch {
+    return undefined;
+  }
+}
+
 function sampleMemoryStatsTracked(targetVm: QuickJSType): VmMemoryStats {
   const stats = sampleMemoryStats(targetVm);
   lastSampledMemoryStats = stats;
@@ -1200,6 +1210,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         const vars = canReuse ? lastSampledVars! : readVars(vm);
         lastSampledVars = vars;
         const snapBytes = QuickJS.serializeSnapshot(vm.snapshot());
+        const portableDataJson = readPortableDataSafe(vm);
         if (canReuse && cmd.metadataHashHex && /^[a-f0-9]{64}$/.test(cmd.metadataHashHex)) {
           const prefix = Buffer.from(cmd.metadataHashHex, "hex");
           const bound = new Uint8Array(prefix.byteLength + snapBytes.byteLength);
@@ -1209,6 +1220,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           respond(cmd.reqId, true, {
             snapshotBase64: "",
             snapshotGzipBase64: gz.toString("base64"),
+            ...(portableDataJson !== undefined ? { portableDataJson } : {}),
             memoryStats,
             fingerprints: fingerprints!,
             vars,
@@ -1217,9 +1229,38 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         }
         respond(cmd.reqId, true, {
           snapshotBase64: Buffer.from(snapBytes).toString("base64"),
+          ...(portableDataJson !== undefined ? { portableDataJson } : {}),
           memoryStats,
           fingerprints: fingerprints!,
           vars,
+        });
+        return;
+      }
+
+      case "export_portable_data": {
+        if (!vm) throw new Error("VM not initialized");
+        if (activeCell) throw new Error("Refusing portable export: VM is not quiescent (cell active)");
+        if (vm._getExports().qjs_is_job_pending()) {
+          throw new Error("Refusing portable export: VM is not quiescent (pending microtasks)");
+        }
+        const payloadJson = readPortableDataSafe(vm, cmd.maxBytes ?? 4 * 1024 * 1024);
+        if (!payloadJson) throw new Error("Failed to export portable VM data");
+        respond(cmd.reqId, true, { payloadJson, vars: readVarsSafe(vm) ?? [] });
+        return;
+      }
+
+      case "import_portable_data": {
+        if (!vm) throw new Error("VM not initialized");
+        if (activeCell) throw new Error("Cannot import portable data while cell is active");
+        guestDirtySinceLastSample = true;
+        const rawRes = vm
+          .evalCode(`globalThis.__cm_import_portable_json(${JSON.stringify(cmd.payloadJson)})`)
+          .consume((h) => h.toString());
+        const parsed = JSON.parse(rawRes) as { imported: string[] };
+        respond(cmd.reqId, true, {
+          imported: parsed.imported ?? [],
+          vars: readVarsSafe(vm) ?? [],
+          meta: readMetaSafe(vm),
         });
         return;
       }

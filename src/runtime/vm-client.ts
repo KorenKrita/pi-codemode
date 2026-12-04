@@ -508,6 +508,29 @@ export class VmClient {
     })) as SnapshotExportResult;
   }
 
+  async exportPortableData(maxBytes?: number): Promise<{ payloadJson: string; vars: VarSummary[] }> {
+    if (this.disposed || !this.child || !this.initInfo) {
+      throw new Error("Cannot export portable data: VM is not running");
+    }
+    return (await this.sendRequest({
+      type: "export_portable_data",
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+    })) as { payloadJson: string; vars: VarSummary[] };
+  }
+
+  async importPortableData(
+    payloadJson: string,
+  ): Promise<{ imported: string[]; vars: VarSummary[] }> {
+    await this.ensureStarted();
+    this.cachedMeta = null;
+    const res = (await this.sendRequest({
+      type: "import_portable_data",
+      payloadJson,
+    })) as { imported: string[]; vars: VarSummary[]; meta?: Record<string, BindingKind> };
+    this.cachedMeta = res.meta ? { ...res.meta } : null;
+    return { imported: res.imported, vars: res.vars };
+  }
+
   async restoreSnapshot(
     snapshotBytes: Uint8Array,
     memoryLimitBytes?: number,
