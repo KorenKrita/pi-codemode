@@ -145,12 +145,34 @@ function getPreludeCachePath(): string | null {
   return join(agentDir, "codemode", "cache", `prelude-${key}.snap.gz`);
 }
 
+function isSafeOwnedPrivateDir(dirPath: string, requirePrivateMode: boolean): boolean {
+  try {
+    const st = lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    if (requirePrivateMode && (st.mode & 0o077) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isDirSafeToCreateOrUse(dirPath: string): boolean {
+  try {
+    const st = lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
 function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
   try {
-    const dirStat = lstatSync(dirname(cachePath));
-    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return null;
-    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) return null;
-    if ((dirStat.mode & 0o077) !== 0) return null;
+    const cacheDir = dirname(cachePath);
+    const codemodeDir = dirname(cacheDir);
+    if (!isSafeOwnedPrivateDir(codemodeDir, false) || !isSafeOwnedPrivateDir(cacheDir, true)) return null;
     const st = lstatSync(cachePath);
     if (!st.isFile() || st.isSymbolicLink()) return null;
     if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
@@ -168,15 +190,29 @@ function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
 }
 
 function tryWriteVerifiedPreludeCache(cachePath: string, snapBytes: Uint8Array): void {
-  const dir = dirname(cachePath);
+  const cacheDir = dirname(cachePath);
+  const codemodeDir = dirname(cacheDir);
+  const agentDir = dirname(codemodeDir);
   let tmpPath = "";
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    chmodSync(dir, 0o700);
+    // Refuse to follow symlinks or chmod/write through untrusted directories.
+    if (!isDirSafeToCreateOrUse(agentDir) || !isDirSafeToCreateOrUse(codemodeDir) || !isDirSafeToCreateOrUse(cacheDir)) {
+      return;
+    }
+    try {
+      const existingTarget = lstatSync(cachePath);
+      if (existingTarget.isSymbolicLink() || !existingTarget.isFile()) return;
+      if (typeof process.getuid === "function" && existingTarget.uid !== process.getuid()) return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+    }
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    if (!isSafeOwnedPrivateDir(codemodeDir, false) || !isSafeOwnedPrivateDir(cacheDir, false)) return;
+    chmodSync(cacheDir, 0o700);
     const gz = compressGzipL1(snapBytes);
     const digest = createHash("sha256").update(gz).digest();
     const out = Buffer.concat([digest, gz]);
-    tmpPath = join(dir, `.tmp-prelude-${process.pid}-${randomBytes(6).toString("hex")}`);
+    tmpPath = join(cacheDir, `.tmp-prelude-${process.pid}-${randomBytes(6).toString("hex")}`);
     const fd = openSync(tmpPath, "wx", 0o600);
     try {
       writeFileSync(fd, out);
@@ -1156,7 +1192,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         const vars = canReuse ? lastSampledVars! : readVars(vm);
         lastSampledVars = vars;
         const snapBytes = QuickJS.serializeSnapshot(vm.snapshot());
-        if (cmd.metadataHashHex && /^[a-f0-9]{64}$/.test(cmd.metadataHashHex)) {
+        if (canReuse && cmd.metadataHashHex && /^[a-f0-9]{64}$/.test(cmd.metadataHashHex)) {
           const prefix = Buffer.from(cmd.metadataHashHex, "hex");
           const bound = new Uint8Array(prefix.byteLength + snapBytes.byteLength);
           bound.set(prefix, 0);
@@ -1209,7 +1245,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           extensionHashes: EXTENSION_HASHES,
           preludeHash: PRELUDE_HASH,
         };
-        prevCellHadRawBlocks = false;
+        // Restored snapshot may still hold currentRaw from the last committed cell; force clearing on the next cell.
+        prevCellHadRawBlocks = true;
         const memoryStats = sampleMemoryStatsTracked(vm);
         respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVarsSafe(vm) ?? [], meta: readMetaSafe(vm) });
         return;

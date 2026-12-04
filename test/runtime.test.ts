@@ -879,4 +879,76 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await client2.dispose();
     }
   });
+
+  test("A6/A7/A8/A9/A10 regressions: symlink prelude cache refusal, meta copy isolation, adapter cache, restored raw clear, and option diagnostics", async () => {
+    const { mkdtempSync, mkdirSync, symlinkSync, chmodSync, statSync, readdirSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    // A6: symlinked cache dir must never be chmodded or written through
+    const tmpRoot = mkdtempSync(join(tmpdir(), "cm-a6-"));
+    const targetDir = join(tmpRoot, "real-target");
+    mkdirSync(targetDir, { mode: 0o755 });
+    chmodSync(targetDir, 0o755);
+    const fakeAgent = join(tmpRoot, "agent");
+    mkdirSync(join(fakeAgent, "codemode"), { recursive: true, mode: 0o700 });
+    symlinkSync(targetDir, join(fakeAgent, "codemode", "cache"));
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = fakeAgent;
+    const c1 = new VmClient();
+    const c2 = new VmClient();
+    try {
+      await c1.ensureStarted();
+      expect(statSync(targetDir).mode & 0o777).toBe(0o755);
+      expect(readdirSync(targetDir)).toEqual([]);
+
+      // A7: mutating returned result.meta must not corrupt VmClient cachedMeta
+      const rConst = await c1.runCell({ source: `const k = 10; return k;` });
+      expect(rConst.ok).toBe(true);
+      if (rConst.meta) rConst.meta.k = "let";
+      const rAssign = await c1.runCell({ source: `k = 22; return k;` });
+      expect(rAssign.ok).toBe(false);
+      expect(rAssign.error).toMatch(/read-only/i);
+
+      // A8: unchanged setAdapterGlobals skips IPC and keeps cachedMeta intact
+      await c1.setAdapterGlobals(["ask", "advisor"]);
+      const rAfterA = await c1.runCell({ source: `const keptMeta = 7; return keptMeta;` });
+      expect(rAfterA.ok).toBe(true);
+      await c1.setAdapterGlobals(["ask", "advisor"]); // identical -> no IPC, cachedMeta preserved
+      expect((c1 as unknown as { cachedMeta: Record<string, string> | null }).cachedMeta?.keptMeta).toBe("const");
+
+      // A10: describeTool opts? wording and diff caller key order
+      const rDiag = await c1.runCell({
+        source: `
+          let dMsg = "", diffMsg = "";
+          try { await describeTool("read", true); } catch (e) { dMsg = e.message; }
+          try { await diff("a", "b", { patch: "bad", maxLines: "bad" }); } catch (e) { diffMsg = e.message; }
+          return { dMsg, diffMsg };
+        `,
+      });
+      expect(rDiag.ok).toBe(true);
+      expect((rDiag.value as { dMsg: string }).dMsg).toContain("describeTool(nameOrCall, opts?)");
+      expect((rDiag.value as { diffMsg: string }).diffMsg).toContain("patch must be a boolean");
+
+      // A9: restored snapshot whose last cell had a raw block must NOT leak that raw block into next cell
+      const rRaw = await c1.runCell({
+        source: `const readNote = () => raw("NOTE"); return readNote();\n=== raw:NOTE ===\nsecret-prev\n=== end:NOTE ===`,
+      });
+      expect(rRaw.ok).toBe(true);
+      expect(rRaw.value).toBe("secret-prev");
+      const snap = await c1.exportSnapshot();
+      await c2.restoreSnapshot(Buffer.from(snap.snapshotBase64, "base64"));
+      const rPost = await c2.runCell({
+        source: `try { return readNote(); } catch (e) { return e.code; }`,
+      });
+      expect(rPost.ok).toBe(true);
+      expect(rPost.value).toBe("RAW_BLOCK_NOT_FOUND");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      await c1.dispose();
+      await c2.dispose();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

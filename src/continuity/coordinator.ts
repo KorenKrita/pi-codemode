@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import { KeyStoreUnavailableError } from "../crypto/index.ts";
 import { VmClient, type VarSummary, type VmInitInfo, type VmMemoryStats } from "../runtime/index.ts";
 import {
@@ -205,16 +206,27 @@ export class ContinuityCoordinator {
       if (reason) return gap(cellCallId, exported.vars, reason, " Use recycle() to reclaim memory.");
       const metadata: SnapshotMetadata = { ...context, fingerprints: exported.fingerprints,
         cellCallId, memoryStats: exported.memoryStats, vars: exported.vars };
-      const precompressed = exported.snapshotGzipBase64 && computeSnapshotMetadataHash(metadata) === provisionalHash
-        ? Buffer.from(exported.snapshotGzipBase64, "base64")
-        : undefined;
+      const hashMatches = computeSnapshotMetadataHash(metadata) === provisionalHash;
+      let precompressed: Buffer | undefined;
+      let rawSnapshotBytes: Buffer | undefined;
+      if (exported.snapshotGzipBase64) {
+        const gzBuf = Buffer.from(exported.snapshotGzipBase64, "base64");
+        if (hashMatches) {
+          precompressed = gzBuf;
+        } else {
+          // Recover exact raw snapshot bytes by stripping the provisional 32-byte metadataHash prefix.
+          const decompressed = gunzipSync(gzBuf);
+          if (decompressed.byteLength <= 32) throw new Error("Invalid precompressed snapshot payload");
+          rawSnapshotBytes = decompressed.subarray(32);
+        }
+      } else {
+        rawSnapshotBytes = Buffer.from(exported.snapshotBase64, "base64");
+      }
       await this.store.stageSnapshot({
         sessionId,
         invocationNonce,
         metadata,
-        ...(precompressed
-          ? { precompressedBoundGzip: precompressed }
-          : { snapshotBytes: Buffer.from(exported.snapshotBase64, "base64") }),
+        ...(precompressed ? { precompressedBoundGzip: precompressed } : { snapshotBytes: rawSnapshotBytes }),
       });
       return { kind: "staged", sessionId, invocationNonce, metadata };
     } catch (err) {

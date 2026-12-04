@@ -550,12 +550,13 @@ export const PRELUDE_SOURCE = `
     const keys = nativeObjectKeys(spec);
     const allowedText = allowedList || keys.join(", ");
     const clean = Object.create(null);
-    for (const k of nativeObjectKeys(opts)) {
+    const optKeys = nativeObjectKeys(opts);
+    for (const k of optKeys) {
       if (!nativeHasOwn(spec, k)) {
         throw invalidOptionError(toolName, label + ': unknown option "' + k + '" (allowed: ' + allowedText + ")");
       }
     }
-    for (const k of keys) {
+    for (const k of optKeys) {
       const v = ownOpt(opts, k);
       if (v === undefined) continue;
       const rule = spec[k];
@@ -673,7 +674,7 @@ export const PRELUDE_SOURCE = `
       label,
       opts,
       { signatureOnly: "bool", argsOnly: "bool" },
-      label + " options must be an object ({ signatureOnly?, argsOnly? })",
+      label.slice(0, -1) + "?) options must be an object ({ signatureOnly?, argsOnly? })",
     );
     if (clean && clean.signatureOnly && clean.argsOnly) {
       throw invalidOptionError(toolName, label + ": specify either signatureOnly or argsOnly, not both");

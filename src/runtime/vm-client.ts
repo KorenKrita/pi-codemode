@@ -99,6 +99,7 @@ export class VmClient {
   private initInfo: VmInitInfo | null = null;
   private cachedMeta: Record<string, BindingKind> | null = null;
   private lastAllToolsJson: string | null = null;
+  private lastAdapterGlobalsJson: string | null = null;
   private currentKeepCallShadows: {
     byName: Record<string, { any: string[]; nested: string[] }>;
     fallback: { any: string[]; nested: string[] };
@@ -197,6 +198,7 @@ export class VmClient {
         this.initInfo = null;
         this.cachedMeta = null;
         this.lastAllToolsJson = null;
+        this.lastAdapterGlobalsJson = null;
       }
       this.rejectPendingForChild(child, reason);
     });
@@ -240,6 +242,7 @@ export class VmClient {
         this.initInfo = info;
         this.cachedMeta = {};
         this.lastAllToolsJson = null;
+        this.lastAdapterGlobalsJson = null;
         return info;
       } catch (err) {
         if (spawned && this.child === spawned) {
@@ -402,7 +405,7 @@ export class VmClient {
       }
 
       const result = await execPromise;
-      this.cachedMeta = result.meta ?? null;
+      this.cachedMeta = result.meta ? { ...result.meta } : null;
       const adjusted =
         wallTimedOut && !result.ok && result.errorKind === "cancelled"
           ? {
@@ -454,8 +457,11 @@ export class VmClient {
 
   async setAdapterGlobals(names: string[]): Promise<void> {
     await this.ensureStarted();
+    const namesJson = JSON.stringify(names);
+    if (namesJson === this.lastAdapterGlobalsJson) return;
     this.cachedMeta = null;
-    await this.sendRequest({ type: "set_adapter_globals", namesJson: JSON.stringify(names) });
+    await this.sendRequest({ type: "set_adapter_globals", namesJson });
+    this.lastAdapterGlobalsJson = namesJson;
   }
 
   cancelCurrentCell(): void {
@@ -519,6 +525,7 @@ export class VmClient {
     }
     this.cachedMeta = null;
     this.lastAllToolsJson = null;
+    this.lastAdapterGlobalsJson = null;
     try {
       const targetChild = spawnedDirectly ?? this.child!;
       const res = (await this.sendRequestForChild(targetChild, {
@@ -542,7 +549,7 @@ export class VmClient {
           memoryStats: res.memoryStats,
         };
       }
-      this.cachedMeta = res.meta ?? null;
+      this.cachedMeta = res.meta ? { ...res.meta } : null;
       return { fingerprints: res.fingerprints, memoryStats: res.memoryStats, vars: res.vars };
     } catch (err) {
       if (spawnedDirectly && this.child === spawnedDirectly) {
@@ -569,6 +576,7 @@ export class VmClient {
       this.initInfo = null;
       this.cachedMeta = null;
       this.lastAllToolsJson = null;
+      this.lastAdapterGlobalsJson = null;
       try {
         killed.kill("SIGKILL");
       } catch {

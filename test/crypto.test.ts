@@ -229,4 +229,39 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
     expect(findCount).toBe(3);
     expect(e.equals(key2)).toBe(true);
   });
+
+  test("A1 regression: in-flight getOrCreateKey across deleteKey/invalidateCache does not poison new epoch", async () => {
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let findCalls = 0;
+    let currentHex = key1.toString("hex");
+    const store = createSystemKeyStore({ platform: "darwin", service: "svc-epoch", account: "acct-epoch" }, async (args) => {
+      if (args[0] === "find-generic-password") {
+        findCalls++;
+        if (findCalls === 1) {
+          const snap = currentHex;
+          await firstGate;
+          return { stdout: `${snap}\n` };
+        }
+        return { stdout: `${currentHex}\n` };
+      }
+      if (args[0] === "delete-generic-password") {
+        currentHex = key2.toString("hex");
+        return { stdout: "" };
+      }
+      throw new Error(`Unexpected command: ${args.join(" ")}`);
+    });
+
+    const pOld = store.getOrCreateKey();
+    await store.deleteKey();
+    const pNew = store.getOrCreateKey();
+    releaseFirst();
+    const [oldKey, newKey, hotKey] = await Promise.all([pOld, pNew, store.getOrCreateKey()]);
+    expect(oldKey.equals(key1)).toBe(true);
+    expect(newKey.equals(key2)).toBe(true);
+    expect(hotKey.equals(key2)).toBe(true);
+    expect(findCalls).toBe(2);
+  });
 });

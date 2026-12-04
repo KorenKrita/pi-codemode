@@ -139,6 +139,8 @@ interface StagedReceipt {
 }
 
 interface CachedMappingEntry {
+  ino: number;
+  ctime: number;
   mtime: number;
   size: number;
   keyDigest: string;
@@ -205,6 +207,9 @@ export class SnapshotStore {
       const path = this.staged(invocationNonce);
       if (await fileExists(path) || await fileExists(join(this.baseDir, "blobs", this.blobName(sessionId, invocationNonce)))) {
         throw new Error("Snapshot invocation nonce already staged or committed");
+      }
+      if (!precompressedBoundGzip && (!snapshotBytes || snapshotBytes.byteLength === 0)) {
+        throw new Error("Refusing to stage empty snapshot payload");
       }
       const aad = json(["snapshot-blob-v1", sessionId, invocationNonce]);
       const sealed = precompressedBoundGzip
@@ -391,7 +396,7 @@ export class SnapshotStore {
     return (await Promise.all(entries.filter((entry) => entry.isFile() && pattern.test(entry.name)).map(async (entry) => {
       const path = join(this.baseDir, dir, entry.name);
       const stats = await stat(path).catch((err: unknown) => { if (!isMissing(err)) throw err; });
-      return stats && { name: entry.name, path, mtime: stats.mtimeMs, size: stats.size, dir };
+      return stats && { name: entry.name, path, ino: stats.ino, ctime: stats.ctimeMs, mtime: stats.mtimeMs, size: stats.size, dir };
     }))).filter((file) => file !== undefined);
   }
 
@@ -410,13 +415,20 @@ export class SnapshotStore {
     const loaded = await Promise.all(
       filtered.map(async (file) => {
         const cached = this.mappingCache.get(file.name);
-        if (cached && cached.mtime === file.mtime && cached.size === file.size && cached.keyDigest === keyDigest) {
+        if (
+          cached &&
+          cached.ino === file.ino &&
+          cached.ctime === file.ctime &&
+          cached.mtime === file.mtime &&
+          cached.size === file.size &&
+          cached.keyDigest === keyDigest
+        ) {
           return { file, mapping: cached.mapping };
         }
         try {
           const mapping = await this.readMapping(file.name, key);
           if (file.name === this.mappingName(mapping.sessionId, mapping.branchEntryId)) {
-            this.mappingCache.set(file.name, { mtime: file.mtime, size: file.size, keyDigest, mapping });
+            this.mappingCache.set(file.name, { ino: file.ino, ctime: file.ctime, mtime: file.mtime, size: file.size, keyDigest, mapping });
             return { file, mapping };
           }
         } catch {

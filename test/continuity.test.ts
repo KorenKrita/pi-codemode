@@ -559,4 +559,94 @@ describe("Track B", () => {
       ).rejects.toThrow(/authentication failed/i);
     });
   });
+
+  test("A4 & A5 regressions: mappingCache detects same-size same-mtime replacement via inode and prepareCheckpoint never commits 0-byte fallback", async () => {
+    await withTemp(async (root) => {
+      const { rename, stat: fsStat, utimes: fsUtimes } = await import("node:fs/promises");
+      const snapDir = join(root, "snap");
+      const store1 = new SnapshotStore({ baseDir: snapDir, keyStore });
+      const store2 = new SnapshotStore({ baseDir: snapDir, keyStore });
+
+      // A4: warm store1 mappingCache, then atomically replace mapping file with another valid mapping matching size & mtime
+      const mOrig = { ...metadata, cellCallId: "orig-1" };
+      await store1.stageSnapshot({ sessionId: "sess-a4", invocationNonce: "orig-1", metadata: mOrig, snapshotBytes: Buffer.from("heap-orig-1") });
+      await store1.commitSnapshotMapping({ ...mOrig, sessionId: "sess-a4", branchEntryId: "entry-same", invocationNonce: "orig-1" });
+      const mapDir = join(snapDir, "mappings");
+      const [mapName] = await readdir(mapDir);
+      const mapPath = join(mapDir, mapName!);
+      const origStat = await fsStat(mapPath);
+
+      // Stage a second store's mapping for the same branchEntryId with a different blobNonce of equal length
+      const tmpDir2 = join(root, "snap2");
+      const altStore = new SnapshotStore({ baseDir: tmpDir2, keyStore });
+      const mAlt = { ...metadata, cellCallId: "repl-2" };
+      await altStore.stageSnapshot({ sessionId: "sess-a4", invocationNonce: "repl-2", metadata: mAlt, snapshotBytes: Buffer.from("heap-repl-2") });
+      await altStore.commitSnapshotMapping({ ...mAlt, sessionId: "sess-a4", branchEntryId: "entry-same", invocationNonce: "repl-2" });
+      const [altBlobName] = await readdir(join(tmpDir2, "blobs"));
+      const [altMapName] = await readdir(join(tmpDir2, "mappings"));
+      await rename(join(tmpDir2, "blobs", altBlobName!), join(snapDir, "blobs", altBlobName!));
+      const altMapPath = join(tmpDir2, "mappings", altMapName!);
+      await fsUtimes(altMapPath, origStat.atime, origStat.mtime);
+      await rename(altMapPath, mapPath);
+      await fsUtimes(mapPath, origStat.atime, origStat.mtime);
+
+      // Trigger prune via store1 (warm cache); it must recognize the new inode and keep altBlobName
+      await store1.stageSnapshot({
+        sessionId: "sess-other",
+        invocationNonce: "trigger-prune",
+        metadata: { ...metadata, cellCallId: "trigger-prune" },
+        snapshotBytes: Buffer.from("trigger-heap"),
+      });
+      const blobsAfter = await readdir(join(snapDir, "blobs"));
+      expect(blobsAfter).toContain(altBlobName!);
+
+      // A5: if VM changes via evalInternal between cell-end stats and exportSnapshot, prepareCheckpoint must still stage valid full bytes
+      const coord = new ContinuityCoordinator({ snapshots: "on", snapshotStore: store2 });
+      const init = await coord.initialize({
+        sessionId: "sess-a5",
+        branchEntries: [],
+        keepEntries: [],
+        rewriterHash: "r",
+        trustContext: "t",
+      });
+      try {
+        const cellRes = await init.vm.runCell({ source: `const anchor = 42; return anchor;` });
+        expect(cellRes.ok).toBe(true);
+        // Simulate keep.save syncing an external helper after cell-end sampling
+        await init.vm.evalInternal(`globalThis.__cm_extra_sync_alloc = "x".repeat(65536);`);
+        const prep = await coord.prepareCheckpoint({
+          vm: init.vm,
+          sessionId: "sess-a5",
+          cellCallId: "cell-a5",
+          invocationNonce: "nonce-a5",
+          context: init.context,
+          memoryStats: cellRes.memoryStats,
+          vars: cellRes.vars ?? [],
+          bridgeSealed: true,
+          guestQuiescent: true,
+        });
+        expect(prep.kind).toBe("staged");
+        if (prep.kind === "staged") {
+          const committed = await coord.commitCheckpoint(prep, "entry-a5");
+          expect(committed.kind).toBe("committed");
+          const found = await store2.findExactRestorableCheckpoint({
+            branchEntries: [
+              { role: "assistant", entryId: "asst-a5", toolCalls: [{ toolCallId: "cell-a5", name: "codemode" }] },
+              { role: "toolResult", entryId: "entry-a5", toolCallId: "cell-a5" },
+            ],
+            sessionId: "sess-a5",
+            expectedFingerprints: prep.metadata.fingerprints,
+            expectedRewriterHash: init.context.rewriterHash,
+            expectedBranchHelpersHash: init.context.branchHelpersHash,
+            expectedPersonalLibHash: init.context.personalLibHash,
+            expectedTrustContext: init.context.trustContext,
+          });
+          expect(found.ok).toBe(true);
+          if (found.ok) expect(found.snapshotBytes.byteLength).toBeGreaterThan(100_000);
+        }
+      } finally {
+        await init.vm.dispose();
+      }
+    });
+  });
 });

@@ -49,6 +49,7 @@ class MacOsKeychainStore implements KeyStore {
   private readonly account: string;
   private cachedKey: Buffer | null = null;
   private inflightKey: Promise<Buffer> | null = null;
+  private cacheEpoch = 0;
 
   constructor(service: string, account: string, private readonly run: KeychainCommand) {
     this.service = service;
@@ -56,17 +57,22 @@ class MacOsKeychainStore implements KeyStore {
   }
 
   invalidateCache(): void {
+    this.cacheEpoch++;
     this.cachedKey = null;
+    this.inflightKey = null;
   }
 
   async getOrCreateKey(): Promise<Buffer> {
     if (this.cachedKey) return Buffer.from(this.cachedKey);
     if (this.inflightKey) return Buffer.from(await this.inflightKey);
+    const epoch = this.cacheEpoch;
     const req = this.fetchOrCreateKey();
     this.inflightKey = req;
     try {
       const resolved = await req;
-      this.cachedKey = Buffer.from(resolved);
+      if (this.cacheEpoch === epoch) {
+        this.cachedKey = Buffer.from(resolved);
+      }
       return Buffer.from(resolved);
     } finally {
       if (this.inflightKey === req) this.inflightKey = null;
@@ -103,7 +109,7 @@ class MacOsKeychainStore implements KeyStore {
   }
 
   async deleteKey(): Promise<void> {
-    this.cachedKey = null;
+    this.invalidateCache();
     try {
       await this.run(["delete-generic-password", "-s", this.service, "-a", this.account]);
     } catch (err) {

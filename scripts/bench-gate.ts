@@ -37,7 +37,7 @@ function countSrcLines(): { files: number; totalLines: number; nonEmptyLines: nu
   for (const rel of files) {
     const content = readFileSync(join(root, rel), "utf8");
     const lines = content.split("\n");
-    totalLines += lines.length;
+    totalLines += content.endsWith("\n") ? lines.length - 1 : lines.length;
     for (const l of lines) {
       if (l.trim().length > 0) nonEmptyLines++;
     }
@@ -296,17 +296,37 @@ async function benchExtension(snapshots: "off" | "on") {
   };
 }
 
+const checkMode = process.argv.includes("--check");
 const srcLines = countSrcLines();
+// Measure both uncached (no prelude cache) and cached cold start explicitly
+const prevCacheEnv = process.env.PI_CODEMODE_PRELUDE_CACHE;
+process.env.PI_CODEMODE_PRELUDE_CACHE = "0";
+const vmUncached = await benchVmClient();
+if (prevCacheEnv === undefined) delete process.env.PI_CODEMODE_PRELUDE_CACHE;
+else process.env.PI_CODEMODE_PRELUDE_CACHE = prevCacheEnv;
+
 const vm = await benchVmClient();
 const extOff = await benchExtension("off");
 const extOn = await benchExtension("on");
 
+const gateFailures: string[] = [];
+if (checkMode) {
+  if (extOn.warmTotalP50Ms > 30) gateFailures.push(`extOn.warmTotalP50Ms=${extOn.warmTotalP50Ms} > 30ms`);
+  if (extOn.warmExecuteP50Ms > 25) gateFailures.push(`extOn.warmExecuteP50Ms=${extOn.warmExecuteP50Ms} > 25ms`);
+  if (extOn.warmTurnEndP50Ms > 10) gateFailures.push(`extOn.warmTurnEndP50Ms=${extOn.warmTurnEndP50Ms} > 10ms`);
+  if (extOff.warmExecuteP50Ms > 5) gateFailures.push(`extOff.warmExecuteP50Ms=${extOff.warmExecuteP50Ms} > 5ms`);
+  if (vm.coldStartMs > 70) gateFailures.push(`vm.coldStartMs=${vm.coldStartMs} > 70ms`);
+  if (!vm.closureRestoredOk || !extOn.abruptRestoreOk) gateFailures.push("closure restore invariant failed");
+}
+
 const result = {
   bunVersion: Bun.version,
   srcLines,
+  vmUncachedColdMs: vmUncached.coldStartMs,
   vm,
   extOff,
   extOn,
+  ...(checkMode ? { gatePassed: gateFailures.length === 0, gateFailures } : {}),
 };
 
 if (jsonMode) {
@@ -314,7 +334,11 @@ if (jsonMode) {
 } else {
   console.log("=== pi-codemode bench-gate ===");
   console.log(`src/: ${srcLines.files} files, ${srcLines.totalLines} total lines (${srcLines.nonEmptyLines} non-empty)`);
-  console.log(`VmClient: cold=${vm.coldStartMs}ms (jitWarmup=${vm.jitWarmupMs}ms), warmP50=${vm.warmCellP50Ms}ms, bridge100=${vm.bridge100Ms}ms, exportSnap=${vm.exportSnapMs}ms, restore=${vm.restoreColdPlusSnapMs}ms`);
+  console.log(`VmClient: cold(cached)=${vm.coldStartMs}ms, cold(uncached)=${vmUncached.coldStartMs}ms (jitWarmup=${vm.jitWarmupMs}ms), warmP50=${vm.warmCellP50Ms}ms, bridge100=${vm.bridge100Ms}ms, exportSnap=${vm.exportSnapMs}ms, restore=${vm.restoreColdPlusSnapMs}ms`);
   console.log(`Extension (snapshots=off): first=${extOff.firstExecuteMs}ms, warmExecP50=${extOff.warmExecuteP50Ms}ms, warmTotalP50=${extOff.warmTotalP50Ms}ms`);
   console.log(`Extension (snapshots=on):  first=${extOn.firstExecuteMs}ms (+turnEnd ${extOn.firstTurnEndMs}ms), warmExecP50=${extOn.warmExecuteP50Ms}ms, warmTurnEndP50=${extOn.warmTurnEndP50Ms}ms, warmTotalP50=${extOn.warmTotalP50Ms}ms, abruptRestoreOk=${extOn.abruptRestoreOk}`);
+}
+if (checkMode && gateFailures.length > 0) {
+  console.error("BENCH GATE FAILED:", gateFailures.join("; "));
+  process.exit(1);
 }
