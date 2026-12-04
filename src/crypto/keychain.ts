@@ -21,6 +21,7 @@ export interface KeyStore {
   readonly available: boolean;
   getOrCreateKey(): Promise<Buffer>;
   deleteKey(): Promise<void>;
+  invalidateCache?(): void;
 }
 
 export interface KeyStoreOptions {
@@ -46,13 +47,33 @@ class MacOsKeychainStore implements KeyStore {
   readonly available = true;
   private readonly service: string;
   private readonly account: string;
+  private cachedKey: Buffer | null = null;
+  private inflightKey: Promise<Buffer> | null = null;
 
   constructor(service: string, account: string, private readonly run: KeychainCommand) {
     this.service = service;
     this.account = account;
   }
 
+  invalidateCache(): void {
+    this.cachedKey = null;
+  }
+
   async getOrCreateKey(): Promise<Buffer> {
+    if (this.cachedKey) return Buffer.from(this.cachedKey);
+    if (this.inflightKey) return Buffer.from(await this.inflightKey);
+    const req = this.fetchOrCreateKey();
+    this.inflightKey = req;
+    try {
+      const resolved = await req;
+      this.cachedKey = Buffer.from(resolved);
+      return Buffer.from(resolved);
+    } finally {
+      if (this.inflightKey === req) this.inflightKey = null;
+    }
+  }
+
+  private async fetchOrCreateKey(): Promise<Buffer> {
     const existing = await this.findKey();
     if (existing) return existing;
 
@@ -82,6 +103,7 @@ class MacOsKeychainStore implements KeyStore {
   }
 
   async deleteKey(): Promise<void> {
+    this.cachedKey = null;
     try {
       await this.run(["delete-generic-password", "-s", this.service, "-a", this.account]);
     } catch (err) {

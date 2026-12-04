@@ -35,13 +35,22 @@ function buildAad(header: Buffer, callerAad?: Buffer | string): Buffer {
  * Compresses with gzip (level 1) and encrypts with AES-256-GCM before any disk write.
  * Header (`PCM1` + flags + IV) and optional caller AAD are authenticated.
  */
-export function sealEncryptedGzip(
-  plaintext: Buffer | Uint8Array,
+export function compressGzipLevel1(plaintext: Buffer | Uint8Array): Buffer {
+  if (typeof Bun !== "undefined" && typeof Bun.gzipSync === "function") {
+    const view: Uint8Array<ArrayBuffer> = plaintext.buffer instanceof ArrayBuffer
+      ? new Uint8Array(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength)
+      : new Uint8Array(plaintext);
+    return Buffer.from(Bun.gzipSync(view, { level: 1 }));
+  }
+  return gzipSync(plaintext, { level: 1 });
+}
+
+export function sealEncryptedPrecompressedGzip(
+  compressedGzip: Buffer | Uint8Array,
   key: Buffer,
   aad?: Buffer | string,
 ): Buffer {
   assertAes256Key(key);
-  const compressed = gzipSync(plaintext, { level: 1 });
   const iv = randomBytes(IV_LENGTH);
   const header = Buffer.allocUnsafe(HEADER_LENGTH);
   MAGIC.copy(header, 0);
@@ -50,10 +59,18 @@ export function sealEncryptedGzip(
 
   const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_LENGTH });
   cipher.setAAD(buildAad(header, aad));
-  const ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const ciphertext = Buffer.concat([cipher.update(compressedGzip), cipher.final()]);
   const authTag = cipher.getAuthTag();
 
   return Buffer.concat([header, authTag, ciphertext]);
+}
+
+export function sealEncryptedGzip(
+  plaintext: Buffer | Uint8Array,
+  key: Buffer,
+  aad?: Buffer | string,
+): Buffer {
+  return sealEncryptedPrecompressedGzip(compressGzipLevel1(plaintext), key, aad);
 }
 
 /**

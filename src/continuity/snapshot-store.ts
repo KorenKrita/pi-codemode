@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   ensurePrivateDir, KeyStoreUnavailableError, openEncryptedGzip, sealEncryptedGzip,
-  withCrossProcessDirLock, writePrivateFileAtomic, type KeyStore,
+  sealEncryptedPrecompressedGzip, withCrossProcessDirLock, writePrivateFileAtomic, type KeyStore,
 } from "../crypto/index.ts";
 import type { VarSummary, VmArtifactFingerprints, VmMemoryStats } from "../runtime/index.ts";
 
@@ -31,7 +31,8 @@ export interface SnapshotMetadata extends SnapshotContext {
 export interface StageSnapshotOptions {
   sessionId: string;
   invocationNonce: string;
-  snapshotBytes: Uint8Array;
+  snapshotBytes?: Uint8Array;
+  precompressedBoundGzip?: Uint8Array;
   metadata: SnapshotMetadata;
   keyStore?: KeyStore;
 }
@@ -100,9 +101,13 @@ function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function metadataHash(m: SnapshotMetadata): string {
+export function computeSnapshotMetadataHash(m: SnapshotMetadata): string {
   return hash(json([m.cellCallId, m.fingerprints, m.rewriterHash, m.branchHelpersHash, m.personalLibHash,
     m.trustContext, m.memoryStats, m.vars]));
+}
+
+function metadataHash(m: SnapshotMetadata): string {
+  return computeSnapshotMetadataHash(m);
 }
 
 function mismatch(actual: SnapshotContext, expected: SnapshotContext): string | undefined {
@@ -176,7 +181,7 @@ export class SnapshotStore {
 
   stageSnapshot(options: StageSnapshotOptions): Promise<void> {
     return this.serialize(async () => {
-      const { sessionId, invocationNonce, metadata, snapshotBytes } = options;
+      const { sessionId, invocationNonce, metadata, snapshotBytes, precompressedBoundGzip } = options;
       const key = await this.key(options.keyStore);
       if (options.keyStore && options.keyStore !== this.keyStore && !key.equals(await this.key())) {
         throw new Error("Staging and mapping must use the same snapshot key");
@@ -185,8 +190,10 @@ export class SnapshotStore {
       if (await fileExists(path) || await fileExists(join(this.baseDir, "blobs", this.blobName(sessionId, invocationNonce)))) {
         throw new Error("Snapshot invocation nonce already staged or committed");
       }
-      const bound = Buffer.concat([Buffer.from(metadataHash(metadata), "hex"), snapshotBytes]);
-      const sealed = sealEncryptedGzip(bound, key, json(["snapshot-blob-v1", sessionId, invocationNonce]));
+      const aad = json(["snapshot-blob-v1", sessionId, invocationNonce]);
+      const sealed = precompressedBoundGzip
+        ? sealEncryptedPrecompressedGzip(precompressedBoundGzip, key, aad)
+        : sealEncryptedGzip(Buffer.concat([Buffer.from(metadataHash(metadata), "hex"), snapshotBytes!]), key, aad);
       await ensurePrivateDir(this.baseDir);
       await writePrivateFileAtomic(path, Buffer.concat([Buffer.from(hash(sessionId), "hex"), sealed]));
       await this.prune(key, path);
@@ -347,17 +354,22 @@ export class SnapshotStore {
   }
 
   private async readMappings(key: Buffer, sessionId?: string) {
-    const mappings = [];
-    for (const file of await this.files("mappings")) {
-      if (sessionId !== undefined && !file.name.startsWith(`${hash(sessionId)}-`)) continue;
-      try {
-        const mapping = await this.readMapping(file.name, key);
-        if (file.name === this.mappingName(mapping.sessionId, mapping.branchEntryId)) mappings.push({ file, mapping });
-      } catch {
-        // An unauthenticated record is not a retention root.
-      }
-    }
-    return mappings;
+    const all = await this.files("mappings");
+    const filtered = sessionId !== undefined
+      ? all.filter((file) => file.name.startsWith(`${hash(sessionId)}-`))
+      : all;
+    const loaded = await Promise.all(
+      filtered.map(async (file) => {
+        try {
+          const mapping = await this.readMapping(file.name, key);
+          if (file.name === this.mappingName(mapping.sessionId, mapping.branchEntryId)) return { file, mapping };
+        } catch {
+          // An unauthenticated record is not a retention root.
+        }
+        return undefined;
+      }),
+    );
+    return loaded.filter((item): item is NonNullable<typeof item> => item !== undefined);
   }
 
   private async prune(key: Buffer, preferredImage: string, preferredMapping?: string): Promise<void> {

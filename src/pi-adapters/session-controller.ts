@@ -931,11 +931,13 @@ export class SessionController {
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested && vm.isRunning) {
-      let vars: VarSummary[] | null = null;
-      try {
-        vars = await vm.getVars();
-      } catch {
-        vars = null;
+      let vars: VarSummary[] | null = result.cellExec.vars ?? null;
+      if (vars === null) {
+        try {
+          vars = await vm.getVars();
+        } catch {
+          vars = null;
+        }
       }
       if (vars !== null && vm.isRunning) {
         this.cachedVarsInventoryLine = formatVarsInventoryLine(vars);

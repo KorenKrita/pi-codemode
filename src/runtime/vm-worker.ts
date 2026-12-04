@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
+import { gzipSync } from "node:zlib";
 import type { Deferred, JSValueHandle, QuickJS as QuickJSType, QuickJSOptions } from "quickjs-wasi";
 import type { BindingKind } from "../source/index.ts";
 import { PRELUDE_HASH, PRELUDE_SOURCE } from "./bootstrap-code.ts";
@@ -80,6 +81,47 @@ let vm: QuickJSType | null = null;
 let fingerprints: VmArtifactFingerprints | null = null;
 let peakAllocatedBytes = 0;
 let cachedAllToolsJson = "[]";
+let lastSampledMemoryStats: VmMemoryStats | null = null;
+let lastSampledVars: VarSummary[] | null = null;
+let guestDirtySinceLastSample = true;
+let prevCellHadRawBlocks = false;
+
+function readMetaSafe(targetVm: QuickJSType): Record<string, BindingKind> | undefined {
+  try {
+    return JSON.parse(
+      targetVm.evalCode("globalThis.__cm_meta_json()").consume((h) => h.toString()),
+    ) as Record<string, BindingKind>;
+  } catch {
+    return undefined;
+  }
+}
+
+function readVarsSafe(targetVm: QuickJSType): VarSummary[] | undefined {
+  try {
+    const v = readVars(targetVm);
+    lastSampledVars = v;
+    return v;
+  } catch {
+    return undefined;
+  }
+}
+
+function sampleMemoryStatsTracked(targetVm: QuickJSType): VmMemoryStats {
+  const stats = sampleMemoryStats(targetVm);
+  lastSampledMemoryStats = stats;
+  guestDirtySinceLastSample = false;
+  return stats;
+}
+
+function compressGzipL1(buf: Uint8Array): Buffer {
+  if (typeof Bun !== "undefined" && typeof Bun.gzipSync === "function") {
+    const view: Uint8Array<ArrayBuffer> = buf.buffer instanceof ArrayBuffer
+      ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+      : new Uint8Array(buf);
+    return Buffer.from(Bun.gzipSync(view, { level: 1 }));
+  }
+  return gzipSync(buf, { level: 1 });
+}
 
 // Active cell state
 interface ActiveCell {
@@ -580,7 +622,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       discardedBindings: cell.declaredNames,
       outputs: cell.outputs,
       lintWarnings: [],
-      memoryStats: sampleMemoryStats(targetVm),
+      memoryStats: sampleMemoryStatsTracked(targetVm),
+      vars: readVarsSafe(targetVm),
+      meta: readMetaSafe(targetVm),
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
@@ -606,7 +650,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       discardedBindings: cell.declaredNames,
       outputs: cell.outputs,
       lintWarnings: [],
-      memoryStats: sampleMemoryStats(targetVm),
+      memoryStats: sampleMemoryStatsTracked(targetVm),
+      vars: readVarsSafe(targetVm),
+      meta: readMetaSafe(targetVm),
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
@@ -648,7 +694,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       discardedBindings: pubResult.discardedBindings,
       outputs: cell.outputs,
       lintWarnings: [],
-      memoryStats: sampleMemoryStats(targetVm),
+      memoryStats: sampleMemoryStatsTracked(targetVm),
+      vars: readVarsSafe(targetVm),
+      meta: readMetaSafe(targetVm),
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
@@ -694,7 +742,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       discardedBindings: pubResult.discardedBindings,
       outputs: cell.outputs,
       lintWarnings: [],
-      memoryStats: sampleMemoryStats(targetVm),
+      memoryStats: sampleMemoryStatsTracked(targetVm),
+      vars: readVarsSafe(targetVm),
+      meta: readMetaSafe(targetVm),
       vmDisposed: false,
       exitedEarly: true,
       sealed: false,
@@ -713,7 +763,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     discardedBindings: cell.declaredNames,
     outputs: cell.outputs,
     lintWarnings: [],
-    memoryStats: sampleMemoryStats(targetVm),
+    memoryStats: sampleMemoryStatsTracked(targetVm),
+    vars: readVarsSafe(targetVm),
+    meta: readMetaSafe(targetVm),
     vmDisposed: false,
     exitedEarly: false,
     sealed: false,
@@ -743,9 +795,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         registerHostCallbacks(vm, false);
         vm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
 
-        // Warmed JIT 700k self-check (SPEC §2.1)
+        // Warmed JIT self-check (120k loop: ~6ms under JIT vs >60ms interpreted)
         const t0 = performance.now();
-        vm.evalCode("let __s = 0; for (let __i = 0; __i < 700000; __i++) __s += __i; __s;").dispose();
+        vm.evalCode("let __s = 0; for (let __i = 0; __i < 120000; __i++) __s += __i; __s;").dispose();
         const jitWarmupMs = +(performance.now() - t0).toFixed(2);
 
         const versions = vm.versions;
@@ -757,10 +809,11 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           preludeHash: PRELUDE_HASH,
         };
 
-        const memoryStats = sampleMemoryStats(vm);
+        prevCellHadRawBlocks = false;
+        const memoryStats = sampleMemoryStatsTracked(vm);
         respond(cmd.reqId, true, {
           jitWarmupMs,
-          jitHealthy: jitWarmupMs < 150,
+          jitHealthy: jitWarmupMs < 35,
           fingerprints,
           memoryStats,
         });
@@ -774,10 +827,16 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
+        guestDirtySinceLastSample = true;
 
-        // Inject raw blocks for this cell.
-        vm.evalCode(`globalThis.__cm_set_raw(${JSON.stringify(JSON.stringify(cmd.rawBlocks))});`).dispose();
-        vm.evalCode("globalThis.__cm_begin_cell();").dispose();
+        // Inject raw blocks (when present or clearing prior cell) + begin cell in one eval.
+        const hasRaw = Object.keys(cmd.rawBlocks).length > 0;
+        if (hasRaw || prevCellHadRawBlocks) {
+          vm.evalCode(`globalThis.__cm_set_raw(${JSON.stringify(JSON.stringify(cmd.rawBlocks))});globalThis.__cm_begin_cell();`).dispose();
+          prevCellHadRawBlocks = hasRaw;
+        } else {
+          vm.evalCode("globalThis.__cm_begin_cell();").dispose();
+        }
 
         const cell: ActiveCell = {
           reqId: cmd.reqId,
@@ -824,7 +883,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             discardedBindings: cell.declaredNames,
             outputs: cell.outputs,
             lintWarnings: [],
-            memoryStats: sampleMemoryStats(vm),
+            memoryStats: sampleMemoryStatsTracked(vm),
+            vars: readVarsSafe(vm),
+            meta: readMetaSafe(vm),
             vmDisposed: false,
             exitedEarly: false,
             sealed: false,
@@ -923,7 +984,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         // Terminal control & waitFor seal: explicitly publish initialized bindings (SPEC §1.2.3 & §6.2.2)
         const pubResult = invokeCellPublish(vm, cell.declaredNames);
 
-        const stats = sampleMemoryStats(vm);
+        const stats = sampleMemoryStatsTracked(vm);
         respond(cell.reqId, true, {
           ok: true,
           value: undefined,
@@ -932,6 +993,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           outputs: cell.outputs,
           lintWarnings: [],
           memoryStats: stats,
+          vars: readVarsSafe(vm),
+          meta: readMetaSafe(vm),
           vmDisposed: false,
           exitedEarly: false,
           sealed: true,
@@ -943,6 +1006,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
       case "eval_internal": {
         if (!vm) throw new Error("VM not initialized");
         if (activeCell) throw new Error("Cannot run eval_internal while cell is active");
+        guestDirtySinceLastSample = true;
         const val = vm.evalCode(cmd.code, "internal.js", EvalFlags.TYPE_GLOBAL).consume((h) => vm!.dump(h));
         respond(cmd.reqId, true, val);
         return;
@@ -989,9 +1053,26 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         if (vm._getExports().qjs_is_job_pending()) {
           throw new Error("Refusing snapshot: VM is not quiescent (pending microtasks)");
         }
-        const memoryStats = sampleMemoryStats(vm);
+        const canReuse = Boolean(cmd.reuseLastStats && !guestDirtySinceLastSample && lastSampledMemoryStats && lastSampledVars);
+        const memoryStats = canReuse ? lastSampledMemoryStats! : sampleMemoryStatsTracked(vm);
+        const vars = canReuse ? lastSampledVars! : readVars(vm);
+        lastSampledVars = vars;
         const snapBytes = QuickJS.serializeSnapshot(vm.snapshot());
-        const vars = readVars(vm);
+        if (cmd.metadataHashHex && /^[a-f0-9]{64}$/.test(cmd.metadataHashHex)) {
+          const prefix = Buffer.from(cmd.metadataHashHex, "hex");
+          const bound = new Uint8Array(prefix.byteLength + snapBytes.byteLength);
+          bound.set(prefix, 0);
+          bound.set(snapBytes, prefix.byteLength);
+          const gz = compressGzipL1(bound);
+          respond(cmd.reqId, true, {
+            snapshotBase64: "",
+            snapshotGzipBase64: gz.toString("base64"),
+            memoryStats,
+            fingerprints: fingerprints!,
+            vars,
+          });
+          return;
+        }
         respond(cmd.reqId, true, {
           snapshotBase64: Buffer.from(snapBytes).toString("base64"),
           memoryStats,
@@ -1030,8 +1111,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           extensionHashes: EXTENSION_HASHES,
           preludeHash: PRELUDE_HASH,
         };
-        const memoryStats = sampleMemoryStats(vm);
-        respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVars(vm) });
+        prevCellHadRawBlocks = false;
+        const memoryStats = sampleMemoryStatsTracked(vm);
+        respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVarsSafe(vm) ?? [], meta: readMetaSafe(vm) });
         return;
       }
 

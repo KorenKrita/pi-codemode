@@ -97,6 +97,8 @@ export class VmClient {
 
   private child: ChildProcess | null = null;
   private initInfo: VmInitInfo | null = null;
+  private cachedMeta: Record<string, BindingKind> | null = null;
+  private lastAllToolsJson: string | null = null;
   private currentKeepCallShadows: {
     byName: Record<string, { any: string[]; nested: string[] }>;
     fallback: { any: string[]; nested: string[] };
@@ -209,6 +211,8 @@ export class VmClient {
           if (this.child === child) {
             this.child = null;
             this.initInfo = null;
+            this.cachedMeta = null;
+            this.lastAllToolsJson = null;
           }
           this.rejectPendingForChild(child, reason);
         });
@@ -226,6 +230,8 @@ export class VmClient {
           throw new Error(this.disposed ? "VmClient has been disposed" : "vm-host was replaced during startup");
         }
         this.initInfo = info;
+        this.cachedMeta = {};
+        this.lastAllToolsJson = null;
         return info;
       } catch (err) {
         if (spawned && this.child === spawned) {
@@ -290,8 +296,8 @@ export class VmClient {
       };
     }
 
-    // 2. Fetch existing bindings meta & wrap cell
-    const meta = (await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>;
+    // 2. Fetch existing bindings meta (cached locally after init/cell/restore) & wrap cell
+    const meta = this.cachedMeta ?? ((await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>);
     const wrapped = wrapCellSource(stripped.jsSource, meta);
     if (options.protectedKeptNames) {
       const protectedSet = new Set(options.protectedKeptNames);
@@ -388,6 +394,7 @@ export class VmClient {
       }
 
       const result = await execPromise;
+      this.cachedMeta = result.meta ?? null;
       const adjusted =
         wallTimedOut && !result.ok && result.errorKind === "cancelled"
           ? {
@@ -431,11 +438,15 @@ export class VmClient {
 
   async setAllTools(tools: unknown[]): Promise<void> {
     if (!this.child || !this.initInfo) return;
-    await this.sendRequest({ type: "set_all_tools", toolsJson: JSON.stringify(tools) });
+    const toolsJson = JSON.stringify(tools);
+    if (toolsJson === this.lastAllToolsJson) return;
+    await this.sendRequest({ type: "set_all_tools", toolsJson });
+    this.lastAllToolsJson = toolsJson;
   }
 
   async setAdapterGlobals(names: string[]): Promise<void> {
     await this.ensureStarted();
+    this.cachedMeta = null;
     await this.sendRequest({ type: "set_adapter_globals", namesJson: JSON.stringify(names) });
   }
 
@@ -447,11 +458,13 @@ export class VmClient {
 
   async sealCurrentCell(reason: string): Promise<{ sealed: boolean }> {
     if (!this.child) return { sealed: false };
+    this.cachedMeta = null;
     return (await this.sendRequest({ type: "seal_cell", reason })) as { sealed: boolean };
   }
 
   async evalInternal<T = unknown>(code: string): Promise<T> {
     await this.ensureStarted();
+    this.cachedMeta = null;
     return (await this.sendRequest({ type: "eval_internal", code })) as T;
   }
 
@@ -464,15 +477,20 @@ export class VmClient {
 
   async forgetVar(name: string): Promise<boolean> {
     await this.ensureStarted();
+    this.cachedMeta = null;
     const res = (await this.sendRequest({ type: "forget_var", name })) as { deleted: boolean };
     return res.deleted;
   }
 
-  async exportSnapshot(): Promise<SnapshotExportResult> {
+  async exportSnapshot(options?: { metadataHashHex?: string; reuseLastStats?: boolean }): Promise<SnapshotExportResult> {
     if (this.disposed || !this.child || !this.initInfo) {
       throw new Error("Cannot export snapshot: VM is not running");
     }
-    return (await this.sendRequest({ type: "export_snapshot" })) as SnapshotExportResult;
+    return (await this.sendRequest({
+      type: "export_snapshot",
+      ...(options?.metadataHashHex ? { metadataHashHex: options.metadataHashHex } : {}),
+      ...(options?.reuseLastStats ? { reuseLastStats: true } : {}),
+    })) as SnapshotExportResult;
   }
 
   async restoreSnapshot(
@@ -480,11 +498,19 @@ export class VmClient {
     memoryLimitBytes?: number,
   ): Promise<{ fingerprints: VmArtifactFingerprints; memoryStats: VmMemoryStats; vars: VarSummary[] }> {
     await this.ensureStarted();
-    return (await this.sendRequest({
+    this.cachedMeta = null;
+    const res = (await this.sendRequest({
       type: "restore_snapshot",
       snapshotBase64: Buffer.from(snapshotBytes).toString("base64"),
       memoryLimitBytes: memoryLimitBytes ?? this.memoryLimitBytes,
-    })) as { fingerprints: VmArtifactFingerprints; memoryStats: VmMemoryStats; vars: VarSummary[] };
+    })) as {
+      fingerprints: VmArtifactFingerprints;
+      memoryStats: VmMemoryStats;
+      vars: VarSummary[];
+      meta?: Record<string, BindingKind>;
+    };
+    this.cachedMeta = res.meta ?? null;
+    return { fingerprints: res.fingerprints, memoryStats: res.memoryStats, vars: res.vars };
   }
 
   killChildNow(): void {
@@ -493,6 +519,8 @@ export class VmClient {
     if (killed) {
       this.child = null;
       this.initInfo = null;
+      this.cachedMeta = null;
+      this.lastAllToolsJson = null;
       try {
         killed.kill("SIGKILL");
       } catch {

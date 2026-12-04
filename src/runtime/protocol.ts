@@ -82,10 +82,13 @@ export interface CellExecResult {
   exitedEarly: boolean;
   sealed: boolean;
   maxOutputTokens?: number;
+  vars?: VarSummary[];
+  meta?: Record<string, BindingKind>;
 }
 
 export interface SnapshotExportResult {
   snapshotBase64: string;
+  snapshotGzipBase64?: string;
   memoryStats: VmMemoryStats;
   fingerprints: VmArtifactFingerprints;
   vars: VarSummary[];
@@ -117,7 +120,7 @@ export type WorkerCommand =
   | { type: "forget_var"; reqId: string; name: string }
   | { type: "set_all_tools"; reqId: string; toolsJson: string }
   | { type: "set_adapter_globals"; reqId: string; namesJson: string }
-  | { type: "export_snapshot"; reqId: string }
+  | { type: "export_snapshot"; reqId: string; metadataHashHex?: string; reuseLastStats?: boolean }
   | { type: "restore_snapshot"; reqId: string; snapshotBase64: string; memoryLimitBytes?: number }
   | { type: "cancel_wakeup" }
   | { type: "dispose"; reqId: string };

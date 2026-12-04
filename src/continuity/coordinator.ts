@@ -6,7 +6,7 @@ import {
 } from "./branch-helpers.ts";
 import { PersonalLibraryStore } from "./library.ts";
 import {
-  resolveEffectiveSnapshotMode, type BranchMessageRef, type SnapshotContext, type SnapshotMetadata,
+  computeSnapshotMetadataHash, resolveEffectiveSnapshotMode, type BranchMessageRef, type SnapshotContext, type SnapshotMetadata,
   type SnapshotMode, type SnapshotStore,
 } from "./snapshot-store.ts";
 
@@ -198,13 +198,24 @@ export class ContinuityCoordinator {
         metadata: { ...context, cellCallId, memoryStats, vars: previousCheckpoint.vars } };
     }
     try {
-      const exported = await vm.exportSnapshot();
+      const provisional: SnapshotMetadata = { ...context, cellCallId, memoryStats, vars };
+      const provisionalHash = computeSnapshotMetadataHash(provisional);
+      const exported = await vm.exportSnapshot({ metadataHashHex: provisionalHash, reuseLastStats: true });
       const reason = bloatReason(exported.memoryStats);
       if (reason) return gap(cellCallId, exported.vars, reason, " Use recycle() to reclaim memory.");
       const metadata: SnapshotMetadata = { ...context, fingerprints: exported.fingerprints,
         cellCallId, memoryStats: exported.memoryStats, vars: exported.vars };
-      await this.store.stageSnapshot({ sessionId, invocationNonce, metadata,
-        snapshotBytes: Buffer.from(exported.snapshotBase64, "base64") });
+      const precompressed = exported.snapshotGzipBase64 && computeSnapshotMetadataHash(metadata) === provisionalHash
+        ? Buffer.from(exported.snapshotGzipBase64, "base64")
+        : undefined;
+      await this.store.stageSnapshot({
+        sessionId,
+        invocationNonce,
+        metadata,
+        ...(precompressed
+          ? { precompressedBoundGzip: precompressed }
+          : { snapshotBytes: Buffer.from(exported.snapshotBase64, "base64") }),
+      });
       return { kind: "staged", sessionId, invocationNonce, metadata };
     } catch (err) {
       return gap(cellCallId, vars, err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_stage_failed");
