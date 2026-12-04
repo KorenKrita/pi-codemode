@@ -420,6 +420,57 @@ export class CellRunner {
       };
     };
 
+    const taggedError = (
+      msg: string,
+      code: string | undefined,
+      toolName: string,
+      typeErr = false,
+      extra?: Record<string, unknown>,
+    ): Error =>
+      Object.assign(typeErr ? new TypeError(msg) : new Error(msg), {
+        ...(code ? { code } : {}),
+        toolName,
+        ...(extra ?? {}),
+      });
+
+    const failLedger = (toolName: string, op: string, msg: string, code?: string, extra?: Record<string, unknown>): Error => {
+      const eff = ledger.start({ toolName, op });
+      ledger.finish(eff, { status: "failed", detail: msg });
+      return taggedError(msg, code, toolName, false, extra);
+    };
+
+    const parseExpectedHashOpt = (rawOpts: unknown, objMsg: string, unknownPrefix: string): string | undefined => {
+      if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
+        throw taggedError(objMsg, "INVALID_OPTION", "write", true);
+      }
+      const opts = (rawOpts as { expectedHash?: string } | undefined) ?? {};
+      for (const k of Object.keys(opts)) {
+        if (k !== "expectedHash") {
+          throw taggedError(`${unknownPrefix}: unknown option "${k}" (allowed: expectedHash)`, "INVALID_OPTION", "write", true);
+        }
+      }
+      return opts.expectedHash;
+    };
+
+    const readPreimageOrFail = async (
+      filePath: string,
+      toolName: "write" | "edit",
+      opName: string,
+    ): Promise<{ abs: string; pre: Awaited<ReturnType<typeof readLocalFileWithHash>> }> => {
+      const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
+      try {
+        return { abs, pre: await readLocalFileWithHash(abs) };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
+          throw failLedger(toolName, opName, `Cannot ${toolName} "${filePath}": path is a directory`, "EISDIR");
+        }
+        const eff = ledger.start({ toolName, op: opName });
+        ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
+        if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName });
+        throw err;
+      }
+    };
+
     const checkAdmission = (toolName: string, op: string): void => {
       if (!admission.isOpen) {
         const reason = `skipped: cell admission closed (${admission.closeDetail ?? admission.closeReason})`;
@@ -1420,164 +1471,62 @@ export class CellRunner {
           return hex;
         }
 
-        case "write": {
-          const filePath = String(args[0] ?? "");
-          const content = String(args[1] ?? "");
-          const rawOpts = args[2];
-          if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
-            throw Object.assign(new TypeError("write(path, content, opts?) options must be an object ({ expectedHash? })"), {
-              code: "INVALID_OPTION",
-              toolName: "write",
-            });
-          }
-          const opts = (rawOpts as { expectedHash?: string } | undefined) ?? {};
-          for (const k of Object.keys(opts)) {
-            if (k !== "expectedHash") {
-              throw Object.assign(new TypeError(`write(): unknown option "${k}" (allowed: expectedHash)`), {
-                code: "INVALID_OPTION",
-                toolName: "write",
-              });
-            }
-          }
-          if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
-            throw Object.assign(
-              new Error(
-                `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
-              ),
-              { code: "BACKEND_UNSUPPORTED", toolName: "write" },
-            );
-          }
-          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
-          try {
-            pre = await readLocalFileWithHash(abs);
-          } catch (err) {
-            const eff = ledger.start({ toolName: "write", op: "write" });
-            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-              const msg = `Cannot write "${filePath}": path is a directory`;
-              ledger.finish(eff, { status: "failed", detail: msg });
-              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "write" });
-            }
-            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
-            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "write" });
-            throw err;
-          }
-          const expectedHash = opts.expectedHash ?? pre.hash;
-          const outcome = await runNestedTool("write", "write", {
-            path: filePath,
-            content,
-            expectedHash,
-          });
-          this.trashedPaths.delete(abs);
-          const fmt = inspectTextFormat(Buffer.from(content, "utf8"));
-          return outcome.structuredContent && typeof outcome.structuredContent === "object"
-            ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
-            : outcome.text;
-        }
-
+        case "write":
         case "write_bytes": {
+          const isBytes = op === "write_bytes";
           const filePath = String(args[0] ?? "");
-          const contentBase64 = String(args[1] ?? "");
-          const rawOpts = args[2];
-          if (rawOpts !== undefined && (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts))) {
-            throw Object.assign(new TypeError("write.bytes/base64 options must be an object ({ expectedHash? })"), {
-              code: "INVALID_OPTION",
-              toolName: "write",
-            });
-          }
-          const opts = (rawOpts as { expectedHash?: string } | undefined) ?? {};
-          for (const k of Object.keys(opts)) {
-            if (k !== "expectedHash") {
-              throw Object.assign(new TypeError(`write.bytes/base64: unknown option "${k}" (allowed: expectedHash)`), {
-                code: "INVALID_OPTION",
-                toolName: "write",
-              });
-            }
-          }
+          const payload = String(args[1] ?? "");
+          const explicitHash = parseExpectedHashOpt(
+            args[2],
+            isBytes
+              ? "write.bytes/base64 options must be an object ({ expectedHash? })"
+              : "write(path, content, opts?) options must be an object ({ expectedHash? })",
+            isBytes ? "write.bytes/base64" : "write()",
+          );
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
-            throw Object.assign(
-              new Error(
-                `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
-              ),
-              { code: "BACKEND_UNSUPPORTED", toolName: "write" },
+            throw taggedError(
+              `Refusing conditional write("${filePath}"): active write tool is not pi-codemode's override (remote/container backend lacks required readFile/unlink primitives).`,
+              "BACKEND_UNSUPPORTED",
+              "write",
             );
           }
-          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
-          try {
-            pre = await readLocalFileWithHash(abs);
-          } catch (err) {
-            const eff = ledger.start({ toolName: "write", op: "write_bytes" });
-            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-              const msg = `Cannot write "${filePath}": path is a directory`;
-              ledger.finish(eff, { status: "failed", detail: msg });
-              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "write" });
-            }
-            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
-            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "write" });
-            throw err;
-          }
-          const expectedHash = opts.expectedHash ?? pre.hash;
-          const outcome = await runNestedTool("write", "write_bytes", {
-            path: filePath,
-            contentBase64,
-            expectedHash,
-          });
+          const { abs, pre } = await readPreimageOrFail(filePath, "write", op);
+          const expectedHash = explicitHash ?? pre.hash;
+          const outcome = await runNestedTool(
+            "write",
+            op,
+            isBytes ? { path: filePath, contentBase64: payload, expectedHash } : { path: filePath, content: payload, expectedHash },
+          );
           this.trashedPaths.delete(abs);
-          return outcome.structuredContent && typeof outcome.structuredContent === "object"
-            ? { ...outcome.structuredContent }
-            : outcome.text;
+          if (!outcome.structuredContent || typeof outcome.structuredContent !== "object") return outcome.text;
+          if (isBytes) return { ...outcome.structuredContent };
+          const fmt = inspectTextFormat(Buffer.from(payload, "utf8"));
+          return { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings };
         }
 
         case "edit":
         case "edit_batch": {
           const filePath = String(args[0] ?? "");
           if (!this.deps.nestedTools.isOwnFileOverrideActive("edit")) {
-            throw Object.assign(
-              new Error(`Refusing conditional edit("${filePath}"): active edit tool is not pi-codemode's override.`),
-              { code: "BACKEND_UNSUPPORTED", toolName: "edit" },
-            );
+            throw taggedError(`Refusing conditional edit("${filePath}"): active edit tool is not pi-codemode's override.`, "BACKEND_UNSUPPORTED", "edit");
           }
           const edits: Array<[string, string]> =
             op === "edit_batch"
               ? (args[1] as Array<[string, string]>)
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
-          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          let pre: Awaited<ReturnType<typeof readLocalFileWithHash>>;
-          try {
-            pre = await readLocalFileWithHash(abs);
-          } catch (err) {
-            const eff = ledger.start({ toolName: "edit", op });
-            if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-              const msg = `Cannot edit "${filePath}": path is a directory`;
-              ledger.finish(eff, { status: "failed", detail: msg });
-              throw Object.assign(new Error(msg), { code: "EISDIR", toolName: "edit" });
-            }
-            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
-            if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "edit" });
-            throw err;
-          }
+          const { pre } = await readPreimageOrFail(filePath, "edit", op);
           if (!pre.exists || pre.bytes === null) {
-            const msg = `Cannot edit "${filePath}": file does not exist`;
-            const eff = ledger.start({ toolName: "edit", op });
-            ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(new Error(msg), { code: "ENOENT", toolName: "edit" });
+            throw failLedger("edit", op, `Cannot edit "${filePath}": file does not exist`, "ENOENT");
           }
           let original: string;
           try {
-            original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes);
+            original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes!);
           } catch (err) {
-            const msg = `Cannot edit "${filePath}": file is not valid UTF-8`;
-            const eff = ledger.start({ toolName: "edit", op });
-            ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(
-              new Error(msg),
-              { code: "INVALID_ENCODING", toolName: "edit", cause: err },
-            );
+            throw failLedger("edit", op, `Cannot edit "${filePath}": file is not valid UTF-8`, "INVALID_ENCODING", { cause: err });
           }
           let nextContent: string;
           try {
-            nextContent = applyEdits(original, edits);
+            nextContent = applyEdits(original!, edits);
           } catch (err) {
             const eff = ledger.start({ toolName: "edit", op });
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
@@ -1634,16 +1583,10 @@ export class CellRunner {
             throw Object.assign(new Error(msg), { ...(code ? { code } : {}), toolName: "modify" });
           }
           if (readOutcome.images?.length) {
-            const eff = ledger.start({ toolName: "modify", op: "modify" });
-            const msg = `Cannot modify "${filePath}": file is a binary image, not UTF-8 text`;
-            ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(new Error(msg), { code: "INVALID_ENCODING", toolName: "modify" });
+            throw failLedger("modify", "modify", `Cannot modify "${filePath}": file is a binary image, not UTF-8 text`, "INVALID_ENCODING");
           }
           if (!readOutcome.structuredContent || typeof readOutcome.structuredContent.content !== "string") {
-            const eff = ledger.start({ toolName: "modify", op: "modify" });
-            const msg = `Fail-closed modify("${filePath}"): read tool did not return structuredContent.content.`;
-            ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(new Error(msg), { code: "BACKEND_UNSUPPORTED", toolName: "modify" });
+            throw failLedger("modify", "modify", `Fail-closed modify("${filePath}"): read tool did not return structuredContent.content.`, "BACKEND_UNSUPPORTED");
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const preBytes = Buffer.from(readOutcome.structuredContent.content, "utf8");
