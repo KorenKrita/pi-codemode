@@ -25,7 +25,6 @@ import {
   readNonUtf8Error,
   readNotFoundError,
   resolvePathSymlinkSafe,
-  resolveUndoTargetPath,
   validateImageStructure,
   writeIfLocal,
   writeInvalidBase64Error,
@@ -385,12 +384,10 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         parentQueueAdapter: withFileMutationQueue,
         aroundCommit: async (commitRes, commit) => {
           if (commitRes.preHash === commitRes.postHash) return commit();
-          const targetPath = await resolveUndoTargetPath(absPath);
           return undoStore.recordMutationAround({
             branchId,
             toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
             filePath: absPath,
-            targetPath,
             preHash: commitRes.preHash,
             postHash: commitRes.postHash,
             preBytes: commitRes.preBytes,
@@ -474,12 +471,10 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         parentQueueAdapter: withFileMutationQueue,
         aroundCommit: async (commitRes, commit) => {
           if (commitRes.preHash === commitRes.postHash) return commit();
-          const targetPath = await resolveUndoTargetPath(absPath);
           return undoStore.recordMutationAround({
             branchId,
             toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
             filePath: absPath,
-            targetPath,
             preHash: commitRes.preHash,
             postHash: commitRes.postHash,
             preBytes: commitRes.preBytes,

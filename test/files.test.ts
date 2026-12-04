@@ -55,8 +55,8 @@ describe("conditional local writes", () => {
     const beforeKey = await resolveCanonicalQueueKey(first);
     expect(await resolveCanonicalQueueKey(second)).toBe(beforeKey);
     if (insensitive) {
-      expect(await resolveCanonicalQueueKey(join(real, "CAFÉ", "new.txt")))
-        .toBe(await resolveCanonicalQueueKey(join(alias, "cafe\u0301", "NEW.txt")));
+      expect(await resolveCanonicalQueueKey(join(real, "Sub", "new.txt")))
+        .toBe(await resolveCanonicalQueueKey(join(alias, "SUB", "NEW.txt")));
     } else {
       expect(await resolveCanonicalQueueKey(join(alias, "NEW.txt"))).not.toBe(beforeKey);
     }

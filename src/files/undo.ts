@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { access, constants as fsConstants, link, readdir, readFile, readlink, realpath, rename, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { access, constants as fsConstants, link, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import {
   KeyStoreUnavailableError,
   createSystemKeyStore,
@@ -13,51 +13,6 @@ import {
 import { resolvePathSymlinkSafe } from "./queue.ts";
 import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
 
-export async function resolveUndoTargetPath(absPath: string, depth = 0): Promise<string> {
-  if (depth > 40) return absPath;
-  try {
-    return await realpath(absPath);
-  } catch {
-    // Walk path components left-to-right expanding intermediate symlinks BEFORE
-    // applying '..' so dangling paths like L -> X/../a (where X -> sub/deep)
-    // resolve to sub/a instead of lexically collapsing X/.. to a.
-    const parsed = parse(absPath);
-    let cur = parsed.root || sep;
-    const rest = absPath.slice(cur.length);
-    const queue = rest.split(/[\\/]+/).filter((seg) => seg.length > 0);
-    let linkHops = depth;
-    while (queue.length > 0) {
-      const seg = queue.shift()!;
-      if (seg === ".") continue;
-      if (seg === "..") {
-        cur = dirname(cur);
-        continue;
-      }
-      const next = join(cur, seg);
-      try {
-        const linkTarget = await readlink(next);
-        linkHops += 1;
-        if (linkHops > 40) return next;
-        if (isAbsolute(linkTarget)) {
-          const linkParsed = parse(linkTarget);
-          cur = linkParsed.root || sep;
-          const linkSegs = linkTarget.slice(cur.length).split(/[\\/]+/).filter((s) => s.length > 0);
-          queue.unshift(...linkSegs);
-        } else {
-          const linkSegs = linkTarget.split(/[\\/]+/).filter((s) => s.length > 0);
-          queue.unshift(...linkSegs);
-        }
-      } catch {
-        try {
-          cur = await realpath(next);
-        } catch {
-          cur = next;
-        }
-      }
-    }
-    return cur;
-  }
-}
 const MAX_ENTRIES = 100;
 const MAX_BYTES = 50 * 1024 * 1024;
 const DISK_ENTRY = /^[0-9a-f-]{36}\.undo$/;
@@ -69,7 +24,6 @@ export interface UndoMutation {
   branchId: string;
   toolCallId?: string;
   filePath: string;
-  targetPath?: string;
   preHash: string;
   postHash: string;
   preBytes: Buffer | null;
@@ -218,7 +172,7 @@ export class UndoStore {
   private async storeMutation(mutation: UndoMutation, commit?: () => Promise<void>): Promise<UndoEntry> {
     this.assertCanRecord(mutation.preBytes);
     const byteLength = mutation.preBytes?.byteLength ?? 0;
-    const { branchId, toolCallId, filePath, targetPath, preHash, postHash, op } = mutation;
+    const { branchId, toolCallId, filePath, preHash, postHash, op } = mutation;
     const createdAt = mutation.createdAt ?? new Date().toISOString();
     const preBytes = mutation.preBytes === null ? null : Buffer.from(mutation.preBytes);
     if ((preBytes === null ? ABSENT_PREIMAGE : computeContentHash(preBytes)) !== preHash) {
@@ -231,7 +185,6 @@ export class UndoStore {
         branchId,
         ...(toolCallId ? { toolCallId } : {}),
         filePath: path,
-        ...(targetPath ? { targetPath } : {}),
         preHash,
         postHash,
         byteLength,
@@ -370,10 +323,8 @@ export class UndoStore {
     filePath: string;
     steps: number;
     currentHash: string;
-    currentTargetPath?: string;
-    currentIsSymlink?: boolean;
   }): Promise<string> {
-    const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash, currentTargetPath } = opts;
+    const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash } = opts;
     const filePath = await resolvePathSymlinkSafe(opts.filePath);
     if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(Object.assign(new Error("Undo steps must be a positive integer"), { code: "EINVAL", toolName: "undo" }));
     return this.run(async () => {
@@ -388,17 +339,6 @@ export class UndoStore {
         })
         .slice(-steps);
       if (chain.length !== steps) throw Object.assign(new Error("Not enough undo history for this branch and file"), { code: "UNDO_NO_HISTORY", toolName: "undo" });
-      if (currentTargetPath && (currentHash !== ABSENT_PREIMAGE || opts.currentIsSymlink)) {
-        for (let i = chain.length - 1; i >= 0; i--) {
-          const entryMeta = chain[i]!.meta;
-          if (entryMeta.targetPath && entryMeta.targetPath !== currentTargetPath) {
-            throw Object.assign(
-              new Error(`Cannot undo "${opts.filePath}": symlink target changed since write (recorded "${entryMeta.targetPath}", now "${currentTargetPath}")`),
-              { code: "SYMLINK_RETARGETED", toolName: "undo" },
-            );
-          }
-        }
-      }
       let expected = currentHash;
       for (let i = chain.length - 1; i >= 0; i--) {
         const { meta } = chain[i]!;

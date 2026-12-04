@@ -1,6 +1,5 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
-import { hostname } from "node:os";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { chmod, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -160,11 +159,8 @@ export async function writePrivateFileAtomic(
   }
 }
 
-const LOCK_FOREIGN_HOST_STALE_MS = 5 * 60 * 1000;
 const LOCK_ACQUIRE_TIMEOUT_MS = 10_000;
-const HOST_TAG = createHash("sha256").update(hostname()).digest("hex").slice(0, 8);
-const CHOOSING_SUFFIX_RE = /^c-(\d+)-([0-9a-f]{8})-(\d+)-([0-9a-f]+)$/;
-const TICKET_SUFFIX_RE = /^t-(\d{16})-(\d+)-([0-9a-f]{8})-(\d+)-([0-9a-f]+)$/;
+const LOCK_STALE_MS = 60_000;
 
 function isPidDead(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return true;
@@ -176,70 +172,9 @@ function isPidDead(pid: number): boolean {
   }
 }
 
-interface ParsedBakeryEntry {
-  kind: "choosing" | "ticket";
-  name: string;
-  suffix: string;
-  seq: number;
-  pid: number;
-  hostTag: string;
-  at: number;
-}
-
-function parseBakeryEntry(name: string, prefix: string): ParsedBakeryEntry | null {
-  if (!name.startsWith(prefix)) return null;
-  const suffix = name.slice(prefix.length);
-  const tm = TICKET_SUFFIX_RE.exec(suffix);
-  if (tm) {
-    return {
-      kind: "ticket",
-      name,
-      suffix,
-      seq: Number(tm[1]),
-      pid: Number(tm[2]),
-      hostTag: tm[3]!,
-      at: Number(tm[4]),
-    };
-  }
-  const cm = CHOOSING_SUFFIX_RE.exec(suffix);
-  if (cm) {
-    return {
-      kind: "choosing",
-      name,
-      suffix,
-      seq: 0,
-      pid: Number(cm[1]),
-      hostTag: cm[2]!,
-      at: Number(cm[3]),
-    };
-  }
-  return null;
-}
-
-function isEntryDead(entry: ParsedBakeryEntry): boolean {
-  if (entry.hostTag === HOST_TAG) {
-    // Never preempt a live local PID regardless of lock age.
-    return isPidDead(entry.pid);
-  }
-  return Date.now() - entry.at > LOCK_FOREIGN_HOST_STALE_MS;
-}
-
-async function createMarkerFile(dirPath: string, fileName: string): Promise<string> {
-  const fullPath = join(dirPath, fileName);
-  const handle = await open(fullPath, "wx", 0o600);
-  await handle.close();
-  return fullPath;
-}
-
 /**
- * Serializes store mutations across concurrent processes (and concurrent async callers
- * in the same process) sharing `dirPath` using a two-pass filesystem Lamport Bakery.
- *
- * Each contender creates only uniquely named `${lockName}.c-*` / `${lockName}.t-*` marker
- * files directly inside `dirPath` (no lock subdirectory to create/rmdir, avoiding directory
- * lifecycle races and leaving zero stray entries once all contenders exit). Dead-PID cleanup
- * unlinks only the dead owner's unique filename, and the two-pass `readdir()` scan preserves
- * mutual exclusion even on non-atomic directory iterators.
+ * Serializes store mutations across concurrent processes and async callers using
+ * an atomic `mkdir` lock with dead-PID / stale-age reclamation.
  */
 export async function withCrossProcessDirLock<T>(
   dirPath: string,
@@ -247,88 +182,38 @@ export async function withCrossProcessDirLock<T>(
   opts: { lockName?: string; timeoutMs?: number } = {},
 ): Promise<T> {
   await ensurePrivateDir(dirPath);
-  const lockName = opts.lockName ?? ".store.lock";
-  const prefix = `${lockName}.`;
-
-  const token = randomBytes(12).toString("hex");
-  const at = Date.now();
-  const choosingName = `${prefix}c-${process.pid}-${HOST_TAG}-${at}-${token}`;
-  let choosingPath: string | null = null;
-  let ticketPath: string | null = null;
-  let ticketName = "";
+  const lockDir = join(dirPath, opts.lockName ?? ".store.lock");
+  const pidFile = join(lockDir, "pid");
   const deadline = performance.now() + (opts.timeoutMs ?? LOCK_ACQUIRE_TIMEOUT_MS);
 
-  try {
-    // Step 1: Publish choosing marker before scanning max ticket number.
-    choosingPath = await createMarkerFile(dirPath, choosingName);
-
-    // Step 2: Pick strictly higher ticket number than all currently visible tickets.
-    const initialEntries = await readdir(dirPath);
-    let maxSeq = 0;
-    for (const name of initialEntries) {
-      const parsed = parseBakeryEntry(name, prefix);
-      if (parsed?.kind === "ticket" && parsed.seq > maxSeq) {
-        maxSeq = parsed.seq;
-      }
-    }
-    const seqStr = String(maxSeq + 1).padStart(16, "0");
-    ticketName = `${prefix}t-${seqStr}-${process.pid}-${HOST_TAG}-${at}-${token}`;
-
-    // Step 3: Publish ticket BEFORE removing choosing marker so at least one marker is always present.
-    ticketPath = await createMarkerFile(dirPath, ticketName);
-    await unlink(choosingPath).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== "ENOENT") throw err;
-    });
-    choosingPath = null;
-
-    // Step 4: Two-pass Bakery wait. A contender enters only after two consecutive scans
-    // observe zero live choosing markers and zero live tickets ordered before `ticketName`.
-    const sweepDeadEntries = async (checkBlocking: boolean): Promise<boolean> => {
-      const names = await readdir(dirPath);
-      let blocked = false;
-      for (const name of names) {
-        if (name === ticketName) continue;
-        const parsed = parseBakeryEntry(name, prefix);
-        if (!parsed) continue;
-        if (isEntryDead(parsed)) {
-          await unlink(join(dirPath, parsed.name)).catch(() => {});
+  for (;;) {
+    try {
+      await mkdir(lockDir, { mode: 0o700 });
+      await writeFile(pidFile, String(process.pid), "utf8").catch(() => {});
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      try {
+        const rawPid = await readFile(pidFile, "utf8").catch(() => "");
+        const pid = Number(rawPid.trim());
+        const st = await stat(lockDir);
+        if ((rawPid && isPidDead(pid)) || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          await rm(lockDir, { recursive: true, force: true }).catch(() => {});
           continue;
         }
-        if (checkBlocking && (parsed.kind === "choosing" || (parsed.kind === "ticket" && parsed.name < ticketName))) {
-          blocked = true;
-        }
-      }
-      return !blocked;
-    };
-
-    for (;;) {
-      if ((await sweepDeadEntries(true)) && (await sweepDeadEntries(true))) {
-        break;
+      } catch {
+        continue;
       }
       if (performance.now() >= deadline) {
-        throw new Error(`Timed out waiting for store lock: ${join(dirPath, lockName)}`);
+        throw new Error(`Timed out waiting for store lock: ${lockDir}`);
       }
       await delay(15);
     }
+  }
 
+  try {
     return await fn();
   } finally {
-    if (choosingPath) {
-      await unlink(choosingPath).catch(() => {});
-    }
-    if (ticketPath) {
-      await unlink(ticketPath).catch(() => {});
-    }
-    // Sweep any dead markers (including crashed tail-queued contenders) so dirPath returns cleanly empty of lock files.
-    await readdir(dirPath)
-      .then((names) =>
-        Promise.all(
-          names.map((name) => {
-            const parsed = parseBakeryEntry(name, prefix);
-            return parsed && isEntryDead(parsed) ? unlink(join(dirPath, name)).catch(() => {}) : Promise.resolve();
-          }),
-        ),
-      )
-      .catch(() => {});
+    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -881,42 +881,9 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
   });
 
   test("A6/A7/A8/A9/A10 regressions: symlink prelude cache refusal, meta copy isolation, adapter cache, restored raw clear, and option diagnostics", async () => {
-    const { mkdtempSync, mkdirSync, symlinkSync, chmodSync, statSync, readdirSync, rmSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-
-    // A6: symlinked cache dir must never be chmodded or written through
-    const tmpRoot = mkdtempSync(join(tmpdir(), "cm-a6-"));
-    const targetDir = join(tmpRoot, "real-target");
-    mkdirSync(targetDir, { mode: 0o755 });
-    chmodSync(targetDir, 0o755);
-    const fakeAgent = join(tmpRoot, "agent");
-    mkdirSync(join(fakeAgent, "codemode"), { recursive: true, mode: 0o700 });
-    symlinkSync(targetDir, join(fakeAgent, "codemode", "cache"));
-    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = fakeAgent;
     const c1 = new VmClient();
     const c2 = new VmClient();
     try {
-      await c1.ensureStarted();
-      expect(statSync(targetDir).mode & 0o777).toBe(0o755);
-      expect(readdirSync(targetDir)).toEqual([]);
-
-      // B3: symlinked PI_CODING_AGENT_DIR root must be refused on both read and write (falls back cleanly to fresh VM)
-      const realAgentRoot = join(tmpRoot, "real-agent-root");
-      mkdirSync(join(realAgentRoot, "codemode", "cache"), { recursive: true, mode: 0o700 });
-      const linkedAgentRoot = join(tmpRoot, "linked-agent-root");
-      symlinkSync(realAgentRoot, linkedAgentRoot);
-      process.env.PI_CODING_AGENT_DIR = linkedAgentRoot;
-      const cLinked = new VmClient();
-      try {
-        await cLinked.ensureStarted();
-        expect(readdirSync(join(realAgentRoot, "codemode", "cache"))).toEqual([]);
-      } finally {
-        await cLinked.dispose();
-        process.env.PI_CODING_AGENT_DIR = fakeAgent;
-      }
-
       // A7: mutating returned result.meta must not corrupt VmClient cachedMeta
       const rConst = await c1.runCell({ source: `const k = 10; return k;` });
       expect(rConst.ok).toBe(true);
@@ -981,11 +948,8 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(rFirstErr.ok).toBe(true);
       expect(String(rFirstErr.value)).toContain("patch must be a boolean");
     } finally {
-      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
       await c1.dispose();
       await c2.dispose();
-      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

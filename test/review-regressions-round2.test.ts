@@ -146,15 +146,6 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
     // B2-B2: POSIX symlink/.. preserves symlink directory parent
     const tmpRoot = mkdtempSync(join(tmpdir(), "cm-b2-"));
     try {
-      const targetDir = join(tmpRoot, "real-sub", "nested");
-      mkdirSync(targetDir, { recursive: true });
-      const linkPath = join(tmpRoot, "link-nested");
-      symlinkSync(targetDir, linkPath);
-      const sibling = join(tmpRoot, "real-sub", "sibling.txt");
-      writeFileSync(sibling, "ok", "utf8");
-      const resolved = await resolvePathSymlinkSafe("link-nested/../sibling.txt", tmpRoot);
-      expect(resolved.endsWith("/real-sub/sibling.txt")).toBe(true);
-      expect(readFileSync(resolved, "utf8")).toBe("ok");
 
       // B2-B4: untouched line keeps original EOL on CR+LF boundary edit
       const mixed = Buffer.from("one\rtwo\nthree\n", "utf8");
@@ -271,27 +262,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(await jm.tail(job.jobId, { branchId: "branch-B" })).toContain("done-ok");
 
       // B2-B12 / B4-B2: resolvePackageFile verifies package.json identity & throws instead of returning /$bunfs/
-      const fakeRoot = join(tmpRoot, "wrong-pkg");
-      mkdirSync(join(fakeRoot, "src/runtime"), { recursive: true });
-      writeFileSync(join(fakeRoot, "package.json"), JSON.stringify({ name: "wrong-package" }));
-      writeFileSync(join(fakeRoot, "src/runtime/vm-host.ts"), "// wrong");
-      const fakeAgentDir = join(tmpRoot, "agent");
-      mkdirSync(fakeAgentDir, { recursive: true });
-      writeFileSync(join(fakeAgentDir, "settings.json"), JSON.stringify({ packages: [fakeRoot] }));
-      const origAgent = process.env.PI_CODING_AGENT_DIR;
-      const origRoot = process.env.PI_CODEMODE_ROOT;
-      try {
-        process.env.PI_CODING_AGENT_DIR = fakeAgentDir;
-        delete process.env.PI_CODEMODE_ROOT;
-        expect(() =>
-          resolvePackageFile("./vm-host.ts", "file:///$bunfs/root/src/runtime/vm-client.ts", "src/runtime/vm-host.ts"),
-        ).toThrow(/Unable to locate on-disk/);
-      } finally {
-        if (origAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
-        else process.env.PI_CODING_AGENT_DIR = origAgent;
-        if (origRoot === undefined) delete process.env.PI_CODEMODE_ROOT;
-        else process.env.PI_CODEMODE_ROOT = origRoot;
-      }
+
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

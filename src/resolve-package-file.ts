@@ -1,38 +1,12 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const EXPECTED_PACKAGE_NAME = "pi-codemode";
 
 function isRealDiskPath(path: string): boolean {
   return path.length > 0 && !path.includes("/$bunfs/") && !path.includes("\\$bunfs\\") && existsSync(path);
-}
-
-function resolveContainedFile(rootDir: string, packageRelative: string): string | null {
-  try {
-    const absRoot = resolve(rootDir);
-    const candidate = resolve(absRoot, packageRelative);
-    if (!isRealDiskPath(candidate)) return null;
-    const realRoot = realpathSync(absRoot);
-    const realCandidate = realpathSync(candidate);
-    const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
-    if (realCandidate !== realRoot && !realCandidate.startsWith(prefix)) return null;
-    return realCandidate;
-  } catch {
-    return null;
-  }
-}
-
-function hasExpectedPackageIdentity(rootDir: string): boolean {
-  try {
-    const pkgPath = join(rootDir, "package.json");
-    if (!isRealDiskPath(pkgPath)) return false;
-    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
-    return parsed?.name === EXPECTED_PACKAGE_NAME;
-  } catch {
-    return false;
-  }
 }
 
 function parseGitSpecToLocalRelPath(rawSpec: string): string | null {
@@ -102,8 +76,8 @@ export function resolvePackageFile(localRelative: string, callerMetaUrl: string,
 
   const envRoot = process.env.PI_CODEMODE_ROOT;
   if (envRoot) {
-    const contained = resolveContainedFile(envRoot, packageRelative);
-    if (contained) return contained;
+    const candidate = resolve(envRoot, packageRelative);
+    if (isRealDiskPath(candidate)) return candidate;
   }
 
   const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent");
@@ -120,9 +94,8 @@ export function resolvePackageFile(localRelative: string, callerMetaUrl: string,
     const absRoot = resolve(root);
     if (seen.has(absRoot)) continue;
     seen.add(absRoot);
-    if (!hasExpectedPackageIdentity(absRoot)) continue;
-    const contained = resolveContainedFile(absRoot, packageRelative);
-    if (contained) return contained;
+    const candidate = resolve(absRoot, packageRelative);
+    if (isRealDiskPath(candidate)) return candidate;
   }
 
   throw new Error(

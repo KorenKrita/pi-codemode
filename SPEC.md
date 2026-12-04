@@ -301,8 +301,7 @@
 - **配额、归属与全链校验**：
   - 最多 100 条目 / 50 MiB 总容量，执行**事前体积检查**（写入前计算是否超限并按 FIFO 淘汰或拒绝超大单文件），带独立分支归属标记并支持通过 `UndoStore.purge()` 清理。
   - 执行 `undo(path, n)` 前必须**先校验完整 `n` 步哈希链连续吻合**（当前磁盘哈希等于最近一条的 `postHash`，且每条的 `preHash` 串联上一条的 `postHash`；若目标步为文件创建，其 `preHash` 为 `"absent"`，撤销即校验后删除文件）：链上任意处不匹配或外部已改动则整步拒绝覆盖并明确提示（保护协作写入方并检测观察到的外部修改；文档明确说明不宣称操作系统级原子 CAS）。
-  - **多步软链预检**：执行 `undo(path, n)` 前对整条 `n` 步链逐项核对 `targetPath`，若当前路径为已改指的软链（含悬空软链）则拒绝写入并返回 `SYMLINK_RETARGETED`。
-  - **防 `NestedCallRecorder` 明文落盘泄漏与受控删除（关键隐私闭环）**：已查证 Pi 的 `NestedCallRecorder.start()`（`core/nested-tool-calls.js:40-52, 98-116`）会把嵌套工具的入参 JSON 复制到外层 `toolResult.nestedCalls` 并随会话明文写入 JSONL。因此 `undo(path, n)` 调用嵌套 `write` 覆写时，**严禁在工具入参中直接传递明文文件前像 `content`**，而是传递一个仅在扩展主进程内有效、用后即焚的一次性引用令牌 `{ path, undoToken, expectedHash }`；`write` 覆写在单次队列内凭 `undoToken` 直接从主进程内存（或现解密的 Keychain 密文）读取目标字节流落盘（或当令牌标记的目标前像为 `"absent"` 时执行受控删除，远程后端缺删除原语则显式拒绝），确保会话 JSONL 中零明文前像泄漏，同时完整保留 `write` 工具名身份与权限语义。
+    - **防 `NestedCallRecorder` 明文落盘泄漏与受控删除（关键隐私闭环）**：已查证 Pi 的 `NestedCallRecorder.start()`（`core/nested-tool-calls.js:40-52, 98-116`）会把嵌套工具的入参 JSON 复制到外层 `toolResult.nestedCalls` 并随会话明文写入 JSONL。因此 `undo(path, n)` 调用嵌套 `write` 覆写时，**严禁在工具入参中直接传递明文文件前像 `content`**，而是传递一个仅在扩展主进程内有效、用后即焚的一次性引用令牌 `{ path, undoToken, expectedHash }`；`write` 覆写在单次队列内凭 `undoToken` 直接从主进程内存（或现解密的 Keychain 密文）读取目标字节流落盘（或当令牌标记的目标前像为 `"absent"` 时执行受控删除，远程后端缺删除原语则显式拒绝），确保会话 JSONL 中零明文前像泄漏，同时完整保留 `write` 工具名身份与权限语义。
 
 ---
 

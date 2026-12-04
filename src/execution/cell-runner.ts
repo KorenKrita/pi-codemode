@@ -39,7 +39,6 @@ import {
   expandHomePath,
   resolvePathSymlinkSafe,
   type StaleFileTracker,
-  resolveUndoTargetPath,
   validateImageStructure,
 } from "../files/index.ts";
 import {
@@ -216,7 +215,6 @@ function pushRecentBounded(list: string[], item: string, max: number): void {
 
 interface PreparedModify {
   filePath: string;
-  preRealPath: string;
   preBytes: Buffer;
   preHash: string;
 }
@@ -1607,9 +1605,8 @@ export class CellRunner {
             }
             throw err;
           }
-          const preRealPath = await realpath(abs);
           const prepareId = randomUUID();
-          preparedModifies.set(prepareId, { filePath: abs, preRealPath, preBytes: pre.bytes, preHash: pre.hash });
+          preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash });
           return { prepareId, lfText: lfView };
         }
 
@@ -1621,14 +1618,6 @@ export class CellRunner {
           preparedModifies.delete(prepareId);
           if (!prep) {
             throw Object.assign(new Error(`Invalid or expired modify prepareId for "${filePath}"`), { code: "ESTALE", toolName: "modify" });
-          }
-          const currentAbs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
-          const currentRealPath = await realpath(currentAbs).catch(() => undefined);
-          if (currentRealPath !== prep.preRealPath) {
-            const msg = `Refusing modify("${filePath}"): target changed from ${prep.preRealPath} to ${currentRealPath ?? "(missing)"}`;
-            const eff = ledger.start({ toolName: "modify", op: "modify" });
-            ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(new Error(msg), { code: currentRealPath === undefined ? "ENOENT" : "SYMLINK_RETARGETED", toolName: "modify" });
           }
           let nextBytes: Buffer;
           try {
@@ -1750,7 +1739,6 @@ export class CellRunner {
             }
             throw err;
           }
-          const currentTargetPath = await resolveUndoTargetPath(abs);
           let currentIsSymlink = false;
           try { currentIsSymlink = lstatSync(abs).isSymbolicLink(); } catch {}
           let undoToken: string;
@@ -1763,9 +1751,7 @@ export class CellRunner {
               filePath: abs,
               steps,
               currentHash: cur.hash,
-              currentTargetPath,
-              currentIsSymlink,
-            });
+                });
           } catch (err) {
             if (cur.hash === ABSENT_PREIMAGE && this.trashedPaths.has(abs)) {
               throw Object.assign(

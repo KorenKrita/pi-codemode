@@ -155,45 +155,8 @@ function getPreludeCachePath(): string | null {
   return join(agentDir, "codemode", "cache", `prelude-${key}.snap.gz`);
 }
 
-function isSafeOwnedPrivateDir(dirPath: string, requirePrivateMode: boolean): boolean {
-  try {
-    const st = lstatSync(dirPath);
-    if (!st.isDirectory() || st.isSymbolicLink()) return false;
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
-    if (requirePrivateMode && (st.mode & 0o077) !== 0) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isDirSafeToCreateOrUse(dirPath: string): boolean {
-  try {
-    const st = lstatSync(dirPath);
-    if (!st.isDirectory() || st.isSymbolicLink()) return false;
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
-  }
-}
-
 function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
   try {
-    const cacheDir = dirname(cachePath);
-    const codemodeDir = dirname(cacheDir);
-    const agentDir = dirname(codemodeDir);
-    if (
-      !isSafeOwnedPrivateDir(agentDir, false) ||
-      !isSafeOwnedPrivateDir(codemodeDir, false) ||
-      !isSafeOwnedPrivateDir(cacheDir, true)
-    ) {
-      return null;
-    }
-    const st = lstatSync(cachePath);
-    if (!st.isFile() || st.isSymbolicLink()) return null;
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
-    if ((st.mode & 0o077) !== 0) return null;
     const raw = readFileSync(cachePath);
     if (raw.byteLength <= 32) return null;
     const storedHash = raw.subarray(0, 32);
@@ -208,35 +171,14 @@ function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
 
 function tryWriteVerifiedPreludeCache(cachePath: string, snapBytes: Uint8Array): void {
   const cacheDir = dirname(cachePath);
-  const codemodeDir = dirname(cacheDir);
-  const agentDir = dirname(codemodeDir);
   let tmpPath = "";
   try {
-    // Refuse to follow symlinks or chmod/write through untrusted directories.
-    if (!isDirSafeToCreateOrUse(agentDir) || !isDirSafeToCreateOrUse(codemodeDir) || !isDirSafeToCreateOrUse(cacheDir)) {
-      return;
-    }
-    try {
-      const existingTarget = lstatSync(cachePath);
-      if (existingTarget.isSymbolicLink() || !existingTarget.isFile()) return;
-      if (typeof process.getuid === "function" && existingTarget.uid !== process.getuid()) return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return;
-    }
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    if (!isSafeOwnedPrivateDir(codemodeDir, false) || !isSafeOwnedPrivateDir(cacheDir, false)) return;
-    chmodSync(cacheDir, 0o700);
     const gz = compressGzipL1(snapBytes);
     const digest = createHash("sha256").update(gz).digest();
     const out = Buffer.concat([digest, gz]);
     tmpPath = join(cacheDir, `.tmp-prelude-${process.pid}-${randomBytes(6).toString("hex")}`);
-    const fd = openSync(tmpPath, "wx", 0o600);
-    try {
-      writeFileSync(fd, out);
-    } finally {
-      closeSync(fd);
-    }
-    chmodSync(tmpPath, 0o600);
+    writeFileSync(tmpPath, out, { mode: 0o600 });
     renameSync(tmpPath, cachePath);
   } catch {
     if (tmpPath) {
@@ -248,7 +190,6 @@ function tryWriteVerifiedPreludeCache(cachePath: string, snapBytes: Uint8Array):
     }
   }
 }
-
 // Active cell state
 interface ActiveCell {
   reqId: string;

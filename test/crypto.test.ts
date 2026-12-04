@@ -128,17 +128,16 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
     ]);
   });
 
-  test("deepsec: withCrossProcessDirLock serializes concurrent access and reclaims dead-PID markers without races", async () => {
-    const { readdir, writeFile } = await import("node:fs/promises");
-    const { createHash } = await import("node:crypto");
-    const { hostname } = await import("node:os");
+  test("withCrossProcessDirLock serializes concurrent access and reclaims dead-PID locks", async () => {
+    const { mkdir, readdir, writeFile } = await import("node:fs/promises");
     const { withCrossProcessDirLock } = await import("../src/crypto/index.ts");
-    const hostTag = createHash("sha256").update(hostname()).digest("hex").slice(0, 8);
     const root = await mkdtemp(join(tmpdir(), "pi-cm-lock-"));
     try {
-      // Dead-PID choosing + ticket markers left behind by crashed processes
-      await writeFile(join(root, `.store.lock.c-999999991-${hostTag}-${Date.now() - 60_000}-dead01`), "");
-      await writeFile(join(root, `.store.lock.t-0000000000000001-999999991-${hostTag}-${Date.now() - 60_000}-dead02`), "");
+      // Stale lock directory owned by a dead PID is reclaimed automatically.
+      const deadLock = join(root, ".store.lock");
+      await mkdir(deadLock, { mode: 0o700 });
+      await writeFile(join(deadLock, "pid"), "999999991");
+
       const order: string[] = [];
       await Promise.all([
         withCrossProcessDirLock(root, async () => {
@@ -156,33 +155,29 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
       expect(order[2]!.slice(0, 1)).toBe(order[3]!.slice(0, 1));
       expect(await readdir(root)).toEqual([]);
 
-      // Live local PID with an old timestamp (> 120s) must NEVER be preempted
-      const liveMarker = join(root, `.store.lock.t-0000000000000001-${process.pid}-${hostTag}-${Date.now() - 120_000}-cafe01`);
-      await writeFile(liveMarker, "");
+      // Live local PID lock is not preempted before timeout.
+      await mkdir(deadLock, { mode: 0o700 });
+      await writeFile(join(deadLock, "pid"), String(process.pid));
       await expect(
         withCrossProcessDirLock(root, async () => "should-not-enter", { timeoutMs: 80 }),
       ).rejects.toThrow(/Timed out waiting for store lock/);
-      await rm(liveMarker, { force: true });
+      await rm(deadLock, { recursive: true, force: true });
 
-      // 8 concurrent waiters racing to reclaim dead-PID choosing + ticket markers across 10 rounds must maintain maxInside === 1
-      for (let round = 0; round < 10; round++) {
-        await writeFile(join(root, `.store.lock.c-999999991-${hostTag}-${Date.now() - 60_000}-dc${round.toString(16)}`), "");
-        await writeFile(join(root, `.store.lock.t-0000000000000001-999999991-${hostTag}-${Date.now() - 60_000}-da${round.toString(16)}`), "");
-        let inside = 0;
-        let maxInside = 0;
-        await Promise.all(
-          Array.from({ length: 8 }, () =>
-            withCrossProcessDirLock(root, async () => {
-              inside++;
-              if (inside > maxInside) maxInside = inside;
-              await new Promise((r) => setTimeout(r, 8));
-              inside--;
-            }),
-          ),
-        );
-        expect(maxInside).toBe(1);
-        expect(await readdir(root)).toEqual([]);
-      }
+      // Concurrent contenders maintain mutual exclusion (maxInside === 1).
+      let inside = 0;
+      let maxInside = 0;
+      await Promise.all(
+        Array.from({ length: 8 }, () =>
+          withCrossProcessDirLock(root, async () => {
+            inside++;
+            if (inside > maxInside) maxInside = inside;
+            await new Promise((r) => setTimeout(r, 8));
+            inside--;
+          }),
+        ),
+      );
+      expect(maxInside).toBe(1);
+      expect(await readdir(root)).toEqual([]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
