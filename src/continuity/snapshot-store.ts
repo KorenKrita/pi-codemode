@@ -345,7 +345,7 @@ export class SnapshotStore {
           throw new Error("Staged snapshot metadata does not match the mapping");
         }
         mapping.blobCreatedAt = (await stat(pStaged)).mtimeMs;
-        if (mapping.blobCreatedAt <= Date.now() - TTL_MS) throw new Error("Staged snapshot has expired");
+        if (mapping.blobCreatedAt <= Date.now() - STAGED_TTL_MS) throw new Error("Staged snapshot has expired");
         await ensurePrivateDir(pBlobDir);
         await rename(pStaged, pBlob);
         movedPortable = { staged: pStaged, blob: pBlob };
@@ -679,10 +679,19 @@ export class SnapshotStore {
     }
   }
 
+  private async allDirFiles(dir: string): Promise<string[]> {
+    const fullDir = join(this.baseDir, dir);
+    const entries = await readdir(fullDir, { withFileTypes: true }).catch((err: unknown) => {
+      if (isMissing(err)) return [];
+      throw err;
+    });
+    return entries.filter((entry) => entry.isFile()).map((entry) => join(fullDir, entry.name));
+  }
+
   purgeAll(): Promise<void> {
     return this.serialize(async () => {
       for (const dir of ["staged", "blobs", "mappings", join("portable", "staged"), join("portable", "blobs")]) {
-        for (const file of await this.files(dir)) await removeFile(file.path);
+        for (const filePath of await this.allDirFiles(dir)) await removeFile(filePath);
       }
     });
   }
@@ -696,13 +705,18 @@ export class SnapshotStore {
         }
       }
       for (const stagedDir of ["staged", join("portable", "staged")]) {
-        for (const file of await this.files(stagedDir)) {
+        for (const filePath of await this.allDirFiles(stagedDir)) {
           // Only a session hash is stored outside the authenticated envelope, for keyless purging.
-          const handle = await open(file.path, "r");
+          // Scanning all files (including interrupted `.tmp-*` atomic writes) prevents leaked temp files.
+          const handle = await open(filePath, "r").catch((err: unknown) => {
+            if (isMissing(err)) return undefined;
+            throw err;
+          });
+          if (!handle) continue;
           try {
             const prefix = Buffer.alloc(DIGEST_BYTES);
-            await handle.read(prefix, 0, DIGEST_BYTES, 0);
-            if (prefix.toString("hex") === session) await removeFile(file.path);
+            const { bytesRead } = await handle.read(prefix, 0, DIGEST_BYTES, 0);
+            if (bytesRead === DIGEST_BYTES && prefix.toString("hex") === session) await removeFile(filePath);
           } finally {
             await handle.close();
           }

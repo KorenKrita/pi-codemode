@@ -246,7 +246,7 @@ export class ContinuityCoordinator {
         vars,
         oversized,
         fallbackPrepared
-          ? " Portable data fallback staged; use recycle() to reclaim memory."
+          ? " Portable data fallback staged for idle restart; use recycle() to reclaim memory (clears ephemeral vars, keeps Track A helpers)."
           : " Use recycle() to reclaim memory.",
       );
       return fallbackPrepared ? { ...g, fallbackPrepared } : g;
@@ -268,7 +268,7 @@ export class ContinuityCoordinator {
           exported.vars,
           reason,
           fallbackPrepared
-            ? " Portable data fallback staged; use recycle() to reclaim memory."
+            ? " Portable data fallback staged for idle restart; use recycle() to reclaim memory (clears ephemeral vars, keeps Track A helpers)."
             : " Use recycle() to reclaim memory.",
         );
         return fallbackPrepared ? { ...g, fallbackPrepared } : g;

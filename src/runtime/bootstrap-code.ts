@@ -304,48 +304,94 @@ export const PRELUDE_SOURCE = `
     return out;
   };
   const UNPORTABLE = Symbol("unportable");
+  const safeArr = (arr = []) => {
+    nativeDefProp(arr, "toJSON", { value: undefined, enumerable: false, configurable: true });
+    return arr;
+  };
+  const makeNullRec = (fields) => {
+    const rec = Object.create(null);
+    for (const k of nativeObjectKeys(fields)) {
+      nativeDefProp(rec, k, { value: fields[k], enumerable: true, writable: true, configurable: true });
+    }
+    return rec;
+  };
+  const makeTagged = (tag, extra) => {
+    const rec = Object.create(null);
+    nativeDefProp(rec, PORTABLE_TAG, { value: tag, enumerable: true, writable: true, configurable: true });
+    if (extra) {
+      for (const k of nativeObjectKeys(extra)) {
+        nativeDefProp(rec, k, { value: extra[k], enumerable: true, writable: true, configurable: true });
+      }
+    }
+    return rec;
+  };
+  const utf8ByteLength = (str) => {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  };
   const encodePortableVal = (val, depth, seen) => {
     if (depth > 32) return UNPORTABLE;
     if (val === null || typeof val === "string" || typeof val === "boolean") return val;
-    if (val === undefined) return { [PORTABLE_TAG]: "undef" };
+    if (val === undefined) return makeTagged("undef");
     if (typeof val === "number") {
-      if (Number.isNaN(val)) return { [PORTABLE_TAG]: "num", v: "NaN" };
-      if (!nativeNumberIsFinite(val)) return { [PORTABLE_TAG]: "num", v: val > 0 ? "Inf" : "-Inf" };
-      if (Object.is(val, -0)) return { [PORTABLE_TAG]: "num", v: "-0" };
+      if (Number.isNaN(val)) return makeTagged("num", { v: "NaN" });
+      if (!nativeNumberIsFinite(val)) return makeTagged("num", { v: val > 0 ? "Inf" : "-Inf" });
+      if (Object.is(val, -0)) return makeTagged("num", { v: "-0" });
       return val;
     }
-    if (typeof val === "bigint") return { [PORTABLE_TAG]: "bigint", v: val.toString() };
+    if (typeof val === "bigint") return makeTagged("bigint", { v: val.toString() });
     if (typeof val !== "object") return UNPORTABLE;
     if (nativeSetHas.call(seen, val)) return UNPORTABLE;
-    if (val instanceof Date) return { [PORTABLE_TAG]: "date", v: val.getTime() };
-    if (val instanceof RegExp) return { [PORTABLE_TAG]: "regexp", s: val.source, f: val.flags };
+    if (val instanceof Date) return makeTagged("date", { v: val.getTime() });
+    if (val instanceof RegExp) return makeTagged("regexp", { s: val.source, f: val.flags });
     if (val instanceof Uint8Array && nativeGetPrototypeOf(val) === Uint8Array.prototype) {
-      return { [PORTABLE_TAG]: "u8", v: encodeU8B64(val) };
+      return makeTagged("u8", { v: encodeU8B64(val) });
     }
     nativeSetAdd.call(seen, val);
     try {
       if (val instanceof Map) {
-        const entries = [];
+        const entries = safeArr();
         for (const [mk, mv] of val.entries()) {
           const ek = encodePortableVal(mk, depth + 1, seen);
           const ev = encodePortableVal(mv, depth + 1, seen);
           if (ek === UNPORTABLE || ev === UNPORTABLE) return UNPORTABLE;
-          nativeArrayPush.call(entries, [ek, ev]);
+          nativeArrayPush.call(entries, safeArr([ek, ev]));
         }
-        return { [PORTABLE_TAG]: "map", entries };
+        return makeTagged("map", { entries });
       }
       if (val instanceof Set) {
-        const values = [];
+        const values = safeArr();
         for (const sv of val.values()) {
           const ev = encodePortableVal(sv, depth + 1, seen);
           if (ev === UNPORTABLE) return UNPORTABLE;
           nativeArrayPush.call(values, ev);
         }
-        return { [PORTABLE_TAG]: "set", values };
+        return makeTagged("set", { values });
       }
       if (nativeArrayIsArray(val)) {
-        const out = [];
-        for (let i = 0; i < val.length; i++) {
+        const lenDesc = nativeGetOwnPropDesc(val, "length");
+        if (!lenDesc || !("value" in lenDesc) || typeof lenDesc.value !== "number" || !nativeNumberIsInteger(lenDesc.value) || lenDesc.value < 0) {
+          return UNPORTABLE;
+        }
+        const len = lenDesc.value;
+        const out = safeArr();
+        for (let i = 0; i < len; i++) {
           const desc = nativeGetOwnPropDesc(val, i);
           if (!desc || !("value" in desc)) return UNPORTABLE;
           const ev = encodePortableVal(desc.value, depth + 1, seen);
@@ -359,15 +405,15 @@ export const PRELUDE_SOURCE = `
       const keys = nativeObjectKeys(val);
       const needsEscape = proto === null || nativeHasOwn(val, PORTABLE_TAG);
       if (needsEscape) {
-        const entries = [];
+        const entries = safeArr();
         for (const k of keys) {
           const desc = nativeGetOwnPropDesc(val, k);
           if (!desc || !("value" in desc)) return UNPORTABLE;
           const ev = encodePortableVal(desc.value, depth + 1, seen);
           if (ev === UNPORTABLE) return UNPORTABLE;
-          nativeArrayPush.call(entries, [k, ev]);
+          nativeArrayPush.call(entries, safeArr([k, ev]));
         }
-        return { [PORTABLE_TAG]: proto === null ? "nullObj" : "escObj", entries };
+        return makeTagged(proto === null ? "nullObj" : "escObj", { entries });
       }
       const out = Object.create(null);
       for (const k of keys) {
@@ -410,28 +456,36 @@ export const PRELUDE_SOURCE = `
     return obj;
   };
   defineLocked(globalThis, "__cm_export_portable_json", (maxBytes = 4 * 1024 * 1024) => {
-    const entries = [];
-    const dropped = [];
-    let used = 32;
+    const entries = safeArr();
+    const dropped = safeArr();
+    // Account for envelope overhead plus dropped name bytes.
+    let used = 40;
+    const recordDropped = (name) => {
+      nativeArrayPush.call(dropped, name);
+      used += utf8ByteLength(nativeStringify(name)) + 1;
+    };
     for (const name of nativeObjectKeys(meta).sort()) {
       if (nativeHasOwn(keptGlobals, name)) continue;
       const encoded = encodePortableVal(ns[name], 0, new Set());
       if (encoded === UNPORTABLE) {
-        nativeArrayPush.call(dropped, name);
+        recordDropped(name);
         continue;
       }
-      const item = { name, kind: meta[name], v: encoded };
+      const item = makeNullRec({ name, kind: meta[name], v: encoded });
       const piece = nativeStringify(item);
-      if (typeof piece !== "string" || used + piece.length + 2 > maxBytes) {
-        nativeArrayPush.call(dropped, name);
+      if (typeof piece !== "string") {
+        recordDropped(name);
         continue;
       }
-      used += piece.length + 1;
+      const pieceBytes = utf8ByteLength(piece);
+      if (used + pieceBytes + 2 > maxBytes) {
+        recordDropped(name);
+        continue;
+      }
+      used += pieceBytes + 1;
       nativeArrayPush.call(entries, item);
     }
-    nativeDefProp(entries, "toJSON", { value: undefined, enumerable: false, configurable: true });
-    nativeDefProp(dropped, "toJSON", { value: undefined, enumerable: false, configurable: true });
-    return nativeStringify({ v: 1, entries, dropped });
+    return nativeStringify(makeNullRec({ v: 1, entries, dropped }));
   }, false);
   defineLocked(globalThis, "__cm_import_portable_json", (jsonStr) => {
     const parsed = nativeParse(String(jsonStr));
@@ -439,10 +493,11 @@ export const PRELUDE_SOURCE = `
       throw new Error("Invalid portable state payload");
     }
     const VALID_KINDS = new Set(["const", "let", "var", "function", "class"]);
-    const imported = [];
+    const imported = safeArr();
     for (const item of parsed.entries) {
       if (!item || typeof item.name !== "string" || !item.name || item.name.startsWith("__")) continue;
-      if (nativeHasOwn(keptGlobals, item.name)) continue;
+      // Never overwrite Track A kept helpers (whether installed live via keep() or at boot via installTrackAIntoVm).
+      if (nativeHasOwn(keptGlobals, item.name) || nativeHasOwn(meta, item.name)) continue;
       if (typeof globalsMap === "object" && nativeHasOwn(globalsMap, item.name)) continue;
       if (!nativeSetHas.call(VALID_KINDS, item.kind)) continue;
       try {
@@ -453,8 +508,7 @@ export const PRELUDE_SOURCE = `
         // Skip malformed entry without aborting remaining portable bindings.
       }
     }
-    nativeDefProp(imported, "toJSON", { value: undefined, enumerable: false, configurable: true });
-    return nativeStringify({ imported });
+    return nativeStringify(makeNullRec({ imported }));
   }, false);
 
   defineLocked(globalThis, "__cm_set_raw", (blocksJson) => {

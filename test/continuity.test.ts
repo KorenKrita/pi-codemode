@@ -853,10 +853,113 @@ describe("Track B", () => {
         await initUnpaired.vm.dispose();
       }
 
-      // 5. purgeSession removes portable blobs & staged files cleanly
+      // 5. purgeSession & purgeAll remove portable blobs, staged files, AND interrupted `.tmp-*` files
+      const { createHash } = await import("node:crypto");
+      const sessHashBuf = Buffer.from(createHash("sha256").update("sess-port").digest("hex"), "hex");
+      const orphanTmp = join(snapDir, "portable", "staged", ".tmp-99999-deadbeef");
+      await writeFile(orphanTmp, Buffer.concat([sessHashBuf, Buffer.from("interrupted-cipher")]));
       await store.purgeSession("sess-port");
       expect(await readdir(join(snapDir, "portable", "blobs"))).toEqual([]);
       expect(await readdir(join(snapDir, "portable", "staged"))).toEqual([]);
+
+      // 6. Review regressions (A10/A11/A12/B4/INC2): Object.prototype.toJSON immunity, UTF-8 4MiB cap, Proxy array getter immunity, Track A precedence, and 1h dataOnly staged TTL
+      const storeReg = new SnapshotStore({ baseDir: join(root, "snap-reg"), keyStore });
+      const coordReg = new ContinuityCoordinator({ snapshots: "on", snapshotStore: storeReg });
+      const initR = await coordReg.initialize({
+        sessionId: "sess-reg",
+        branchEntries: [],
+        keepEntries: [],
+        rewriterHash: "r1",
+        trustContext: "t",
+      });
+      try {
+        const resR = await initR.vm.runCell({
+          source: `
+            globalThis.__proxyReads = 0;
+            globalThis.__toJsonReads = 0;
+            const clash = 12345;
+            const okVal = 7;
+            const bigCn = "汉".repeat(1500000); // 4.5MB UTF-8 > 4MiB cap
+            const proxyArr = new Proxy([1, 2], {
+              get(t, k) { globalThis.__proxyReads++; return t[k]; }
+            });
+            Object.prototype.toJSON = function() { globalThis.__toJsonReads++; return "HIJACKED"; };
+            return okVal;
+          `,
+        });
+        expect(resR.ok, resR.error).toBe(true);
+        const exported = await initR.vm.exportPortableData();
+        expect(Buffer.byteLength(exported.payloadJson, "utf8")).toBeLessThanOrEqual(4 * 1024 * 1024);
+        const parsed = JSON.parse(exported.payloadJson) as { entries: Array<{ name: string }>; dropped: string[] };
+        expect(parsed.entries.map((e) => e.name)).toContain("okVal");
+        expect(parsed.entries.map((e) => e.name)).toContain("clash");
+        expect(parsed.dropped).toContain("bigCn");
+        expect(await initR.vm.evalInternal<number>("globalThis.__proxyReads")).toBe(0);
+        expect(await initR.vm.evalInternal<number>("globalThis.__toJsonReads")).toBe(0);
+
+        // Stage & commit dataOnly with Track A clash check
+        const prepReg = await coordReg.prepareCheckpoint({
+          vm: initR.vm,
+          sessionId: "sess-reg",
+          cellCallId: "rc1",
+          invocationNonce: "rn1",
+          context: initR.context,
+          memoryStats: { ...memory, linearMemoryBytes: 70 * 1024 * 1024, exceedsHardCap: true },
+          vars: resR.vars ?? [],
+          bridgeSealed: true,
+          guestQuiescent: true,
+        });
+        expect(prepReg.kind).toBe("gap");
+        if (prepReg.kind === "gap" && prepReg.fallbackPrepared) {
+          expect(await coordReg.commitCheckpoint(prepReg.fallbackPrepared, "result-rc1")).toMatchObject({ kind: "committed" });
+        }
+
+        // INC2: 2h-old dataOnly staged file must be rejected by commitSnapshotMapping
+        const mOld = { ...metadata, cellCallId: "old-data" };
+        await storeReg.stageSnapshot({
+          sessionId: "sess-reg",
+          invocationNonce: "old-d-1",
+          metadata: mOld,
+          portableDataJson: '{"v":1,"entries":[],"dropped":[]}',
+          dataOnly: true,
+        });
+        const oldPath = join(root, "snap-reg", "portable", "staged", "old-d-1.enc");
+        const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        await utimes(oldPath, twoHoursAgo, twoHoursAgo);
+        await expect(
+          storeReg.commitSnapshotMapping({
+            ...mOld,
+            sessionId: "sess-reg",
+            branchEntryId: "result-old-d",
+            invocationNonce: "old-d-1",
+            dataOnly: true,
+            dataOnlyReason: "memory_hard_cap",
+          }),
+        ).rejects.toThrow(/expired/i);
+      } finally {
+        await initR.vm.dispose();
+      }
+
+      // A12: Fresh VM with Track A keep("clash", ...) MUST NOT let portable data overwrite `clash`
+      const initTrackA = await coordReg.initialize({
+        sessionId: "sess-reg",
+        branchEntries: [assistant("rc1"), result("rc1")],
+        keepEntries: [set("clash", "(x) => x * 2")],
+        rewriterHash: "r1",
+        trustContext: "t",
+      });
+      try {
+        expect(initTrackA.kind).toBe("fresh");
+        if (initTrackA.kind === "fresh") {
+          expect(initTrackA.migratedVarNames).toContain("okVal");
+          expect(initTrackA.migratedVarNames).not.toContain("clash");
+        }
+        const checkA12 = await initTrackA.vm.runCell({ source: `return { clashRes: clash(21), okVal };` });
+        expect(checkA12.ok, checkA12.error).toBe(true);
+        expect(checkA12.value).toEqual({ clashRes: 42, okVal: 7 });
+      } finally {
+        await initTrackA.vm.dispose();
+      }
     });
   });
 });
