@@ -202,7 +202,10 @@ export const PRELUDE_SOURCE = `
     }
     if (t === "function") return { typeSummary: "function", sizeSummary: "-" };
     try {
-      if (nativeArrayIsArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
+      if (nativeArrayIsArray(val)) {
+        const ld = nativeGetOwnPropDesc(val, "length");
+        return { typeSummary: "Array", sizeSummary: ld && "value" in ld && typeof ld.value === "number" ? ld.value + " items" : "uninspectable" };
+      }
       if (nativeIsView(val)) {
         let bl = 0;
         try {
