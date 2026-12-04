@@ -40,7 +40,6 @@ import {
   resolvePathSymlinkSafe,
   type StaleFileTracker,
   resolveUndoTargetPath,
-  validateImageDecodable,
   validateImageStructure,
 } from "../files/index.ts";
 import {
@@ -2365,8 +2364,7 @@ export class CellRunner {
             failImage("invalid base64", "image() data is not valid base64");
           }
           const buf = Buffer.from(cleanB64, "base64");
-          const decoded = await validateImageDecodable(mimeType, buf);
-          if (!decoded.valid) {
+          if (!validateImageStructure(mimeType, buf)) {
             failImage(
               `invalid or truncated ${mimeType} payload`,
               `image() decoded bytes are not a valid complete ${mimeType} image (refusing to attach corrupt or truncated image data)`,

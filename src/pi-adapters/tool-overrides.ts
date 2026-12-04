@@ -26,7 +26,6 @@ import {
   readNotFoundError,
   resolvePathSymlinkSafe,
   resolveUndoTargetPath,
-  validateImageDecodable,
   validateImageStructure,
   writeIfLocal,
   writeInvalidBase64Error,
@@ -192,40 +191,13 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         };
       }
 
-      let imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
-      if (!imageMime && st && st.isFile() && st.size >= 8) {
-        const headBytes = await open(absPath, "r").then(async (fh) => {
-          try {
-            const buf = Buffer.alloc(16);
-            const { bytesRead } = await fh.read(buf, 0, 16, 0);
-            return buf.subarray(0, bytesRead);
-          } finally {
-            await fh.close().catch(() => {});
-          }
-        }, () => null);
-        const hasPngSig =
-          Boolean(headBytes) &&
-          headBytes!.length >= 8 &&
-          headBytes![0] === 0x89 && headBytes![1] === 0x50 && headBytes![2] === 0x4e && headBytes![3] === 0x47 &&
-          headBytes![4] === 0x0d && headBytes![5] === 0x0a && headBytes![6] === 0x1a && headBytes![7] === 0x0a;
-        const hasValidIhdrHeader =
-          hasPngSig &&
-          headBytes!.length >= 16 &&
-          headBytes!.readUInt32BE(8) === 13 &&
-          headBytes![12] === 0x49 && headBytes![13] === 0x48 && headBytes![14] === 0x44 && headBytes![15] === 0x52;
-        // Only fall back for corrupt/truncated PNG headers; valid IHDR headers that
-        // detectSupportedImageMimeTypeFromFile returned null for are explicitly-excluded APNGs.
-        if (hasPngSig && !hasValidIhdrHeader) {
-          imageMime = "image/png";
-        }
-      }
+      const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
       if (imageMime) {
         if (refs.config.images?.blockImages) {
           throw readBlockedImageError(params.path);
         }
         const bytes = await readFile(absPath);
-        const decoded = await validateImageDecodable(imageMime, bytes);
-        if (!decoded.valid) {
+        if (!validateImageStructure(imageMime, bytes)) {
           throw readCorruptImageError(params.path, imageMime);
         }
         let finalData = bytes.toString("base64");
@@ -233,7 +205,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         let dimNote: string | undefined;
         let resizedInfo: { originalWidth: number; originalHeight: number; width: number; height: number; wasResized: boolean } | null = null;
         if (refs.config.images?.autoResize !== false) {
-          const resized = decoded.resized ?? (await resizeImage(bytes, imageMime).catch(() => null));
+          const resized = await resizeImage(bytes, imageMime).catch(() => null);
           if (resized) {
             finalData = resized.data;
             finalMime = resized.mimeType;
