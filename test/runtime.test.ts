@@ -943,6 +943,28 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       });
       expect(rPost.ok).toBe(true);
       expect(rPost.value).toBe("RAW_BLOCK_NOT_FOUND");
+
+      // Round-2 A8 regression: user binding colliding with an unchanged custom adapter name must still be cleared on resync
+      const calls: string[] = [];
+      c1.setBridge(async (op, args) => {
+        calls.push(`${op}:${JSON.stringify(args)}`);
+        return "FROM_ADAPTER";
+      });
+      await c1.setAdapterGlobals(["customBar"]);
+      const rShadow = await c1.runCell({ source: `function customBar() { return "USER_FN"; } return customBar();` });
+      expect(rShadow.ok).toBe(true);
+      expect(rShadow.value).toBe("USER_FN");
+      await c1.setAdapterGlobals(["customBar"]); // same list, but cachedMeta has customBar -> must resync and clear user var
+      const rCleared = await c1.runCell({ source: `return await customBar(3);` });
+      expect(rCleared.ok, rCleared.error).toBe(true);
+      expect(rCleared.value).toBe("FROM_ADAPTER");
+
+      // Round-2 A10 regression: single-pass checkOpts reports first failing key before trailing unknown key
+      const rFirstErr = await c1.runCell({
+        source: `try { await diff("a", "b", { patch: "bad", typo: 1 }); return "ok"; } catch (e) { return e.message; }`,
+      });
+      expect(rFirstErr.ok).toBe(true);
+      expect(String(rFirstErr.value)).toContain("patch must be a boolean");
     } finally {
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

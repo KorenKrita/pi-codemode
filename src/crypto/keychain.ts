@@ -119,6 +119,8 @@ class MacOsKeychainStore implements KeyStore {
         return;
       }
       throw new KeyStoreUnavailableError(`macOS Keychain could not delete key (${keychainFailure(err)})`, "darwin");
+    } finally {
+      this.invalidateCache();
     }
   }
 

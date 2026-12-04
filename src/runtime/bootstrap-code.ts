@@ -550,13 +550,10 @@ export const PRELUDE_SOURCE = `
     const keys = nativeObjectKeys(spec);
     const allowedText = allowedList || keys.join(", ");
     const clean = Object.create(null);
-    const optKeys = nativeObjectKeys(opts);
-    for (const k of optKeys) {
+    for (const k of nativeObjectKeys(opts)) {
       if (!nativeHasOwn(spec, k)) {
         throw invalidOptionError(toolName, label + ': unknown option "' + k + '" (allowed: ' + allowedText + ")");
       }
-    }
-    for (const k of optKeys) {
       const v = ownOpt(opts, k);
       if (v === undefined) continue;
       const rule = spec[k];

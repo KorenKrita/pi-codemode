@@ -458,7 +458,8 @@ export class VmClient {
   async setAdapterGlobals(names: string[]): Promise<void> {
     await this.ensureStarted();
     const namesJson = JSON.stringify(names);
-    if (namesJson === this.lastAdapterGlobalsJson) return;
+    const hasConflict = this.cachedMeta === null || names.some((n) => n in this.cachedMeta!);
+    if (namesJson === this.lastAdapterGlobalsJson && !hasConflict) return;
     this.cachedMeta = null;
     await this.sendRequest({ type: "set_adapter_globals", namesJson });
     this.lastAdapterGlobalsJson = namesJson;

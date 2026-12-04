@@ -208,7 +208,9 @@ export class SnapshotStore {
       if (await fileExists(path) || await fileExists(join(this.baseDir, "blobs", this.blobName(sessionId, invocationNonce)))) {
         throw new Error("Snapshot invocation nonce already staged or committed");
       }
-      if (!precompressedBoundGzip && (!snapshotBytes || snapshotBytes.byteLength === 0)) {
+      if (precompressedBoundGzip) {
+        if (precompressedBoundGzip.byteLength === 0) throw new Error("Refusing to stage empty snapshot payload");
+      } else if (!snapshotBytes || snapshotBytes.byteLength === 0) {
         throw new Error("Refusing to stage empty snapshot payload");
       }
       const aad = json(["snapshot-blob-v1", sessionId, invocationNonce]);

@@ -36,10 +36,12 @@ function countSrcLines(): { files: number; totalLines: number; nonEmptyLines: nu
   let nonEmptyLines = 0;
   for (const rel of files) {
     const content = readFileSync(join(root, rel), "utf8");
-    const lines = content.split("\n");
-    totalLines += content.endsWith("\n") ? lines.length - 1 : lines.length;
-    for (const l of lines) {
-      if (l.trim().length > 0) nonEmptyLines++;
+    if (content.length > 0) {
+      const lines = content.split("\n");
+      totalLines += content.endsWith("\n") ? lines.length - 1 : lines.length;
+      for (const l of lines) {
+        if (l.trim().length > 0) nonEmptyLines++;
+      }
     }
   }
   return { files: files.length, totalLines, nonEmptyLines };
@@ -300,11 +302,18 @@ const checkMode = process.argv.includes("--check");
 const srcLines = countSrcLines();
 // Measure both uncached (no prelude cache) and cached cold start explicitly
 const prevCacheEnv = process.env.PI_CODEMODE_PRELUDE_CACHE;
+const cacheDisabledByCaller = prevCacheEnv === "0";
 process.env.PI_CODEMODE_PRELUDE_CACHE = "0";
 const vmUncached = await benchVmClient();
 if (prevCacheEnv === undefined) delete process.env.PI_CODEMODE_PRELUDE_CACHE;
 else process.env.PI_CODEMODE_PRELUDE_CACHE = prevCacheEnv;
 
+// Ensure the prelude cache file is populated before measuring the cached cold-start sample.
+if (!cacheDisabledByCaller) {
+  const primer = new VmClient();
+  await primer.ensureStarted();
+  await primer.dispose();
+}
 const vm = await benchVmClient();
 const extOff = await benchExtension("off");
 const extOn = await benchExtension("on");

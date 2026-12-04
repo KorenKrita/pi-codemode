@@ -1163,6 +1163,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
 
       case "forget_var": {
         if (!vm) throw new Error("VM not initialized");
+        guestDirtySinceLastSample = true;
         const deleted = vm
           .evalCode(`globalThis.__cm_delete(${JSON.stringify(cmd.name)})`)
           .consume((h) => h.toBoolean());
