@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, stat, truncate, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  cleanCellCheck, computeBranchHelpersHash, ContinuityCoordinator, installTrackAIntoVm,
+  cleanCellCheck, computeBranchHelpersHash, ContinuityCoordinator, formatBannerVarList, installTrackAIntoVm,
   PersonalLibraryStore, projectActiveKeepHelpers, resolveEffectiveSnapshotMode, SnapshotStore, validateKeepHelper,
   type BranchMessageRef, type ExactCheckpointOptions, type KeepBranchEntry, type SnapshotMetadata,
 } from "../src/continuity/index.ts";
@@ -953,5 +953,14 @@ describe("Track B", () => {
         await initTrackA.vm.dispose();
       }
     });
+  });
+
+  test("formatBannerVarList caps noisy variable lists at 20 and only appends call vars() for live lists", () => {
+    expect(formatBannerVarList([])).toBe("none");
+    const twenty = Array.from({ length: 20 }, (_, i) => `v${i + 1}`);
+    expect(formatBannerVarList(twenty, { live: true })).toBe(twenty.join(", "));
+    const many = Array.from({ length: 25 }, (_, i) => `v${i + 1}`);
+    expect(formatBannerVarList(many, { live: true })).toBe(`${twenty.join(", ")} … (+5 more; call vars())`);
+    expect(formatBannerVarList(many)).toBe(`${twenty.join(", ")} … (+5 more)`);
   });
 });

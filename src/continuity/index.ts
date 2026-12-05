@@ -13,7 +13,7 @@ export {
   type SnapshotContext, type SnapshotMetadata, type SnapshotMode, type SnapshotStoreOptions, type StageSnapshotOptions,
 } from "./snapshot-store.ts";
 export {
-  ContinuityCoordinator, cleanCellCheck,
+  ContinuityCoordinator, formatBannerVarList, cleanCellCheck,
   type CellQuiescence, type CheckpointGap, type ContinuityCoordinatorOptions, type ContinuityInitResult,
   type InitializeContinuityOptions, type PrepareCheckpointOptions, type PreparedCheckpoint, type ReusableCheckpoint,
 } from "./coordinator.ts";

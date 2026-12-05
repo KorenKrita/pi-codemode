@@ -93,13 +93,19 @@ export interface CheckpointGap {
   fallbackPrepared?: PreparedCheckpoint;
 }
 
-function listVars(names: readonly string[]): string {
-  return names.length ? names.join(", ") : "none";
+const MAX_BANNER_VARS = 20;
+
+export function formatBannerVarList(names: readonly string[], opts: { live?: boolean } = {}): string {
+  if (names.length === 0) return "none";
+  if (names.length <= MAX_BANNER_VARS) return names.join(", ");
+  const extra = names.length - MAX_BANNER_VARS;
+  const hint = opts.live ? "; call vars()" : "";
+  return `${names.slice(0, MAX_BANNER_VARS).join(", ")} … (+${extra} more${hint})`;
 }
 
 function gap(cellCallId: string, vars: readonly VarSummary[], reason: string, suggestion = ""): CheckpointGap {
   return { kind: "gap", reason, cellCallId, vars,
-    banner: `checkpoint skipped (${reason}); current variables: ${listVars(vars.map((v) => v.name))}.${suggestion}` };
+    banner: `checkpoint skipped (${reason}); current variables: ${formatBannerVarList(vars.map((v) => v.name), { live: true })}.${suggestion}` };
 }
 
 function bloatReason(stats: VmMemoryStats): string | undefined {
@@ -151,7 +157,7 @@ export class ContinuityCoordinator {
               const restored = await vm.restoreSnapshot(checkpoint.snapshotBytes);
               return { kind: "restored", vm, info: { ...info, ...restored }, context,
                 branchEntryId: checkpoint.branchEntryId, checkpoint,
-                banner: `checkpoint restored; retained variables: ${listVars(restored.vars.map((v) => v.name))}.` };
+                banner: `checkpoint restored; retained variables: ${formatBannerVarList(restored.vars.map((v) => v.name), { live: true })}.` };
             } catch {
               reason = "vm_restore_failed";
               lostVarNames = checkpoint.vars.map((v) => v.name);
@@ -195,7 +201,10 @@ export class ContinuityCoordinator {
       const skipped = quarantined.map((item) => "scope" in item
         ? "personal library index (all personal helpers unavailable)"
         : `${item.track} helper ${JSON.stringify(item.name)}`);
-      const migratedSegment = migratedVarNames.length > 0 ? ` migrated data variables: ${listVars(migratedVarNames)};` : "";
+      const migratedSegment =
+        migratedVarNames.length > 0
+          ? ` migrated data variables: ${formatBannerVarList(migratedVarNames, { live: true })};`
+          : "";
       return {
         kind: "fresh",
         vm,
@@ -205,7 +214,7 @@ export class ContinuityCoordinator {
         lostVarNames,
         ...(migratedVarNames.length > 0 ? { migratedVarNames } : {}),
         quarantined,
-        banner: `fresh VM (${reason});${migratedSegment} lost variables: ${unknownLoss ? "unknown" : listVars(lostVarNames)}.` +
+        banner: `fresh VM (${reason});${migratedSegment} lost variables: ${unknownLoss ? "unknown" : formatBannerVarList(lostVarNames)}.` +
           (skipped.length ? ` Quarantined: ${skipped.join(", ")}.` : ""),
       };
     } catch (err) {
