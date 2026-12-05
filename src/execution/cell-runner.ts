@@ -81,6 +81,9 @@ import {
   sliceCodePointsAtOffsets,
   type EffectLedgerEntry,
   type ToolValidationHooks,
+  type VerifiedCommandReceipt,
+  type VerifiedEffects,
+  type VerifiedWriteReceipt,
 } from "./ledger.ts";
 
 export interface NestedToolOutcome {
@@ -142,7 +145,8 @@ export interface CellRunnerDeps {
   undoStore: UndoStore;
   jobManager: JobManager;
   batchLatch: AssistantBatchLatch;
-  sessionKvStore: Map<string, unknown>;
+  sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number };
+  onVerifiedEffects?: (effects: VerifiedEffects) => void;
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
   getNextKeepRevision?: (name: string) => number;
@@ -184,6 +188,7 @@ export interface RunCodemodeCellResult {
   argRepairNotices?: ArgRepairNotice[];
   facts?: CodemodeCellFacts;
   touchedPaths?: ReadonlySet<string>;
+  verifiedEffects?: VerifiedEffects;
   cellExec?: CellExecResult;
 }
 
@@ -309,6 +314,15 @@ export class CellRunner {
     const factCommits: string[] = [];
     const factAnswers: Array<{ question: string; answer: string }> = [];
     const touchedPaths = new Set<string>();
+    const verifiedWrites: VerifiedWriteReceipt[] = [];
+    const verifiedCommands: VerifiedCommandReceipt[] = [];
+    const emitVerifiedEffects = () => {
+      this.deps.onVerifiedEffects?.({ toolCallId, writes: [...verifiedWrites], commands: [...verifiedCommands] });
+    };
+    const buildVerifiedEffects = (): VerifiedEffects | undefined =>
+      verifiedWrites.length > 0 || verifiedCommands.length > 0
+        ? { toolCallId, writes: [...verifiedWrites], commands: [...verifiedCommands] }
+        : undefined;
     const staleGen = this.deps.staleTracker?.generation;
 
     const recordSucceededFact = async (
@@ -354,6 +368,9 @@ export class CellRunner {
           const canonicalKey = await this.deps.staleTracker?.recordWrite(safePath, writeHash, staleGen);
           if (canonicalKey) touchedPaths.add(canonicalKey);
         }
+        const wOp: VerifiedWriteReceipt["op"] = toolName === "edit" ? "edit" : "write";
+        verifiedWrites.push({ op: wOp, path: safePath, ...(writeHash && writeHash !== ABSENT_PREIMAGE ? { sha256: writeHash } : {}) });
+        emitVerifiedEffects();
       } else if (toolName === "read" && rawPath && rawPath.trim()) {
         const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
         if (/(^|\/)SKILL\.md$/.test(rawPath)) {
@@ -368,15 +385,29 @@ export class CellRunner {
               : undefined;
         const canonicalKey = await this.deps.staleTracker?.recordRead(safePath, readHash, staleGen);
         if (canonicalKey) touchedPaths.add(canonicalKey);
-      } else if (toolName === "bash" && !runOpts?.quiet && argRec?.quiet !== true && okStatus === "ok") {
+      } else if (toolName === "bash") {
+        const isQuiet = Boolean(runOpts?.quiet || argRec?.quiet === true);
         const sc = outcome.structuredContent;
         const det = outcome.details;
+        const rawCmd = typeof argRec?.command === "string" ? argRec.command : "";
+        const jobId = typeof sc?.jobId === "string" ? sc.jobId : typeof det?.jobId === "string" ? det.jobId : undefined;
         const effectiveExit =
           exitCode !== undefined
             ? exitCode
             : typeof det?.exitCode === "number" || det?.exitCode === null
               ? (det.exitCode as number | null)
               : undefined;
+        const cmdState: VerifiedCommandReceipt["state"] =
+          okStatus === "killed" ? "killed" : okStatus === "detached" ? "running" : effectiveExit !== undefined ? "exited" : "unknown";
+        verifiedCommands.push({
+          cmd: isQuiet ? "[quiet command]" : redactLedgerDetail(rawCmd, 140),
+          state: cmdState,
+          exitCode: cmdState === "exited" && typeof effectiveExit === "number" ? effectiveExit : null,
+          ...(jobId ? { jobId } : {}),
+          ...(isQuiet ? { quiet: true } : {}),
+        });
+        emitVerifiedEffects();
+        if (isQuiet || okStatus !== "ok") return;
         const sigName =
           typeof sc?.signal === "string" && sc.signal
             ? sc.signal
@@ -882,6 +913,21 @@ export class CellRunner {
         elapsedMs: bodyFailEntry?.elapsedMs ?? 0,
       });
       if (toolName === "bash") {
+        const argRecErr = normalizedArgs && typeof normalizedArgs === "object" && !Array.isArray(normalizedArgs) ? (normalizedArgs as Record<string, unknown>) : undefined;
+        const isQuietErr = Boolean(runOpts?.quiet || argRecErr?.quiet === true);
+        const errExit =
+          typeof errSc?.exitCode === "number" ? errSc.exitCode
+            : typeof errDetails?.exitCode === "number" ? errDetails.exitCode
+              : null;
+        const rawCmdErr = typeof argRecErr?.command === "string" ? argRecErr.command : "";
+        verifiedCommands.push({
+          cmd: isQuietErr ? "[quiet command]" : redactLedgerDetail(rawCmdErr, 140),
+          state: wasKilled ? "killed" : errExit !== null ? "exited" : "unknown",
+          exitCode: wasKilled ? null : errExit,
+          ...(errJobId ? { jobId: errJobId } : {}),
+          ...(isQuietErr ? { quiet: true } : {}),
+        });
+        emitVerifiedEffects();
         const rec = structuredErr as unknown as Record<string, unknown>;
         const isQuietBash = Boolean(runOpts?.quiet || (normalizedArgs && typeof normalizedArgs === "object" && (normalizedArgs as Record<string, unknown>).quiet === true));
         if (isQuietBash) {
@@ -1709,6 +1755,8 @@ export class CellRunner {
             touchedPaths.add(canonicalTrashPath);
             const removed = await this.deps.staleTracker?.recordDeleted(canonicalTrashPath, staleGen);
             if (removed) for (const k of removed) touchedPaths.add(k);
+            verifiedWrites.push({ op: "trash", path: canonicalTrashPath });
+            emitVerifiedEffects();
             ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
             return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
           } catch (err) {
@@ -1778,6 +1826,8 @@ export class CellRunner {
           const post = deleted ? null : await readLocalFileWithHash(abs);
           const fmt = post && post.exists && post.bytes ? inspectTextFormatIfUtf8(post.bytes) : null;
           const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
+          verifiedWrites.push({ op: "undo", path: abs, ...(restoredHash && restoredHash !== ABSENT_PREIMAGE ? { sha256: restoredHash } : {}) });
+          emitVerifiedEffects();
           return {
             undone: steps,
             path: filePath,
@@ -2780,6 +2830,7 @@ export class CellRunner {
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         ...(termFacts ? { facts: termFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
+        ...(buildVerifiedEffects() ? { verifiedEffects: buildVerifiedEffects() } : {}),
         cellExec,
       };
     }
@@ -2892,6 +2943,7 @@ export class CellRunner {
       ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
       ...(cellFacts ? { facts: cellFacts } : {}),
       ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
+      ...(buildVerifiedEffects() ? { verifiedEffects: buildVerifiedEffects() } : {}),
       cellExec,
     };
   }

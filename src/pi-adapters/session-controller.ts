@@ -18,6 +18,7 @@ import {
   type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
+  BranchKvStore,
   ContinuityCoordinator,
   PersonalLibraryStore,
   SnapshotStore,
@@ -37,12 +38,14 @@ import {
   CodemodeTelemetry,
   CellRunner,
   findAssistantEntryIdForToolCall,
+  formatVerifiedEffectsBlock,
   type BranchEntryLike,
   type NestedToolExecutor,
   type NestedToolOutcome,
   type RunCodemodeCellResult,
   type TerminalControlOutcome,
   type TerminalControlRequest,
+  type VerifiedEffects,
 } from "../execution/index.ts";
 import { ABSENT_PREIMAGE, FileMutationQueue, StaleFileTracker, UndoStore, formatStaleFilesNotice } from "../files/index.ts";
 import { JobManager } from "../jobs/index.ts";
@@ -123,7 +126,11 @@ export class SessionController {
   private latestCellCallId: string | null = null;
   private lastCheckpoint?: ReusableCheckpoint;
   private pendingStagedByCallId = new Map<string, { prepared: PreparedCheckpoint; vmGeneration: number }>();
-  private sessionKvStore = new Map<string, unknown>();
+  private sessionKvStore!: BranchKvStore;
+  private vmBranchLeafId: string | null = null;
+  private activeCellVerifiedEffects: VerifiedEffects | null = null;
+  private lastPortableDataJson: string | null = null;
+  private pendingCarryByEntryId = new Map<string, string>();
   private undoStore: UndoStore;
   private jobManager: JobManager;
   private lastLoadout: ToolLoadout | null = null;
@@ -185,6 +192,10 @@ export class SessionController {
     this.telemetry = new CodemodeTelemetry(config.telemetry);
     this.undoStore = this.createUndoStore("default", this.keyStore);
     this.jobManager = this.createJobManager("default");
+    this.sessionKvStore = new BranchKvStore(
+      () => this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries,
+      (ct, data) => this.pi.appendEntry?.(ct, data),
+    );
   }
 
   private createUndoStore(sessionId: string, keyStore = this.keyStore): UndoStore {
@@ -548,7 +559,10 @@ export class SessionController {
       this.undoStore = this.createUndoStore(nextSessionId);
       this.jobManager = this.createJobManager(nextSessionId);
       void prevJobManager.disposeAllAttached().catch(() => {});
-      this.sessionKvStore.clear();
+      this.sessionKvStore.resetAll();
+      this.vmBranchLeafId = null;
+      this.lastPortableDataJson = null;
+      this.pendingCarryByEntryId.clear();
       this.pendingWakeups.length = 0;
       this.watchedWakeupJobs.clear();
       this.watchedWakeupAborts.clear();
@@ -651,7 +665,23 @@ export class SessionController {
   ): Promise<VmClient> {
     this.syncSessionMeta(ctx);
     if (this.vm && this.vm.isRunning) {
-      return this.vm;
+      const stillOnBranch =
+        !this.vmBranchLeafId ||
+        this.latestBranchEntries.length === 0 ||
+        this.latestBranchEntries.some((e) => e.id === this.vmBranchLeafId);
+      if (stillOnBranch) {
+        return this.vm;
+      }
+      // Branch switched outside session_tree (e.g. branchWithSummary via acm_travel/acm_fold_after):
+      // dispose the departed branch's VM so uncarried sibling variables never leak across branches.
+      this.vmGeneration++;
+      this.latestCellCallId = null;
+      await this.vm.dispose();
+      this.vm = null;
+      this.lastCheckpoint = undefined;
+      this.cachedVarsInventoryLine = null;
+      this.lastMemoryNoticeLevel = "none";
+      this.sessionKvStore.resetOverlay();
     }
 
     const vmStartT0 = performance.now();
@@ -709,6 +739,23 @@ export class SessionController {
       this.lastCheckpoint = undefined;
       if (init.lostVarNames.length > 0 || (init.migratedVarNames?.length ?? 0) > 0 || init.quarantined.length > 0) {
         this.initBannerPending = init.banner;
+      }
+    }
+    this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? null;
+    if (this.pendingCarryByEntryId.size > 0 && this.vm && this.vm.isRunning) {
+      for (let i = this.latestBranchEntries.length - 1; i >= 0; i--) {
+        const eid = this.latestBranchEntries[i]!.id;
+        const payload = this.pendingCarryByEntryId.get(eid);
+        if (!payload) continue;
+        this.pendingCarryByEntryId.delete(eid);
+        try {
+          const imported = await this.vm.importPortableData(payload);
+          if (imported.imported.length > 0) {
+            const note = `carried variables: ${imported.imported.join(", ")}`;
+            this.initBannerPending = this.initBannerPending ? `${this.initBannerPending} | ${note}` : note;
+          }
+        } catch {}
+        break;
       }
     }
     return this.vm;
@@ -872,6 +919,7 @@ export class SessionController {
       jobManager: this.jobManager,
       batchLatch: this.batchLatch,
       sessionKvStore: this.sessionKvStore,
+      onVerifiedEffects: (eff) => { this.activeCellVerifiedEffects = eff; },
       getCatalogSnapshot,
       getActiveKeepHelpers: () => activeKeepMap,
       getNextKeepRevision: (name) => (maxKeepRevByName.get(name) ?? 0) + 1,
@@ -907,6 +955,7 @@ export class SessionController {
     const prevOuter = this.activeCodemodeCallId;
     const prevKeepMap = this.currentActiveKeepMap;
     this.activeCodemodeCallId = toolCallId;
+    this.activeCellVerifiedEffects = null;
     this.touchActivity();
     this.currentActiveKeepMap = activeKeepMap;
     let result: RunCodemodeCellResult;
@@ -920,6 +969,7 @@ export class SessionController {
       });
     } finally {
       this.activeCodemodeCallId = prevOuter;
+      this.activeCellVerifiedEffects = null;
       this.touchActivity();
       this.currentActiveKeepMap = prevKeepMap;
       if (this.activeCodemodeCallId === null && !this.curateBusy) {
@@ -930,6 +980,7 @@ export class SessionController {
     this.latestCellCallId = toolCallId;
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
+    this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? this.vmBranchLeafId;
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested && vm.isRunning) {
       let vars: VarSummary[] | null = result.cellExec.vars ?? null;
       if (vars === null) {
@@ -1221,6 +1272,15 @@ export class SessionController {
       }
     }
 
+    if (adapter.tool === "acm_travel" && this.vm && this.vm.isRunning) {
+      const reqCarry = Array.isArray((payload as { carryVars?: unknown })?.carryVars) ? (payload as { carryVars: unknown[] }).carryVars : [];
+      if (reqCarry.length > 0) {
+        try {
+          const exported = await this.vm.exportPortableData();
+          this.lastPortableDataJson = exported.payloadJson;
+        } catch {}
+      }
+    }
     const outcome = await ctx.executeTool(adapter.tool, payload, { signal });
     const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
     const text = (resultObj?.content ?? [])
@@ -1263,6 +1323,10 @@ export class SessionController {
     this.touchActivity();
     this.syncSessionMeta(ctx);
     if (messageEntryId) this.batchLatch.complete(messageEntryId);
+    this.sessionKvStore.resetOverlay();
+    if (this.vm && this.vm.isRunning && this.latestBranchEntries.length > 0) {
+      this.vmBranchLeafId = this.latestBranchEntries.at(-1)!.id;
+    }
     if (this.pendingStagedByCallId.size === 0) return;
 
     const byId = new Map<string, RawBranchEntry>();
@@ -1321,6 +1385,48 @@ export class SessionController {
     this.flushJobWakeups();
   }
 
+  queryVerifiedEffects(entries?: readonly RawBranchEntry[], activeToolCallId?: string): string | null {
+    const sourceEntries = entries ?? this.latestBranchEntries;
+    const list: VerifiedEffects[] = [];
+    for (const e of sourceEntries) {
+      const m = e.message as { role?: string; toolName?: string; details?: { verifiedEffects?: VerifiedEffects } } | undefined;
+      if (m?.role === "toolResult" && m.toolName === "codemode" && m.details?.verifiedEffects) {
+        list.push(m.details.verifiedEffects);
+      }
+    }
+    if (this.activeCellVerifiedEffects && (!activeToolCallId || this.activeCellVerifiedEffects.toolCallId === activeToolCallId)) {
+      list.push(this.activeCellVerifiedEffects);
+    }
+    const liveJobs = [...this.watchedWakeupJobs].map((jobId) => ({
+      jobId,
+      quiet: this.quietJobIds.has(jobId),
+    }));
+    return formatVerifiedEffectsBlock(list, liveJobs);
+  }
+
+  async prepareCarrySnapshot(): Promise<void> {
+    if (!this.vm || !this.vm.isRunning) return;
+    try {
+      const exported = await this.vm.exportPortableData();
+      this.lastPortableDataJson = exported.payloadJson;
+    } catch {}
+  }
+
+  bindCarryVars(summaryEntryId: string, names: readonly string[]): string[] {
+    if (!summaryEntryId || !Array.isArray(names) || names.length === 0 || !this.lastPortableDataJson) return [];
+    try {
+      const parsed = JSON.parse(this.lastPortableDataJson) as { v?: number; entries?: Array<{ name?: string; kind?: string; v?: unknown }> };
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.entries)) return [];
+      const wanted = new Set(names.map((n) => String(n).trim()).filter(Boolean));
+      const subset = parsed.entries.filter((item) => typeof item?.name === "string" && wanted.has(item.name));
+      if (subset.length === 0) return [];
+      this.pendingCarryByEntryId.set(summaryEntryId, JSON.stringify({ v: 1, entries: subset, dropped: [] }));
+      return subset.map((item) => item.name as string);
+    } catch {
+      return [];
+    }
+  }
+
   getCachedVarsInventoryLine(): string | null {
     if (!this.vm || !this.vm.isRunning) return null;
     return this.cachedVarsInventoryLine;
@@ -1366,6 +1472,8 @@ export class SessionController {
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
     this.pendingStagedByCallId.clear();
+    this.vmBranchLeafId = null;
+    this.sessionKvStore.resetOverlay();
     this.staleTracker.clear();
     this.pendingWakeups.length = 0;
     this.watchedWakeupJobs.clear();

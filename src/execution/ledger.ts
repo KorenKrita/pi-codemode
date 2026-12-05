@@ -255,3 +255,77 @@ export function classifyImmediateToolError(
   // Arguments were valid after Pi's own prepare + validate -> blocked by tool_call policy/permission hook.
   return { status: "blocked" };
 }
+
+
+export interface VerifiedWriteReceipt {
+  op: "write" | "edit" | "modify" | "trash" | "undo";
+  path: string;
+  sha256?: string;
+}
+
+export interface VerifiedCommandReceipt {
+  cmd: string;
+  state: "exited" | "running" | "killed" | "unknown";
+  exitCode: number | null;
+  jobId?: string;
+  quiet?: boolean;
+}
+
+export interface VerifiedEffects {
+  toolCallId: string;
+  writes: VerifiedWriteReceipt[];
+  commands: VerifiedCommandReceipt[];
+}
+
+export function formatVerifiedEffectsBlock(
+  effectsList: readonly VerifiedEffects[],
+  liveJobs: readonly { jobId: string; commandSummary?: string; quiet?: boolean }[] = [],
+): string | null {
+  const seenCalls = new Set<string>();
+  const latestWrites = new Map<string, VerifiedWriteReceipt>();
+  const commands: VerifiedCommandReceipt[] = [];
+
+  for (const eff of effectsList) {
+    if (!eff || !eff.toolCallId || seenCalls.has(eff.toolCallId)) continue;
+    seenCalls.add(eff.toolCallId);
+    for (const w of eff.writes ?? []) {
+      if (w?.path) latestWrites.set(w.path, w);
+    }
+    for (const c of eff.commands ?? []) {
+      if (c?.cmd) commands.push(c);
+    }
+  }
+
+  if (latestWrites.size === 0 && commands.length === 0 && liveJobs.length === 0) return null;
+
+  const lines: string[] = ["<verified_effects>"];
+  if (latestWrites.size > 0) {
+    lines.push("Files mutated in codemode:");
+    for (const w of [...latestWrites.values()].slice(-20)) {
+      const hashNote = w.sha256 ? ` (sha256:${w.sha256.slice(0, 12)})` : "";
+      lines.push(`- ${w.op}: ${w.path}${hashNote}`);
+    }
+  }
+  if (commands.length > 0) {
+    lines.push("Commands executed in codemode:");
+    for (const c of commands.slice(-15)) {
+      const statusStr =
+        c.state === "exited" && c.exitCode !== null
+          ? `exit=${c.exitCode}`
+          : c.state === "running"
+            ? `running${c.jobId ? ` job=${c.jobId}` : ""}`
+            : c.state === "killed"
+              ? "killed"
+              : "outcome=unknown";
+      lines.push(`- [${statusStr}] ${c.quiet ? "[quiet command]" : c.cmd}`);
+    }
+  }
+  if (liveJobs.length > 0) {
+    lines.push("Background jobs still running:");
+    for (const j of liveJobs.slice(0, 8)) {
+      lines.push(`- job=${j.jobId}${j.quiet ? " [quiet]" : j.commandSummary ? `: ${redactLedgerDetail(j.commandSummary, 100)}` : ""}`);
+    }
+  }
+  lines.push("</verified_effects>");
+  return lines.join("\n");
+}

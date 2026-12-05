@@ -109,6 +109,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
             ledgerCount: res.ledger.length,
             jobPending: res.jobPending,
             ...(res.facts ? { facts: res.facts } : {}),
+            ...(res.verifiedEffects ? { verifiedEffects: res.verifiedEffects } : {}),
           },
         };
       },
@@ -198,6 +199,25 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     pi.events?.on?.("pi-codemode:query-vars-sync", (payload: unknown) => {
       if (payload && typeof payload === "object") {
         (payload as { value?: string | null }).value = controller.getCachedVarsInventoryLine();
+      }
+    });
+    pi.events?.on?.("pi-codemode:query-effects-sync", (payload: unknown) => {
+      if (payload && typeof payload === "object") {
+        const p = payload as { entries?: readonly unknown[]; activeToolCallId?: string; value?: string | null };
+        p.value = controller.queryVerifiedEffects(p.entries as never, p.activeToolCallId);
+      }
+    });
+    pi.events?.on?.("pi-codemode:prepare-carry-vars", (payload: unknown) => {
+      if (payload && typeof payload === "object") {
+        (payload as { promise?: Promise<void> }).promise = controller.prepareCarrySnapshot();
+      }
+    });
+    pi.events?.on?.("pi-codemode:bind-carry-vars", (payload: unknown) => {
+      if (payload && typeof payload === "object") {
+        const p = payload as { summaryEntryId?: string; names?: readonly string[]; bound?: string[] };
+        p.bound = typeof p.summaryEntryId === "string" && Array.isArray(p.names)
+          ? controller.bindCarryVars(p.summaryEntryId, p.names)
+          : [];
       }
     });
 

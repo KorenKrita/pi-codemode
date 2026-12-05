@@ -1,4 +1,5 @@
 export { validateKeepHelper } from "./keep-ast.ts";
+export { BranchKvStore, KV_BRANCH_ENTRY_TYPE, projectBranchKv, type KvBranchEntry } from "./branch-kv.ts";
 export { PersonalLibraryStore, type PersonalLibraryEntry } from "./library.ts";
 export {
   computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
