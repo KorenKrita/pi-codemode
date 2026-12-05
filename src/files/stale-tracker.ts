@@ -1,7 +1,5 @@
-import { realpathSync } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { computeContentHash } from "./write-if.ts";
 
 export type StaleFileReason = "modified" | "deleted";
 
@@ -12,14 +10,10 @@ export interface StaleFileNotice {
 
 interface TrackedFile {
   mtimeMs: number;
-  ctimeMs: number;
-  ino: number;
   size: number;
-  hash?: string;
 }
 
 const MAX_TRACKED_FILES = 64;
-const MAX_HASH_VERIFY_BYTES = 8 * 1024 * 1024;
 
 function isDeletedErr(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException)?.code;
@@ -30,8 +24,6 @@ async function resolveCanonicalFileKey(inputPath: string): Promise<string> {
   try {
     return await realpath(inputPath);
   } catch {
-    // When the leaf file was just deleted (e.g. undo-delete under /tmp -> /private/tmp or symlinked dir),
-    // canonicalizing its parent directory still recovers the tracked physical key.
     const parent = dirname(inputPath);
     const base = basename(inputPath);
     if (parent && parent !== inputPath && base) {
@@ -64,7 +56,7 @@ export class StaleFileTracker {
     this.tracked.clear();
   }
 
-  async recordRead(inputPath: string, hash?: string, expectedGen?: number): Promise<string | undefined> {
+  async recordRead(inputPath: string, _hash?: string, expectedGen?: number): Promise<string | undefined> {
     if (!inputPath) return undefined;
     if (expectedGen !== undefined && expectedGen !== this.gen) return undefined;
     const key = await resolveCanonicalFileKey(inputPath);
@@ -75,26 +67,12 @@ export class StaleFileTracker {
       return undefined;
     }
     if (!st.isFile()) return undefined;
-    let effectiveHash = hash;
-    if (!effectiveHash && st.size <= MAX_HASH_VERIFY_BYTES) {
-      try {
-        effectiveHash = computeContentHash(await readFile(key));
-      } catch {
-        effectiveHash = undefined;
-      }
-    }
     if (expectedGen !== undefined && expectedGen !== this.gen) return undefined;
-    this.upsertRead(key, {
-      mtimeMs: st.mtimeMs,
-      ctimeMs: st.ctimeMs,
-      ino: st.ino,
-      size: st.size,
-      ...(effectiveHash ? { hash: effectiveHash } : {}),
-    });
+    this.upsertRead(key, { mtimeMs: st.mtimeMs, size: st.size });
     return key;
   }
 
-  async recordWrite(inputPath: string, hash?: string, expectedGen?: number): Promise<string | undefined> {
+  async recordWrite(inputPath: string, _hash?: string, expectedGen?: number): Promise<string | undefined> {
     if (!inputPath) return undefined;
     if (expectedGen !== undefined && expectedGen !== this.gen) return undefined;
     const key = await resolveCanonicalFileKey(inputPath);
@@ -112,24 +90,9 @@ export class StaleFileTracker {
       if (expectedGen === undefined || expectedGen === this.gen) this.tracked.delete(key);
       return key;
     }
-    let effectiveHash = hash;
-    if (!effectiveHash && st.size <= MAX_HASH_VERIFY_BYTES) {
-      try {
-        effectiveHash = computeContentHash(await readFile(key));
-      } catch {
-        effectiveHash = undefined;
-      }
-    }
     if (expectedGen !== undefined && expectedGen !== this.gen) return key;
-    // Update in place so writes do not alter read-LRU eviction order.
     if (this.tracked.has(key)) {
-      this.tracked.set(key, {
-        mtimeMs: st.mtimeMs,
-        ctimeMs: st.ctimeMs,
-        ino: st.ino,
-        size: st.size,
-        ...(effectiveHash ? { hash: effectiveHash } : {}),
-      });
+      this.tracked.set(key, { mtimeMs: st.mtimeMs, size: st.size });
     }
     return key;
   }
@@ -180,46 +143,11 @@ export class StaleFileTracker {
           }
           return { path: filePath, reason: "deleted" };
         }
-        if (
-          st.mtimeMs === rec.mtimeMs &&
-          st.ctimeMs === rec.ctimeMs &&
-          st.ino === rec.ino &&
-          st.size === rec.size
-        ) {
+        if (st.mtimeMs === rec.mtimeMs && st.size === rec.size) {
           return null;
         }
-
-        let nextHash: string | undefined;
-        if (st.size <= MAX_HASH_VERIFY_BYTES) {
-          try {
-            const bytes = await readFile(filePath);
-            const currentHash = computeContentHash(bytes);
-            if (rec.hash && currentHash === rec.hash) {
-              if (this.gen === checkGen && this.tracked.get(filePath) === rec) {
-                this.tracked.set(filePath, {
-                  mtimeMs: st.mtimeMs,
-                  ctimeMs: st.ctimeMs,
-                  ino: st.ino,
-                  size: st.size,
-                  hash: rec.hash,
-                });
-              }
-              return null;
-            }
-            nextHash = currentHash;
-          } catch {
-            nextHash = undefined;
-          }
-        }
-
         if (this.gen === checkGen && this.tracked.get(filePath) === rec) {
-          this.tracked.set(filePath, {
-            mtimeMs: st.mtimeMs,
-            ctimeMs: st.ctimeMs,
-            ino: st.ino,
-            size: st.size,
-            ...(nextHash ? { hash: nextHash } : {}),
-          });
+          this.tracked.set(filePath, { mtimeMs: st.mtimeMs, size: st.size });
         }
         return { path: filePath, reason: "modified" };
       }),
@@ -239,29 +167,10 @@ export class StaleFileTracker {
 }
 
 export function formatStaleFilesNotice(items: readonly StaleFileNotice[]): string {
-  const rawHome = process.env.HOME;
-  const homePrefixes: string[] = [];
-  if (rawHome) {
-    const clean = rawHome.replace(/\/+$/, "");
-    if (clean) homePrefixes.push(clean);
-    try {
-      const real = realpathSync(rawHome).replace(/\/+$/, "");
-      if (real && !homePrefixes.includes(real)) homePrefixes.push(real);
-    } catch {}
-  }
+  const home = process.env.HOME?.replace(/\/+$/, "");
   const formatPath = (p: string): string => {
-    let shortened = p;
-    for (const prefix of homePrefixes) {
-      if (p.startsWith(`${prefix}/`)) {
-        shortened = `~${p.slice(prefix.length)}`;
-        break;
-      }
-    }
-    return shortened
-      .replace(/\r/g, "\\r")
-      .replace(/\n/g, "\\n")
-      .replace(/\u2028/g, "\\u2028")
-      .replace(/\u2029/g, "\\u2029");
+    const shortened = home && p.startsWith(`${home}/`) ? `~${p.slice(home.length)}` : p;
+    return shortened.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
   };
   return `[Stale files changed on disk since last read: ${items.map((i) => `${formatPath(i.path)} (${i.reason})`).join(", ")}]`;
 }

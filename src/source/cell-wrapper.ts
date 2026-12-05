@@ -33,67 +33,14 @@ export class CellWrapError extends Error {
   }
 }
 
-function countUnescapedBackticks(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\\") {
-      i++;
-      continue;
-    }
-    if (text[i] === "`") count++;
-  }
-  return count;
-}
-
-function lastUnescapedBacktickIndex(text: string): number {
-  let last = -1;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\\") {
-      i++;
-      continue;
-    }
-    if (text[i] === "`") last = i;
-  }
-  return last;
-}
-
-function buildTemplateSyntaxHint(userLines: string[], line: number, column: number): string | undefined {
+function buildTemplateSyntaxHint(userLines: string[], line: number): string | undefined {
   const errLineText = userLines[line - 1] ?? "";
   const prevText = userLines.slice(0, Math.max(0, line - 1)).join("\n");
-  const prevBackticks = countUnescapedBackticks(prevText);
-  const errLineUpToCol = errLineText.slice(0, Math.max(0, column));
-  const upToColBackticks = prevBackticks + countUnescapedBackticks(errLineUpToCol);
-  const hasShellExpansionInTemplate =
-    /\$\s*`/.test(errLineText) && /\$\{[^}]*[#%:\-\/!]/.test(errLineText);
-  const hasMultipleBackticksOnLine = countUnescapedBackticks(errLineText) >= 2;
-
-  // Entering the error line inside an unclosed multiline template literal (odd prevBackticks) signals
-  // a backtick collision UNLESS the template was cleanly closed earlier on the line before a semicolon
-  // starting a separate statement (e.g. `last`; const broken = ;`).
-  let inOrCollidedWithMultilineTemplate = false;
-  if (prevBackticks % 2 === 1) {
-    const closeIdx = lastUnescapedBacktickIndex(errLineUpToCol);
-    if (closeIdx < 0) {
-      inOrCollidedWithMultilineTemplate = true;
-    } else {
-      const afterClose = errLineUpToCol.slice(closeIdx + 1);
-      if (!afterClose.includes(";")) {
-        inOrCollidedWithMultilineTemplate = true;
-      }
-    }
-  }
-
-  if (
-    inOrCollidedWithMultilineTemplate ||
-    upToColBackticks % 2 === 1 ||
-    hasShellExpansionInTemplate ||
-    hasMultipleBackticksOnLine
-  ) {
+  if (errLineText.includes("`") || prevText.includes("`")) {
     return "Hint: if embedding text with backticks or ${...} (e.g. Markdown, prompts, inline scripts, or shell parameter expansion), put it in a postlude === raw:NAME === block and reference raw.NAME (or $(raw.NAME) for shell).";
   }
   return undefined;
 }
-
 export interface WrapCellResult {
   wrappedSource: string;
   declaredBindings: DeclaredBinding[];
@@ -278,25 +225,7 @@ function collectEscapeLintWarnings(node: AcornNode | null | undefined, warnings:
  * - Rewrites a trailing ExpressionStatement into `return (<expr>);` without adding newlines so `_` captures it.
  */
 const TS_BODY_SENTINEL = "__cm_ts_body_start__";
-const NON_STRICT_PARSE_PREFIX = "(async () => {\n";
-
-function isStrictModeOnlyJsError(rawJsSource: string): boolean {
-  // If the code parses cleanly as non-strict JavaScript with Acorn, it contains no TypeScript syntax;
-  // the original error was a strict-mode JS violation (e.g. legacy octal 010, with-statement) that must fail.
-  try {
-    acorn.parse(`${NON_STRICT_PARSE_PREFIX}${rawJsSource}${PARSE_SUFFIX}`, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      locations: false,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function tryStripTypeScriptBody(rawJsSource: string): string | null {
-  if (isStrictModeOnlyJsError(rawJsSource)) return null;
   const bunGlobal = (globalThis as {
     Bun?: {
       Transpiler?: new (opts: {
@@ -348,171 +277,6 @@ function tryStripTypeScriptBody(rawJsSource: string): string | null {
   }
 }
 
-const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const VLQ_MAP = new Int8Array(128).fill(-1);
-for (let i = 0; i < VLQ_CHARS.length; i++) VLQ_MAP[VLQ_CHARS.charCodeAt(i)] = i;
-
-interface SourceMapSegment {
-  genCol: number;
-  origLine: number;
-  origCol: number;
-}
-
-function decodeSourceMapSegments(mappings: string): SourceMapSegment[][] {
-  const genLines = mappings.split(";");
-  let origLine = 0;
-  let origCol = 0;
-  return genLines.map((lineStr) => {
-    const out: SourceMapSegment[] = [];
-    let genCol = 0;
-    for (const seg of lineStr ? lineStr.split(",") : []) {
-      if (!seg) continue;
-      let i = 0;
-      const fields: number[] = [];
-      while (i < seg.length) {
-        let val = 0;
-        let shift = 0;
-        let cont = true;
-        while (cont && i < seg.length) {
-          const code = seg.charCodeAt(i++);
-          const digit = code < 128 ? VLQ_MAP[code]! : -1;
-          if (digit < 0) return out;
-          cont = (digit & 32) !== 0;
-          val |= (digit & 31) << shift;
-          shift += 5;
-        }
-        const neg = (val & 1) === 1;
-        val >>= 1;
-        fields.push(neg ? -val : val);
-      }
-      genCol += fields[0] ?? 0;
-      if (fields.length >= 4) {
-        origLine += fields[2]!;
-        origCol += fields[3]!;
-        out.push({ genCol, origLine: origLine + 1, origCol: origCol + 1 });
-      }
-    }
-    return out;
-  });
-}
-
-function lookupOriginalPosition(
-  segmentsByLine: SourceMapSegment[][],
-  genLine1: number,
-  genCol1: number,
-): { origLine: number; origCol: number } | null {
-  const segs = segmentsByLine[genLine1 - 1];
-  if (!segs || segs.length === 0) return null;
-  const targetCol0 = Math.max(0, genCol1 - 1);
-  let best: SourceMapSegment | null = null;
-  for (const s of segs) {
-    if (s.genCol <= targetCol0) best = s;
-    else break;
-  }
-  if (!best || (best.genCol === 0 && segs.length > 1 && targetCol0 > 0)) {
-    best = segs.find((s) => s.genCol > 0) ?? segs[0]!;
-  }
-  return best ? { origLine: best.origLine, origCol: best.origCol } : null;
-}
-
-/**
- * Remaps `(cell line L:C)` in a runtime error produced by a TS-fallback cell back to the
- * original user line/column via an in-memory Bun.build source map. Only invoked on TS runtime errors.
- */
-export async function remapTranspiledCellError(
-  rawUserSource: string,
-  transpiledBody: string,
-  errorText: string,
-  tailReturnUserLine: number | null,
-): Promise<{ errorText: string; mapped: boolean }> {
-  // Match only the trailing location suffix appended by vm-worker, never `(cell line ...)` inside user error text.
-  const locMatch = /\(cell line (\d+)(?::(\d+))?(; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(errorText);
-  if (!locMatch) return { errorText, mapped: false };
-  const bunGlobal = (globalThis as {
-    Bun?: {
-      build?: (opts: {
-        entrypoints: string[];
-        files: Record<string, string>;
-        sourcemap: "linked";
-        minify: boolean;
-      }) => Promise<{ success: boolean; outputs: Array<{ text(): Promise<string> }> }>;
-    };
-  }).Bun;
-  if (!bunGlobal || typeof bunGlobal.build !== "function") {
-    return { errorText, mapped: false };
-  }
-
-  const transLine1 = Number(locMatch[1]);
-  let transCol1 = locMatch[2] ? Number(locMatch[2]) : 1;
-  if (tailReturnUserLine !== null && transLine1 === tailReturnUserLine && transCol1 > 8) {
-    transCol1 -= 8;
-  }
-  const transLines = transpiledBody.split(/\r\n|\r|\n|\u2028|\u2029/);
-  const targetTransLine = transLines[transLine1 - 1];
-  if (targetTransLine === undefined) return { errorText, mapped: false };
-  const targetTrimmed = targetTransLine.trim();
-  if (!targetTrimmed) return { errorText, mapped: false };
-
-  // Count both the 0-based occurrence index and total occurrences in transpiledBody.
-  let targetOcc = 0;
-  let transTotalOcc = 0;
-  for (let i = 0; i < transLines.length; i++) {
-    if ((transLines[i] ?? "").trim() === targetTrimmed) {
-      if (i < transLine1 - 1) targetOcc++;
-      transTotalOcc++;
-    }
-  }
-
-  try {
-    const probeSrc = `${PARSE_PREFIX}${rawUserSource}${PARSE_SUFFIX}`;
-    const built = await bunGlobal.build({
-      entrypoints: ["/virtual/cell.ts"],
-      files: { "/virtual/cell.ts": probeSrc },
-      sourcemap: "linked",
-      minify: false,
-    });
-    if (!built.success || built.outputs.length < 2) return { errorText, mapped: false };
-    const [jsText, mapText] = await Promise.all([built.outputs[0]!.text(), built.outputs[1]!.text()]);
-    const map = JSON.parse(mapText) as { mappings?: string };
-    if (typeof map.mappings !== "string") return { errorText, mapped: false };
-    const jsLines = jsText.split(/\r\n|\r|\n/);
-
-    const buildMatchLines: number[] = [];
-    for (let i = 0; i < jsLines.length; i++) {
-      if (jsLines[i]!.trim() === targetTrimmed) {
-        buildMatchLines.push(i + 1);
-      }
-    }
-    // If Bun.build eliminated dead-branch duplicates (occurrence count differs), refuse to guess a line.
-    if (buildMatchLines.length !== transTotalOcc) return { errorText, mapped: false };
-    const matchedBuildLine1 = buildMatchLines[targetOcc] ?? -1;
-    if (matchedBuildLine1 < 0) return { errorText, mapped: false };
-
-    const transIndent = targetTransLine.length - targetTransLine.trimStart().length;
-    const buildLine = jsLines[matchedBuildLine1 - 1]!;
-    const buildIndent = buildLine.length - buildLine.trimStart().length;
-    const adjustedBuildCol1 = Math.max(1, transCol1 - transIndent + buildIndent);
-
-    const segments = decodeSourceMapSegments(map.mappings);
-    const pos = lookupOriginalPosition(segments, matchedBuildLine1, adjustedBuildCol1);
-    if (!pos) return { errorText, mapped: false };
-    // Subtract 1 for PARSE_PREFIX line
-    const origUserLine = Math.max(1, pos.origLine - 1);
-    const origUserCol = Math.max(1, pos.origCol);
-    const keptSuffix = locMatch[3] ?? "";
-    const replacement = locMatch[2]
-      ? `(cell line ${origUserLine}:${origUserCol}${keptSuffix})`
-      : `(cell line ${origUserLine}${keptSuffix})`;
-    const remapped =
-      errorText.slice(0, locMatch.index) +
-      replacement +
-      errorText.slice(locMatch.index + locMatch[0].length);
-    return { errorText: remapped, mapped: true };
-  } catch {
-    return { errorText, mapped: false };
-  }
-}
-
 export function wrapCellSource(
   rawJsSource: string,
   existingBindings: Record<string, BindingKind> = {},
@@ -561,7 +325,7 @@ export function wrapCellSource(
         locSuffix && syntaxErr.message.endsWith(locSuffix)
           ? syntaxErr.message.slice(0, -locSuffix.length)
           : syntaxErr.message;
-      const hint = buildTemplateSyntaxHint(userLines, line, column);
+      const hint = buildTemplateSyntaxHint(userLines, line);
       throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column, hint);
     }
   }

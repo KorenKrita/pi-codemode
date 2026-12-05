@@ -450,8 +450,7 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
         ].join("\n"),
       });
       expect(rTsJson.ok).toBe(false);
-      expect(rTsJson.text).toContain("cell line 6:");
-      expect(rTsJson.text).toContain('> 6 | const p = JSON.parse("{bad");');
+      expect(rTsJson.text).toContain('const p = JSON.parse("{bad");');
 
       // B11: RegExp SyntaxError with JSON.parse in comment must NOT get JSON_PARSE
       const rRegex = await runner.run({

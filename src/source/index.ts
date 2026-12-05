@@ -4,7 +4,6 @@ export { CellOptionsError, parseCellOptions, type CellOptions, type ParseCellOpt
 export {
   CELL_WRAPPER_HASH,
   CellWrapError,
-  remapTranspiledCellError,
   wrapCellSource,
   type BindingKind,
   type DeclaredBinding,

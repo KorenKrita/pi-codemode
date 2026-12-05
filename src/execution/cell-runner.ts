@@ -2851,7 +2851,7 @@ export class CellRunner {
             cellExec.errorSnippetSource ?? source,
           )
         : "";
-      const errMsg = boundErrorText(rawErrMsg, cellExec.maxOutputTokens);
+      const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens);
       const failedJobHeaderMatch = /^(?:Error:\s*)?Command failed \(job=([^,\n)]+)/.exec(rawErrMsg);
       const matchedBashLog = failedJobHeaderMatch?.[1] ? failedBashLogs.get(failedJobHeaderMatch[1]) : undefined;
       const logPathNote = matchedBashLog
@@ -3019,40 +3019,6 @@ function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false
   const head = sliceCodePointsAtOffsets(text, 0, headChars);
   const tail = tailChars > 0 ? sliceCodePointsAtOffsets(text, text.length - tailChars, text.length) : "";
   return `${head}${effectiveNotice}${tail}`;
-}
-
-function boundErrorText(text: string, maxOutputTokens?: number): string {
-  const charBudget =
-    maxOutputTokens !== undefined && maxOutputTokens > 0
-      ? Math.max(128, Math.floor(maxOutputTokens * 4))
-      : DEFAULT_MAX_OUTPUT_CHARS;
-  if (text.length <= charBudget) return text;
-  // For shell failure errors (`Command failed (...):\n<log>`), preserve the header + failure TAIL
-  // instead of head-cutting away the final error line when max_output_tokens is tight.
-  const firstNl = text.indexOf("\n");
-  const header = firstNl > 0 ? text.slice(0, firstNl) : "";
-  if (firstNl > 0 && /^(?:Error:[ \t]*)?Command failed \(/.test(header)) {
-    const notice =
-      maxOutputTokens !== undefined && maxOutputTokens > 0
-        ? `\n… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]\n`
-        : `\n… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]\n`;
-    const tailBudget = charBudget - header.length - notice.length;
-    if (tailBudget >= 24) {
-      const tailStart = Math.max(firstNl + 1, text.length - tailBudget);
-      let tail = sliceCodePointsAtOffsets(text, tailStart, text.length);
-      // Only drop a partial leading line when tailStart landed mid-line and enough real tail remains.
-      if (tailStart > firstNl + 1 && text[tailStart - 1] !== "\n") {
-        const nl = tail.indexOf("\n");
-        const afterNl = nl >= 0 ? tail.slice(nl + 1) : "";
-        const isOnlyLocationSuffix = /^\s*\((?:cell line|kept helper)\b[^)]*\)\s*$/.test(afterNl);
-        if (nl >= 0 && nl < Math.min(256, Math.floor(tail.length / 2)) && afterNl.length >= 16 && !isOnlyLocationSuffix) {
-          tail = afterNl;
-        }
-      }
-      return header + notice + tail;
-    }
-  }
-  return boundGuestText(text, maxOutputTokens);
 }
 
 function formatCellOutputs(outputs: CellOutputEvent[]): string {

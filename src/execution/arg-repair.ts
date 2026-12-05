@@ -971,21 +971,10 @@ function extractErroredPaths(untrimmedError: string): Set<string> {
   const re = /^\s*-\s+([^:\r\n]+?)\s*:/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(untrimmedError)) !== null) {
-    const rawTrimmed = m[1]!.trim();
-    const candidates = [rawTrimmed];
-    if (
-      rawTrimmed.length >= 2 &&
-      ((rawTrimmed.startsWith('"') && rawTrimmed.endsWith('"')) ||
-        (rawTrimmed.startsWith("'") && rawTrimmed.endsWith("'")))
-    ) {
-      // Keep both the literal quoted key (for keys containing quotes) and the unquoted form.
-      candidates.push(rawTrimmed.slice(1, -1).trim());
-    }
-    for (const c of candidates) {
-      const norm = normalizeErrorPathCore(c);
-      if (!norm || norm === "root" || norm === "(root)") continue;
-      paths.add(norm);
-    }
+    const cleaned = m[1]!.trim().replace(/^["']|["']$/g, "");
+    const norm = normalizeErrorPathCore(cleaned);
+    if (!norm || norm === "root" || norm === "(root)") continue;
+    paths.add(norm);
   }
   return paths;
 }
@@ -1002,16 +991,11 @@ function isPathErrored(fieldPath: string, erroredPaths: ReadonlySet<string>): bo
 function foldLongStringsForRepair(
   rawArgs: unknown,
   untrimmedError: string,
-  rawArgsStr: string,
-): { foldedArgs: unknown; placeholders: Map<string, string>; nonce: string } {
+): { foldedArgs: unknown; placeholders: Map<string, string> } {
   const erroredPaths = extractErroredPaths(untrimmedError);
   const placeholders = new Map<string, string>();
-  let nonce = randomUUID().replace(/-/g, "").slice(0, 8);
-  while (rawArgsStr.includes(nonce)) {
-    nonce = randomUUID().replace(/-/g, "").slice(0, 8);
-  }
-
   let nextIdx = 0;
+
   const walk = (value: unknown, path: string, depth: number): unknown => {
     if (depth > 12 || value === null || value === undefined) return value;
     if (typeof value === "string") {
@@ -1020,7 +1004,7 @@ function foldLongStringsForRepair(
         !isPathErrored(path, erroredPaths) &&
         tryParseJsonContainer(value) === undefined
       ) {
-        const token = `__CM_FOLDED_STRING_${nextIdx++}_${nonce}__`;
+        const token = `__CM_FOLDED_STRING_${nextIdx++}__`;
         placeholders.set(token, value);
         return token;
       }
@@ -1039,57 +1023,30 @@ function foldLongStringsForRepair(
     return value;
   };
 
-  const foldedArgs = walk(rawArgs, "", 0);
-  return { foldedArgs, placeholders, nonce };
+  return { foldedArgs: walk(rawArgs, "", 0), placeholders };
 }
 
 function restoreFoldedStrings(
   value: unknown,
   placeholders: ReadonlyMap<string, string>,
-  nonce: string,
   depth = 0,
-): { restored: unknown; leakedToken: boolean } {
-  // Check only against this call's unique nonce (guaranteed absent from rawArgs) so benign user text
-  // that happens to mention "__CM_FOLDED_STRING_" is never rejected as a leaked placeholder.
-  const hasLeakedToken = (s: string): boolean => s.includes(`_${nonce}__`);
-
-  const walk = (v: unknown, d: number): { val: unknown; leaked: boolean } => {
-    if (v === null || v === undefined) return { val: v, leaked: false };
-    if (typeof v === "string") {
-      if (d <= 12 && placeholders.has(v)) {
-        return { val: placeholders.get(v)!, leaked: false };
-      }
-      return { val: v, leaked: hasLeakedToken(v) };
+): unknown {
+  if (depth > 12 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return placeholders.get(value) ?? value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => restoreFoldedStrings(item, placeholders, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = restoreFoldedStrings(v, placeholders, depth + 1);
     }
-    if (d > 32) return { val: v, leaked: false };
-    if (Array.isArray(v)) {
-      let leaked = false;
-      const out = v.map((item) => {
-        const r = walk(item, d + 1);
-        if (r.leaked) leaked = true;
-        return r.val;
-      });
-      return { val: out, leaked };
-    }
-    if (typeof v === "object") {
-      let leaked = false;
-      const out: Record<string, unknown> = {};
-      for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
-        // Object keys must never contain or reuse a folded string placeholder token.
-        if (hasLeakedToken(k)) leaked = true;
-        const r = walk(child, d + 1);
-        if (r.leaked) leaked = true;
-        out[k] = r.val;
-      }
-      return { val: out, leaked };
-    }
-    return { val: v, leaked: false };
-  };
-
-  const res = walk(value, depth);
-  return { restored: res.val, leakedToken: res.leaked };
+    return out;
+  }
+  return value;
 }
-
 function makeBoundedSignal(parent: AbortSignal | undefined, timeoutMs: number): {
   signal: AbortSignal;
   cleanup: () => void;
@@ -1301,7 +1258,7 @@ export class ArgRepairEngine {
 
     const untrimmedError = stripValidationErrorEcho(validationError);
     const trimmedValidationError = untrimmedError.slice(0, 1200);
-    const { foldedArgs, placeholders, nonce } = foldLongStringsForRepair(rawArgs, untrimmedError, rawArgsStr);
+    const { foldedArgs, placeholders } = foldLongStringsForRepair(rawArgs, untrimmedError);
     let foldedArgsStr: string;
     try {
       foldedArgsStr = JSON.stringify(foldedArgs);
@@ -1342,17 +1299,7 @@ export class ArgRepairEngine {
               : "model declined to repair",
         };
       }
-      let restoredArgs: unknown = parsed.args;
-      if (placeholders.size > 0) {
-        const restored = restoreFoldedStrings(parsed.args, placeholders, nonce);
-        if (restored.leakedToken) {
-          return {
-            decision: "rejected_by_conservation",
-            rejectReason: "conservation guard rejected repair: folded string placeholder token leaked or misused",
-          };
-        }
-        restoredArgs = restored.restored;
-      }
+      const restoredArgs = placeholders.size > 0 ? restoreFoldedStrings(parsed.args, placeholders) : parsed.args;
       const changes = Array.isArray(parsed.changes)
         ? parsed.changes
             .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
