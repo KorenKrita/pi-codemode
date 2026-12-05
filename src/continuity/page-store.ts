@@ -75,6 +75,27 @@ function makePreview(text: string): string {
   return compact.length > 90 ? `${compact.slice(0, 89)}…` : compact;
 }
 
+export function collectHandedOffPageIds(entries: readonly { type?: string; summary?: string }[]): Set<string> {
+  const ids = new Set<string>();
+  for (const e of entries) {
+    if (e.type !== "branch_summary" && e.type !== "compaction") continue;
+    const summary = typeof e.summary === "string" ? e.summary : "";
+    let searchFrom = 0;
+    while (true) {
+      const start = summary.indexOf("<active_pages>", searchFrom);
+      if (start < 0) break;
+      const end = summary.indexOf("</active_pages>", start);
+      const block = end >= 0 ? summary.slice(start, end) : summary.slice(start);
+      for (const m of block.matchAll(/@(p\d+)\b/gi)) {
+        ids.add(m[1]!.toLowerCase());
+      }
+      if (end < 0) break;
+      searchFrom = end + "</active_pages>".length;
+    }
+  }
+  return ids;
+}
+
 export class PageStore {
   private readonly metaById = new Map<string, PageMeta>();
   private nextSeq = 1;
@@ -188,9 +209,15 @@ export class PageStore {
     return meta;
   }
 
-  private isVisible(meta: PageMeta, visibleEntryIds: ReadonlySet<string> | null, hiddenIds: ReadonlySet<string>): boolean {
+  private isVisible(
+    meta: PageMeta,
+    visibleEntryIds: ReadonlySet<string> | null,
+    hiddenIds: ReadonlySet<string>,
+    handedOffPageIds?: ReadonlySet<string>,
+  ): boolean {
     if (meta.sourceEntryId && hiddenIds.has(meta.sourceEntryId)) return false;
     if (meta.pinned || !meta.sourceEntryId || !visibleEntryIds) return true;
+    if (handedOffPageIds?.has(meta.id)) return true;
     return visibleEntryIds.has(meta.sourceEntryId);
   }
 
@@ -199,10 +226,11 @@ export class PageStore {
     opts: PageReadOpts = {},
     visibleEntryIds: ReadonlySet<string> | null = null,
     hiddenIds: ReadonlySet<string> = new Set(),
+    handedOffPageIds?: ReadonlySet<string>,
   ): PageReadResult {
     const id = normalizePageId(idOrRef);
     const rec = this.loadRecord(id);
-    if (!rec || !this.isVisible(rec, visibleEntryIds, hiddenIds)) {
+    if (!rec || !this.isVisible(rec, visibleEntryIds, hiddenIds, handedOffPageIds)) {
       throw Object.assign(new Error(`Page "${idOrRef}" not found or not visible on this branch`), {
         code: "ENOENT",
         toolName: "page",
@@ -253,10 +281,10 @@ export class PageStore {
     };
   }
 
-  list(visibleEntryIds: ReadonlySet<string> | null = null, hiddenIds: ReadonlySet<string> = new Set()): PageMeta[] {
+  list(visibleEntryIds: ReadonlySet<string> | null = null, hiddenIds: ReadonlySet<string> = new Set(), handedOffPageIds?: ReadonlySet<string>): PageMeta[] {
     this.ensureLoaded();
     return [...this.metaById.values()]
-      .filter((m) => this.isVisible(m, visibleEntryIds, hiddenIds))
+      .filter((m) => this.isVisible(m, visibleEntryIds, hiddenIds, handedOffPageIds))
       .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt - a.createdAt);
   }
 
@@ -264,8 +292,9 @@ export class PageStore {
     visibleEntryIds: ReadonlySet<string> | null,
     hiddenIds: ReadonlySet<string>,
     limit = 10,
+    handedOffPageIds?: ReadonlySet<string>,
   ): string | null {
-    const items = this.list(visibleEntryIds, hiddenIds).slice(0, Math.max(1, limit));
+    const items = this.list(visibleEntryIds, hiddenIds, handedOffPageIds).slice(0, Math.max(1, limit));
     if (items.length === 0) return null;
     const lines = ["<active_pages>"];
     for (const m of items) {

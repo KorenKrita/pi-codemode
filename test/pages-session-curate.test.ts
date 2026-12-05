@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PageStore } from "../src/continuity/page-store.ts";
+import { PageStore, collectHandedOffPageIds } from "../src/continuity/page-store.ts";
 import { collectHiddenEntryIds, querySessionSurface } from "../src/continuity/session-surface.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-cm-p2-"));
@@ -45,6 +45,13 @@ describe("Phase 2: L2 PageStore (@pN) & programmable session surface", () => {
 
     // Sibling branch without e-2 cannot read unpinned e-2
     expect(() => store.read("p2", {}, new Set(["e-other"]), new Set())).toThrow(/not found|not visible/i);
+    // However, if p2 was explicitly carried into the target branch via <active_pages> in a branch_summary/compaction, it stays readable (unless context_edit(null) hid its source)
+    const handedOff = collectHandedOffPageIds([
+      { type: "branch_summary", summary: "intro\n<active_pages>\n- @p2 [logs] (100 chars): line-1\n</active_pages>" },
+    ]);
+    expect(handedOff.has("p2")).toBe(true);
+    expect(store.read("p2", { grep: "NEEDLE_251" }, new Set(["e-other"]), new Set(), handedOff).matches).toHaveLength(1);
+    expect(() => store.read("p2", {}, new Set(["e-other"]), new Set(["e-2"]), handedOff)).toThrow(/not found|not visible/i);
   });
 
   test("querySessionSurface supports branch paging, regex search across branch/archive, full >16k get, windows, and context_edit(null) hiding", () => {

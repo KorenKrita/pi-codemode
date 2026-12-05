@@ -149,7 +149,7 @@ export interface CellRunnerDeps {
   sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number };
   onVerifiedEffects?: (effects: VerifiedEffects) => void;
   pageStore?: PageStore;
-  getVisiblePageContext?: () => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string> };
+  getVisiblePageContext?: () => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string>; handedOffPageIds?: ReadonlySet<string> };
   querySession?: (op: SessionSurfaceOp) => unknown;
   planCurate?: (args: Record<string, unknown>) => unknown;
   getCatalogSnapshot: () => CatalogSnapshot;
@@ -2460,7 +2460,7 @@ export class CellRunner {
         case "page_read": {
           if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
           const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
-          return this.deps.pageStore.read(String(args[0] ?? ""), (args[1] as PageReadOpts | undefined) ?? {}, vis.visibleEntryIds, vis.hiddenIds);
+          return this.deps.pageStore.read(String(args[0] ?? ""), (args[1] as PageReadOpts | undefined) ?? {}, vis.visibleEntryIds, vis.hiddenIds, vis.handedOffPageIds);
         }
         case "page_put": {
           checkAdmission("page", "page.put");
@@ -2474,7 +2474,7 @@ export class CellRunner {
         case "page_list": {
           if (!this.deps.pageStore) return [];
           const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
-          return this.deps.pageStore.list(vis.visibleEntryIds, vis.hiddenIds);
+          return this.deps.pageStore.list(vis.visibleEntryIds, vis.hiddenIds, vis.handedOffPageIds);
         }
         case "page_pin": {
           checkAdmission("page", "page.pin");

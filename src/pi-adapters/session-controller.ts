@@ -21,6 +21,7 @@ import {
   BranchKvStore,
   ContinuityCoordinator,
   PageStore,
+  collectHandedOffPageIds,
   collectHiddenEntryIds,
   querySessionSurface,
   PersonalLibraryStore,
@@ -937,6 +938,7 @@ export class SessionController {
         return {
           visibleEntryIds: live.length > 0 ? new Set(live.map((e) => e.id)) : null,
           hiddenIds: collectHiddenEntryIds(live),
+          handedOffPageIds: collectHandedOffPageIds(live),
         };
       },
       querySession: (op) => querySessionSurface({
@@ -1428,7 +1430,7 @@ export class SessionController {
     const visible = new Set<string>();
     for (const e of live) visible.add(e.id);
     if (entries) for (const e of entries) visible.add(e.id);
-    return this.pageStore.formatActivePagesBlock(visible.size > 0 ? visible : null, hiddenIds, limit);
+    return this.pageStore.formatActivePagesBlock(visible.size > 0 ? visible : null, hiddenIds, limit, collectHandedOffPageIds(live));
   }
 
   queryVerifiedEffects(entries?: readonly RawBranchEntry[], activeToolCallId?: string): string | null {
