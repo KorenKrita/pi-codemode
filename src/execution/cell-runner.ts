@@ -56,7 +56,7 @@ import {
   parseStructuredGrepOutput,
   rebaseExternalFffGrepText,
 } from "./fff-parser.ts";
-import { formatPreview, formatTable, formatUnifiedDiff } from "./formatters.ts";
+import { formatTable, formatUnifiedDiff } from "./formatters.ts";
 import { concreteSearchFile, exactGrepCursorError, externalFffScope, fileMatchesSearchFilters, grepAuthorizedFile, searchResultPath, stripFffAnnotation, validateRustRegex } from "./search-scope.ts";
 import {
   AssistantBatchLatch,
@@ -2361,8 +2361,6 @@ export class CellRunner {
           return { attached: true, mimeType };
         }
 
-        case "preview":
-          return formatPreview(args[0], args[1] != null && typeof args[1] === "object" ? (args[1] as Record<string, unknown>) : undefined);
         case "table":
           return formatTable(args[0], args[1] != null && typeof args[1] === "object" ? (args[1] as Record<string, unknown>) : undefined);
         case "diff":

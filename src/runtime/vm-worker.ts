@@ -507,15 +507,12 @@ function formatGuestErrorHandle(
   let errorCode: string | undefined;
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
-    // Avoid calling guest globalThis.JSON.stringify, which user code may override or break.
-    const packed = targetVm
+    const raw = targetVm
       .evalCode(
-        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; const n = e && typeof e.name === 'string' ? e.name : ''; const s = e && typeof e.stack === 'string' ? e.stack : ''; return n + '\\0' + s; })()",
+        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify([e && typeof e.name === 'string' ? e.name : '', e && typeof e.stack === 'string' ? e.stack : '']); })()",
       )
       .consume((h) => h.toString());
-    const sepIdx = packed.indexOf("\0");
-    const errName = sepIdx >= 0 ? packed.slice(0, sepIdx) : "";
-    const stack = sepIdx >= 0 ? packed.slice(sepIdx + 1) : "";
+    const [errName = "", stack = ""] = JSON.parse(raw) as [string, string];
     if (errName === "SyntaxError" && isNativeJsonParseStack(stack)) {
       errorCode = "JSON_PARSE";
     }
@@ -538,72 +535,6 @@ function safeDeletePublish(targetVm: QuickJSType): void {
     targetVm.evalCode("globalThis.__cm_end_cell(); delete globalThis.__cellPublish;").dispose();
   } catch {
     // Best effort if VM is OOM/disposed.
-  }
-}
-
-const MAX_RETURN_DEPTH = 64;
-
-function sanitizeReturnValue(val: unknown, ancestors = new Set<object>(), depth = 0): unknown {
-  if (val === null || val === undefined) return val;
-  const t = typeof val;
-  if (t === "string" || t === "number" || t === "boolean") return val;
-  if (t === "bigint") return `${val}n`;
-  if (t === "symbol") return String(val);
-  if (t === "function") {
-    const name = (val as { name?: string }).name;
-    return name ? `[Function: ${name}]` : "[Function]";
-  }
-  if (t !== "object") return String(val);
-  const obj = val as object;
-  if (ancestors.has(obj)) return "[Circular]";
-  if (depth >= MAX_RETURN_DEPTH) return "[MaxDepth]";
-  if (obj instanceof Date) {
-    return Number.isNaN(obj.getTime()) ? "Invalid Date" : obj.toISOString();
-  }
-  if (obj instanceof RegExp) return obj.toString();
-  if (obj instanceof Error) {
-    const out: Record<string, unknown> = { name: obj.name, message: obj.message };
-    ancestors.add(obj);
-    try {
-      for (const [k, v] of Object.entries(obj)) {
-        out[k] = sanitizeReturnValue(v, ancestors, depth + 1);
-      }
-    } finally {
-      ancestors.delete(obj);
-    }
-    return out;
-  }
-  if (ArrayBuffer.isView(obj)) {
-    if (obj instanceof DataView) return Array.from(new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength));
-    return Array.from(obj as unknown as ArrayLike<number | bigint>, (item) =>
-      typeof item === "bigint" ? `${item}n` : item,
-    );
-  }
-  ancestors.add(obj);
-  try {
-    if (Array.isArray(obj)) {
-      return obj.map((item) => sanitizeReturnValue(item, ancestors, depth + 1));
-    }
-    if (obj instanceof Set) {
-      return Array.from(obj, (item) => sanitizeReturnValue(item, ancestors, depth + 1));
-    }
-    if (obj instanceof Map) {
-      return Array.from(obj.entries(), ([k, v]) => [
-        sanitizeReturnValue(k, ancestors, depth + 1),
-        sanitizeReturnValue(v, ancestors, depth + 1),
-      ]);
-    }
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(obj)) {
-      try {
-        out[key] = sanitizeReturnValue((obj as Record<string, unknown>)[key], ancestors, depth + 1);
-      } catch (err) {
-        out[key] = `[Thrown: ${err instanceof Error ? err.message : String(err)}]`;
-      }
-    }
-    return out;
-  } finally {
-    ancestors.delete(obj);
   }
 }
 
@@ -661,7 +592,7 @@ function captureReturnHandle(
       // ignore cleanup failure
     }
     try {
-      return sanitizeReturnValue(targetVm.dump(handle));
+      return targetVm.dump(handle);
     } catch {
       return "[Unserializable return value]";
     }

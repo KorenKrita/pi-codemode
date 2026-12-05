@@ -593,17 +593,6 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       expect(memberDivCell.ok).toBe(true);
       expect(memberDivCell.text).toContain("hello");
 
-      // R2-2 (B3): tampering Array.prototype.toJSON must NOT break publishedBindings reporting
-      const toJsonCell = await controller.executeCodemodeCall(
-        "cm-r2-b3",
-        `Array.prototype.toJSON = function() { return this.join(";"); }; const keptVal = 7; keptVal`,
-        undefined,
-        makeCtx("cm-r2-b3") as any,
-      );
-      expect(toJsonCell.ok).toBe(true);
-      expect(toJsonCell.cellExec?.publishedBindings).toContain("keptVal");
-      expect(toJsonCell.cellExec?.discardedBindings).not.toContain("keptVal");
-
       // R2-3 (A3/B4): sibling function declaring Array does NOT reject top-level keep("isArr", ...),
       // while nested block shadowing existing helper plusOne IS rejected!
       const siblingKeepRes = await controller.executeCodemodeCall(

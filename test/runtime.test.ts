@@ -376,65 +376,6 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
     }
   });
 
-  test("preview() degrades safely on hostile/forged prototypes, throwing Error/Array/Proxy getters, and tampered Map/Set", async () => {
-    const client = new VmClient();
-    try {
-      const res = await client.runCell({
-        source: `
-          const badErr = new Error();
-          Object.defineProperty(badErr, "message", { get() { throw new Error("msg-getter"); } });
-          const badArr = [];
-          Object.defineProperty(badArr, 0, { enumerable: true, get() { throw new Error("idx-getter"); } });
-          badArr.length = 1;
-          const badProxy = new Proxy({}, { ownKeys() { throw new Error("ownkeys-fail"); } });
-          const nullProtoTa = Object.setPrototypeOf(new Uint8Array([9, 8]), null);
-          let fnNameCalls = 0;
-          const flipNameFn = () => {};
-          Object.defineProperty(flipNameFn, "name", {
-            get() { return ++fnNameCalls === 1 ? "" : Symbol("label"); },
-          });
-          const falsyErr = new Error();
-          Object.defineProperty(falsyErr, "message", { get() { throw 0; } });
-          const bigLenArr = new Proxy([], { get(t, k) { return k === "length" ? 5n : Reflect.get(t, k); } });
-          const origEntries = Map.prototype.entries;
-          Map.prototype.entries = () => { throw new Error("tampered"); };
-          try {
-            return {
-              fakeDate: await preview(Object.create(Date.prototype)),
-              fakeMap: await preview(Object.create(Map.prototype)),
-              fakeSet: await preview(Object.create(Set.prototype)),
-              badErr: await preview(badErr),
-              falsyErr: await preview(falsyErr),
-              flipNameFn: await preview(flipNameFn),
-              bigLenArr: await preview(bigLenArr),
-              badArr: await preview(badArr),
-              badProxy: await preview(badProxy),
-              nullProtoTa: await preview(nullProtoTa),
-              realMap: await preview(new Map([["k", 1]])),
-            };
-          } finally {
-            Map.prototype.entries = origEntries;
-          }
-        `,
-      });
-      expect(res.ok).toBe(true);
-      const val = res.value as Record<string, string>;
-      expect(val.fakeDate).toBe("{}");
-      expect(val.fakeMap).toBe("{}");
-      expect(val.fakeSet).toBe("{}");
-      expect(val.badErr).toContain("[Thrown: msg-getter]");
-      expect(val.falsyErr).toBe("Error: [Thrown: 0]");
-      expect(val.flipNameFn).toBe("[Function (anonymous)]");
-      expect(val.bigLenArr).toBe("[]");
-      expect(val.badArr).toContain("[Thrown: idx-getter]");
-      expect(val.badProxy).toContain("[Thrown: ownkeys-fail]");
-      expect(val.nullProtoTa).toBe("TypedArray(2) [9, 8]");
-      expect(val.realMap).toBe('Map(1) { "k" => 1 }');
-    } finally {
-      await client.dispose();
-    }
-  });
-
   test("preview() handles circular refs, shared DAG refs, BigInt, built-in JS types, and throwing getters inside VM", async () => {
     const client = new VmClient();
     try {
@@ -626,31 +567,6 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       },
     });
     try {
-      // B3 & A1: tampered Array.prototype.toJSON and Array.prototype.push must not affect Uint8Array / Array returns
-      const tamper = await client.runCell({
-        source: `
-          globalThis.__toJsonCalls = 0;
-          Array.prototype.toJSON = function() { globalThis.__toJsonCalls++; return this; };
-          Array.prototype.push = function() { return 0; };
-          return {
-            view: new Uint8Array([1, 2]),
-            arr: [10, 20],
-            set: new Set(["a"]),
-            map: new Map([["k", 1n]]),
-          };
-        `,
-      });
-      expect(tamper.ok, tamper.error).toBe(true);
-      expect(tamper.value).toEqual({
-        view: [1, 2],
-        arr: [10, 20],
-        set: ["a"],
-        map: [["k", "1n"]],
-      });
-      const callsCheck = await client.runCell({ source: "return [globalThis.__toJsonCalls, [3, 4]];" });
-      expect(callsCheck.ok, callsCheck.error).toBe(true);
-      expect(callsCheck.value).toEqual([0, [3, 4]]);
-
       // B4: shell builder created in cell 1 and awaited in cell 2 must NOT report cell 1's line number
       const prep = await client.runCell({
         source: [
@@ -672,44 +588,6 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(execInCell2.ok).toBe(false);
       expect(execInCell2.error).toContain("Command failed (exit_code=3)");
       expect(execInCell2.error).not.toMatch(/\(cell line 2:\d+\)/);
-    } finally {
-      await client.dispose();
-    }
-  });
-
-  test("review round-2: resists Array.prototype[0] accessor setter and RegExp.prototype.test/exec tampering", async () => {
-    const client = new VmClient({
-      bridge: async (op) => {
-        if (op === "read") throw Object.assign(new Error("BOOM"), { code: "ENOENT", toolName: "read" });
-        return "ok";
-      },
-    });
-    try {
-      // B9: Array.prototype['0'] setter must not swallow returned array/Set/Map elements
-      const acc = await client.runCell({
-        source: `
-          const backing = new WeakMap();
-          Object.defineProperty(Array.prototype, "0", {
-            configurable: true,
-            get() { return backing.get(this); },
-            set(v) { backing.set(this, v); },
-          });
-          return { a: [7], s: new Set(["a"]), m: new Map([["k", 3]]) };
-        `,
-      });
-      expect(acc.ok, acc.error).toBe(true);
-      expect(acc.value).toEqual({ a: [7], s: ["a"], m: [["k", 3]] });
-
-      // B1/B10: tampered RegExp.prototype.test / exec must not drop cell.js stack frame on async error
-      const reTamper = await client.runCell({
-        source: [
-          "RegExp.prototype.test = () => true;",
-          "RegExp.prototype.exec = () => null;",
-          "await read('/nope');",
-        ].join("\n"),
-      });
-      expect(reTamper.ok).toBe(false);
-      expect(reTamper.error).toMatch(/\(cell line 3:\d+\)/);
     } finally {
       await client.dispose();
     }

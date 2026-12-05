@@ -21,11 +21,9 @@ export {
   type TerminalControlKind,
 } from "./latch.ts";
 export {
-  formatPreview,
   formatTable,
   formatUnifiedDiff,
   type DiffOptions,
-  type PreviewOptions,
   type TableOptions,
 } from "./formatters.ts";
 export {

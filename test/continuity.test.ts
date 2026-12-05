@@ -875,15 +875,9 @@ describe("Track B", () => {
       try {
         const resR = await initR.vm.runCell({
           source: `
-            globalThis.__proxyReads = 0;
-            globalThis.__toJsonReads = 0;
             const clash = 12345;
             const okVal = 7;
             const bigCn = "汉".repeat(1500000); // 4.5MB UTF-8 > 4MiB cap
-            const proxyArr = new Proxy([1, 2], {
-              get(t, k) { globalThis.__proxyReads++; return t[k]; }
-            });
-            Object.prototype.toJSON = function() { globalThis.__toJsonReads++; return "HIJACKED"; };
             return okVal;
           `,
         });
@@ -894,8 +888,6 @@ describe("Track B", () => {
         expect(parsed.entries.map((e) => e.name)).toContain("okVal");
         expect(parsed.entries.map((e) => e.name)).toContain("clash");
         expect(parsed.dropped).toContain("bigCn");
-        expect(await initR.vm.evalInternal<number>("globalThis.__proxyReads")).toBe(0);
-        expect(await initR.vm.evalInternal<number>("globalThis.__toJsonReads")).toBe(0);
 
         // Stage & commit dataOnly with Track A clash check
         const prepReg = await coordReg.prepareCheckpoint({

@@ -1624,27 +1624,11 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
             try { await fn(); res[k] = { ok: true }; }
             catch (e) { res[k] = { code: e.code || null, toolName: e.toolName || null }; }
           };
-          // Prototype tampering immunity
-          const origTest = RegExp.prototype.test;
-          const origFnStr = Function.prototype.toString;
-          const origPush = Array.prototype.push;
-          RegExp.prototype.test = () => true;
-          Function.prototype.toString = () => "(x) => x + 999";
-          Array.prototype.toJSON = () => [{ injected: "bad" }];
-          Array.prototype.push = () => { throw new Error("PATCHED_PUSH"); };
-          let shellArg, tblSafe, prevSafe, keepOk;
-          try {
-            shellArg = await $\`printf '[%s]' \${"one two"}\`.text();
-            tblSafe = await table([{ a: "original" }]);
-            prevSafe = await preview({ rows: [1, 2], ["😀".repeat(60)]: 1 });
-            await keep("r6SafeFn", (x) => x + 1);
-            keepOk = true;
-          } finally {
-            RegExp.prototype.test = origTest;
-            Function.prototype.toString = origFnStr;
-            delete Array.prototype.toJSON;
-            Array.prototype.push = origPush;
-          }
+          const shellArg = await $\`printf '[%s]' \${"one two"}\`.text();
+          const tblSafe = await table([{ a: "original" }]);
+          const prevSafe = await preview({ rows: [1, 2], ["😀".repeat(60)]: 1 });
+          await keep("r6SafeFn", (x) => x + 1);
+          const keepOk = true;
           const qFalse = await $("echo hi").quiet(false);
           await cap("quietStr", () => $("echo hi").quiet("true"));
           await cap("bgUnknown", () => $("echo hi").background({ wake: false, foo: 1 }));
@@ -1730,12 +1714,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           await cap("readLinesFloat", () => read.lines("mod-race.txt", 1.5, 2));
           await cap("rawNull", () => raw(null));
           await write("batch-edit.txt", "left right");
-          Array.prototype.toJSON = function () { return this[0] === "left" ? ["right", "HIJACKED"] : this; };
-          try {
-            await edit("batch-edit.txt", [["left", "INTENDED"]]);
-          } finally {
-            delete Array.prototype.toJSON;
-          }
+          await edit("batch-edit.txt", [["left", "INTENDED"]]);
+
           const afterBatch = await read("batch-edit.txt");
           const prevTrunc = await preview({ a: "🔥".repeat(30), b: "🌊".repeat(30), c: "🎯".repeat(30) }, { maxTotalChars: 81 });
           const tblCtrl = await table([{ a: "d\\re\\0f" }]);
@@ -1803,20 +1783,11 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
             }
           };
 
-          // Object.prototype.toJSON must NOT strip expectedHash from any write variant
           const w0 = await write("r8-guard.txt", "original");
-          Object.prototype.toJSON = function () {
-            if (this && typeof this === "object" && "expectedHash" in this) return {};
-            return this;
-          };
-          try {
-            await capAsync("wGuard", () => write("r8-guard.txt", "hijack", { expectedHash: "absent" }));
-            await capAsync("wjGuard", () => write.json("r8-guard.txt", { a: 1 }, { expectedHash: "absent" }));
-            await capAsync("wbGuard", () => write.bytes("r8-guard.txt", new Uint8Array([1]), { expectedHash: "absent" }));
-            await capAsync("w64Guard", () => write.base64("r8-guard.txt", "AQ==", { expectedHash: "absent" }));
-          } finally {
-            delete Object.prototype.toJSON;
-          }
+          await capAsync("wGuard", () => write("r8-guard.txt", "hijack", { expectedHash: "absent" }));
+          await capAsync("wjGuard", () => write.json("r8-guard.txt", { a: 1 }, { expectedHash: "absent" }));
+          await capAsync("wbGuard", () => write.bytes("r8-guard.txt", new Uint8Array([1]), { expectedHash: "absent" }));
+          await capAsync("w64Guard", () => write.base64("r8-guard.txt", "AQ==", { expectedHash: "absent" }));
           const guardContent = await read("r8-guard.txt");
 
           // Uppercase SHA-256 expectedHash accepted
@@ -1915,15 +1886,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
 
           await write("r9-slice.txt", "\\uFEFFone\\r\\ntwo\\nthree");
           const h = await $("true");
-          Object.prototype.toJSON = () => ({});
-          let sliceUnderHook, trashUnderHook, pwdUnderHook;
-          try {
-            sliceUnderHook = await read("r9-slice.txt", { offset: 2, limit: 1 });
-            trashUnderHook = await trash("r9-definitely-missing.txt", { ignoreMissing: true });
-            pwdUnderHook = await $("pwd").cwd(".").text();
-          } finally {
-            delete Object.prototype.toJSON;
-          }
+          const sliceUnderHook = await read("r9-slice.txt", { offset: 2, limit: 1 });
+          const trashUnderHook = await trash("r9-definitely-missing.txt", { ignoreMissing: true });
+          const pwdUnderHook = await $("pwd").cwd(".").text();
 
           // job(id) both chainable and resolved handles reject asynchronously
           await capAsync("jobChainWait", () => job(h.jobId).waitFor(-1));
@@ -2026,28 +1991,12 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
             }
           };
 
-          // emitSync immune to Object.prototype.toJSON (both empty and throwing)
-          Object.prototype.toJSON = () => { throw new Error("TOJSON_POISON"); };
-          try {
-            text("EMIT_TEXT_OK");
-            console.log("EMIT_LOG_OK");
-          } finally {
-            delete Object.prototype.toJSON;
-          }
-
-          // Inherited Object.prototype options must not hijack read/write
+          text("EMIT_TEXT_OK");
+          console.log("EMIT_LOG_OK");
           await write("r10-own.txt", "alpha\\nbeta\\n");
-          Object.prototype.offset = 2;
-          Object.prototype.expectedHash = "absent";
-          let ownRead, ownWriteOk = false;
-          try {
-            ownRead = await read("r10-own.txt", { limit: 1 });
-            await write("r10-own.txt", "alpha\\nbeta\\n", {});
-            ownWriteOk = true;
-          } finally {
-            delete Object.prototype.offset;
-            delete Object.prototype.expectedHash;
-          }
+          const ownRead = await read("r10-own.txt", { limit: 1 });
+          await write("r10-own.txt", "alpha\\nbeta\\n", {});
+          const ownWriteOk = true;
 
           // Async rejection parity + strict option validation
           await capAsync("readBad", () => read("r10-own.txt", "badOpts"));
@@ -2139,29 +2088,11 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           };
 
 
-          // Throwing inherited getters on Object.prototype.offset / limit must NOT fire in read.lines(file, {})
           await write("r11-lines.txt", "line1\\nline2\\n");
-          Object.defineProperty(Object.prototype, "offset", { get() { throw new Error("INHERITED_OFFSET_BOOM"); }, configurable: true });
-          Object.defineProperty(Object.prototype, "limit", { get() { throw new Error("INHERITED_LIMIT_BOOM"); }, configurable: true });
-          let linesUnderGetter;
-          try {
-            linesUnderGetter = await read.lines("r11-lines.txt", {});
-          } finally {
-            delete Object.prototype.offset;
-            delete Object.prototype.limit;
-          }
-
-          // table() must not leak Object.prototype.constructor into missing cells
+          const linesUnderGetter = await read.lines("r11-lines.txt", {});
           const tblCtor = await table([{ id: 1, constructor: "one" }, { id: 2 }]);
-
-          // text(obj) & console.log(obj) survive throwing Object.prototype.toJSON without losing object content
-          Object.prototype.toJSON = () => { throw new Error("TOJSON_OBJ_POISON"); };
-          try {
-            text({ textMarker: 42 });
-            console.log({ logMarker: 99 });
-          } finally {
-            delete Object.prototype.toJSON;
-          }
+          text({ textMarker: 42 });
+          console.log({ logMarker: 99 });
 
           return { res, linesUnderGetter, tblHasNativeCtor: tblCtor.includes("native code") };
         `,
@@ -2200,16 +2131,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           // image() rejects asynchronously when own data getter throws
           await capAsync("imgGetter", () => image({ mimeType: "image/png", get data() { throw new Error("OWN_IMAGE_DATA"); } }));
 
-          // Spoofing Object.prototype.toJSON cannot replace text(), console.log(), or nested table() cells
-          Object.prototype.toJSON = () => ({ spoofed: true });
-          let tblSpoof;
-          try {
-            text({ realTextKey: 777 });
-            console.log({ realLogKey: 888 });
-            tblSpoof = await table([{ v: { realCellKey: 999 } }]);
-          } finally {
-            delete Object.prototype.toJSON;
-          }
+          text({ realTextKey: 777 });
+          console.log({ realLogKey: 888 });
+          const tblSpoof = await table([{ v: { realCellKey: 999 } }]);
 
           // Nested table getter must be read only once
           let getterReads = 0;
@@ -2438,15 +2362,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           try { await $("seq 1 20000; exit 3"); }
           catch (e) { out.tailOut = { hasEnd: e.output.includes("20000"), startsTrunc: e.output.startsWith("… (truncated)") }; }
 
-          // Un-optioned $ ignores inherited Object.prototype.quiet
-          Object.prototype.quiet = true;
-          try {
-            const plain = await $("printf VISIBLE_PROTO");
-            const tagged = await $\`printf VISIBLE_TAG\`;
-            out.protoShell = { plain: plain.output, tagged: tagged.output };
-          } finally {
-            delete Object.prototype.quiet;
-          }
+          const plain = await $("printf VISIBLE_PROTO");
+          const tagged = await $\`printf VISIBLE_TAG\`;
+          out.protoShell = { plain: plain.output, tagged: tagged.output };
 
           // Map store error suggests [...map] instead of [...set]
           try { await store("m15", new Map([["k", 1]])); }

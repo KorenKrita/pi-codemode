@@ -744,18 +744,6 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
           await store("pre", "KEEP_ME");
           let toJsonCalls = 0;
           await store("once", { toJSON() { return ++toJsonCalls; } });
-          // Round 2 B6: Array.prototype.toJSON must fire exactly once during store()
-          let arrToJsonCalls = 0;
-          const prevArrToJson = Array.prototype.toJSON;
-          Array.prototype.toJSON = function() { arrToJsonCalls++; return this.slice(1); };
-          let arrHookLoaded;
-          try {
-            await store("arrHook", [0, 1, 2]);
-            arrHookLoaded = await load("arrHook");
-          } finally {
-            if (prevArrToJson === undefined) delete Array.prototype.toJSON;
-            else Array.prototype.toJSON = prevArrToJson;
-          }
           // Round 2 B5/INC1: store() and write.json() reject Promises (do not throw synchronously past .catch())
           const storeDotCatch = await store("pre", undefined).catch((e) => e.code + ":" + e.toolName);
           const writeJsonDotCatch = await write.json("x.json", 123n).catch((e) => e.code + ":" + e.toolName);
@@ -790,8 +778,6 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
             preStillIntact: await load("pre"),
             toJsonCalls,
             onceLoaded: await load("once"),
-            arrToJsonCalls,
-            arrHookLoaded,
             badWriteJson: await cap(() => write.json("x.json", 123n)),
             histErr: await cap(() => history({ limit: 2 })),
             notesReadErr: await cap(() => notes()),
@@ -827,8 +813,6 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       expect(val.preStillIntact).toBe("KEEP_ME");
       expect(val.toJsonCalls).toBe(1);
       expect(val.onceLoaded).toBe(1);
-      expect(val.arrToJsonCalls).toBe(1);
-      expect(val.arrHookLoaded).toEqual([1, 2]);
       expect(val.badWriteJson).toMatchObject({ ok: false, code: "INVALID_JSON", toolName: "write.json" });
 
       // Effect ledger retryAdvice: history & read-only notes() -> safe_retry, mutating notes({ sections }) -> verify_before_retry

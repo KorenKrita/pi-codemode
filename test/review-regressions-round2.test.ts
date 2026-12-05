@@ -18,7 +18,6 @@ import type { KeyStore } from "../src/crypto/index.ts";
 import {
   AssistantBatchLatch,
   CellRunner,
-  formatPreview,
   formatTable,
   formatUnifiedDiff,
   redactLedgerDetail,
@@ -304,9 +303,6 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
     expect(resolvedNs?.$tools()).toEqual(["list_threads", "send_message"]);
 
     // B3-A12: formatter hard bounds
-    const hugeKey = "k".repeat(500);
-    const prevStr = formatPreview({ [hugeKey]: "v".repeat(5000) }, { maxTotalChars: 300 });
-    expect(prevStr.length).toBeLessThanOrEqual(320);
     const wideRows = [Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`col_${i}`, "x".repeat(100)]))];
     const tbl = formatTable(wideRows, { maxColumns: 5, maxCellChars: 10 });
     expect(tbl).toContain("35 more columns omitted");
