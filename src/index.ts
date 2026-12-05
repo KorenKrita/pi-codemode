@@ -207,6 +207,12 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         p.value = controller.queryVerifiedEffects(p.entries as never, p.activeToolCallId);
       }
     });
+    pi.events?.on?.("pi-codemode:query-pages-sync", (payload: unknown) => {
+      if (payload && typeof payload === "object") {
+        const p = payload as { entries?: readonly unknown[]; limit?: number; value?: string | null };
+        p.value = controller.queryActivePages(p.entries as never, p.limit);
+      }
+    });
     pi.events?.on?.("pi-codemode:prepare-carry-vars", (payload: unknown) => {
       if (payload && typeof payload === "object") {
         (payload as { promise?: Promise<void> }).promise = controller.prepareCarrySnapshot();

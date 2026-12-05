@@ -1,0 +1,275 @@
+/**
+ * L2 Content-Addressed Page Pool (`@pN`) for pi-codemode.
+ *
+ * Persists oversized cell outputs or explicit `page.put()` payloads on disk
+ * under `<baseDir>/pages/<session>/p<N>.json` so the LLM context only carries
+ * compact skeletons and `@pN` handles while full data stays losslessly readable
+ * across folds and context rollovers, honoring branch visibility & context_edit(null).
+ */
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export interface PageMeta {
+  id: string;
+  ref: string;
+  label: string;
+  createdAt: number;
+  chars: number;
+  bytes: number;
+  contentType: "text" | "json";
+  sourceEntryId: string | null;
+  sourceCallId: string | null;
+  truncatedUpstream?: boolean;
+  pinned?: boolean;
+  preview: string;
+}
+
+interface StoredPage extends PageMeta {
+  text: string;
+}
+
+export interface PageReadOpts {
+  offset?: number;
+  limit?: number;
+  grep?: string;
+  regex?: boolean;
+  ignoreCase?: boolean;
+  json?: boolean;
+}
+
+export interface PageReadResult {
+  id: string;
+  ref: string;
+  label: string;
+  chars: number;
+  offset: number;
+  truncated: boolean;
+  truncatedUpstream?: boolean;
+  text?: string;
+  json?: unknown;
+  matches?: Array<{ line: number; text: string }>;
+}
+
+const DEFAULT_PAGE_READ_CHARS = 12_000;
+const MAX_PAGE_READ_CHARS = 100_000;
+const PAGE_ID_RE = /^@?(p\d+)$/i;
+
+function normalizePageId(raw: string): string {
+  const m = PAGE_ID_RE.exec(String(raw ?? "").trim());
+  if (!m) {
+    throw Object.assign(new Error(`Invalid page id "${raw}" (expected "p1" or "@p1")`), {
+      code: "INVALID_OPTION",
+      toolName: "page",
+    });
+  }
+  return m[1]!.toLowerCase();
+}
+
+function makePreview(text: string): string {
+  const first = text.replace(/\r\n?/g, "\n").trim().split("\n").find((l) => l.trim().length > 0) ?? "";
+  const compact = first.replace(/\s+/g, " ").trim();
+  return compact.length > 90 ? `${compact.slice(0, 89)}…` : compact;
+}
+
+export class PageStore {
+  private readonly metaById = new Map<string, PageMeta>();
+  private nextSeq = 1;
+  private loaded = false;
+
+  constructor(private readonly dir: string) {}
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const files = readdirSync(this.dir);
+      for (const f of files) {
+        const m = /^p(\d+)\.json$/i.exec(f);
+        if (!m) continue;
+        const seq = Number(m[1]);
+        if (seq >= this.nextSeq) this.nextSeq = seq + 1;
+        try {
+          const parsed = JSON.parse(readFileSync(join(this.dir, f), "utf8")) as StoredPage;
+          if (parsed && typeof parsed.id === "string" && typeof parsed.text === "string") {
+            const { text: _drop, ...meta } = parsed;
+            this.metaById.set(parsed.id, meta);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  private writeRecord(rec: StoredPage): void {
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const target = join(this.dir, `${rec.id}.json`);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+    renameSync(tmp, target);
+  }
+
+  private loadRecord(id: string): StoredPage | null {
+    this.ensureLoaded();
+    try {
+      const parsed = JSON.parse(readFileSync(join(this.dir, `${id}.json`), "utf8")) as StoredPage;
+      return parsed && typeof parsed.text === "string" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  put(
+    value: unknown,
+    opts: {
+      label?: string;
+      sourceEntryId?: string | null;
+      sourceCallId?: string | null;
+      truncatedUpstream?: boolean;
+      pinned?: boolean;
+    } = {},
+  ): PageMeta {
+    this.ensureLoaded();
+    const isString = typeof value === "string";
+    const text = isString ? value : JSON.stringify(value, null, 2);
+    if (typeof text !== "string") {
+      throw Object.assign(new Error("page.put(val): value must be a string or JSON-serializable"), {
+        code: "UNSERIALIZABLE",
+        toolName: "page",
+      });
+    }
+    const id = `p${this.nextSeq++}`;
+    const rec: StoredPage = {
+      id,
+      ref: `@${id}`,
+      label: (opts.label ?? (isString ? "text" : "json")).trim().slice(0, 80) || "page",
+      createdAt: Date.now(),
+      chars: text.length,
+      bytes: Buffer.byteLength(text, "utf8"),
+      contentType: isString ? "text" : "json",
+      sourceEntryId: opts.sourceEntryId ?? null,
+      sourceCallId: opts.sourceCallId ?? null,
+      ...(opts.truncatedUpstream ? { truncatedUpstream: true } : {}),
+      ...(opts.pinned ? { pinned: true } : {}),
+      preview: makePreview(text),
+      text,
+    };
+    this.writeRecord(rec);
+    const { text: _drop, ...meta } = rec;
+    this.metaById.set(id, meta);
+    return meta;
+  }
+
+  bindSourceEntry(toolCallId: string, entryId: string): void {
+    this.ensureLoaded();
+    for (const [id, meta] of this.metaById) {
+      if (meta.sourceCallId === toolCallId && !meta.sourceEntryId) {
+        const rec = this.loadRecord(id);
+        if (!rec) continue;
+        rec.sourceEntryId = entryId;
+        this.writeRecord(rec);
+        meta.sourceEntryId = entryId;
+      }
+    }
+  }
+
+  pin(idOrRef: string, pinned = true): PageMeta {
+    const id = normalizePageId(idOrRef);
+    const rec = this.loadRecord(id);
+    if (!rec) {
+      throw Object.assign(new Error(`Page "${idOrRef}" not found in this session`), { code: "ENOENT", toolName: "page" });
+    }
+    rec.pinned = Boolean(pinned);
+    this.writeRecord(rec);
+    const { text: _drop, ...meta } = rec;
+    this.metaById.set(id, meta);
+    return meta;
+  }
+
+  private isVisible(meta: PageMeta, visibleEntryIds: ReadonlySet<string> | null, hiddenIds: ReadonlySet<string>): boolean {
+    if (meta.sourceEntryId && hiddenIds.has(meta.sourceEntryId)) return false;
+    if (meta.pinned || !meta.sourceEntryId || !visibleEntryIds) return true;
+    return visibleEntryIds.has(meta.sourceEntryId);
+  }
+
+  read(
+    idOrRef: string,
+    opts: PageReadOpts = {},
+    visibleEntryIds: ReadonlySet<string> | null = null,
+    hiddenIds: ReadonlySet<string> = new Set(),
+  ): PageReadResult {
+    const id = normalizePageId(idOrRef);
+    const rec = this.loadRecord(id);
+    if (!rec || !this.isVisible(rec, visibleEntryIds, hiddenIds)) {
+      throw Object.assign(new Error(`Page "${idOrRef}" not found or not visible on this branch`), {
+        code: "ENOENT",
+        toolName: "page",
+      });
+    }
+    if (opts.json) {
+      try {
+        return {
+          id: rec.id, ref: rec.ref, label: rec.label, chars: rec.chars, offset: 0, truncated: false,
+          ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
+          json: JSON.parse(rec.text),
+        };
+      } catch (err) {
+        throw Object.assign(new Error(`Page "${rec.ref}" is not valid JSON: ${err instanceof Error ? err.message : String(err)}`), {
+          code: "INVALID_JSON",
+          toolName: "page",
+        });
+      }
+    }
+    if (typeof opts.grep === "string" && opts.grep.length > 0) {
+      const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+      const lines = rec.text.split(/\r?\n/);
+      const matcher = opts.regex
+        ? new RegExp(opts.grep, opts.ignoreCase !== false ? "i" : "")
+        : null;
+      const needle = opts.ignoreCase !== false ? opts.grep.toLowerCase() : opts.grep;
+      const matches: Array<{ line: number; text: string }> = [];
+      for (let i = 0; i < lines.length && matches.length < limit; i++) {
+        const l = lines[i]!;
+        const hit = matcher ? matcher.test(l) : (opts.ignoreCase !== false ? l.toLowerCase().includes(needle) : l.includes(needle));
+        if (hit) matches.push({ line: i + 1, text: l.length > 400 ? `${l.slice(0, 399)}…` : l });
+      }
+      return {
+        id: rec.id, ref: rec.ref, label: rec.label, chars: rec.chars, offset: 0,
+        truncated: matches.length >= limit,
+        ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
+        matches,
+      };
+    }
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+    const limit = Math.max(1, Math.min(MAX_PAGE_READ_CHARS, Math.floor(opts.limit ?? DEFAULT_PAGE_READ_CHARS)));
+    const slice = rec.text.slice(offset, offset + limit);
+    return {
+      id: rec.id, ref: rec.ref, label: rec.label, chars: rec.chars, offset,
+      truncated: offset + limit < rec.chars,
+      ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
+      text: slice,
+    };
+  }
+
+  list(visibleEntryIds: ReadonlySet<string> | null = null, hiddenIds: ReadonlySet<string> = new Set()): PageMeta[] {
+    this.ensureLoaded();
+    return [...this.metaById.values()]
+      .filter((m) => this.isVisible(m, visibleEntryIds, hiddenIds))
+      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt - a.createdAt);
+  }
+
+  formatActivePagesBlock(
+    visibleEntryIds: ReadonlySet<string> | null,
+    hiddenIds: ReadonlySet<string>,
+    limit = 10,
+  ): string | null {
+    const items = this.list(visibleEntryIds, hiddenIds).slice(0, Math.max(1, limit));
+    if (items.length === 0) return null;
+    const lines = ["<active_pages>"];
+    for (const m of items) {
+      const flags = [m.pinned ? "pinned" : "", m.truncatedUpstream ? "partial-upstream" : ""].filter(Boolean).join(",");
+      lines.push(`- ${m.ref} [${m.label}${flags ? ` · ${flags}` : ""}] (${m.chars} chars): ${m.preview}`);
+    }
+    lines.push("Use await page(\"pN\", { offset?, limit?, grep?, json? }) to inspect any page.");
+    lines.push("</active_pages>");
+    return lines.join("\n");
+  }
+}

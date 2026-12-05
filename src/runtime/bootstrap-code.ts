@@ -1708,6 +1708,23 @@ export const PRELUDE_SOURCE = `
       classify: (args) => callHost("models_classify", [args]),
       generateImages: (args) => callHost("models_generate_images", [args]),
     }),
+    page: Object.assign(
+      (id, opts) => callHost("page_read", opts === undefined ? [id] : [id, opts]),
+      {
+        put: (val, label) => callHost("page_put", label === undefined ? [val] : [val, label]),
+        list: () => callHost("page_list", []),
+        pin: (id, pinned = true) => callHost("page_pin", [id, pinned]),
+      },
+    ),
+    session: Object.freeze({
+      branch: (opts) => callHost("session_op", [{ op: "branch", ...(opts && typeof opts === "object" ? opts : {}) }]),
+      search: (query, opts) => callHost("session_op", [{ op: "search", query, ...(opts && typeof opts === "object" ? opts : {}) }]),
+      get: (id, opts) => callHost("session_op", [{ op: "get", id, ...(opts && typeof opts === "object" ? opts : {}) }]),
+      windows: () => callHost("session_op", [{ op: "windows" }]),
+    }),
+    curate: Object.freeze({
+      plan: (args) => callHost("curate_plan", [args && typeof args === "object" ? args : {}]),
+    }),
     help: (topic) => {
       if (topic === undefined || topic === null) return callHost("help", []);
       if (typeof topic === "string") return callHost("help", [topic]);

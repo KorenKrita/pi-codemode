@@ -105,6 +105,18 @@ const GLOBALS = {
   keep: ["keep(name: string, fn: Function): Promise<{ kept, revision, sha256 }>", "Retain a pure helper on this branch. Registers `name` directly — call `name(...)`, not the return value. See also keep.save(name)."],
   load: ["load(key: string)", "Read a value from session storage."],
   mcp: ["mcp(name: string)", TOPICS.mcp],
+  page: [
+    'page(id, opts?) / page.put(val, label?) / page.list() / page.pin(id, pinned?)',
+    'Read, write, list, or pin session-scoped L2 paged outputs (@pN). Oversized cell outputs are auto-paged before truncation.',
+  ],
+  session: [
+    'session.branch(opts?) / session.search(query, opts?) / session.get(id, opts?) / session.windows()',
+    'Read-only programmable query surface over the current Pi session (honors context_edit(null) hiding and supports paging without 16 KiB caps).',
+  ],
+  curate: [
+    'curate.plan(args)',
+    'Zero-side-effect dry run of pi-curate new_context(args): previews resolved IDs, token estimate, budget, and refusal errors before committing.',
+  ],
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
   new_context: ["new_context(opts: Record<string, unknown>)", "Terminal control (seals this cell). Schedules a structured context rollover; call describeTool(\"new_context\") for the active pi-curate version's exact parameters."],

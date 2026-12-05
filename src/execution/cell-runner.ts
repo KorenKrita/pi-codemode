@@ -85,6 +85,7 @@ import {
   type VerifiedEffects,
   type VerifiedWriteReceipt,
 } from "./ledger.ts";
+import type { PageMeta, PageReadOpts, PageStore, SessionSurfaceOp } from "../continuity/index.ts";
 
 export interface NestedToolOutcome {
   isError: boolean;
@@ -147,6 +148,10 @@ export interface CellRunnerDeps {
   batchLatch: AssistantBatchLatch;
   sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number };
   onVerifiedEffects?: (effects: VerifiedEffects) => void;
+  pageStore?: PageStore;
+  getVisiblePageContext?: () => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string> };
+  querySession?: (op: SessionSurfaceOp) => unknown;
+  planCurate?: (args: Record<string, unknown>) => unknown;
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
   getNextKeepRevision?: (name: string) => number;
@@ -2450,6 +2455,38 @@ export class CellRunner {
           ledger.finish(eff, { status: "ok", detail: `set key ${key}` });
           return { stored: key };
         }
+        case "page_read": {
+          if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
+          const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
+          return this.deps.pageStore.read(String(args[0] ?? ""), (args[1] as PageReadOpts | undefined) ?? {}, vis.visibleEntryIds, vis.hiddenIds);
+        }
+        case "page_put": {
+          checkAdmission("page", "page.put");
+          if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
+          const meta: PageMeta = this.deps.pageStore.put(args[0], {
+            label: typeof args[1] === "string" ? args[1] : undefined,
+            sourceCallId: toolCallId,
+          });
+          return meta;
+        }
+        case "page_list": {
+          if (!this.deps.pageStore) return [];
+          const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
+          return this.deps.pageStore.list(vis.visibleEntryIds, vis.hiddenIds);
+        }
+        case "page_pin": {
+          checkAdmission("page", "page.pin");
+          if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
+          return this.deps.pageStore.pin(String(args[0] ?? ""), args[1] !== false);
+        }
+        case "session_op": {
+          if (!this.deps.querySession) throw Object.assign(new Error("Session query surface unavailable"), { code: "UNAVAILABLE", toolName: "session" });
+          return this.deps.querySession(args[0] as SessionSurfaceOp);
+        }
+        case "curate_plan": {
+          if (!this.deps.planCurate) return { ok: false, error: "pi-curate planner unavailable" };
+          return this.deps.planCurate((args[0] && typeof args[0] === "object" ? args[0] : {}) as Record<string, unknown>);
+        }
         case "load": {
           const key = String(args[0] ?? "");
           return this.deps.sessionKvStore.get(key);
@@ -2925,7 +2962,24 @@ export class CellRunner {
     }
 
     const finalText = sections.join("\n\n") || "(no output)";
-    const deliveredText = cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens, true) : finalText;
+    const charBudget =
+      cellExec.maxOutputTokens !== undefined && cellExec.maxOutputTokens > 0
+        ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
+        : DEFAULT_MAX_OUTPUT_CHARS;
+    let pageHint: string | undefined;
+    if (cellExec.ok && finalText.length > charBudget && this.deps.pageStore) {
+      const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(finalText);
+      try {
+        const meta = this.deps.pageStore.put(finalText, {
+          label: "cell-output",
+          sourceCallId: toolCallId,
+          truncatedUpstream: upstreamClipped,
+        });
+        const scopeLabel = upstreamClipped ? "received output" : "full output";
+        pageHint = `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`;
+      } catch {}
+    }
+    const deliveredText = cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens, true, pageHint) : finalText;
     recordCellSummary({
       ok: cellExec.ok,
       text: deliveredText,
@@ -3029,16 +3083,17 @@ function isReadOnlyLedgerToolCall(
 }
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 
-function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false): string {
+function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false, pageHint?: string): string {
   const charBudget =
     maxOutputTokens !== undefined && maxOutputTokens > 0
       ? Math.max(128, Math.floor(maxOutputTokens * 4))
       : DEFAULT_MAX_OUTPUT_CHARS;
   if (text.length <= charBudget) return text;
-  const noticeCore =
+  const noticeBase =
     maxOutputTokens !== undefined && maxOutputTokens > 0
       ? `… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`
       : `… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
+  const noticeCore = pageHint ? `${noticeBase} ${pageHint}` : noticeBase;
   if (!keepTail) {
     const notice = `\n${noticeCore}`;
     return sliceCodePointsAtOffsets(text, 0, Math.max(0, charBudget - notice.length)) + notice;

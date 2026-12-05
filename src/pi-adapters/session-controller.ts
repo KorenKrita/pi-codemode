@@ -20,6 +20,9 @@ import {
 import {
   BranchKvStore,
   ContinuityCoordinator,
+  PageStore,
+  collectHiddenEntryIds,
+  querySessionSurface,
   PersonalLibraryStore,
   SnapshotStore,
   installTrackAIntoVm,
@@ -127,6 +130,7 @@ export class SessionController {
   private lastCheckpoint?: ReusableCheckpoint;
   private pendingStagedByCallId = new Map<string, { prepared: PreparedCheckpoint; vmGeneration: number }>();
   private sessionKvStore!: BranchKvStore;
+  private pageStore!: PageStore;
   private vmBranchLeafId: string | null = null;
   private activeCellVerifiedEffects: VerifiedEffects | null = null;
   private lastPortableDataJson: string | null = null;
@@ -192,6 +196,7 @@ export class SessionController {
     this.telemetry = new CodemodeTelemetry(config.telemetry);
     this.undoStore = this.createUndoStore("default", this.keyStore);
     this.jobManager = this.createJobManager("default");
+    this.pageStore = this.createPageStore("default");
     this.sessionKvStore = new BranchKvStore(
       () => this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries,
       (ct, data) => this.pi.appendEntry?.(ct, data),
@@ -208,6 +213,10 @@ export class SessionController {
       });
     }
     return new UndoStore({ storageMode: "memory", purgeDirectory: directory });
+  }
+
+  private createPageStore(sessionId: string): PageStore {
+    return new PageStore(join(this.config.baseDir, "pages", sanitizeSessionSegment(sessionId)));
   }
 
   private createJobManager(sessionId: string): JobManager {
@@ -558,6 +567,7 @@ export class SessionController {
       this.sessionId = nextSessionId;
       this.undoStore = this.createUndoStore(nextSessionId);
       this.jobManager = this.createJobManager(nextSessionId);
+      this.pageStore = this.createPageStore(nextSessionId);
       void prevJobManager.disposeAllAttached().catch(() => {});
       this.sessionKvStore.resetAll();
       this.vmBranchLeafId = null;
@@ -920,6 +930,24 @@ export class SessionController {
       batchLatch: this.batchLatch,
       sessionKvStore: this.sessionKvStore,
       onVerifiedEffects: (eff) => { this.activeCellVerifiedEffects = eff; },
+      pageStore: this.pageStore,
+      getVisiblePageContext: () => {
+        const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+        return {
+          visibleEntryIds: live.length > 0 ? new Set(live.map((e) => e.id)) : null,
+          hiddenIds: collectHiddenEntryIds(live),
+        };
+      },
+      querySession: (op) => querySessionSurface({
+        getBranch: () => this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries,
+        getEntries: () => (this.sessionManagerRef as { getEntries?: () => RawBranchEntry[] } | null)?.getEntries?.() ?? this.latestBranchEntries,
+      }, op),
+      planCurate: (args) => {
+        const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+        const payload: { args: Record<string, unknown>; branch: readonly RawBranchEntry[]; value?: unknown } = { args, branch: live };
+        (this.pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.("pi-curate:plan-sync", payload);
+        return payload.value ?? { ok: false, error: "pi-curate planner unavailable" };
+      },
       getCatalogSnapshot,
       getActiveKeepHelpers: () => activeKeepMap,
       getNextKeepRevision: (name) => (maxKeepRevByName.get(name) ?? 0) + 1,
@@ -1339,6 +1367,7 @@ export class SessionController {
       if (!entry?.message || entry.message.role !== "toolResult") continue;
       const callId = entry.message.toolCallId;
       if (!callId) continue;
+      this.pageStore.bindSourceEntry(callId, entryId);
       const stagedEntry = this.pendingStagedByCallId.get(callId);
       if (!stagedEntry) continue;
       this.pendingStagedByCallId.delete(callId);
@@ -1383,6 +1412,15 @@ export class SessionController {
     this.batchLatch.pruneExcept();
     this.touchActivity();
     this.flushJobWakeups();
+  }
+
+  queryActivePages(entries?: readonly RawBranchEntry[], limit = 10): string | null {
+    const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    const hiddenIds = collectHiddenEntryIds(live);
+    const visible = new Set<string>();
+    for (const e of live) visible.add(e.id);
+    if (entries) for (const e of entries) visible.add(e.id);
+    return this.pageStore.formatActivePagesBlock(visible.size > 0 ? visible : null, hiddenIds, limit);
   }
 
   queryVerifiedEffects(entries?: readonly RawBranchEntry[], activeToolCallId?: string): string | null {
