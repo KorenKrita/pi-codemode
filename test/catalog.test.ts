@@ -763,4 +763,45 @@ declare const tools: {
     expect(tableHelp).toContain("maxColumns?");
     expect(tableHelp).toContain("maxTotalChars?");
   });
+
+  test("help() index lists extension namespaces in control, uses ns.method for grouped adapters, and excludes terminal controls from External tools", () => {
+    const adapters = parseToolAdapters([
+      { tool: "acm_tree", namespace: "acm", method: "tree", kind: "direct", readOnly: true },
+      { tool: "acm_path", namespace: "acm", method: "path", kind: "direct", readOnly: true },
+      { tool: "acm_read", namespace: "acm", method: "read", kind: "direct", positionalArgs: ["ref"], readOnly: true },
+      { tool: "acm_search", namespace: "acm", method: "search", kind: "direct", positionalArgs: ["query"], readOnly: true },
+      { tool: "acm_graft", namespace: "acm", method: "graft", kind: "terminal", positionalArgs: ["to", "payload"] },
+      { tool: "custom_gate", kind: "terminal", inject: "cellEvidence", responseFormat: "raw" },
+    ]);
+    const snap: CatalogSnapshot = {
+      callable: [
+        { name: "ask_user_question", description: "Ask user." },
+        { name: "notes", description: "Read or update notebook." },
+        { name: "session_search", description: "Search past sessions." },
+        { name: "acm_tree", description: "Map branches." },
+        { name: "acm_path", description: "Walk causal ancestry." },
+        { name: "acm_read", description: "Read verbatim node." },
+        { name: "acm_search", description: "Search branches." },
+        { name: "acm_graft", description: "Graft onto node." },
+        { name: "custom_gate", description: "Terminal gate." },
+      ],
+      toolAdapters: adapters,
+    };
+
+    const index = help(undefined, snap);
+    expect(index).toContain("control: ask, notes, acm, tools.custom_gate, sleep, exit, models, _");
+    const externalLine = index.split("\n").find((line) => line.startsWith("External tools:"))!;
+    expect(externalLine).toBe(
+      "External tools: acm.path, acm.read, acm.search, acm.tree, notes, session_search (call via tools.<name>(...); notes/acm are also globals)",
+    );
+    expect(externalLine).not.toContain("acm_read");
+    expect(externalLine).not.toContain("acm_graft");
+    expect(externalLine).not.toContain("acm.graft");
+    expect(externalLine).not.toContain("ask_user_question");
+    expect(externalLine).not.toContain("custom_gate");
+
+    // Namespace detail & state terminal docs remain intact
+    expect(help("acm", snap)).toContain("- acm.graft(to, payload) [terminal]");
+    expect(help("state", snap)).toContain("- await acm.graft(");
+  });
 });

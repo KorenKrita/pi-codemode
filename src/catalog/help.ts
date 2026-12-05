@@ -1041,18 +1041,56 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       ...(hasFfind ? ["ffind"] : []),
     ];
     const searchSegment = searchGlobals.length > 0 ? ` | search: ${searchGlobals.join(", ")}` : "";
-    const activeAdapterGlobals = adapters
-      .filter((a) => a.global && isAdapterPresent(a, liveNames))
-      .map((a) => a.global!);
+    const activeAdapters = adapters.filter((a) => isAdapterPresent(a, liveNames));
+    const terminalToolNames = new Set<string>();
+    for (const a of activeAdapters) {
+      if (a.kind === "terminal") {
+        terminalToolNames.add(scriptToolName(a.tool));
+        if (a.global) terminalToolNames.add(scriptToolName(a.global));
+      }
+    }
+    const activeAdapterGlobals = [
+      ...new Set(
+        activeAdapters
+          .map((a) => {
+            if (a.global) return a.global;
+            if (a.namespace && a.method) return a.namespace;
+            if (a.kind === "terminal") return `tools.${scriptToolName(a.tool)}`;
+            return undefined;
+          })
+          .filter((name): name is string => Boolean(name)),
+      ),
+    ];
+    const directExternalGlobals = [
+      ...new Set(
+        activeAdapters
+          .filter((a) => a.kind !== "terminal")
+          .map((a) => a.global ?? (a.namespace && a.method ? a.namespace : undefined))
+          .filter((name): name is string => Boolean(name)),
+      ),
+    ];
     const controlGlobals = [...activeAdapterGlobals, "sleep", "exit", "models", "_"];
     const directAliasNote =
-      activeAdapterGlobals.length > 0
-        ? `; ${activeAdapterGlobals.join("/")} ${activeAdapterGlobals.length === 1 ? "is also a global" : "are also globals"}`
+      directExternalGlobals.length > 0
+        ? `; ${directExternalGlobals.join("/")} ${directExternalGlobals.length === 1 ? "is also a global" : "are also globals"}`
         : "";
+    const externalTools = tools
+      .filter(({ namespace, name, scriptName }) => {
+        if (namespace) return false;
+        if (SHADOWED_BUILTIN_TOOLS.has(name ?? "")) return false;
+        const sName = scriptName ?? scriptToolName(name ?? "");
+        if (terminalToolNames.has(sName)) return false;
+        return true;
+      })
+      .map(({ name, scriptName, call }) => {
+        const boundAdapter = name ? findAdapterByTool(name, activeAdapters) : undefined;
+        if (boundAdapter?.namespace && boundAdapter.method) return adapterCallKey(boundAdapter);
+        return scriptName ?? call;
+      });
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models")`,
       `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
-      `External tools: ${tools.filter(({ namespace, name }) => !namespace && !SHADOWED_BUILTIN_TOOLS.has(name ?? "")).map(({ scriptName, call }) => scriptName ?? call).join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
+      `External tools: ${externalTools.join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => `${scriptToolName(ns)} (${nsCounts.get(ns)})`).join(", ") || "none"}`,
       mcpToolsLine,
       `Kept helpers: ${kept.join(", ") || "none"}`,
