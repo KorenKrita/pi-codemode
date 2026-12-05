@@ -405,12 +405,16 @@ export class CellRunner {
               : undefined;
         const cmdState: VerifiedCommandReceipt["state"] =
           okStatus === "killed" ? "killed" : okStatus === "detached" ? "running" : effectiveExit !== undefined ? "exited" : "unknown";
+        const okOutRaw = !isQuiet && cmdState === "exited" && typeof effectiveExit === "number" && effectiveExit !== 0
+          ? String(typeof sc?.output === "string" ? sc.output : outcome.text).trim().split(/\r?\n/).filter((l) => l.trim()).slice(-2).join(" | ")
+          : "";
         verifiedCommands.push({
           cmd: isQuiet ? "[quiet command]" : redactLedgerDetail(rawCmd, 140),
           state: cmdState,
           exitCode: cmdState === "exited" && typeof effectiveExit === "number" ? effectiveExit : null,
           ...(jobId ? { jobId } : {}),
           ...(isQuiet ? { quiet: true } : {}),
+          ...(okOutRaw ? { errTail: redactLedgerDetail(okOutRaw, 180) } : {}),
         });
         emitVerifiedEffects();
         if (isQuiet || okStatus !== "ok") return;
@@ -928,12 +932,16 @@ export class CellRunner {
               : typeof rec.exitCode === "number" ? rec.exitCode
                 : null;
         const rawCmdErr = typeof argRecErr?.command === "string" ? argRecErr.command : "";
+        const errOutRaw = !isQuietErr
+          ? String(errText).trim().split(/\r?\n/).filter((l) => l.trim()).slice(0, 3).join(" | ")
+          : "";
         verifiedCommands.push({
           cmd: isQuietErr ? "[quiet command]" : redactLedgerDetail(rawCmdErr, 140),
           state: wasKilled ? "killed" : errExit !== null ? "exited" : "unknown",
           exitCode: wasKilled ? null : errExit,
           ...(errJobId ? { jobId: errJobId } : {}),
           ...(isQuietErr ? { quiet: true } : {}),
+          ...(errOutRaw ? { errTail: redactLedgerDetail(errOutRaw, 180) } : {}),
         });
         emitVerifiedEffects();
         const isQuietBash = Boolean(runOpts?.quiet || (normalizedArgs && typeof normalizedArgs === "object" && (normalizedArgs as Record<string, unknown>).quiet === true));

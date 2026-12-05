@@ -269,6 +269,7 @@ export interface VerifiedCommandReceipt {
   exitCode: number | null;
   jobId?: string;
   quiet?: boolean;
+  errTail?: string;
 }
 
 export interface VerifiedEffects {
@@ -320,7 +321,8 @@ export function formatVerifiedEffectsBlock(
             : c.state === "killed"
               ? "killed"
               : "outcome=unknown";
-      lines.push(`- [${statusStr}] ${c.quiet ? "[quiet command]" : c.cmd}`);
+      const tail = !c.quiet && c.errTail ? ` → ${c.errTail}` : "";
+      lines.push(`- [${statusStr}] ${c.quiet ? "[quiet command]" : c.cmd}${tail}`);
     }
   }
   if (liveJobs.length > 0) {
