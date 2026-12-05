@@ -1269,6 +1269,37 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
       adapters: DEFAULT_TOOL_ADAPTERS,
     });
     expect(captured[2]!.rawArgs.doc).toBe(longDoc);
+
+    // 4. Literal __CM_FOLDED_STRING_0__ in input is skipped; folded token used as object key is also restored
+    const keyRes = await new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["index_docs"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        const p = JSON.parse(req.userPrompt) as { rawArgs: { tag: string; doc: string } };
+        return JSON.stringify({
+          fixable: true,
+          args: { tag: p.rawArgs.tag, byKey: { [p.rawArgs.doc]: p.rawArgs.doc } },
+          changes: ["indexed by doc"],
+        });
+      },
+    ).attemptRepair({
+      meta: { name: "index_docs", description: "Index", parameters: { type: "object", required: ["byKey"], properties: { tag: { type: "string" }, byKey: { type: "object" } } } },
+      rawArgs: { tag: "__CM_FOLDED_STRING_0__", doc: longDoc },
+      validationError: 'Validation failed for tool "index_docs":\n  - byKey: missing',
+      hooks: { exists: true, validateArguments: () => ({ valid: true }) },
+      adapters: DEFAULT_TOOL_ADAPTERS,
+    });
+    expect(keyRes.action).toBe("replay");
+    const repArgs = keyRes.repairedArgs as { tag: string; byKey: Record<string, string> };
+    expect(repArgs.tag).toBe("__CM_FOLDED_STRING_0__");
+    expect(repArgs.byKey[longDoc]).toBe(longDoc);
   });
 
   test("review regressions (B1/B3/A1/A2/A4): blocks placeholder key leak, handles spaced/slashed/late error paths, and never auto-replays write tools in CellRunner", async () => {

@@ -22,8 +22,8 @@ export function validateImageStructure(mime: string, data: Buffer): boolean {
   if (mime === "image/webp") {
     return (
       data.length >= 16 &&
-      data.subarray(0, 4).toString("ascii") === "RIFF" &&
-      data.subarray(8, 12).toString("ascii") === "WEBP"
+      data.subarray(0, 4).toString("latin1") === "RIFF" &&
+      data.subarray(8, 12).toString("latin1") === "WEBP"
     );
   }
   if (mime === "image/bmp") {

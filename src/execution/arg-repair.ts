@@ -111,7 +111,7 @@ const REPAIR_SYSTEM_PROMPT = [
   "4. NEVER coerce out-of-bounds values (limit=0, line=-5), ambiguous bare unit numbers (timeout=5000 when unit is unspecified), lossy sub-second rounding (ms=250 -> 1s), or non-synonym invalid enums.",
   "5. You MAY: rename clear synonyms (including Chinese keys), pack/unwrap nesting (e.g. flat runAt -> schedule:{type:'once',runAt}, flat Task/Next -> sections:{...}, flat query -> search_query:[{q}]), parse JSON-encoded object strings, wrap single item into array, split structured anchors (file.jsonl#L88 -> session+line), convert EXPLICIT lossless units (timeoutMs:15000 -> timeoutSeconds:15, intervalSeconds:120 -> everyMs:120000), expand unambiguous enum abbreviations (asc -> ascending), coerce stringified numbers/booleans, and invert exact benign boolean antonyms (excludeHidden:true -> showHidden:false).",
   "6. Preserve every string value (UUIDs, URLs, query params, Chinese text) byte-for-byte unless explicitly splitting an anchor.",
-  "7. Any token matching __CM_FOLDED_STRING_<index>_<hex>__ is an opaque placeholder for a long string omitted for brevity. Keep every placeholder token verbatim in its target field (you may rename or move the field holding it, but NEVER alter, split, truncate, or drop the token).",
+  "7. Any token matching __CM_FOLDED_STRING_<index>__ is an opaque placeholder for a long string omitted for brevity. Keep every placeholder token verbatim in its target field (you may rename or move the field holding it, but NEVER alter, split, truncate, or drop the token).",
   'Respond ONLY with raw JSON (no markdown fences): {"fixable": true, "args": {...}, "changes": ["..."]} OR {"fixable": false, "reason": "..."}.',
 ].join("\n");
 
@@ -991,6 +991,7 @@ function isPathErrored(fieldPath: string, erroredPaths: ReadonlySet<string>): bo
 function foldLongStringsForRepair(
   rawArgs: unknown,
   untrimmedError: string,
+  rawArgsStr: string,
 ): { foldedArgs: unknown; placeholders: Map<string, string> } {
   const erroredPaths = extractErroredPaths(untrimmedError);
   const placeholders = new Map<string, string>();
@@ -1004,7 +1005,8 @@ function foldLongStringsForRepair(
         !isPathErrored(path, erroredPaths) &&
         tryParseJsonContainer(value) === undefined
       ) {
-        const token = `__CM_FOLDED_STRING_${nextIdx++}__`;
+        let token = `__CM_FOLDED_STRING_${nextIdx++}__`;
+        while (rawArgsStr.includes(token)) token = `__CM_FOLDED_STRING_${nextIdx++}__`;
         placeholders.set(token, value);
         return token;
       }
@@ -1041,7 +1043,7 @@ function restoreFoldedStrings(
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = restoreFoldedStrings(v, placeholders, depth + 1);
+      out[placeholders.get(k) ?? k] = restoreFoldedStrings(v, placeholders, depth + 1);
     }
     return out;
   }
@@ -1258,7 +1260,7 @@ export class ArgRepairEngine {
 
     const untrimmedError = stripValidationErrorEcho(validationError);
     const trimmedValidationError = untrimmedError.slice(0, 1200);
-    const { foldedArgs, placeholders } = foldLongStringsForRepair(rawArgs, untrimmedError);
+    const { foldedArgs, placeholders } = foldLongStringsForRepair(rawArgs, untrimmedError, rawArgsStr);
     let foldedArgsStr: string;
     try {
       foldedArgsStr = JSON.stringify(foldedArgs);

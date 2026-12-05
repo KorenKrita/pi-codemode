@@ -1050,12 +1050,6 @@ export const PRELUDE_SOURCE = `
       if (typeof v === "object") {
         if (v instanceof Date) return consume(Number.isNaN(v.getTime()) ? "Invalid Date" : "Date(" + v.toISOString() + ")");
         if (v instanceof RegExp) return consume("/" + v.source + "/" + v.flags);
-        if (v instanceof Error) {
-          const head = (v.name || "Error") + (v.message ? ": " + v.message : "");
-          const extra = Object.keys(v).filter((k) => k !== "name" && k !== "message");
-          if (extra.length === 0) return consume(head);
-          return consume(head + " { " + extra.slice(0, maxItems).map((k) => renderKey(k) + ": " + render(v[k], depth + 1)).join(", ") + " }");
-        }
         if (ArrayBuffer.isView(v)) {
           const name = v.constructor?.name || "TypedArray";
           if (v instanceof DataView) return consume(name + "(" + v.byteLength + " B)");
@@ -1069,6 +1063,13 @@ export const PRELUDE_SOURCE = `
         if (active.has(v)) return consume("[Circular]");
         active.add(v);
         try {
+          if (v instanceof Error) {
+            const head = (v.name || "Error") + (v.message ? ": " + v.message : "");
+            if (depth >= maxDepth) return consume(head);
+            const extra = Object.keys(v).filter((k) => k !== "name" && k !== "message");
+            if (extra.length === 0) return consume(head);
+            return consume(head + " { " + extra.slice(0, maxItems).map((k) => renderKey(k) + ": " + render(v[k], depth + 1)).join(", ") + " }");
+          }
           if (v instanceof Map) {
             if (depth >= maxDepth) return consume("Map(" + v.size + ")");
             const shown = [];

@@ -183,23 +183,52 @@ export async function withCrossProcessDirLock<T>(
 ): Promise<T> {
   await ensurePrivateDir(dirPath);
   const lockDir = join(dirPath, opts.lockName ?? ".store.lock");
-  const pidFile = join(lockDir, "pid");
+  const reclaimLockDir = `${lockDir}.reclaiming`;
+  const ownerFile = join(lockDir, "owner");
+  const myOwner = `${process.pid}:${randomBytes(8).toString("hex")}`;
   const deadline = performance.now() + (opts.timeoutMs ?? LOCK_ACQUIRE_TIMEOUT_MS);
+
+  const isLockReclaimable = async (): Promise<boolean> => {
+    const rawOwner = await readFile(ownerFile, "utf8").catch(() => "");
+    if (rawOwner) {
+      const pid = Number(rawOwner.split(":")[0]);
+      return isPidDead(pid);
+    }
+    const st = await stat(lockDir);
+    return Date.now() - st.mtimeMs > LOCK_STALE_MS;
+  };
 
   for (;;) {
     try {
       await mkdir(lockDir, { mode: 0o700 });
-      await writeFile(pidFile, String(process.pid), "utf8").catch(() => {});
+      await writeFile(ownerFile, myOwner, "utf8").catch(() => {});
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       try {
-        const rawPid = await readFile(pidFile, "utf8").catch(() => "");
-        const pid = Number(rawPid.trim());
-        const st = await stat(lockDir);
-        if ((rawPid && isPidDead(pid)) || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-          continue;
+        if (await isLockReclaimable()) {
+          let gotReclaim = false;
+          try {
+            await mkdir(reclaimLockDir, { mode: 0o700 });
+            gotReclaim = true;
+          } catch (rErr) {
+            if ((rErr as NodeJS.ErrnoException).code === "EEXIST") {
+              const rSt = await stat(reclaimLockDir).catch(() => null);
+              if (rSt && Date.now() - rSt.mtimeMs > LOCK_STALE_MS) {
+                await rm(reclaimLockDir, { recursive: true, force: true }).catch(() => {});
+              }
+            }
+          }
+          if (gotReclaim) {
+            try {
+              if (await isLockReclaimable()) {
+                await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+              }
+            } finally {
+              await rm(reclaimLockDir, { recursive: true, force: true }).catch(() => {});
+            }
+            continue;
+          }
         }
       } catch {
         continue;
@@ -214,6 +243,9 @@ export async function withCrossProcessDirLock<T>(
   try {
     return await fn();
   } finally {
-    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+    const cur = await readFile(ownerFile, "utf8").catch(() => "");
+    if (cur === myOwner) {
+      await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

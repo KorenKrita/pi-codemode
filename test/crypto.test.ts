@@ -133,10 +133,10 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
     const { withCrossProcessDirLock } = await import("../src/crypto/index.ts");
     const root = await mkdtemp(join(tmpdir(), "pi-cm-lock-"));
     try {
-      // Stale lock directory owned by a dead PID is reclaimed automatically.
+      // Stale lock directory owned by a dead PID is reclaimed atomically without race.
       const deadLock = join(root, ".store.lock");
       await mkdir(deadLock, { mode: 0o700 });
-      await writeFile(join(deadLock, "pid"), "999999991");
+      await writeFile(join(deadLock, "owner"), "999999991:deadtoken");
 
       const order: string[] = [];
       await Promise.all([
@@ -155,13 +155,35 @@ describe("DP2 src/crypto: AES-256-GCM + gzip(1) envelope", () => {
       expect(order[2]!.slice(0, 1)).toBe(order[3]!.slice(0, 1));
       expect(await readdir(root)).toEqual([]);
 
-      // Live local PID lock is not preempted before timeout.
+      // Live local PID lock is NEVER preempted even with an old mtime (> LOCK_STALE_MS).
+      const { utimes } = await import("node:fs/promises");
       await mkdir(deadLock, { mode: 0o700 });
-      await writeFile(join(deadLock, "pid"), String(process.pid));
+      await writeFile(join(deadLock, "owner"), `${process.pid}:livetoken`);
+      const oldTime = new Date(Date.now() - 120_000);
+      await utimes(deadLock, oldTime, oldTime);
       await expect(
         withCrossProcessDirLock(root, async () => "should-not-enter", { timeoutMs: 80 }),
       ).rejects.toThrow(/Timed out waiting for store lock/);
       await rm(deadLock, { recursive: true, force: true });
+
+      // Concurrent dead-PID reclaim preserves mutual exclusion (maxInside === 1).
+      for (let round = 0; round < 5; round++) {
+        await mkdir(deadLock, { mode: 0o700 });
+        await writeFile(join(deadLock, "owner"), `999999991:dead-${round}`);
+        let active = 0;
+        let peak = 0;
+        await Promise.all(
+          Array.from({ length: 6 }, () =>
+            withCrossProcessDirLock(root, async () => {
+              active++;
+              if (active > peak) peak = active;
+              await new Promise((r) => setTimeout(r, 8));
+              active--;
+            }),
+          ),
+        );
+        expect(peak).toBe(1);
+      }
 
       // Concurrent contenders maintain mutual exclusion (maxInside === 1).
       let inside = 0;

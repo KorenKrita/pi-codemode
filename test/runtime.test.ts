@@ -421,6 +421,16 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(val.special).toContain('Map(1) { "k" => 7 }');
       expect(val.special).toContain('Set(2) { "a", "b" }');
       expect(val.special).toContain('Error: boom { code: "ENOENT" }');
+      const errDepth = await client.runCell({
+        source: `
+          const e = Object.assign(new Error("fail"), { code: "E1" });
+          e.self = e;
+          return { shallow: await preview(e, { maxDepth: 0 }), deep: await preview(e, { maxDepth: 2 }) };
+        `,
+      });
+      expect(errDepth.ok, errDepth.error).toBe(true);
+      expect((errDepth.value as { shallow: string; deep: string }).shallow).toBe("Error: fail");
+      expect((errDepth.value as { shallow: string; deep: string }).deep).toContain("[Circular]");
       expect(val.special).toContain("Date(2026-11-28T00:00:00.000Z)");
       expect(val.special).toContain("/abc/gi");
       expect(val.special).toContain("undef: undefined");

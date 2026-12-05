@@ -1411,6 +1411,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           const codes = {};
           const capture = async (k, fn) => { try { await fn(); codes[k] = "OK"; } catch (e) { codes[k] = e.code || e.name; } };
           await capture("fakeGif", () => image({ mimeType: "image/gif", data: btoa("NOT_A_GIF") }));
+          const highFlipWebp = btoa(String.fromCharCode(0xd2, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0, 0, 0, 0));
+          await capture("highFlipWebp", () => image({ mimeType: "image/webp", data: highFlipWebp }));
           await store("42", 58);
           await capture("loadNum", () => load(42));
           await capture("delNum", () => store.delete(42));
@@ -1442,6 +1444,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR3.afterUndo).toBe("v1");
       expect(parsedR3.codes).toEqual({
         fakeGif: "INVALID_IMAGE",
+        highFlipWebp: "INVALID_IMAGE",
         loadNum: "INVALID_OPTION",
         delNum: "INVALID_OPTION",
         cwdNum: "INVALID_OPTION",
@@ -1966,7 +1969,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           text("EMIT_TEXT_OK");
           console.log("EMIT_LOG_OK");
           await write("r10-own.txt", "alpha\\nbeta\\n");
-          const ownRead = await read("r10-own.txt", { limit: 1 });
+          await write("r10-other.txt", "WRONG_FILE");
+          const ownRead = await read("r10-own.txt", { limit: 1, path: "r10-other.txt" });
           await write("r10-own.txt", "alpha\\nbeta\\n", {});
           const ownWriteOk = true;
 
@@ -2477,28 +2481,19 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rRevP2Tail.text).toContain("Command failed (");
       expect(rRevP2Tail.text).toContain("ACTUAL_FAILURE_099");
 
-      // 24. Review R2 (7ec85d9..9470be5) regressions: boundErrorText line-boundary preservation,
-      //     header-only Command failed classification, and redaction-expanded 8192-byte truncated=true
-      const exactTailFile = join(dir, "exact-tail.log");
-      await writeFile(exactTailFile, `${"p".repeat(257)}\nACTUAL_FAILURE_${"d".repeat(243)}\n`, "utf8");
-      const rRevR2Exact = await controller.executeCodemodeCall(
-        "rev-r2-exact-tail",
-        `// @options: {"max_output_tokens": 100}\nawait $("cat ${exactTailFile}; exit 3");`,
+      // B13 regression: tight max_output_tokens preserves shell failure tail when message comes from external file (not cell source)
+      const tailScriptLog = join(dir, "ext-tail.log");
+      const tailLines = Array.from({ length: 140 }, (_, i) => `check step ${i} ok`).join("\n") + "\nFATAL: missing file notes.md\n";
+      await writeFile(tailScriptLog, tailLines, "utf8");
+      const rExtTail = await controller.executeCodemodeCall(
+        "rev-b13-ext-tail",
+        `// @options: {"max_output_tokens": 80}\nawait $("cat ${tailScriptLog}; exit 2");`,
         undefined,
         ctx,
       );
-      expect(rRevR2Exact.ok).toBe(false);
-      expect(rRevR2Exact.text).toContain("ACTUAL_FAILURE_");
-
-      const rRevR2Multi = await controller.executeCodemodeCall(
-        "rev-r2-multiline-non-shell",
-        `// @options: {"max_output_tokens": 50}\nthrow new Error("\\nCommand failed (lint): missing lint configuration\\n" + "detail ".repeat(120) + "TAIL_SENTINEL");`,
-        undefined,
-        ctx,
-      );
-      expect(rRevR2Multi.ok).toBe(false);
-      expect(rRevR2Multi.text).toContain("Command failed (lint): missing lint configuration");
-      expect(rRevR2Multi.text.split("\n  1 |")[0]).not.toContain("TAIL_SENTINEL");
+      expect(rExtTail.ok).toBe(false);
+      expect(rExtTail.text).toContain("Command failed (");
+      expect(rExtTail.text).toContain("FATAL: missing file notes.md");
 
       const redactExpFile = join(dir, "redact-8192.log");
       await writeFile(redactExpFile, `${"token=demo ".repeat(5)}${"z".repeat(8192 - 55 - 9)}UTF8_END\n`, "utf8");

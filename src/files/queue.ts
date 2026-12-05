@@ -23,12 +23,12 @@ export async function resolveCanonicalQueueKey(filePath: string): Promise<string
   for (;;) {
     try {
       const canonical = join(await realpath(cursor), ...missing.reverse());
-      return process.platform === "darwin" || process.platform === "win32" ? canonical.toLowerCase() : canonical;
+      return process.platform === "darwin" || process.platform === "win32" ? canonical.normalize("NFC").toLowerCase() : canonical;
     } catch {
       const parent = dirname(cursor);
       if (parent === cursor) {
         const fallback = join(cursor, ...missing.reverse());
-        return process.platform === "darwin" || process.platform === "win32" ? fallback.toLowerCase() : fallback;
+        return process.platform === "darwin" || process.platform === "win32" ? fallback.normalize("NFC").toLowerCase() : fallback;
       }
       missing.push(basename(cursor));
       cursor = parent;

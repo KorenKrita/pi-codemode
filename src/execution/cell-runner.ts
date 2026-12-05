@@ -1302,7 +1302,11 @@ export class CellRunner {
         case "read": {
           const filePath = String(args[0] ?? "");
           const rawOpts = (args[1] as Record<string, unknown> | undefined) ?? {};
-          const { lineNumbers, attach, includeData, ...nestedOpts } = rawOpts;
+          const { lineNumbers, attach, includeData, offset, limit } = rawOpts;
+          const nestedOpts: Record<string, unknown> = {
+            ...(offset !== undefined ? { offset } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          };
           const shouldAttach = attach !== false;
           const shouldIncludeData = includeData === true;
           const rangeBits: string[] = [];
@@ -2849,7 +2853,7 @@ export class CellRunner {
             cellExec.errorSnippetSource ?? source,
           )
         : "";
-      const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens);
+      const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens, true);
       const failedJobHeaderMatch = /^(?:Error:\s*)?Command failed \(job=([^,\n)]+)/.exec(rawErrMsg);
       const matchedBashLog = failedJobHeaderMatch?.[1] ? failedBashLogs.get(failedJobHeaderMatch[1]) : undefined;
       const logPathNote = matchedBashLog
