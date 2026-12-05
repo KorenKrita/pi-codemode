@@ -865,12 +865,12 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     };
 
     try {
-      // 1. Missing ask/advisor/new_context throw TOOL_NOT_FOUND BEFORE sealing cell or latching sibling calls
+      // 1. Missing ask/advisor throw TOOL_NOT_FOUND BEFORE sealing cell or latching sibling calls
       const rMissing = await controller.executeCodemodeCall(
         "bare-1",
         `
           const errs = {};
-          for (const [k, fn] of [["ask", () => ask([])], ["advisor", () => advisor()], ["new_context", () => new_context()]]) {
+          for (const [k, fn] of [["ask", () => ask([])], ["advisor", () => advisor()]]) {
             try { await fn(); } catch (e) { errs[k] = { code: e.code, toolName: e.toolName }; }
           }
           return { errs, stillRunning: true };
@@ -883,7 +883,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         errs: {
           ask: { code: "TOOL_NOT_FOUND", toolName: "ask" },
           advisor: { code: "TOOL_NOT_FOUND", toolName: "advisor" },
-          new_context: { code: "TOOL_NOT_FOUND", toolName: "new_context" },
         },
         stillRunning: true,
       });
@@ -936,7 +935,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         jobRunDir: join(dir, "run"),
         toolAdapters: [
           { tool: "advisor", disabled: true },
-          { tool: "history", readOnly: false },
+          { tool: "history", kind: "direct", global: "history", readOnly: false },
           {
             tool: "custom_gate",
             kind: "terminal",
@@ -1133,6 +1132,10 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     expect(isValidAdapterGlobal("keep_save")).toBe(false);
 
     // 2. Non-MCP direct global (history) preserves structuredContent object with content blocks
+    (controller as unknown as { config: { toolAdapters: unknown } }).config.toolAdapters = [
+      ...DEFAULT_TOOL_ADAPTERS,
+      { tool: "history", kind: "direct", global: "history", readOnly: true },
+    ];
     const blocksObj = { content: [{ type: "text", text: "first" }, { type: "text", text: "second" }] };
     const blocksCtx = {
       ...baseCtx,
@@ -3961,61 +3964,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
-  test("new_context terminal adapter checks structured details.status before falling back to legacy refused regex", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "pi-cm-newctx-status-"));
-    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
-    const mock = createMockPi(dir, settings);
-    const { controller } = createPiCodemodeExtension({ settings, extensionPathHint: "/test/pi-codemode" })(mock.pi);
-    try {
-      let mode: "outline" | "scheduled" | "legacy-ok" | "legacy-refused" = "outline";
-      mock.pi.registerTool({
-        name: "new_context",
-        label: "New Context",
-        description: "mock new_context",
-        parameters: { type: "object", properties: {} } as any,
-        async execute() {
-          return { content: [{ type: "text", text: "" }], details: {} };
-        },
-      });
-      const ctx = mock.makeCtx() as any;
-      ctx.executeTool = async (name: string) => {
-        if (name !== "new_context") throw new Error("unexpected tool " + name);
-        if (mode === "outline") {
-          return { result: { content: [{ type: "text", text: "[pi-curate outline] draftId=d-1" }], details: { status: "outline" } }, isError: false };
-        }
-        if (mode === "scheduled") {
-          return { result: { content: [{ type: "text", text: "rollover scheduled: window #1 -> #2" }], details: { status: "scheduled" } }, isError: false };
-        }
-        if (mode === "legacy-ok") {
-          return { result: { content: [{ type: "text", text: "rollover scheduled: legacy" }], details: {} }, isError: false };
-        }
-        return { result: { content: [{ type: "text", text: "new_context refused: stale" }], details: {} }, isError: false };
-      };
-      const codemodeTool = mock.tools.get("codemode")!;
-
-      const rOutline = await codemodeTool.execute("nc-1", { code: "const v = 1; return await new_context();" }, undefined, undefined, ctx);
-      const tOutline = rOutline.content[0]?.type === "text" ? rOutline.content[0].text : "";
-      expect(tOutline).toContain("[pi-curate outline]");
-      expect(tOutline).not.toContain("Live VM variables at rollover");
-
-      mode = "scheduled";
-      const rSched = await codemodeTool.execute("nc-2", { code: "const v2 = 2; return await new_context({ draftId: 'd-1' });" }, undefined, undefined, ctx);
-      const tSched = rSched.content[0]?.type === "text" ? rSched.content[0].text : "";
-      expect(tSched).toContain("rollover scheduled:");
-      expect(tSched).toContain("Live VM variables at rollover");
-
-      mode = "legacy-ok";
-      const rLegOk = await codemodeTool.execute("nc-3", { code: "return await new_context();" }, undefined, undefined, ctx);
-      expect(rLegOk.content[0]?.type === "text" ? rLegOk.content[0].text : "").toContain("Live VM variables at rollover");
-
-      mode = "legacy-refused";
-      const rLegRef = await codemodeTool.execute("nc-4", { code: "return await new_context();" }, undefined, undefined, ctx);
-      expect(rLegRef.content[0]?.type === "text" ? rLegRef.content[0].text : "").not.toContain("Live VM variables at rollover");
-    } finally {
-      await controller.shutdown();
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
 
   test("pruneExpiredSessionDirs removes >7d inactive jobs/undo dirs while protecting active session, recent dirs, and live surviving jobs", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cm-prune-dirs-"));

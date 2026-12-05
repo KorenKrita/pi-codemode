@@ -44,7 +44,7 @@ const TOPICS = {
   jobs: [
     "Shell execution & unified jobs ($(cmd) or $`...` in configured bash shell from settings.json shellPath, falling back to bash/sh):",
     "- Lazy execution: nothing runs until awaited, and each await on the same builder launches a new job (save the resolved handle to re-observe).",
-    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; arrays join with ','); wrap raw shell syntax in $.raw(val). Use $(String.raw`...`) or raw(NAME) for backslashes.",
+    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; arrays join with ','); wrap raw shell syntax in $.raw(val). Use $(String.raw`...`) or raw('NAME') / raw.NAME for backslashes.",
     "- Modifiers (chain before await):",
     "  - .cwd(dir): working directory (expands ~, relative to host cwd).",
     "  - .timeout(ms): kill deadline 1..14400000 (finite number truncated to ms; when used without .waitFor()/.background(), also raises the sync wait window up to min(timeout + 5s, 30 min) and extends the default cell wall timeout unless // @options sets timeout_ms; cell timeout does not kill running jobs).",
@@ -86,7 +86,7 @@ const GLOBALS = {
   ALL_TOOLS: ["ALL_TOOLS: Array<{ call, backendCall?, name, scriptName, params?, description, namespace? }>", "Sync snapshot of all live callable tools. For built-ins wrapped by codemode ($/read/write/edit), params & description reflect the underlying backendCall (see help('files') / help('jobs') for the ergonomic wrapper signatures). Prefer searchTools() or describeNamespace() for filtered discovery."],
   _: ["_: unknown", "Result of the previous expression."],
   advisor: ["advisor()", "Consult the advisor and end this cell."],
-  ask: ["ask(questions: AskQuestion[])", "Ask the user and end this cell; inspect the structured outcome."],
+  ask: ["ask(questions: AskQuestion[]): Promise<{ status, dialogId, processEpoch, response }>", "Ask the user and end this cell; inspect the structured outcome ({ status, dialogId, processEpoch, response })."],
   console: ["console.log(...args: unknown[])", "Emit a console message; also supports info, warn, and error."],
   describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean; structured?: boolean })", "Without a namespace, lists all live MCP namespaces (`structured` controls output shape). With a namespace, inspects its tools (`filter`, `prefix`, `namesOnly`, `limit`, `full`, `structured`)."],
   describeTool: ["describeTool(nameOrHit: string | { call: string }, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines (for built-in globals like read.hex use help('<global>')). signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
@@ -98,7 +98,6 @@ const GLOBALS = {
   forget: ["forget(name: string): boolean", "Remove a VM binding."],
   grep: ["grep(pattern: string, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? })", "Search file contents (pass literal: true or regex: true explicitly when exact semantics matter; structured: true returns { matches, cursor?, truncated, raw? }; with FFF, limit is a page target — follow cursor until absent). See help(\"files\")."],
   help: ["help(topic?: string)", "List the directory or inspect an exact topic, tool, namespace, or helper."],
-  history: ["history(args: { query?: string | string[]; id?: string; list?: boolean; window?: number; limit?: number; offset?: number; from?: 'oldest' | 'newest'; context?: number })", "Search, list, or read earlier session entries across windows. Pass exactly one of query, id, or list: true (oldest first by default; use from: 'newest' for recent work)."],
   image: ["await image(base64DataUrl: string | { mimeType: string; data: string }): Promise<{ attached: true; mimeType: string }>", "Attach a complete PNG, JPEG, GIF, or WebP image to the cell result. Invalid image data rejects asynchronously with code: 'INVALID_IMAGE', toolName: 'image'; if an input getter throws, the promise rejects with that exception unchanged."],
   job: ["job(id: string)", "Look up a job. An explicit job.waitFor(ms) observes it without applying a new kill deadline."],
   jobs: ["jobs(opts?: { running?: boolean; status?: string })", "List jobs and their state (pass { running: true } for active jobs only)."],
@@ -106,13 +105,12 @@ const GLOBALS = {
   load: ["load(key: string)", "Read a value from session storage."],
   mcp: ["mcp(name: string)", TOPICS.mcp],
   page: [
-    'page(id, opts?) / page.put(val, label?) / page.list() / page.pin(id, pinned?)',
-    'Read, write, list, or pin session-scoped L2 paged outputs (@pN). Oversized cell outputs are auto-paged before truncation.',
+    'await page(id: string, opts?: { offset?: number; limit?: number; grep?: string; regex?: boolean; ignoreCase?: boolean; json?: boolean }): Promise<{ id, ref, label, chars, offset, truncated, truncatedUpstream?, text? | json? | matches? }>',
+    'Read a session-scoped L2 paged output (@pN or "pN"). Defaults: offset=0 (char offset), limit=12000 chars (max 100000); grep mode returns matching lines (default limit=50, max 200); json: true parses full page as JSON. See also page.put(), page.list(), page.pin().',
   ],
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
-  new_context: ["new_context(opts: Record<string, unknown>)", "Terminal control (seals this cell). Schedules a structured context rollover; call describeTool(\"new_context\") for the active pi-curate version's exact parameters."],
-  notes: ["notes(args?: Record<string, unknown>)", "Access session notes."],
+
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
@@ -126,7 +124,7 @@ const GLOBALS = {
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
   trash: ["trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent unless { ignoreMissing: true }."],
   undo: ["undo(path: string, steps?: number)", "Undo tracked edits (default steps=1), refusing to overwrite a mismatched file. See also undo.list(path?)."],
-  vars: ["vars()", "List live variable names, kinds, and type/size summaries without invoking getters."],
+  vars: ["vars(): Array<{ name, kind, typeSummary, sizeSummary, kept? }>", "List live variable names, kinds, and type/size summaries without invoking getters."],
   write: ["write(path: string, content: string, opts?: { expectedHash?: string })", "Write whole-file UTF-8 content (auto-creates parent dirs; expectedHash is SHA-256 hex or 'absent'). See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
 } satisfies Record<(typeof HOST_GLOBAL_NAMES)[number], GlobalDoc>;
 
@@ -134,8 +132,11 @@ const SUBHELPERS = {
   "$.raw": ["$.raw(val: unknown)", "Interpolate intentional raw shell text instead of shell-quoting it."],
   "describeTool.schema": ["describeTool.schema(nameOrHit: string | { call: string }): Promise<ToolSchemaInfo | null>", "Return a tool descriptor ({ call, name, scriptName, description, parameters, outputSchema?, namespace?, promptGuidelines? }) or null if not found; read .parameters for the input JSON Schema."],
   "keep.save": ["keep.save(name: string)", "Terminal control: seals the current cell and asks for approval to save a branch helper in personal.<name>."],
-  "models.classify": ["models.classify(args: ClassifyArgs)", "Classify an input."],
-  "models.generateImages": ["models.generateImages(args: GenerateImagesArgs)", "Generate images."],
+  "page.put": ["await page.put(val: unknown, label?: string): Promise<{ id, ref, label, chars, preview, pinned, truncatedUpstream? }>", "Store a string or JSON-serializable value in the session L2 page store and return its PageMeta handle (@pN)."],
+  "page.list": ["await page.list(): Promise<Array<{ id, ref, label, chars, preview, pinned, truncatedUpstream? }>>", "List visible session L2 pages on the active branch (including pinned and handed-off pages)."],
+  "page.pin": ["await page.pin(id: string, pinned?: boolean): Promise<{ id, ref, label, chars, preview, pinned, truncatedUpstream? }>", "Pin (default true) or unpin a session L2 page so it stays visible across branches."],
+  "models.classify": ["models.classify(args: Record<string, unknown>)", "Classify an input (calls backing models_classify tool when registered)."],
+  "models.generateImages": ["models.generateImages(args: Record<string, unknown>)", "Generate images (calls backing models_generate_images tool when registered)."],
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
   "read.lines": ["read.lines(path: string, startLine?: number, endLine?: number) | read.lines(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean })", "Read text and split it into lines (1-based inclusive range for startLine/endLine, or 1-based offset + count for { offset, limit }; lineNumbers: true formats \"N: …\" and strips leading UTF-8 BOM on line 1)."],
 
@@ -239,8 +240,8 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
   const terminalLines = [
     ...activeTerminals.map((a) => {
       if (a.stateDoc) return a.stateDoc;
-      const paramHint = a.positionalArgs?.join(", ") ?? a.positionalArgKey ?? (a.inject === "cellEvidence" ? "" : "args");
-      const callExpr = a.namespace && a.method ? `${a.namespace}.${a.method}(${paramHint})` : a.global ? `${a.global}(${paramHint})` : `tools.${scriptToolName(a.tool)}(args)`;
+      const paramHint = formatAdapterParamHint(a, toolByName(a.tool, snapshot));
+      const callExpr = a.namespace && a.method ? `${a.namespace}.${a.method}(${paramHint})` : a.global ? `${a.global}(${paramHint})` : `tools.${scriptToolName(a.tool)}(${paramHint})`;
       return `- await ${callExpr}: terminal control for ${a.tool}`;
     }),
     "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
@@ -303,6 +304,30 @@ function hasConflictingMcpAlias(ns: string, method: string, snapshot: CatalogSna
   return false;
 }
 
+function formatAdapterParamHint(adapter: ToolAdapterSpec, tool: LoadoutToolInfo | undefined): string {
+  const schema = tool?.parameters as { properties?: Record<string, unknown>; required?: unknown } | undefined;
+  const propKeys =
+    schema?.properties && typeof schema.properties === "object" ? Object.keys(schema.properties) : null;
+  const required = new Set(Array.isArray(schema?.required) ? schema.required.filter((x): x is string => typeof x === "string") : []);
+
+  if (adapter.positionalArgs && adapter.positionalArgs.length > 0) {
+    const pos = adapter.positionalArgs;
+    const posSet = new Set(pos);
+    const extraKeys = propKeys !== null ? propKeys.filter((k) => !posSet.has(k)) : [];
+    if (extraKeys.length === 0) return pos.join(", ");
+    const hasRequiredExtra = extraKeys.some((k) => required.has(k));
+    return `${pos.join(", ")}, ${hasRequiredExtra ? "opts" : "opts?"}`;
+  }
+  if (adapter.positionalArgKey) {
+    return adapter.positionalArgKey;
+  }
+  if (propKeys !== null) {
+    if (propKeys.length === 0) return "";
+    return required.size === 0 ? "opts?" : "args";
+  }
+  return adapter.inject === "cellEvidence" ? "" : "args";
+}
+
 function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string | undefined {
   const sName = scriptToolName(tool.name);
   const ns = namespaceOf(tool.name, snapshot);
@@ -313,16 +338,21 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
     return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true, forceExact)} (or tools.${sName}(args))`;
   }
   const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
+  const terminalNote = adapter?.kind === "terminal" ? " [terminal: seals cell]" : "";
   if (adapter?.namespace && adapter.method) {
-    const paramHint = adapter.positionalArgs?.join(", ") ?? adapter.positionalArgKey ?? "args";
-    return `// Call directly as ${adapter.namespace}.${adapter.method}(${paramHint}) (or tools.${sName}(args))`;
+    const paramHint = formatAdapterParamHint(adapter, tool);
+    const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
+    return `// Call directly as ${adapter.namespace}.${adapter.method}(${paramHint}) (or tools.${sName}(${toolsArg}))${terminalNote}`;
   }
   if (adapter?.global) {
-    const paramHint = adapter.positionalArgs?.join(", ") ?? adapter.positionalArgKey;
-    if (paramHint) {
-      return `// Call directly as ${adapter.global}(${paramHint}) (or tools.${sName}(args))`;
-    }
-    return `// Call directly as ${adapter.global}(args) (or tools.${sName}(args))`;
+    const paramHint = formatAdapterParamHint(adapter, tool);
+    const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
+    return `// Call directly as ${adapter.global}(${paramHint}) (or tools.${sName}(${toolsArg}))${terminalNote}`;
+  }
+  if (adapter?.kind === "terminal") {
+    const paramHint = formatAdapterParamHint(adapter, tool);
+    const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
+    return `// Call via tools.${sName}(${toolsArg})${terminalNote}`;
   }
   if (SHADOWED_BUILTIN_TOOLS.has(tool.name)) {
     const globalKey = tool.name === "bash" || tool.name === "powershell" ? "$" : tool.name;
@@ -416,13 +446,14 @@ function toolByName(rawName: string, snapshot: CatalogSnapshot): LoadoutToolInfo
   }
   if (aliased.length) return aliased[0];
 
+  const bound = findAdapterByCallKey(name, adaptersOf(snapshot));
+  if (bound) {
+    const hit = tools.find((t) => t.name === bound.tool || scriptToolName(t.name) === scriptToolName(bound.tool));
+    if (hit) return hit;
+  }
+
   const dot = name.indexOf(".");
   if (dot > 0) {
-    const bound = findAdapterByCallKey(name, adaptersOf(snapshot));
-    if (bound) {
-      const hit = tools.find((t) => t.name === bound.tool || scriptToolName(t.name) === scriptToolName(bound.tool));
-      if (hit) return hit;
-    }
     const res = resolveNamespace(name.slice(0, dot), snapshot, tools);
     const method = name.slice(dot + 1);
     return res?.$call(method) ?? res?.resolveMethod(method);
@@ -506,15 +537,22 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
   const tokens = scriptToolName(trimmed.toLowerCase()).split(/\s+/).filter(Boolean);
   const tools = callable(snapshot);
   const requestedNs = opts.namespace ?? inferredNs;
+  const adapters = adaptersOf(snapshot);
   const namespace = requestedNs === undefined ? undefined : resolveNamespace(requestedNs, snapshot, tools)?.namespace;
-  if (requestedNs !== undefined && namespace === undefined) return [];
+  const adapterNamespace =
+    requestedNs !== undefined && namespace === undefined && !inferredNs
+      ? adapters.some((a) => a.namespace === requestedNs && a.method)
+        ? requestedNs
+        : undefined
+      : undefined;
+  if (requestedNs !== undefined && namespace === undefined && adapterNamespace === undefined) return [];
 
   const compact = !opts.full;
   const ranked: Array<{ rank: number; intentBias: number; descWordHit: boolean; result: ToolSearchResult }> = [];
   const seen = new Set<string>();
   const qNorm = scriptToolName(trimmed.toLowerCase());
   const wordBoundaryRe = qNorm ? new RegExp(`(?:^|_)${escapeRegExp(qNorm)}(?:$|_)`) : null;
-  const wordPrefixRes = tokens.map((tok) => new RegExp(`(?:^|_)${escapeRegExp(tok)}`));
+  const wordPrefixRes = tokens.map((tok) => new RegExp(`(?:^|[\\s_.])${escapeRegExp(tok)}`));
   const descWordRes = tokens.map((tok) => new RegExp(`(?:^|[^a-z0-9_])${escapeRegExp(tok)}(?:$|[^a-z0-9_])`));
 
   for (const tool of [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
@@ -524,9 +562,11 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     if (tool.name === "codemode" && qNorm !== "codemode" && !opts.full) continue;
     const ns = namespaceOf(tool.name, snapshot);
     if (namespace !== undefined && namespace !== ns) continue;
+    const boundAdapter = findAdapterByTool(tool.name, adapters);
+    if (adapterNamespace !== undefined && boundAdapter?.namespace !== adapterNamespace) continue;
     const rawDesc = tool.description ?? "";
     const sName = scriptToolName(tool.name);
-    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adaptersOf(snapshot), snapshot);
+    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adapters, snapshot);
     const lowerName = sName.toLowerCase();
     const nsScript = ns ? scriptToolName(ns.toLowerCase()) : undefined;
     const shortNsLower = nsScript ? nsScript.replace(/^mcp__/, "") : "";
@@ -546,8 +586,11 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
         lowerName === normalizedLookup ||
         (shortNsLower && `${shortNsLower}.${shortMethodLower}` === normalizedLookup)),
     );
-    const nameHay = scriptToolName(`${tool.name} ${ns ?? ""}`.toLowerCase());
-    const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${rawDesc}`.toLowerCase());
+    const adapterHay = boundAdapter?.namespace && boundAdapter.method
+      ? `${boundAdapter.namespace}.${boundAdapter.method} ${boundAdapter.namespace}_${boundAdapter.method}`
+      : (boundAdapter?.global ?? "");
+    const nameHay = scriptToolName(`${tool.name} ${ns ?? ""} ${adapterHay}`.toLowerCase());
+    const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${adapterHay} ${rawDesc}`.toLowerCase());
     if (!exactCallMatch) {
       if (opts.nameOnly || opts.matchNameOnly) {
         if (!wordPrefixRes.every((re) => re.test(nameHay))) continue;
@@ -560,10 +603,27 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     // over pure namespace-name or description-only hits so queries like "code" do not
     // flood rank 1 with unrelated tools from `mcp__t3_code`.
     let rank = 5;
-    const methodMatchesPrefix = wordPrefixRes.every((re) => re.test(shortMethodLower));
-    const methodMatchesSub = tokens.every((token) => shortMethodLower.includes(token));
-    const nsMatchesExact = Boolean(nsScript && (qNorm === nsScript || qNorm === shortNsLower));
-    const nsMatchesSub = Boolean(nsScript && tokens.every((token) => nsScript.includes(token)));
+    const adapterHayLower = scriptToolName(adapterHay.toLowerCase());
+    const adapterNsLower = boundAdapter?.namespace ? scriptToolName(boundAdapter.namespace.toLowerCase()) : "";
+    const exposedMethodLower = boundAdapter?.method
+      ? scriptToolName(boundAdapter.method.toLowerCase())
+      : boundAdapter?.global
+        ? scriptToolName(boundAdapter.global.toLowerCase())
+        : "";
+    const methodMatchesPrefix =
+      wordPrefixRes.every((re) => re.test(shortMethodLower)) ||
+      Boolean(adapterHayLower && wordPrefixRes.every((re) => re.test(adapterHayLower)));
+    const methodMatchesSub =
+      tokens.every((token) => shortMethodLower.includes(token)) ||
+      Boolean(adapterHayLower && tokens.every((token) => adapterHayLower.includes(token)));
+    const nsMatchesExact = Boolean(
+      (nsScript && (qNorm === nsScript || qNorm === shortNsLower)) ||
+        (adapterNsLower && qNorm === adapterNsLower),
+    );
+    const nsMatchesSub = Boolean(
+      (nsScript && tokens.every((token) => nsScript.includes(token))) ||
+        (adapterNsLower && tokens.every((token) => adapterNsLower.includes(token))),
+    );
     let firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
     if (shortNsLower) {
       const nsPhraseRe = new RegExp(`\\b${shortNsLower.split("_").map(escapeRegExp).join("[\\s_-]+")}\\b`, "g");
@@ -577,12 +637,21 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
       const verbBeforeSubjectRe = tokens.length === 1
         ? new RegExp(`^(?:list|get|read|find|search|create|update|delete|set|watch|unwatch|link|unlink|comment|run)_${escapeRegExp(qNorm)}_`)
         : null;
-      const isSubjectPrefix = Boolean(subjectPrefixRe && subjectPrefixRe.test(shortMethodLower) && !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(shortMethodLower)));
-      if (lowerName === qNorm || shortMethodLower === qNorm) {
+      const isSubjectPrefix = Boolean(
+        subjectPrefixRe &&
+          ((subjectPrefixRe.test(shortMethodLower) && !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(shortMethodLower))) ||
+            (exposedMethodLower &&
+              subjectPrefixRe.test(exposedMethodLower) &&
+              !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(exposedMethodLower)))),
+      );
+      if (lowerName === qNorm || shortMethodLower === qNorm || (exposedMethodLower && exposedMethodLower === qNorm)) {
         rank = 0;
       } else if (isSubjectPrefix) {
         rank = 0.5;
-      } else if (wordBoundaryRe && wordBoundaryRe.test(shortMethodLower)) {
+      } else if (
+        wordBoundaryRe &&
+        (wordBoundaryRe.test(shortMethodLower) || (exposedMethodLower && wordBoundaryRe.test(exposedMethodLower)))
+      ) {
         rank = 1;
       } else if (methodMatchesPrefix) {
         rank = 2;
@@ -601,7 +670,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     const params = summarizeParamsInline(tool.parameters) || undefined;
     ranked.push({
       rank,
-      intentBias: tokens.length > 0 ? toolIntentBias(shortMethodLower) : 1,
+      intentBias: tokens.length > 0 ? Math.min(toolIntentBias(shortMethodLower), exposedMethodLower ? toolIntentBias(exposedMethodLower) : 2) : 1,
       descWordHit,
       result: wantNamesOnly
         ? { call: callExpr }
@@ -745,7 +814,8 @@ export function describeTool(name: string, snapshot: CatalogSnapshot, opts?: Des
   const tool = directTool ?? ffindFallback;
   if (!tool) {
     const trimmedName = name.trim();
-    if (trimmedName && globalDocs.has(trimmedName)) {
+    const defaultAdapterGlobalNames = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
+    if (trimmedName && globalDocs.has(trimmedName) && !defaultAdapterGlobalNames.has(trimmedName)) {
       return `${JSON.stringify(trimmedName)} is a built-in codemode global (not an MCP/external tool). Call help(${JSON.stringify(trimmedName)}) for its signature and usage.`;
     }
     const suggestions = searchTools(name, snapshot, { namesOnly: true, limit: 5 });
@@ -956,16 +1026,22 @@ function namespaceDoc(
     if (omittedCount > 0) {
       lines.push(`… (+${omittedCount} more; pass { limit } or { prefix, filter } to narrow)`);
     }
+    let notesTruncated = false;
     const noteParts = [resolution.description, resolution.instructions]
       .filter((s): s is string => Boolean(s && s.trim()))
       .map((s) => {
         const cleaned = s.trim().replace(/\s+/g, " ");
-        return cleaned.length > 240 ? `${cleaned.slice(0, 239).trimEnd()}…` : cleaned;
+        if (cleaned.length > 240) {
+          notesTruncated = true;
+          return `${cleaned.slice(0, 239).trimEnd()}…`;
+        }
+        return cleaned;
       });
+    const notesSuffix = notesTruncated ? " (truncated — pass { full: true } for complete server notes)" : "";
     return [
       `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
       lines.length > 0 ? lines.join("\n") : totalMatched > 0 ? `(limit=0; ${totalMatched} matching tools omitted)` : "(no matching tools)",
-      ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}`] : []),
+      ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}${notesSuffix}`] : []),
       `Use describeNamespace("${short}", { prefix?, filter?, namesOnly?, limit?, full?, structured? }) or describeTool("${short}.<method>", { signatureOnly?, argsOnly? }).`,
     ]
       .filter(Boolean)
@@ -1009,6 +1085,35 @@ export function describeNamespace(
   }
   const resolution = resolveNamespace(name, snapshot);
   if (!resolution) {
+    const trimmed = name.trim();
+    const liveNames = liveToolNameSet(snapshot);
+    const extAdapters = adaptersOf(snapshot).filter(
+      (a) => a.namespace === trimmed && a.method && isAdapterPresent(a, liveNames),
+    );
+    if (extAdapters.length > 0) {
+      if (opts?.structured) {
+        return {
+          namespace: trimmed,
+          shortName: trimmed,
+          found: true,
+          total: extAdapters.length,
+          matched: extAdapters.length,
+          shown: extAdapters.length,
+          omitted: 0,
+          tools: extAdapters.map((a) => {
+            const t = toolByName(a.tool, snapshot);
+            const params = t ? summarizeParamsInline(t.parameters) : "";
+            return {
+              name: a.method!,
+              call: adapterCallKey(a),
+              ...(params ? { params } : {}),
+              description: t?.description?.trim().replace(/\s+/g, " ") ?? "",
+            };
+          }),
+        };
+      }
+      return help(trimmed, snapshot);
+    }
     return opts?.structured
       ? { namespace: name, found: false, availableNamespaces: listLiveNamespacesData(snapshot) }
       : `No callable MCP namespace named ${JSON.stringify(name)}.\n${listLiveNamespacesText(snapshot)}`;
@@ -1089,7 +1194,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       });
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models")`,
-      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
+      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, page/page.put/page.list/page.pin, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
       `External tools: ${externalTools.join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => `${scriptToolName(ns)} (${nsCounts.get(ns)})`).join(", ") || "none"}`,
       mcpToolsLine,
@@ -1100,12 +1205,12 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   const nsSection =
     nsAdapters.length > 0
       ? [
-          `Extension namespace: ${topic}`,
+          `Extension namespace: ${topic} (call directly as ${topic}.<method>; use describeTool("${topic}.<method>") for full parameter & return schemas)`,
           ...nsAdapters.map((a) => {
             const t = toolByName(a.tool, snapshot);
-            const paramHint = a.positionalArgs?.join(", ") ?? a.positionalArgKey ?? "args";
-            const summary = compactFirstSentence(t?.description, 120);
-            return `- ${a.namespace}.${a.method}(${paramHint})${a.kind === "terminal" ? " [terminal]" : ""}${summary ? `: ${summary}` : ""}`;
+            const paramHint = formatAdapterParamHint(a, t);
+            const desc = t?.description?.trim().replace(/\s+/g, " ") ?? "";
+            return `- ${a.namespace}.${a.method}(${paramHint})${a.kind === "terminal" ? " [terminal]" : ""}${desc ? `: ${desc}` : ""}`;
           }),
         ].join("\n")
       : null;
@@ -1137,7 +1242,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   if (nsSection) {
     return nsSection;
   }
-  const adapterForTopic = findAdapterByCallKey(topic, adapters);
+  const adapterForTopic = findAdapterByCallKey(topic, adapters) ?? findAdapterByTool(topic, adapters);
   if (adapterForTopic) {
     if (!isAdapterPresent(adapterForTopic, liveNames)) {
       return `${topic} is not available in this environment (backing tool ${JSON.stringify(adapterForTopic.tool)} is not registered).`;
@@ -1150,14 +1255,19 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     const global = sameDefaultOwner ? globalDocs.get(topic) : undefined;
     const backingTool = toolByName(adapterForTopic.tool, snapshot);
     if (global && backingTool && backingTool.parameters !== undefined) {
-      // Direct adapters (notes/history) and new_context already carry complete live description + schema in toolDoc.
       if (adapterForTopic.kind === "direct") return toolDoc(backingTool, snapshot);
-      if (adapterForTopic.tool === "new_context") return `Terminal control (seals this cell).\n\n${toolDoc(backingTool, snapshot)}`;
       return `${global.join("\n")}\n\n${toolDoc(backingTool, snapshot)}`;
     }
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
-    if (backingTool) return toolDoc(backingTool, snapshot);
+    if (backingTool) {
+      if (adapterForTopic.kind === "terminal") return `Terminal control (seals this cell).\n\n${toolDoc(backingTool, snapshot)}`;
+      return toolDoc(backingTool, snapshot);
+    }
   } else if (!defaultAdapterGlobalNames.has(topic)) {
+    if (topic === "models.classify" || topic === "models.generateImages") {
+      const backing = toolByName(topic === "models.classify" ? "models_classify" : "models_generate_images", snapshot);
+      if (backing) return toolDoc(backing, snapshot);
+    }
     const global = globalDocs.get(topic);
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(topic));
   }

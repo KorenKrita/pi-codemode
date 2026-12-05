@@ -1220,7 +1220,6 @@ export class CellRunner {
           return dispatchAdapterGlobal(String(args[0] ?? ""), Array.isArray(args[1]) ? args[1] : []);
         case "ask":
         case "advisor":
-        case "new_context":
           return dispatchAdapterGlobal(op, args);
         case "keep_save":
           return triggerTerminalControl("keep_save", args);
@@ -2347,9 +2346,7 @@ export class CellRunner {
           const outcome = await runNestedTool("find", "find", raw);
           return finalizeFind("find", raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
-        case "notes":
-        case "history":
-          return dispatchAdapterGlobal(op, args);
+
 
         case "ffind": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};

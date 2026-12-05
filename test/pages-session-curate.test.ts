@@ -29,6 +29,14 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     const m2 = store.put(bigText, { label: "logs", sourceEntryId: "e-2", truncatedUpstream: true });
     expect(m2.id).toBe("p2");
 
+    // R5 #2 regression: backfillSourceEntriesFromEntries binds unbound pages via details.pageId/pageIds
+    const mUnbound = store.put("BACKFILL_OK", { label: "unbound" });
+    store.backfillSourceEntriesFromEntries([
+      { id: "e-backfill", type: "message", message: { role: "toolResult", details: { pageIds: [mUnbound.id] } } },
+    ]);
+    expect(store.read(mUnbound.id, {}, new Set(["e-backfill"]), new Set()).text).toBe("BACKFILL_OK");
+    expect(() => store.read(mUnbound.id, {}, new Set(["e-other"]), new Set())).toThrow(/not found or not visible/i);
+
     const rJson = store.read("@p1", { json: true }, new Set(["e-1", "e-2"]));
     expect((rJson.json as { tag: string }).tag).toBe("P2_JSON_OK");
     const rGrep = store.read("p2", { grep: "NEEDLE_251" }, new Set(["e-1", "e-2"]));
@@ -107,7 +115,7 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       { toolAdapters: adapters },
     );
     expect(loadout.description).toContain("ext.graft");
-    expect(loadout.description).toContain("ext.tree / ext.read / ext.graft");
+    expect(loadout.description).toContain("ext.tree / ext.read)");
     expect(loadout.indexedExternalTools.map((t) => t.scriptName)).toEqual(["ext.read", "ext.tree"]);
   });
 

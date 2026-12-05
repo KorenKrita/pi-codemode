@@ -41,7 +41,6 @@ export interface RawSettingsLike {
     undoStorage?: unknown;
     topLevelAsk?: unknown;
     topLevelAdvisor?: unknown;
-    topLevelNewContext?: unknown;
     toolAdapters?: unknown;
     allowUnsafeLinuxSurvive?: unknown;
     baseDir?: unknown;
@@ -186,7 +185,6 @@ export function resolveCodemodeConfig(
     fallback: {
       topLevelAsk: boolVal(env.PI_CODEMODE_TOP_LEVEL_ASK, cm.topLevelAsk),
       topLevelAdvisor: boolVal(env.PI_CODEMODE_TOP_LEVEL_ADVISOR, cm.topLevelAdvisor),
-      topLevelNewContext: boolVal(env.PI_CODEMODE_TOP_LEVEL_NEW_CONTEXT, cm.topLevelNewContext),
     },
     toolAdapters: parseToolAdapters(cm.toolAdapters),
     allowUnsafeLinuxSurvive: boolVal(env.PI_CODEMODE_ALLOW_UNSAFE_LINUX_SURVIVE, cm.allowUnsafeLinuxSurvive),

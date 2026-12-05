@@ -22,7 +22,7 @@ import { HOST_GLOBAL_NAMES } from "../src/source/index.ts";
 
 const piBuild = buildCodemodeLoadout satisfies (loadout: ToolLoadout) => CodemodeLoadout;
 const builtIns = ["read", "write", "edit", "bash", "powershell", "grep", "find", "ls"];
-const controls = ["ask_user_question", "advisor", "new_context"];
+const controls = ["ask_user_question", "advisor"];
 const continuedGuideline = `  Keep whitespace.\n${"Untruncated ".repeat(35)}  `;
 
 function fixture(): LoadoutInput {
@@ -75,14 +75,14 @@ describe("buildCodemodeLoadout", () => {
       .filter((name) => name !== "codemode").sort();
     expect(buildCodemodeLoadout(loadout, { branchHistoricalToolNames: historical }).hiddenDeclarations).toEqual(hidden);
     for (const [flag, name] of [
-      ["topLevelAsk", "ask_user_question"], ["topLevelAdvisor", "advisor"], ["topLevelNewContext", "new_context"],
+      ["topLevelAsk", "ask_user_question"], ["topLevelAdvisor", "advisor"],
     ] as const) {
       expect(buildCodemodeLoadout(loadout, {
         branchHistoricalToolNames: historical, fallback: { [flag]: true },
       }).hiddenDeclarations).toEqual(hidden.filter((key) => key !== name));
     }
     expect(buildCodemodeLoadout(loadout, {
-      fallback: { topLevelAsk: true, topLevelAdvisor: true, topLevelNewContext: true },
+      fallback: { topLevelAsk: true, topLevelAdvisor: true },
     }).hiddenDeclarations.filter((name) => controls.includes(name))).toEqual([]);
   });
 
@@ -599,7 +599,7 @@ declare const tools: {
     expect(help("state", bareSnap)).not.toContain("await advisor(");
     expect(help("state", bareSnap)).toContain("await keep.save(");
     expect(help("ask", bareSnap)).toContain("not available in this environment");
-    expect(help("notes", bareSnap)).toContain("not available in this environment");
+    expect(help("advisor", bareSnap)).toContain("not available in this environment");
 
     const merged = parseToolAdapters([
       { tool: "advisor", disabled: true },
@@ -618,11 +618,11 @@ declare const tools: {
     const invalidGlobal = parseToolAdapters([
       { tool: "ask_user_question", global: "not a function" },
       { tool: "advisor", global: "read" },
-      { tool: "new_context", global: "ask" },
+      { tool: "custom_tool", kind: "direct", global: "ask" },
     ]);
     expect(invalidGlobal.find((a) => a.tool === "ask_user_question")?.global).toBe("ask");
     expect(invalidGlobal.find((a) => a.tool === "advisor")?.global).toBe("advisor");
-    expect(invalidGlobal.find((a) => a.tool === "new_context")?.global).toBe("new_context");
+    expect(invalidGlobal.find((a) => a.tool === "custom_tool")?.global).toBeUndefined();
 
     const renamed = parseToolAdapters([
       { tool: "ask_user_question", global: "prompt" },
@@ -668,7 +668,11 @@ declare const tools: {
     expect(doc).toContain('mcp("demo").$call("then", args)');
   });
 
-  test("help(notes/history/grep/find/ffind) surfaces concrete parameter schemas instead of undefined type stubs", () => {
+  test("help(custom direct adapter/grep/find/ffind) surfaces concrete parameter schemas instead of undefined type stubs", () => {
+    const adapters = parseToolAdapters([
+      { tool: "notes", global: "notes", kind: "direct" },
+      { tool: "history", global: "history", kind: "direct", readOnly: true },
+    ]);
     const snap: CatalogSnapshot = {
       callable: [
         { name: "grep", description: "Search content", parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] } },
@@ -676,6 +680,7 @@ declare const tools: {
         { name: "notes", description: "Read or update notebook.", parameters: { type: "object", properties: { sections: { type: "object" }, reviewed: { type: "boolean" } } } },
         { name: "history", description: "Search earlier conversation.", parameters: { type: "object", properties: { query: { type: "string" }, list: { type: "boolean" } } } },
       ],
+      toolAdapters: adapters,
     };
     const notesHelp = help("notes", snap);
     expect(notesHelp).toContain("sections?:");
@@ -766,6 +771,7 @@ declare const tools: {
 
   test("help() index lists extension namespaces in control, uses ns.method for grouped adapters, and excludes terminal controls from External tools", () => {
     const adapters = parseToolAdapters([
+      { tool: "notes", global: "notes", kind: "direct" },
       { tool: "acm_tree", namespace: "acm", method: "tree", kind: "direct", readOnly: true },
       { tool: "acm_path", namespace: "acm", method: "path", kind: "direct", readOnly: true },
       { tool: "acm_read", namespace: "acm", method: "read", kind: "direct", positionalArgs: ["ref"], readOnly: true },
@@ -778,11 +784,11 @@ declare const tools: {
         { name: "ask_user_question", description: "Ask user." },
         { name: "notes", description: "Read or update notebook." },
         { name: "session_search", description: "Search past sessions." },
-        { name: "acm_tree", description: "Map branches." },
-        { name: "acm_path", description: "Walk causal ancestry." },
-        { name: "acm_read", description: "Read verbatim node." },
-        { name: "acm_search", description: "Search branches." },
-        { name: "acm_graft", description: "Graft onto node." },
+        { name: "acm_tree", description: "Map branches.", parameters: { type: "object", properties: {} } },
+        { name: "acm_path", description: "Walk causal ancestry. Pass { view: 'turns' } for compact view.", parameters: { type: "object", properties: { view: { type: "string" } } } },
+        { name: "acm_read", description: "Read verbatim node.", parameters: { type: "object", properties: { ref: { type: "string" }, limit: { type: "integer" } }, required: ["ref"] } },
+        { name: "acm_search", description: "Search branches.", parameters: { type: "object", properties: { query: { type: "string" }, scope: { type: "string" } }, required: ["query"] } },
+        { name: "acm_graft", description: "Graft onto node. Commits atomically; keeps codemode VM alive unless clearVm: true.", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" }, clearVm: { type: "boolean" } }, required: ["to", "payload"] } },
         { name: "custom_gate", description: "Terminal gate." },
       ],
       toolAdapters: adapters,
@@ -800,8 +806,82 @@ declare const tools: {
     expect(externalLine).not.toContain("ask_user_question");
     expect(externalLine).not.toContain("custom_gate");
 
-    // Namespace detail & state terminal docs remain intact
-    expect(help("acm", snap)).toContain("- acm.graft(to, payload) [terminal]");
-    expect(help("state", snap)).toContain("- await acm.graft(");
+    // Namespace detail exposes schema-aware signatures & full untruncated descriptions
+    const acmHelp = help("acm", snap);
+    expect(acmHelp).toContain("- acm.tree(): Map branches.");
+    expect(acmHelp).toContain("- acm.path(opts?): Walk causal ancestry. Pass { view: 'turns' } for compact view.");
+    expect(acmHelp).toContain("- acm.read(ref, opts?): Read verbatim node.");
+    expect(acmHelp).toContain("- acm.search(query, opts?): Search branches.");
+    expect(acmHelp).toContain("- acm.graft(to, payload, opts?) [terminal]: Graft onto node. Commits atomically; keeps codemode VM alive unless clearVm: true.");
+    expect(describeTool("acm.read", snap)).toContain("Call directly as acm.read(ref, opts?)");
+    expect(help("state", snap)).toContain("- await acm.graft(to, payload, opts?)");
   });
-});
+
+  test("R1 regressions: describeTool resolves global aliases, loadout excludes terminal from direct values, help/describeTool show terminal marker and clean 0-arg hints", () => {
+    const adapters = parseToolAdapters([
+      { tool: "ping_backend", global: "ping", kind: "direct" },
+      { tool: "req_extra", namespace: "ext", method: "run", kind: "direct", positionalArgs: ["id"] },
+      { tool: "acm_tree", namespace: "acm", method: "tree", kind: "direct", readOnly: true },
+      { tool: "acm_graft", namespace: "acm", method: "graft", kind: "terminal", positionalArgs: ["to", "payload"] },
+      { tool: "term_bare", kind: "terminal", inject: "none", responseFormat: "raw" },
+    ]);
+    const snap: CatalogSnapshot = {
+      callable: [
+        { name: "ask_user_question", description: "Ask user.", parameters: { type: "object", properties: { questions: { type: "array" } }, required: ["questions"] } },
+        { name: "ping_backend", description: "Ping server.", parameters: { type: "object", properties: {} } },
+        { name: "req_extra", description: "Run op.", parameters: { type: "object", properties: { id: { type: "string" }, mode: { type: "string" } }, required: ["id", "mode"] } },
+        { name: "acm_tree", description: "Map tree.", parameters: { type: "object", properties: {} } },
+        { name: "acm_graft", description: "Graft branch.", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" }, clearVm: { type: "boolean" } }, required: ["to", "payload"] } },
+        { name: "term_bare", description: "Bare terminal.", parameters: { type: "object", properties: { dryRun: { type: "boolean" } } } },
+      ],
+      toolAdapters: adapters,
+    };
+
+    expect(describeTool("ping", snap)).toContain("Call directly as ping() (or tools.ping_backend())");
+    expect(describeTool("ask", snap)).toContain("Call directly as ask(questions)");
+    expect(describeTool("acm.graft", snap)).toContain("[terminal: seals cell]");
+    expect(help("acm_graft", snap)).toContain("Terminal control (seals this cell).");
+    expect(help("state", snap)).toContain("- await tools.term_bare(opts?)");
+    expect(describeTool("term_bare", snap)).toContain("Call via tools.term_bare(opts?) [terminal: seals cell]");
+    expect(help("ext", snap)).toContain("- ext.run(id, opts): Run op.");
+    expect(searchTools("ext", snap, { matchNameOnly: true }).map((h) => h.call)).toEqual(["ext.run"]);
+    expect(searchTools("", snap, { namespace: "acm" }).map((h) => h.call)).toEqual(["acm.graft", "acm.tree"]);
+    expect(searchTools("pin", snap, { matchNameOnly: true }).map((h) => h.call)).toEqual(["ping"]);
+
+    // Non-overlapping backing names still match & rank cleanly via adapter namespace/global aliases
+    const aliasAdapters = parseToolAdapters([
+      { tool: "ask_user_question", disabled: true },
+      { tool: "health_check", global: "zenith", kind: "direct" },
+      { tool: "backend_op", namespace: "ctx", method: "inspect", kind: "direct" },
+    ]);
+    const aliasSnap: CatalogSnapshot = {
+      callable: [
+        { name: "health_check", description: "Check service status." },
+        { name: "backend_op", description: "Inspect node." },
+        { name: "unrelated_doc", description: "Mentions zenith in prose." },
+      ],
+      toolAdapters: aliasAdapters,
+    };
+    expect(searchTools("zen", aliasSnap, { matchNameOnly: true }).map((h) => h.call)).toEqual(["zenith"]);
+    expect(searchTools("zen", aliasSnap).map((h) => h.call)).toContain("zenith");
+    expect(searchTools("ctx", aliasSnap, { matchNameOnly: true }).map((h) => h.call)).toEqual(["ctx.inspect"]);
+    expect(searchTools("ctx.in", aliasSnap, { matchNameOnly: true }).map((h) => h.call)).toEqual(["ctx.inspect"]);
+    expect(
+      searchTools("inspect", {
+        callable: [...aliasSnap.callable, { name: "other_inspect_v2", description: "Other tool." }],
+        toolAdapters: aliasAdapters,
+      }).map((h) => h.call)[0],
+    ).toBe("ctx.inspect");
+    expect(describeTool("ask", aliasSnap)).toContain('No callable tool named "ask"');
+    // R6 disclosure checks: help("page.*"), help() lists page, describeNamespace("acm") works
+    expect(help(undefined, snap)).toContain("page/page.put/page.list/page.pin");
+    expect(help("page.put", snap)).toContain("PageMeta");
+    expect(help("page.list", snap)).toContain("List visible session L2 pages");
+    expect(help("page.pin", snap)).toContain("Pin (default true)");
+    expect(describeNamespace("acm", snap)).toContain("Extension namespace: acm");
+
+    const desc = buildCoreCodemodeDescription(new Set(snap.callable.map((t) => t.name)), adapters);
+    expect(desc).toContain("Terminal controls (ask / acm.graft / tools.term_bare / keep.save) seal immediately.");
+    expect(desc).toContain("both return unwrapped values; ping(...) is also a direct global; ext.run; acm.tree)");
+    expect(desc).not.toContain("acm.tree / acm.graft)");
+  });});

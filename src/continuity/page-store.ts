@@ -230,12 +230,12 @@ export class PageStore {
       }
       const d = e.message.details;
       if (d && typeof d === "object") {
-        if (typeof d.pageId === "string" && /^@?pd+$/i.test(d.pageId)) {
+        if (typeof d.pageId === "string" && /^@?p\d+$/i.test(d.pageId)) {
           entryByPageId.set(d.pageId.replace(/^@/, "").toLowerCase(), e.id);
         }
         if (Array.isArray(d.pageIds)) {
           for (const raw of d.pageIds) {
-            if (typeof raw === "string" && /^@?pd+$/i.test(raw)) {
+            if (typeof raw === "string" && /^@?p\d+$/i.test(raw)) {
               entryByPageId.set(raw.replace(/^@/, "").toLowerCase(), e.id);
             }
           }

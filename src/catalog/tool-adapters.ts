@@ -1,7 +1,7 @@
 export type ToolInjectMode = "none" | "callMeta" | "cellEvidence";
-export type ToolResponseFormat = "raw" | "dialogEnvelope" | "appendVars";
+export type ToolResponseFormat = "raw" | "dialogEnvelope";
 export type ToolReadOnlyRule = boolean | { readonly whenAbsent: readonly string[] };
-export type ToolFallbackKey = "topLevelAsk" | "topLevelAdvisor" | "topLevelNewContext";
+export type ToolFallbackKey = "topLevelAsk" | "topLevelAdvisor";
 
 export interface ToolAdapterSpec {
   /** Backing Pi tool name (e.g. "ask_user_question", "advisor", "acm_graft"). */
@@ -54,27 +54,6 @@ export const DEFAULT_TOOL_ADAPTERS: readonly ToolAdapterSpec[] = [
     responseFormat: "raw",
     fallbackKey: "topLevelAdvisor",
     stateDoc: "- await advisor(): forwards cell outputs + effect ledger to advisor and returns its reply as the cell result",
-  },
-  {
-    tool: "new_context",
-    global: "new_context",
-    kind: "terminal",
-    inject: "none",
-    responseFormat: "appendVars",
-    fallbackKey: "topLevelNewContext",
-    stateDoc: "- await new_context(opts): terminal control (seals cell); schedules a structured context rollover (use help(\"new_context\") or describeTool(\"new_context\") for active parameters)",
-  },
-  {
-    tool: "notes",
-    global: "notes",
-    kind: "direct",
-    readOnly: { whenAbsent: ["sections", "replaceAll", "reviewed"] },
-  },
-  {
-    tool: "history",
-    global: "history",
-    kind: "direct",
-    readOnly: true,
   },
 ];
 
@@ -144,11 +123,11 @@ function isValidInject(val: unknown): val is ToolInjectMode {
 }
 
 function isValidResponseFormat(val: unknown): val is ToolResponseFormat {
-  return val === "raw" || val === "dialogEnvelope" || val === "appendVars";
+  return val === "raw" || val === "dialogEnvelope";
 }
 
 function isValidFallbackKey(val: unknown): val is ToolFallbackKey {
-  return val === "topLevelAsk" || val === "topLevelAdvisor" || val === "topLevelNewContext";
+  return val === "topLevelAsk" || val === "topLevelAdvisor";
 }
 
 function parseReadOnlyRule(val: unknown): ToolReadOnlyRule | undefined {

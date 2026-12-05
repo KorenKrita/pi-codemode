@@ -382,6 +382,10 @@ describe("ArgRepairEngine", () => {
     expect(resDenied.action).toBe("suggest");
 
     // 4. Conditional `notes` adapter writing `sections` -> NEVER auto-replayed!
+    const notesAdapters = [
+      ...DEFAULT_TOOL_ADAPTERS,
+      { tool: "notes", global: "notes", kind: "direct" as const, readOnly: { whenAbsent: ["sections", "replaceAll", "reviewed"] } },
+    ];
     const resNotesWrite = await engine.attemptRepair({
       meta: {
         name: "notes",
@@ -391,7 +395,7 @@ describe("ArgRepairEngine", () => {
       rawArgs: { Task: "t1" },
       validationError: "unknown Task",
       hooks,
-      adapters: DEFAULT_TOOL_ADAPTERS,
+      adapters: notesAdapters,
     });
     expect(resNotesWrite.action).toBe("suggest");
     expect(resNotesWrite.risk).toBe("write");
@@ -1108,7 +1112,10 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
       rawArgs: { section: { State: "ok" } },
       validationError: "unknown section",
       hooks,
-      adapters: DEFAULT_TOOL_ADAPTERS,
+      adapters: [
+        ...DEFAULT_TOOL_ADAPTERS,
+        { tool: "notes", global: "notes", kind: "direct" as const, readOnly: { whenAbsent: ["sections", "replaceAll", "reviewed"] } },
+      ],
     });
     expect(rNotes.action).toBe("suggest");
     expect(rNotes.risk).toBe("write");

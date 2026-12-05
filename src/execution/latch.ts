@@ -55,7 +55,7 @@ export class CellAdmissionController {
   }
 }
 
-export type TerminalControlKind = "ask" | "advisor" | "new_context" | "keep_save" | (string & {});
+export type TerminalControlKind = "ask" | "advisor" | "keep_save" | (string & {});
 
 export interface BatchLatchRecord {
   assistantEntryId: string;

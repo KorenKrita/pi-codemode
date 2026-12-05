@@ -688,6 +688,10 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
         jobManager,
         batchLatch: new AssistantBatchLatch(),
         sessionKvStore: new Map(),
+        toolAdapters: [
+          { tool: "history", global: "history", kind: "direct", readOnly: true },
+          { tool: "notes", global: "notes", kind: "direct", readOnly: { whenAbsent: ["sections", "replaceAll", "reviewed"] } },
+        ],
         getCatalogSnapshot: () => ({ callable: [] }),
         getActiveKeepHelpers: () => new Map(),
         appendKeepEntry: () => {},

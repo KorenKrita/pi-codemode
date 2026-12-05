@@ -58,7 +58,6 @@ All options live under `codemode` (with optional environment variable overrides)
 | `undoStorage` | `PI_CODEMODE_UNDO_STORAGE` | `"memory"` | Undo preimage storage: `"memory"` (RAM only) \| `"encrypted-disk"` (AES-256-GCM persisted across restarts) |
 | `topLevelAsk` | `PI_CODEMODE_TOP_LEVEL_ASK` | `false` | Keep `ask_user_question` declared as a top-level tool |
 | `topLevelAdvisor` | `PI_CODEMODE_TOP_LEVEL_ADVISOR` | `false` | Keep `advisor` declared as a top-level tool |
-| `topLevelNewContext` | `PI_CODEMODE_TOP_LEVEL_NEW_CONTEXT` | `false` | Keep `new_context` declared as a top-level tool |
 | `toolAdapters` | — | built-in defaults | Customize, rename, or disable direct/terminal tool adapters |
 | `allowUnsafeLinuxSurvive` | `PI_CODEMODE_ALLOW_UNSAFE_LINUX_SURVIVE` | `false` | Allow `.survive(true)` under Linux systemd scopes |
 | `baseDir` | `PI_CODING_AGENT_DIR` | `$PI_CODING_AGENT_DIR/codemode` (else `~/.pi/agent/codemode`) | Runtime state root (snapshots, undo, library, jobs, classify cache, telemetry) |

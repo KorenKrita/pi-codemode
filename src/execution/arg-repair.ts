@@ -89,7 +89,6 @@ const HARD_EXCLUDED_TOOLS = new Set([
   "ls",
   "ask_user_question",
   "advisor",
-  "new_context",
 ]);
 
 const STATIC_READ_ONLY_TOOLS = new Set([

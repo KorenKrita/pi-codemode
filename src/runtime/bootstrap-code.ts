@@ -1605,9 +1605,8 @@ export const PRELUDE_SOURCE = `
       },
     ),
     recycle: () => callHost("recycle", []),
-    ask: (questions) => callHost("ask", [questions]),
+    ask: (...args) => callHost("ask", args),
     advisor: (...args) => callHost("advisor", args),
-    new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
     jobs: async (opts) => {
       assertPlainOpts("jobs", opts, "jobs(opts?) requires an object ({ running?, status? })");
@@ -1801,8 +1800,7 @@ export const PRELUDE_SOURCE = `
       return callHost("describeNamespace", normOpts === undefined ? (name === undefined ? [] : [name]) : [name, normOpts]);
     },
     personal: personalProxy,
-    notes: (args) => callHost("notes", [args]),
-    history: (args) => callHost("history", [args]),
+
   };
 
   const helpTargetNames = new WeakMap();

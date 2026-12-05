@@ -105,7 +105,7 @@ function renderEnum(values: unknown[]): string {
   const unique = [...new Set(values.map(literal))];
   if (unique.length <= MAX_ENUM_LITERALS) return union(unique);
   const head = unique.slice(0, 8).join(" | ");
-  return `${head} | string /* +${unique.length - 8} more enum values */`;
+  return `${head} | string /* +${unique.length - 8} more enum values; call describeTool.schema(name) */`;
 }
 
 const PRIORITY_RETURN_KEYS = new Set([

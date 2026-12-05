@@ -41,7 +41,6 @@ export function namespaceName(namespace: CatalogNamespace | undefined): string |
 export interface FallbackConfig {
   topLevelAsk?: boolean;
   topLevelAdvisor?: boolean;
-  topLevelNewContext?: boolean;
 }
 
 export interface LoadoutBuildOptions {
@@ -85,7 +84,7 @@ export function buildCoreCodemodeDescription(
   const activeDirectGlobals = adapters.filter((a) => a.kind === "direct" && a.global && isAdapterLive(a, liveToolNames));
   const activeNsMap = new Map<string, string[]>();
   for (const a of adapters) {
-    if (a.namespace && a.method && isAdapterLive(a, liveToolNames)) {
+    if (a.kind !== "terminal" && a.namespace && a.method && isAdapterLive(a, liveToolNames)) {
       const list = activeNsMap.get(a.namespace) ?? [];
       if (!list.includes(a.method)) list.push(a.method);
       activeNsMap.set(a.namespace, list);
@@ -126,7 +125,7 @@ export function buildCoreCodemodeDescription(
   return [
     `Run JavaScript with tools/mcp and $; ${fileAndSearchTools}; preview, table, diff, vars, ${hasAsk ? "ask, " : ""}keep.`,
     `Sandboxed QuickJS (not Node/Bun: no fetch, Buffer, process, require, setTimeout, Intl). All I/O${hasAnySearch ? ", search" : ""} & formatting helpers are async — use await.`,
-    '- Read: await read(path, { offset?, limit?, lineNumbers?, attach?, includeData? }) -> string (text) | { text, attached, images } (images attach natively; whole-file text preserves BOM & CRLF while slices/lineNumbers normalize CRLF to LF); read.json(path); read.lines(path, startLine?, endLine? | { offset?, limit?, lineNumbers? }); read.hex(path, { offsetBytes?, maxBytes? }).',
+    '- Read: await read(path, { offset?, limit?, lineNumbers?, attach?, includeData? }) -> string (text) | { text, attached, images } (images attach natively; whole-file text preserves BOM & CRLF while slices/lineNumbers normalize CRLF to LF); read.json(path); read.lines(path, startLine?, endLine? | { offset?, limit?, lineNumbers? }) -> string[]; read.hex(path, { offsetBytes?, maxBytes? }) -> string.',
     '- Write & edit: await write(path, content, { expectedHash? }) (creates parent dirs; expectedHash guards with prior SHA-256 or "absent"; write.json / write.bytes / write.base64); await edit(path, old, new | [[old, new], ...]) (unique matches in original text; matches raw EOL literally — use \\r\\n or modify() on CRLF); await modify(path, lfText => nextLf) (LF without BOM; preserves BOM & per-line EOL); await undo(path, steps?) / undo.list(path?); await trash(path, { ignoreMissing? }) (throws ENOENT unless ignoreMissing: true).',
     ...(searchParts.length > 0 ? [`- Search: ${searchParts.join("; ")}.`] : []),
     `- Shell ($): await $(cmd) or await $\`... \${arg}\` (leave \${arg} unquoted for safe quoting; $.raw(frag) for raw syntax). Lazy: nothing launches until awaited, and each await runs a new job (save the resolved handle to re-observe). Nonzero exit throws EXIT_NONZERO (err.exitCode, err.output [last 8 KiB], err.truncated, err.outputBytes, err.outputLogPath); chain .nothrow() to return { exitCode, output }. Chain .cwd(dir), .timeout(ms) (also raises sync wait up to 30m & default cell wall timeout when .waitFor()/.background() omitted), .quiet() (output is captured by default; .quiet() blanks .output/.stdout & redacts logs/errors/wakeups while handle.tail()/waitFor() stay readable), .survive(), .waitFor(ms), and .text() | .lines() | .json() (return JobHandle if still running past window [default 45s]). Captures 64 KiB UTF-8 (over 64 KiB keeps head+tail & outputLogPath, full log on disk up to 1 MiB; redirect >1 MiB/binary output to a file).${shellSearchNote}`,

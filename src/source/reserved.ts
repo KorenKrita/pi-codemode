@@ -27,7 +27,6 @@ export const HOST_GLOBAL_NAMES = [
   "recycle",
   "ask",
   "advisor",
-  "new_context",
   "keep",
   "jobs",
   "job",
@@ -47,8 +46,6 @@ export const HOST_GLOBAL_NAMES = [
   "describeNamespace",
   "ALL_TOOLS",
   "personal",
-  "notes",
-  "history",
 ] as const;
 
 export const HOST_GLOBAL_NAME_SET: ReadonlySet<string> = new Set(HOST_GLOBAL_NAMES);

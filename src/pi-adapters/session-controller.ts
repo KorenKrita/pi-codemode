@@ -679,6 +679,13 @@ export class SessionController {
         this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? null;
         this.lastCheckpoint = undefined;
         this.sessionKvStore.resetOverlay();
+        if (this.activeContextHash.context) {
+          const keepMap = projectActiveKeepHelpers(this.extractKeepEntries(this.latestBranchEntries));
+          this.activeContextHash.context = {
+            ...this.activeContextHash.context,
+            branchHelpersHash: computeBranchHelpersHash(keepMap),
+          };
+        }
         return this.vm;
       }
       // Branch switched without preserveVm opt-in: dispose the departed branch's VM to prevent leakage.
@@ -1215,10 +1222,6 @@ export class SessionController {
       };
     }
 
-    if (adapter.responseFormat === "appendVars") {
-      // Sync live vars inventory BEFORE invoking rollover tool so synchronous rollover hooks see current bindings.
-      this.cachedVarsInventoryLine = formatVarsInventoryLine(req.vars);
-    }
 
     if (adapter.responseFormat === "dialogEnvelope") {
       try {
@@ -1290,20 +1293,6 @@ export class SessionController {
       .join("\n");
     const isErr = Boolean((outcome as { isError?: boolean }).isError);
 
-    if (adapter.responseFormat === "appendVars") {
-      const status = typeof resultObj?.details?.status === "string" ? resultObj.details.status : undefined;
-      const shouldAppendVars =
-        status !== undefined
-          ? !isErr && status === "scheduled"
-          : !isErr && !/^new_context\s+refused\b/i.test(text.trim());
-      const varInventory = formatVarsInventoryList(req.vars, false) || "none";
-      return {
-        text: shouldAppendVars
-          ? `${text}\n[Live VM variables at rollover (verify with vars() after resume or branch switch): ${varInventory}]`
-          : text,
-        isError: isErr,
-      };
-    }
 
     return {
       text: text || `(${adapterCallKey(adapter)} returned no text)`,
@@ -1333,8 +1322,10 @@ export class SessionController {
       }
     }
 
+    const liveIds = new Set(this.latestBranchEntries.map((e) => e.id));
     const byId = new Map<string, RawBranchEntry>();
-    for (const entry of this.latestBranchEntries) {
+    const allEntries = this.sessionManagerRef?.getEntries?.();
+    for (const entry of allEntries && allEntries.length > 0 ? allEntries : this.latestBranchEntries) {
       byId.set(entry.id, entry);
     }
 
@@ -1351,7 +1342,12 @@ export class SessionController {
 
       const committed = await this.coordinator.commitCheckpoint(stagedEntry.prepared, entryId);
       if (committed.kind === "committed") {
-        if (stagedEntry.vmGeneration === this.vmGeneration && callId === this.latestCellCallId && !stagedEntry.prepared.dataOnly) {
+        if (
+          liveIds.has(entryId) &&
+          stagedEntry.vmGeneration === this.vmGeneration &&
+          callId === this.latestCellCallId &&
+          !stagedEntry.prepared.dataOnly
+        ) {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {

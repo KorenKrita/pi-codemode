@@ -510,21 +510,16 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(keepRes.isError).toBe(false);
       expect(keepRes.content[0].text).toContain("Saved helper \"double\"");
 
-      // B4-A9: new_context() syncs cachedVarsInventoryLine BEFORE calling ctx.executeTool("new_context")
+      // B4-A9: cachedVarsInventoryLine stays updated after a normal cell
       const ncRes = await codemodeTool.execute(
         "cm-nc",
-        { code: "const freshVar = 999; await tools.new_context({});" },
+        { code: "const freshVar = 999; return freshVar;" },
         undefined,
         undefined,
-        makeCtx("leaf-1", {
-          new_context: async () => {
-            varsSeenDuringNewContext = controller.getCachedVarsInventoryLine();
-            return { result: { content: [{ type: "text", text: "rollover ok" }] }, isError: false, durationMs: 1 };
-          },
-        }),
+        makeCtx("leaf-1"),
       );
       expect(ncRes.isError).toBe(false);
-      expect(varsSeenDuringNewContext).toContain("freshVar");
+      expect(controller.getCachedVarsInventoryLine()).toContain("freshVar");
 
       // B4-B10: ask() throwing inside ctx.executeTool normalizes to structured not_displayed instead of crashing
       const askRes = await codemodeTool.execute(
@@ -1210,6 +1205,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         jobManager: jm,
         batchLatch: new AssistantBatchLatch(),
         sessionKvStore: new Map(),
+        toolAdapters: [{ tool: "notes", global: "notes", kind: "direct" }],
         getCatalogSnapshot: () => ({
           callable: [
             { name: "read", description: "Wrapped built-in read." },
@@ -1222,6 +1218,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
             { name: "mcp__t3_code__t3_thread_interrupt", description: "Interrupt a thread after you read its state." },
           ],
           getExposure: () => "deferred",
+          toolAdapters: [{ tool: "notes", global: "notes", kind: "direct" }],
         }),
         getActiveKeepHelpers: () => activeKeep,
         appendKeepEntry: (entry) => {
@@ -1544,7 +1541,7 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "const killedSnap = await sleeper.kill();",
           "const exitedSnap = await (await $('echo v9-done').nothrow()).status();",
           "return {",
-          "  notesHasDirectCall: notesDoc.includes('Call directly as notes(args)'),",
+          "  notesHasDirectCall: notesDoc.includes('Call directly as notes('),",
           "  mcpHasCall: mcpDoc.includes('Call via mcp(\"t3_code\").t3_project_read(args)'),",
           "  sleeperHasDetachedFalse: 'detached' in sleeper,",
           "  killedFlag: killedSnap.killed,",
