@@ -776,6 +776,7 @@ export class SessionController {
     code: string,
     signal: AbortSignal | undefined,
     ctx: ExtensionToolContext,
+    description?: string,
   ): Promise<RunCodemodeCellResult> {
     this.syncSessionMeta(ctx);
     const assistantEntryId = findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId);
@@ -992,6 +993,7 @@ export class SessionController {
         toolCallId,
         assistantEntryId,
         source: code,
+        description,
         signal,
         defaultWaitForMs: this.config.defaultWaitForMs,
       });

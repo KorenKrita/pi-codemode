@@ -93,7 +93,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         };
       },
       async execute(toolCallId, params, signal, _onUpdate, ctx) {
-        const res = await controller.executeCodemodeCall(toolCallId, params.code, signal, ctx);
+        const res = await controller.executeCodemodeCall(toolCallId, params.code, signal, ctx, params.description);
         const content: Array<
           { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
         > = [{ type: "text", text: res.text }];

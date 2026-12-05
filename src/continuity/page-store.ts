@@ -66,8 +66,12 @@ function normalizePageId(raw: string): string {
 }
 
 function makePreview(text: string): string {
-  const first = text.replace(/\r\n?/g, "\n").trim().split("\n").find((l) => l.trim().length > 0) ?? "";
-  const compact = first.replace(/\s+/g, " ").trim();
+  const lines = text.replace(/\r\n?/g, "\n").trim().split("\n");
+  const meaningful = lines.find((l) => {
+    const t = l.trim();
+    return t.length > 0 && t !== "<console_output>" && t !== "</console_output>" && t !== "{" && t !== "[" && t !== "}" && t !== "]";
+  }) ?? lines.find((l) => l.trim().length > 0) ?? "";
+  const compact = meaningful.replace(/\s+/g, " ").trim();
   return compact.length > 90 ? `${compact.slice(0, 89)}…` : compact;
 }
 
@@ -268,7 +272,7 @@ export class PageStore {
       const flags = [m.pinned ? "pinned" : "", m.truncatedUpstream ? "partial-upstream" : ""].filter(Boolean).join(",");
       lines.push(`- ${m.ref} [${m.label}${flags ? ` · ${flags}` : ""}] (${m.chars} chars): ${m.preview}`);
     }
-    lines.push("Use await page(\"pN\", { offset?, limit?, grep?, json? }) to inspect any page.");
+    lines.push("Use await page(\"pN\", { grep?, offset?, limit?, json? }) to inspect any page directly without re-reading disk.");
     lines.push("</active_pages>");
     return lines.join("\n");
   }

@@ -34,6 +34,8 @@ describe("Phase 2: L2 PageStore (@pN) & programmable session surface", () => {
     expect(blk).toContain("@p1");
     expect(blk).toContain("pinned");
     expect(blk).toContain("partial-upstream");
+    const mWrap = store.put("<console_output>\n=== billing.log (1400 lines) ===\nline1\n</console_output>", { label: "Read all three files" });
+    expect(mWrap.preview).toBe("=== billing.log (1400 lines) ===");
 
     // context_edit(null) hiding blocks reads and removes from active pages block
     expect(() => store.read("p1", {}, new Set(["e-1", "e-2"]), new Set(["e-1"]))).toThrow(/not found|not visible/i);

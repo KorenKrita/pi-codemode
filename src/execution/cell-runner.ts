@@ -169,6 +169,7 @@ export interface RunCodemodeCellInput {
   toolCallId: string;
   assistantEntryId: string | null;
   source: string;
+  description?: string;
   signal?: AbortSignal;
   defaultWaitForMs?: number;
 }
@@ -2838,7 +2839,7 @@ export class CellRunner {
           const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(outText);
           try {
             const meta = this.deps.pageStore.put(outText, {
-              label: "cell-output",
+              label: input.description?.trim() || "cell-output",
               sourceCallId: toolCallId,
               truncatedUpstream: upstreamClipped,
             });
@@ -2994,7 +2995,7 @@ export class CellRunner {
       const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(finalText);
       try {
         const meta = this.deps.pageStore.put(finalText, {
-          label: "cell-output",
+          label: input.description?.trim() || "cell-output",
           sourceCallId: toolCallId,
           truncatedUpstream: upstreamClipped,
         });
