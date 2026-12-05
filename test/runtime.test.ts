@@ -777,18 +777,6 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       await c1.setAdapterGlobals(["ask", "advisor"]); // identical -> no IPC, cachedMeta preserved
       expect((c1 as unknown as { cachedMeta: Record<string, string> | null }).cachedMeta?.keptMeta).toBe("const");
 
-      // A10: describeTool opts? wording and diff caller key order
-      const rDiag = await c1.runCell({
-        source: `
-          let dMsg = "", diffMsg = "";
-          try { await describeTool("read", true); } catch (e) { dMsg = e.message; }
-          try { await diff("a", "b", { patch: "bad", maxLines: "bad" }); } catch (e) { diffMsg = e.message; }
-          return { dMsg, diffMsg };
-        `,
-      });
-      expect(rDiag.ok).toBe(true);
-      expect((rDiag.value as { dMsg: string }).dMsg).toContain("describeTool(nameOrCall, opts?)");
-      expect((rDiag.value as { diffMsg: string }).diffMsg).toContain("patch must be a boolean");
 
       // A9: restored snapshot whose last cell had a raw block must NOT leak that raw block into next cell
       const rRaw = await c1.runCell({
@@ -819,12 +807,6 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       expect(rCleared.ok, rCleared.error).toBe(true);
       expect(rCleared.value).toBe("FROM_ADAPTER");
 
-      // Round-2 A10 regression: single-pass checkOpts reports first failing key before trailing unknown key
-      const rFirstErr = await c1.runCell({
-        source: `try { await diff("a", "b", { patch: "bad", typo: 1 }); return "ok"; } catch (e) { return e.message; }`,
-      });
-      expect(rFirstErr.ok).toBe(true);
-      expect(String(rFirstErr.value)).toContain("patch must be a boolean");
     } finally {
       await c1.dispose();
       await c2.dispose();

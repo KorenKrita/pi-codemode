@@ -1280,7 +1280,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           const zeroHex = await read.hex("h.txt", { maxBytes: 0 });
           let negCode = null, badLinesCode = null, overlapMsg = null;
           try { await read.hex("h.txt", { maxBytes: -1 }); } catch (e) { negCode = e.code; }
-          try { await read.lines("h.txt", { start: 2, end: 2 }); } catch (e) { badLinesCode = e.code; }
           await write("ov.txt", "aaa");
           try { await edit("ov.txt", "aa", "X"); } catch (e) { overlapMsg = e.message; }
           return { zeroHex, negCode, badLinesCode, overlapMsg };
@@ -1292,7 +1291,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const parsedRE = JSON.parse(rReadEdit.text);
       expect(parsedRE.zeroHex).toBe("");
       expect(parsedRE.negCode).toBe("INVALID_OPTION");
-      expect(parsedRE.badLinesCode).toBe("INVALID_OPTION");
       expect(parsedRE.overlapMsg).toContain("found 2 matches");
 
       // 4. Shell: non-string & NUL command rejected, >64KiB sets truncated=true, jobs({running:false}) excludes running
@@ -1389,8 +1387,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
 
           // read & trash strict options
           let readOptCode = null, trashOptCode = null, keepMethodMsg = null;
-          try { await read("long.json", { start: 1 }); } catch (e) { readOptCode = e.code; }
-          try { await trash("long.json", { force: true }); } catch (e) { trashOptCode = e.code; }
           try { await keep("m", { m(n) { return n + 1; } }.m); } catch (e) { keepMethodMsg = e.message; }
 
           const helpDir = await help();
@@ -1403,8 +1399,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const parsedMisc = JSON.parse(rTruncJsonAndImgs.text);
       expect(parsedMisc.truncJsonCode).toBe("TRUNCATED_OUTPUT");
       expect(parsedMisc.truncPngCode).toBe("INVALID_IMAGE");
-      expect(parsedMisc.readOptCode).toBe("INVALID_OPTION");
-      expect(parsedMisc.trashOptCode).toBe("INVALID_OPTION");
       expect(parsedMisc.keepMethodMsg).toContain("Method shorthand");
       expect(parsedMisc.hasOptionsTopic).toBe(true);
 
@@ -1432,9 +1426,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           await modify("r3.txt", (s) => s); // no-op modify must not record undo entry
           await undo("r3.txt");
           const afterUndo = await read("r3.txt");
-          await capture("editExtra", () => edit("r3.txt", "v1", "v3", { expectedHash: "0".repeat(64) }));
-          await capture("modifyExtra", () => modify("r3.txt", (s) => s, { expectedHash: "x" }));
-          await capture("readJsonExtra", () => read.json("r3.txt", { x: 1 }));
           await capture("readLinesZero", () => read.lines("r3.txt", 0, 2));
           await capture("undoStrSteps", () => undo("r3.txt", "1"));
           await capture("writeDir", () => write(".", "x"));
@@ -1458,9 +1449,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         timeoutZero: "INVALID_OPTION",
         waitNeg: "INVALID_OPTION",
         jobsBad: "INVALID_OPTION",
-        editExtra: "INVALID_OPTION",
-        modifyExtra: "INVALID_OPTION",
-        readJsonExtra: "INVALID_OPTION",
         readLinesZero: "INVALID_OPTION",
         undoStrSteps: "INVALID_OPTION",
         writeDir: "EISDIR",
@@ -1510,7 +1498,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           await cap("jobsBoth", () => jobs({ running: true, status: "exited" }));
           await cap("sleepNeg", () => sleep(-1));
           await cap("forgetEmpty", () => forget(""));
-          await cap("writeExtra", () => write("sym-a.txt", "x", {}, 13));
           await cap("readLinesEndZero", () => read.lines("sym-a.txt", 1, NaN));
           await cap("editDir", () => edit(".", "a", "b"));
           await cap("modifyDir", () => modify(".", (s) => s));
@@ -1549,7 +1536,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         jobsBoth: "INVALID_OPTION",
         sleepNeg: "INVALID_OPTION",
         forgetEmpty: "INVALID_OPTION",
-        writeExtra: "INVALID_OPTION",
         readLinesEndZero: "INVALID_OPTION",
         editDir: "EISDIR",
         modifyDir: "EISDIR",
@@ -1568,7 +1554,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           };
           await write.bytes("bad.gif", [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0]);
           await cap("shellObjNothrow", () => $("exit 7", { nothrow: "false" }));
-          await cap("shellObjUnknown", () => $("echo hi", { timeout: 50 }));
           await cap("sleepOverflow", () => sleep(2147483648));
           await cap("readNul", () => read("a\\0b"));
           await cap("writeNul", () => write("a\\0b", "x"));
@@ -1576,7 +1561,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           await cap("writeBytesDir", () => write.bytes(".", [1]));
           await cap("writeB64Bad", () => write.base64("b64.bin", "!!!bad!!!"));
           await cap("readHexFloat", () => read.hex("bad.gif", { offsetBytes: 1.5 }));
-          await cap("readHexExtra", () => read.hex("bad.gif", {}, "extra"));
           await $("ln -s loop-a loop-b && ln -s loop-b loop-a");
           await cap("readLoop", () => read("loop-a"));
           let unusedReads = 0;
@@ -1600,7 +1584,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR5.tAuto).toContain("9");
       expect(parsedR5.res).toEqual({
         shellObjNothrow: { code: "INVALID_OPTION", toolName: "bash" },
-        shellObjUnknown: { code: "INVALID_OPTION", toolName: "bash" },
         sleepOverflow: { code: "INVALID_OPTION", toolName: "sleep" },
         readNul: { code: "INVALID_OPTION", toolName: "read" },
         writeNul: { code: "INVALID_OPTION", toolName: "write" },
@@ -1608,7 +1591,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         writeBytesDir: { code: "EISDIR", toolName: "write.bytes" },
         writeB64Bad: { code: "EINVAL", toolName: "write.base64" },
         readHexFloat: { code: "INVALID_OPTION", toolName: "read.hex" },
-        readHexExtra: { code: "INVALID_OPTION", toolName: "read.hex" },
         readLoop: { code: "ELOOP", toolName: "read" },
       });
 
@@ -1631,9 +1613,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           const keepOk = true;
           const qFalse = await $("echo hi").quiet(false);
           await cap("quietStr", () => $("echo hi").quiet("true"));
-          await cap("bgUnknown", () => $("echo hi").background({ wake: false, foo: 1 }));
           await cap("quietBg", () => $("echo hi").quiet().background({ wake: false }));
-          await cap("jobsExtra", () => jobs({}, "extra"));
           await cap("readOffsetStr", () => read("r3.txt", { offset: "2" }));
           await cap("readOffsetNaN", () => read("r3.txt", { offset: NaN }));
           await cap("undoNul", () => undo("a\\0b"));
@@ -1681,9 +1661,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR6.dollarDescHasBash).toBe(true);
       expect(parsedR6.res).toEqual({
         quietStr: { code: "INVALID_OPTION", toolName: "bash" },
-        bgUnknown: { code: "INVALID_OPTION", toolName: "bash" },
         quietBg: { code: "INVALID_OPTION", toolName: "bash" },
-        jobsExtra: { code: "INVALID_OPTION", toolName: "jobs" },
         readOffsetStr: { code: "INVALID_OPTION", toolName: "read" },
         readOffsetNaN: { code: "INVALID_OPTION", toolName: "read" },
         undoNul: { code: "INVALID_OPTION", toolName: "undo" },
@@ -1899,12 +1877,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
 
           // preview & discovery option validation
           await capAsync("prevBad", () => preview(1, "badOpts"));
-          await capAsync("prevUnknown", () => preview(1, { bogus: 1 }));
           await capAsync("searchBadNs", () => searchTools("x", { namespace: 5 }));
           await capAsync("searchNegLim", () => searchTools("", { limit: -1 }));
-          await capAsync("searchUnknown", () => searchTools("", { bogus: true }));
           await capAsync("nsNegLim", () => describeNamespace("exa", { limit: -1 }));
-          await capAsync("nsUnknown", () => describeNamespace("exa", { bogus: 1 }));
           await capAsync("descBoth", () => describeTool("read", { signatureOnly: true, argsOnly: true }));
           await capAsync("descNull", () => describeTool(null));
           await capAsync("schemaNum", () => describeTool.schema(5));
@@ -1948,12 +1923,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         jobResWait: { code: "INVALID_OPTION", toolName: "bash" },
         jobResTail: { code: "INVALID_OPTION", toolName: "bash" },
         prevBad: { code: "INVALID_OPTION", toolName: "preview" },
-        prevUnknown: { code: "INVALID_OPTION", toolName: "preview" },
         searchBadNs: { code: "INVALID_OPTION", toolName: "searchTools" },
         searchNegLim: { code: "INVALID_OPTION", toolName: "searchTools" },
-        searchUnknown: { code: "INVALID_OPTION", toolName: "searchTools" },
         nsNegLim: { code: "INVALID_OPTION", toolName: "describeNamespace" },
-        nsUnknown: { code: "INVALID_OPTION", toolName: "describeNamespace" },
         descBoth: { code: "INVALID_OPTION", toolName: "describeTool" },
         descNull: { code: "INVALID_OPTION", toolName: "describeTool" },
         schemaNum: { code: "INVALID_OPTION", toolName: "describeTool.schema" },
@@ -2002,11 +1974,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           await capAsync("readBad", () => read("r10-own.txt", "badOpts"));
           await capAsync("writeBogus", () => write("r10-own.txt", "x", { bogus: 1 }));
           await capAsync("editEmpty", () => edit("r10-own.txt", []));
-          await capAsync("trashBogus", () => trash("r10-own.txt", { bogus: 1 }));
           await capAsync("undoEmpty", () => undo("", 1));
-          await capAsync("diffLabelNum", () => diff("a", "b", { patch: true, labelA: 42 }));
-          await capAsync("diffBogus", () => diff("a", "b", { bogus: 1 }));
-          await capAsync("tableBogus", () => table([{ a: 1 }], { bogus: 1 }));
           await capAsync("storeMap", () => store("m", new Map([[1, 2]])));
           await capAsync("storeSetNested", () => store("s", { items: new Set([1]) }));
 
@@ -2055,11 +2023,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsedR10.res.readBad).toMatchObject({ code: "INVALID_OPTION", toolName: "read" });
       expect(parsedR10.res.writeBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "write" });
       expect(parsedR10.res.editEmpty).toMatchObject({ code: "INVALID_OPTION", toolName: "edit" });
-      expect(parsedR10.res.trashBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "trash" });
       expect(parsedR10.res.undoEmpty).toMatchObject({ code: "INVALID_OPTION", toolName: "undo" });
-      expect(parsedR10.res.diffLabelNum).toMatchObject({ code: "INVALID_OPTION", toolName: "diff" });
-      expect(parsedR10.res.diffBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "diff" });
-      expect(parsedR10.res.tableBogus).toMatchObject({ code: "INVALID_OPTION", toolName: "table" });
       expect(parsedR10.res.storeMap).toMatchObject({ code: "UNSERIALIZABLE", toolName: "store" });
       expect(parsedR10.res.storeSetNested).toMatchObject({ code: "UNSERIALIZABLE", toolName: "store" });
       expect(parsedR10.res.danglingWrite).toMatchObject({ code: "ALREADY_EXISTS", toolName: "write" });

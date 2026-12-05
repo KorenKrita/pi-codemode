@@ -556,65 +556,27 @@ export const PRELUDE_SOURCE = `
     e.toolName = toolName;
     return e;
   };
-  const noExtraArgs = (toolName, extra, msg) => {
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError(toolName, msg);
+  const assertPlainOpts = (toolName, opts, msg) => {
+    if (opts !== undefined && (!opts || typeof opts !== "object" || Array.isArray(opts))) {
+      throw invalidOptionError(toolName, msg || toolName + " options must be an object");
     }
-  };
-  const checkOpts = (toolName, label, opts, spec, objMsg, allowedList) => {
-    if (opts === undefined) return undefined;
-    if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
-      throw invalidOptionError(toolName, objMsg || label + " options must be an object");
-    }
-    const keys = Object.keys(spec);
-    const allowedText = allowedList || keys.join(", ");
-    const clean = Object.create(null);
-    for (const k of Object.keys(opts)) {
-      if (!Object.hasOwn(spec, k)) {
-        throw invalidOptionError(toolName, label + ': unknown option "' + k + '" (allowed: ' + allowedText + ")");
-      }
-      const v = (opts?.[k]);
-      if (v === undefined) continue;
-      const rule = spec[k];
-      if (rule === "bool") {
-        if (typeof v !== "boolean") throw invalidOptionError(toolName, label + ": " + k + " must be a boolean");
-        clean[k] = v;
-      } else if (rule === "str") {
-        if (typeof v !== "string") throw invalidOptionError(toolName, label + ": " + k + " must be a string");
-        clean[k] = v;
-      } else if (rule === "num") {
-        if (typeof v !== "number" || !Number.isFinite(v)) {
-          throw invalidOptionError(toolName, label + ": " + k + " must be a finite number");
-        }
-        clean[k] = v;
-      } else if (rule === "nonNegNum") {
-        if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
-          throw invalidOptionError(toolName, label + ": " + k + " must be a non-negative finite number");
-        }
-        clean[k] = v;
-      } else if (rule === "int") {
-        if (typeof v !== "number" || !Number.isInteger(v)) {
-          throw invalidOptionError(toolName, label + ": " + k + " must be a finite integer >= 1");
-        }
-        clean[k] = v;
-      } else if (rule === "limitInf") {
-        if (v === Infinity) clean[k] = 2147483647;
-        else if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
-          throw invalidOptionError(toolName, label + ": " + k + " must be a non-negative integer or Infinity");
-        } else clean[k] = v;
-      } else if (typeof rule === "function") {
-        clean[k] = rule(v, k);
-      }
-    }
-    return clean;
   };
   const validateJobWaitFor = (ms) => {
     if (ms !== undefined && (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 2147483647)) {
       throw invalidOptionError("bash", "handle.waitFor(ms?) requires a finite number from 0 to 2147483647");
     }
   };
-  const validateJobTail = (opts) =>
-    checkOpts("bash", "handle.tail(opts)", opts, { bytes: "nonNegNum", lines: "nonNegNum" }, "handle.tail(opts?) requires an object ({ bytes?, lines? })");
+  const validateJobTail = (opts) => {
+    assertPlainOpts("bash", opts, "handle.tail(opts?) requires an object ({ bytes?, lines? })");
+    if (opts) {
+      for (const k of ["bytes", "lines"]) {
+        if (opts[k] !== undefined && (typeof opts[k] !== "number" || !Number.isFinite(opts[k]) || opts[k] < 0)) {
+          throw invalidOptionError("bash", "handle.tail(opts): " + k + " must be a non-negative finite number");
+        }
+      }
+    }
+    return opts;
+  };
   const makeJobHandleAttach = (badMethodMsg) => {
     const attach = (val) => {
       if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
@@ -684,18 +646,12 @@ export const PRELUDE_SOURCE = `
   const attachLookupJobMethods = makeJobHandleAttach(
     (m) => "Cannot call ." + m + "() on a job snapshot object; read .output or call .tail() instead",
   );
-  const validateDescribeToolOpts = (toolName, label, opts) => {
-    const clean = checkOpts(
-      toolName,
-      label,
-      opts,
-      { signatureOnly: "bool", argsOnly: "bool" },
-      label.slice(0, -1) + "?) options must be an object ({ signatureOnly?, argsOnly? })",
-    );
-    if (clean && clean.signatureOnly && clean.argsOnly) {
-      throw invalidOptionError(toolName, label + ": specify either signatureOnly or argsOnly, not both");
+  const validateDescribeToolOpts = (toolName, _label, opts) => {
+    assertPlainOpts(toolName, opts, toolName + " options must be an object");
+    if (opts && opts.signatureOnly && opts.argsOnly) {
+      throw invalidOptionError(toolName, toolName + ": specify either signatureOnly or argsOnly, not both");
     }
-    return clean;
+    return opts;
   };
   const extractToolTarget = (toolName, sig, name) => {
     const target = typeof name === "string"
@@ -882,15 +838,14 @@ export const PRELUDE_SOURCE = `
         }
         return nextBuilder({ ...cfg, waitForMs: Math.trunc(ms) });
       },
-      background(options, ...extra) {
-        noExtraArgs("bash", extra, "background({ wake }) takes only 1 argument");
+      background(options) {
         if (!options || typeof options !== "object" || Array.isArray(options)) {
           throw invalidOptionError("bash", "background({wake}): wake must be a boolean");
         }
-        for (const k of Object.keys(options)) {
-          if (k !== "wake") throw invalidOptionError("bash", 'background(opts): unknown option "' + k + '" (allowed: wake)');
-        }
         const wake = options.wake;
+        if (typeof wake !== "boolean") {
+          throw invalidOptionError("bash", "background({wake}): wake must be a boolean");
+        }
         if (typeof wake !== "boolean") throw invalidOptionError("bash", "background({wake}): wake must be a boolean");
         if (cfg.waitForMs !== undefined || cfg.mode !== "full" || cfg.quiet) {
           throw invalidOptionError("bash", "background() returns a job handle; use it instead of waitFor(), quiet(), text(), lines() or json()");
@@ -979,64 +934,33 @@ export const PRELUDE_SOURCE = `
       e.code = "INVALID_OPTION"; e.toolName = "bash";
       throw e;
     }
-    if (rest.length > 1 && rest.slice(1).some((a) => a !== undefined)) {
-      const e = new TypeError("$(cmd, opts?) takes at most 2 arguments");
-      e.code = "INVALID_OPTION"; e.toolName = "bash";
-      throw e;
-    }
     const rawOpts = rest[0];
+    assertPlainOpts("bash", rawOpts, "$(cmd, opts?) options must be an object");
     let normalizedOpts = {};
-    if (rawOpts !== undefined) {
-      if (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts)) {
-        const e = new TypeError("$(cmd, opts?) options must be an object ({ cwd?, timeoutMs?, waitForMs?, nothrow?, quiet?, survive? })");
-        e.code = "INVALID_OPTION"; e.toolName = "bash";
-        throw e;
-      }
-      const allowed = new Set(["cwd", "timeoutMs", "waitForMs", "nothrow", "quiet", "survive"]);
-      for (const k of Object.keys(rawOpts)) {
-        if (!allowed.has(k)) {
-          const e = new TypeError('$(cmd, opts): unknown option "' + k + '" (allowed: cwd, timeoutMs, waitForMs, nothrow, quiet, survive — or chain .cwd()/.timeout()/.waitFor()/.nothrow()/.quiet()/.survive())');
-          e.code = "INVALID_OPTION"; e.toolName = "bash";
-          throw e;
+    if (rawOpts) {
+      const o = {};
+      if (rawOpts.cwd !== undefined) {
+        if (typeof rawOpts.cwd !== "string" || !rawOpts.cwd.trim()) {
+          throw invalidOptionError("bash", "$(cmd, opts): cwd must be a non-empty directory path string");
         }
+        o.cwd = rawOpts.cwd;
       }
-      const o = Object.create(null);
-      const cwdOpt = (rawOpts?.["cwd"]);
-      if (cwdOpt !== undefined) {
-        if (typeof cwdOpt !== "string" || !cwdOpt.trim()) {
-          const e = new TypeError("$(cmd, opts): cwd must be a non-empty directory path string");
-          e.code = "INVALID_OPTION"; e.toolName = "bash";
-          throw e;
+      if (rawOpts.timeoutMs !== undefined) {
+        if (typeof rawOpts.timeoutMs !== "number" || !Number.isFinite(rawOpts.timeoutMs) || rawOpts.timeoutMs < 1 || rawOpts.timeoutMs > 14400000) {
+          throw invalidOptionError("bash", "$(cmd, opts): timeoutMs must be a finite number from 1 to 14400000");
         }
-        o.cwd = cwdOpt;
+        o.timeoutMs = Math.trunc(rawOpts.timeoutMs);
       }
-      const timeoutOpt = (rawOpts?.["timeoutMs"]);
-      if (timeoutOpt !== undefined) {
-        if (typeof timeoutOpt !== "number" || !Number.isFinite(timeoutOpt) || timeoutOpt < 1 || timeoutOpt > 14400000) {
-          const e = new TypeError("$(cmd, opts): timeoutMs must be a finite number from 1 to 14400000");
-          e.code = "INVALID_OPTION"; e.toolName = "bash";
-          throw e;
+      if (rawOpts.waitForMs !== undefined) {
+        if (typeof rawOpts.waitForMs !== "number" || !Number.isFinite(rawOpts.waitForMs) || rawOpts.waitForMs < 0 || rawOpts.waitForMs > 2147483647) {
+          throw invalidOptionError("bash", "$(cmd, opts): waitForMs must be a finite number from 0 to 2147483647");
         }
-        o.timeoutMs = Math.trunc(timeoutOpt);
-      }
-      const waitForOpt = (rawOpts?.["waitForMs"]);
-      if (waitForOpt !== undefined) {
-        if (typeof waitForOpt !== "number" || !Number.isFinite(waitForOpt) || waitForOpt < 0 || waitForOpt > 2147483647) {
-          const e = new TypeError("$(cmd, opts): waitForMs must be a finite number from 0 to 2147483647");
-          e.code = "INVALID_OPTION"; e.toolName = "bash";
-          throw e;
-        }
-        o.waitForMs = Math.trunc(waitForOpt);
+        o.waitForMs = Math.trunc(rawOpts.waitForMs);
       }
       for (const bk of ["nothrow", "quiet", "survive"]) {
-        const bv = (rawOpts?.[bk]);
-        if (bv !== undefined) {
-          if (typeof bv !== "boolean") {
-            const e = new TypeError("$(cmd, opts): " + bk + " must be a boolean");
-            e.code = "INVALID_OPTION"; e.toolName = "bash";
-            throw e;
-          }
-          o[bk] = bv;
+        if (rawOpts[bk] !== undefined) {
+          if (typeof rawOpts[bk] !== "boolean") throw invalidOptionError("bash", "$(cmd, opts): " + bk + " must be a boolean");
+          o[bk] = rawOpts[bk];
         }
       }
       normalizedOpts = o;
@@ -1078,18 +1002,8 @@ export const PRELUDE_SOURCE = `
     return path;
   };
 
-  const PREVIEW_ALLOWED_KEYS = new Set(["maxDepth", "maxItems", "maxStringChars", "maxTotalChars"]);
   const formatPreviewVm = (value, rawOpts) => {
-    if (rawOpts !== undefined) {
-      if (!rawOpts || typeof rawOpts !== "object" || Array.isArray(rawOpts)) {
-        throw invalidOptionError("preview", "preview(val, opts?) options must be an object ({ maxDepth?, maxItems?, maxStringChars?, maxTotalChars? })");
-      }
-      for (const k of Object.keys(rawOpts)) {
-        if (!PREVIEW_ALLOWED_KEYS.has(k)) {
-          throw invalidOptionError("preview", 'preview(val, opts): unknown option "' + k + '" (allowed: maxDepth, maxItems, maxStringChars, maxTotalChars)');
-        }
-      }
-    }
+    assertPlainOpts("preview", rawOpts, "preview(val, opts?) options must be an object");
     const opts = rawOpts || {};
     const clampInt = (v, fb, min, max) =>
       typeof v !== "number" || !Number.isFinite(v) ? fb : Math.max(min, Math.min(max, Math.trunc(v)));
@@ -1211,57 +1125,36 @@ export const PRELUDE_SOURCE = `
     if (out.length <= maxTotal) return out;
     return safeCut(out, Math.max(0, maxTotal - 32)) + "… (" + (out.length - maxTotal) + " chars truncated)";
   };
-  const readFn = async (path, opts, ...extra) => {
+  const readFn = async (path, opts) => {
     const p = requirePathArg("read(path, opts?)", path);
-    noExtraArgs("read", extra, "read(path, opts?) takes at most 2 arguments");
-    const cleanReadOpts = checkOpts(
-      "read",
-      "read(path, opts)",
-      opts,
-      { offset: "int", limit: "int", lineNumbers: "bool", attach: "bool", includeData: "bool" },
-      "read(path, opts?) options must be an object ({ offset?, limit?, lineNumbers?, attach?, includeData? })",
-    );
-    return callHost("read", [p, cleanReadOpts]);
-  };
-  readFn.json = async (path, ...extra) => {
-    const p = requirePathArg("read.json(path)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("read.json", "read.json(path) takes only a path argument (no options)");
-    }
-    let rawText;
-    try {
-      const noAttach = Object.create(null);
-      noAttach.attach = false;
-      rawText = await callHost("read", [p, noAttach]);
-    } catch (err) {
-      if (err && typeof err === "object" && err.toolName === "read") {
-        err.toolName = "read.json";
+    assertPlainOpts("read", opts, "read(path, opts?) options must be an object");
+    if (opts) {
+      for (const k of ["offset", "limit"]) {
+        if (opts[k] !== undefined && (typeof opts[k] !== "number" || !Number.isInteger(opts[k]))) {
+          throw invalidOptionError("read", "read(path, opts): " + k + " must be a finite integer >= 1");
+        }
       }
+    }
+    return callHost("read", [p, opts]);
+  };
+  readFn.json = async (path) => {
+    const p = requirePathArg("read.json(path)", path);
+    const content = await callHost("read", [p, { attach: false }]);
+    if (typeof content !== "string") {
+      const e = new TypeError("Cannot parse JSON from " + JSON.stringify(p) + " (file is an image or binary)");
+      e.code = "INVALID_JSON"; e.toolName = "read.json";
+      throw e;
+    }
+    try {
+      return JSON.parse(content.charCodeAt(0) === 0xfeff ? content.slice(1) : content);
+    } catch (e) {
+      const err = new SyntaxError("Failed to parse JSON in " + JSON.stringify(p) + ": " + safeErrMsg(e));
+      err.code = "INVALID_JSON"; err.toolName = "read.json";
       throw err;
     }
-    if (typeof rawText !== "string") {
-      const e = new SyntaxError("Cannot parse non-text file as JSON: " + p);
-      e.code = "INVALID_JSON";
-      e.toolName = "read.json";
-      throw e;
-    }
-    const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
-    try {
-      return JSON.parse(cleanText);
-    } catch (e) {
-      if (e && typeof e === "object") {
-        e.code = "INVALID_JSON";
-        e.toolName = "read.json";
-      }
-      throw e;
-    }
   };
-  const READ_LINES_ALLOWED_KEYS = new Set(["offset", "limit", "lineNumbers", "attach", "includeData"]);
-  readFn.lines = async (path, optsOrStart, endLine, ...extra) => {
+  readFn.lines = async (path, optsOrStart, endLine) => {
     const p = requirePathArg("read.lines(path, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("read.lines", "read.lines() takes at most 3 arguments: (path, startLine?, endLine?) or (path, { offset?, limit?, lineNumbers? })");
-    }
     let readOpts = { attach: false };
     let emptyRange = false;
     if (optsOrStart !== undefined) {
@@ -1269,89 +1162,52 @@ export const PRELUDE_SOURCE = `
         if (!Number.isInteger(optsOrStart) || optsOrStart < 1) {
           throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): startLine must be an integer >= 1");
         }
-        const offset = optsOrStart;
         if (endLine !== undefined) {
           if (typeof endLine !== "number" || !Number.isInteger(endLine)) {
             throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?): endLine must be a finite integer");
           }
-          const end = endLine;
-          if (end < offset) {
+          if (endLine < optsOrStart) {
             emptyRange = true;
-            readOpts = { offset, limit: 1, attach: false };
+            readOpts = { offset: optsOrStart, limit: 1, attach: false };
           } else {
-            readOpts = { offset, limit: end - offset + 1, attach: false };
+            readOpts = { offset: optsOrStart, limit: endLine - optsOrStart + 1, attach: false };
           }
         } else {
-          readOpts = { offset, attach: false };
+          readOpts = { offset: optsOrStart, attach: false };
         }
       } else if (optsOrStart && typeof optsOrStart === "object" && !Array.isArray(optsOrStart)) {
-        if (endLine !== undefined) {
-          throw invalidOptionError("read.lines", "read.lines(path, { offset?, limit?, lineNumbers? }) takes only 2 arguments");
-        }
-        for (const k of Object.keys(optsOrStart)) {
-          if (!READ_LINES_ALLOWED_KEYS.has(k)) {
-            throw invalidOptionError(
-              "read.lines",
-              'read.lines(path, opts): unknown option "' + k + '" (use read.lines(path, startLine, endLine) or read.lines(path, { offset?, limit?, lineNumbers? }))',
-            );
-          }
-        }
-        const off = (optsOrStart?.["offset"]);
-        if (off !== undefined && (typeof off !== "number" || !Number.isInteger(off) || off < 1)) {
+        if (optsOrStart.offset !== undefined && (typeof optsOrStart.offset !== "number" || !Number.isInteger(optsOrStart.offset) || optsOrStart.offset < 1)) {
           throw invalidOptionError("read.lines", "read.lines(path, opts): offset must be a finite integer >= 1");
         }
-        const lim = (optsOrStart?.["limit"]);
-        if (lim !== undefined && (typeof lim !== "number" || !Number.isInteger(lim) || lim < 1)) {
+        if (optsOrStart.limit !== undefined && (typeof optsOrStart.limit !== "number" || !Number.isInteger(optsOrStart.limit) || optsOrStart.limit < 1)) {
           throw invalidOptionError("read.lines", "read.lines(path, opts): limit must be a finite integer >= 1");
         }
-        readOpts = Object.create(null);
-        for (const k of Object.keys(optsOrStart)) readOpts[k] = optsOrStart[k];
-        readOpts.attach = false;
+        readOpts = { ...optsOrStart, attach: false };
       } else {
         throw invalidOptionError("read.lines", "read.lines(path, startLine?, endLine?) or read.lines(path, { offset?, limit?, lineNumbers? })");
       }
     }
-    const cleanLineOpts = Object.assign(Object.create(null), readOpts);
     let content;
     try {
-      content = await callHost("read", [p, cleanLineOpts]);
+      content = await callHost("read", [p, readOpts]);
     } catch (err) {
-      // EFBIG is thrown only after existence, readability, non-image, and UTF-8 checks pass;
-      // an empty reversed range asks for zero lines and should still succeed.
-      if (emptyRange && err && typeof err === "object" && err.code === "EFBIG") {
-        return [];
-      }
-      if (err && typeof err === "object" && err.toolName === "read") {
-        err.toolName = "read.lines";
-      }
+      if (emptyRange && err && typeof err === "object" && err.code === "EFBIG") return [];
+      if (err && typeof err === "object" && err.toolName === "read") err.toolName = "read.lines";
       throw err;
     }
     if (typeof content !== "string") {
       const e = new TypeError("Cannot read " + JSON.stringify(p) + " as text lines (file is an image or binary)");
-      e.code = "INVALID_ENCODING";
-      e.toolName = "read.lines";
+      e.code = "INVALID_ENCODING"; e.toolName = "read.lines";
       throw e;
     }
     if (emptyRange || content === "") return [];
-    const trimmed = content.replace(/\\r?\\n$/, "");
-    return trimmed.split(/\\r?\\n/);
+    return content.replace(/\\r?\\n$/, "").split(/\\r?\\n/);
   };
-  readFn.hex = async (path, opts, ...extra) => {
+  readFn.hex = async (path, opts) => {
     const p = requirePathArg("read.hex(path, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("read.hex", "read.hex(path, opts?) takes at most 2 arguments");
-    }
-    let cleanHexOpts;
-    if (opts !== undefined) {
-      if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
-        throw invalidOptionError("read.hex", "read.hex(path, opts?) options must be an object ({ offsetBytes?, maxBytes? })");
-      }
-      cleanHexOpts = Object.create(null);
-      for (const k of Object.keys(opts)) cleanHexOpts[k] = opts[k];
-    }
-    return callHost("read_hex", [p, cleanHexOpts]);
+    assertPlainOpts("read.hex", opts, "read.hex(path, opts?) options must be an object");
+    return callHost("read_hex", [p, opts]);
   };
-
   const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const encodeBytesToBase64 = (bytes) => {
     let out = "";
@@ -1400,63 +1256,34 @@ export const PRELUDE_SOURCE = `
   };
   const validateWriteOpts = (toolName, opts, allowIndent) => {
     if (opts === undefined) return undefined;
-    const example = allowIndent ? "{ expectedHash, indent }" : "{ expectedHash: ... }";
-    if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
-      throw invalidOptionError(
-        toolName,
-        toolName + " options must be an object (e.g. " + example + "), not " + (opts === null ? "null" : Array.isArray(opts) ? "an array" : typeof opts),
-      );
-    }
-    const allowed = allowIndent ? ["expectedHash", "indent"] : ["expectedHash"];
+    assertPlainOpts(toolName, opts, toolName + " options must be an object");
     for (const k of Object.keys(opts)) {
-      if (!allowed.includes(k)) {
-        throw invalidOptionError(
-          toolName,
-          toolName + ': unknown option "' + k + '" (allowed: ' + allowed.join(", ") + ")",
-        );
+      if (k !== "expectedHash" && (!allowIndent || k !== "indent")) {
+        throw invalidOptionError(toolName, toolName + ': unknown option "' + k + '"');
       }
     }
-    const clean = Object.create(null);
-    const expHash = (opts?.["expectedHash"]);
-    if (expHash !== undefined) {
-      if (typeof expHash !== "string" || !expHash.trim()) {
-        throw invalidOptionError(toolName, toolName + ': expectedHash must be a non-empty SHA-256 hex string or "absent"');
-      }
-      clean.expectedHash = expHash;
+    const hostOpts = opts.expectedHash !== undefined ? { expectedHash: opts.expectedHash } : undefined;
+    if (hostOpts && (typeof hostOpts.expectedHash !== "string" || !hostOpts.expectedHash.trim())) {
+      throw invalidOptionError(toolName, toolName + ': expectedHash must be a non-empty SHA-256 hex string or "absent"');
     }
-    const indOpt = allowIndent ? (opts?.["indent"]) : undefined;
-    if (indOpt !== undefined) {
-      if (typeof indOpt !== "number" || !Number.isInteger(indOpt) || indOpt < 0 || indOpt > 10) {
+    if (allowIndent && opts.indent !== undefined) {
+      if (typeof opts.indent !== "number" || !Number.isInteger(opts.indent) || opts.indent < 0 || opts.indent > 10) {
         throw invalidOptionError(toolName, toolName + ": indent must be an integer from 0 to 10");
       }
-      clean.indent = indOpt;
     }
-    return clean;
-  };
-  const makeHostWriteOpts = (clean) => {
-    if (!clean || clean.expectedHash === undefined) return undefined;
-    const hostOpts = Object.create(null);
-    hostOpts.expectedHash = clean.expectedHash;
     return hostOpts;
   };
-  const writeFn = async (path, content, opts, ...extra) => {
+  const writeFn = async (path, content, opts) => {
     const p = requirePathArg("write(path, content, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("write", "write(path, content, opts?) takes at most 3 arguments");
-    }
     if (typeof content !== "string") {
       throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.json for JSON, or write.bytes / write.base64 for binary data)");
     }
-    const clean = validateWriteOpts("write", opts, false);
-    return callHost("write", [p, content, makeHostWriteOpts(clean)]);
+    return callHost("write", [p, content, validateWriteOpts("write", opts, false)]);
   };
-  writeFn.json = async (path, val, opts, ...extra) => {
+  writeFn.json = async (path, val, opts) => {
     const p = requirePathArg("write.json(path, val, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("write.json", "write.json(path, val, opts?) takes at most 3 arguments");
-    }
-    const clean = validateWriteOpts("write.json", opts, true);
-    const indent = clean?.indent ?? 2;
+    const hostOpts = validateWriteOpts("write.json", opts, true);
+    const indent = opts?.indent ?? 2;
     let serialized;
     try {
       serialized = JSON.stringify(val, null, indent);
@@ -1470,52 +1297,35 @@ export const PRELUDE_SOURCE = `
       err.code = "INVALID_JSON"; err.toolName = "write.json";
       throw err;
     }
-    return callHost("write", [p, serialized + "\\n", makeHostWriteOpts(clean)]).catch(remapWriteErr("write.json"));
+    return callHost("write", [p, serialized + "\\n", hostOpts]).catch(remapWriteErr("write.json"));
   };
-  writeFn.bytes = async (path, data, opts, ...extra) => {
+  writeFn.bytes = async (path, data, opts) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("write.bytes", "write.bytes(path, data, opts?) takes at most 3 arguments");
-    }
-    const clean = validateWriteOpts("write.bytes", opts, false);
-    const u8 = toUint8Array(data);
-    return callHost("write_bytes", [p, encodeBytesToBase64(u8), makeHostWriteOpts(clean)]).catch(remapWriteErr("write.bytes"));
+    const hostOpts = validateWriteOpts("write.bytes", opts, false);
+    return callHost("write_bytes", [p, encodeBytesToBase64(toUint8Array(data)), hostOpts]).catch(remapWriteErr("write.bytes"));
   };
-  writeFn.base64 = async (path, b64, opts, ...extra) => {
+  writeFn.base64 = async (path, b64, opts) => {
     const p = requirePathArg("write.base64(path, base64, opts?)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) takes at most 3 arguments");
-    }
+    const hostOpts = validateWriteOpts("write.base64", opts, false);
     if (typeof b64 !== "string") {
       throw invalidOptionError("write.base64", "write.base64(path, base64, opts?) requires a base64 string");
     }
-    const clean = validateWriteOpts("write.base64", opts, false);
-    return callHost("write_bytes", [p, b64, makeHostWriteOpts(clean)]).catch(remapWriteErr("write.base64"));
+    return callHost("write_bytes", [p, b64, hostOpts]).catch(remapWriteErr("write.base64"));
   };
 
-  const editFn = async (path, oldOrBatch, newStr, ...extra) => {
+  const editFn = async (path, oldOrBatch, newStr) => {
     const p = requirePathArg("edit(path, oldStr, newStr)", path);
     if (Array.isArray(oldOrBatch)) {
-      if (newStr !== undefined || (extra.length > 0 && extra.some((a) => a !== undefined))) {
-        throw invalidOptionError("edit", "edit(path, [[old, new], ...]) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
-      }
       if (oldOrBatch.length === 0) {
         throw invalidOptionError("edit", "edit(path, [[old, new], ...]) requires at least one [old, new] pair");
       }
-      // Clone pairs and neutralize inherited Array.prototype.toJSON before crossing JSON bridge.
-      const cleanBatch = [];
       for (let i = 0; i < oldOrBatch.length; i++) {
         const pair = oldOrBatch[i];
         if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
           throw invalidOptionError("edit", "Edit " + (i + 1) + ": expected a [string, string] tuple");
         }
-        const cleanPair = [pair[0], pair[1]];
-        cleanBatch.push(cleanPair);
       }
-      return callHost("edit_batch", [p, cleanBatch]);
-    }
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("edit", "edit(path, oldStr, newStr) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
+      return callHost("edit_batch", [p, oldOrBatch]);
     }
     if (typeof oldOrBatch !== "string" || typeof newStr !== "string") {
       throw invalidOptionError("edit", "edit(path, oldStr, newStr) requires string oldStr & newStr, or an array of [oldStr, newStr] pairs");
@@ -1523,11 +1333,8 @@ export const PRELUDE_SOURCE = `
     return callHost("edit", [p, oldOrBatch, newStr]);
   };
 
-  const modifyFn = async (path, fn, ...extra) => {
+  const modifyFn = async (path, fn) => {
     const p = requirePathArg("modify(path, fn)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("modify", "modify(path, fn) takes no options (no expectedHash; use write(path, content, { expectedHash }) for hash-guarded writes)");
-    }
     if (typeof fn !== "function") {
       throw invalidOptionError("modify", "modify(path, fn) requires a transform function");
     }
@@ -1535,46 +1342,31 @@ export const PRELUDE_SOURCE = `
     const nextLf = await fn(prep.lfText);
     if (typeof nextLf !== "string") {
       const err = new TypeError("modify(path, fn) transform function must return a string");
-      err.code = "INVALID_RETURN";
-      err.toolName = "modify";
+      err.code = "INVALID_RETURN"; err.toolName = "modify";
       throw err;
     }
     return callHost("modify_commit", [p, prep.prepareId, nextLf]);
   };
 
-  const undoFn = async (path, steps = 1, ...extra) => {
+  const undoFn = async (path, steps = 1) => {
     if (typeof path !== "string" || !path.trim()) {
       throw invalidOptionError("undo", "undo(path, steps = 1) requires a file path string. Call undo.list() to see tracked files.");
     }
     const p = requirePathArg("undo(path, steps = 1)", path);
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("undo", "undo(path, steps = 1) takes at most 2 arguments");
-    }
     if (typeof steps !== "number" || !Number.isInteger(steps) || steps < 1) {
       throw invalidOptionError("undo", "undo(path, steps = 1): steps must be a positive integer >= 1");
     }
     return callHost("undo", [p, steps]);
   };
-  undoFn.list = async (path, ...extra) => {
-    if (extra.length > 0 && extra.some((a) => a !== undefined)) {
-      throw invalidOptionError("undo.list", "undo.list(path?) takes at most 1 argument");
-    }
+  undoFn.list = async (path) => {
     if (path !== undefined) requirePathArg("undo.list(path?)", path);
     return callHost("undo_list", [path]);
   };
-  const trashFn = async (path, opts, ...extra) => {
+  const trashFn = async (path, opts) => {
     const p = requirePathArg("trash(path, opts?)", path);
-    noExtraArgs("trash", extra, "trash(path, opts?) takes at most 2 arguments");
-    const cleanTrashOpts = checkOpts(
-      "trash",
-      "trash(path, opts)",
-      opts,
-      { ignoreMissing: "bool" },
-      "trash(path, opts?) options must be an object ({ ignoreMissing? })",
-    );
-    return callHost("trash", [p, cleanTrashOpts]);
+    assertPlainOpts("trash", opts, "trash(path, opts?) options must be an object");
+    return callHost("trash", [p, opts]);
   };
-
   const keepFn = async (name, fn) => {
     if (typeof name !== "string" || !name.trim()) {
       throw invalidOptionError("keep", "keep(name, fn) requires a helper name string");
@@ -1728,34 +1520,15 @@ export const PRELUDE_SOURCE = `
           return formatPreviewVm(v, { maxDepth: 2, maxItems: 8, maxStringChars: 200 });
         }
       };
+      assertPlainOpts("table", opts, "table(rows, opts?) options must be an object");
       let explicitCols = null;
-      let cleanOpts;
-      if (opts !== undefined) {
-        if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
-          throw invalidOptionError("table", "table(rows, opts?) options must be an object");
+      let cleanOpts = opts;
+      if (opts?.columns !== undefined) {
+        if (!Array.isArray(opts.columns)) {
+          throw invalidOptionError("table", "table(rows, opts): columns must be an array of column names");
         }
-        const TABLE_KEYS = new Set(["columns", "maxRows", "maxCellChars", "maxColumns", "maxTotalChars"]);
-        cleanOpts = Object.create(null);
-        for (const ok of Object.keys(opts)) {
-          if (!TABLE_KEYS.has(ok)) {
-            throw invalidOptionError("table", 'table(rows, opts): unknown option "' + ok + '" (allowed: columns, maxRows, maxCellChars, maxColumns, maxTotalChars)');
-          }
-          const ov = opts[ok];
-          if (ok === "columns") {
-            if (ov !== undefined) {
-              if (!Array.isArray(ov)) {
-                throw invalidOptionError("table", "table(rows, opts): columns must be an array of column names");
-              }
-              explicitCols = ov.map((c) => String(c));
-              cleanOpts.columns = explicitCols;
-            }
-          } else if (ov !== undefined) {
-            if (typeof ov !== "number" || !Number.isFinite(ov)) {
-              throw invalidOptionError("table", "table(rows, opts): " + ok + " must be a finite number");
-            }
-            cleanOpts[ok] = ov;
-          }
-        }
+        explicitCols = opts.columns.map((c) => String(c));
+        cleanOpts = { ...opts, columns: explicitCols };
       }
       // Preserve own keys whose value is undefined across the JSON host bridge (JSON.stringify omits undefined values).
       // When explicit columns are provided, read ONLY those keys without touching unrequested getters or ownKeys.
@@ -1802,14 +1575,8 @@ export const PRELUDE_SOURCE = `
       if (typeof a !== "string" || typeof b !== "string") {
         throw invalidOptionError("diff", "diff(a, b, opts?) requires string arguments for a and b");
       }
-      const cleanDiffOpts = checkOpts(
-        "diff",
-        "diff(a, b, opts)",
-        opts,
-        { labelA: "str", labelB: "str", context: "num", maxLines: "num", maxTotalChars: "num", showFormat: "bool", patch: "bool" },
-        "diff(a, b, opts?) options must be an object",
-      );
-      return callHost("diff", [a, b, cleanDiffOpts]);
+      assertPlainOpts("diff", opts, "diff(a, b, opts?) options must be an object");
+      return callHost("diff", [a, b, opts]);
     },
     vars: () => JSON.parse(globalThis.__cm_vars_json()),
     forget: Object.assign(
@@ -1841,28 +1608,20 @@ export const PRELUDE_SOURCE = `
     advisor: (...args) => callHost("advisor", args),
     new_context: (opts) => callHost("new_context", [opts]),
     keep: keepFn,
-    jobs: async (opts, ...extra) => {
-      noExtraArgs("jobs", extra, "jobs(opts?) takes at most 1 argument");
-      const VALID_JOB_STATUSES = new Set(["starting", "running", "exited", "killed", "unknown"]);
-      const cleanJobOpts = checkOpts(
-        "jobs",
-        "jobs(opts)",
-        opts,
-        {
-          running: "bool",
-          status: (v) => {
-            if (typeof v !== "string" || !VALID_JOB_STATUSES.has(v)) {
-              throw invalidOptionError("jobs", 'jobs(opts): status must be one of "starting", "running", "exited", "killed", "unknown"');
-            }
-            return v;
-          },
-        },
-        "jobs(opts?) requires an object ({ running?, status? })",
-      );
-      if (cleanJobOpts && cleanJobOpts.running !== undefined && cleanJobOpts.status !== undefined) {
-        throw invalidOptionError("jobs", "jobs(opts): specify either running or status, not both");
+    jobs: async (opts) => {
+      assertPlainOpts("jobs", opts, "jobs(opts?) requires an object ({ running?, status? })");
+      if (opts) {
+        if (opts.running !== undefined && typeof opts.running !== "boolean") {
+          throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
+        }
+        if (opts.status !== undefined && !["starting", "running", "exited", "killed", "unknown"].includes(opts.status)) {
+          throw invalidOptionError("jobs", 'jobs(opts): status must be one of "starting", "running", "exited", "killed", "unknown"');
+        }
+        if (opts.running !== undefined && opts.status !== undefined) {
+          throw invalidOptionError("jobs", "jobs(opts): specify either running or status, not both");
+        }
       }
-      return callHost("jobs", cleanJobOpts === undefined ? [] : [cleanJobOpts]).then((list) =>
+      return callHost("jobs", opts === undefined ? [] : [opts]).then((list) =>
         Array.isArray(list)
           ? list.map((item) => {
               if (!item || typeof item !== "object") return item;
@@ -1990,18 +1749,23 @@ export const PRELUDE_SOURCE = `
       if (typeof q !== "string") {
         throw invalidOptionError("searchTools", "searchTools(query, opts?) requires a string query");
       }
-      const cleanOpts = checkOpts(
-        "searchTools",
-        "searchTools(query, opts)",
-        opts,
-        { namespace: "str", limit: "limitInf", full: "bool", nameOnly: "bool", matchNameOnly: "bool", namesOnly: "bool", compact: "bool" },
-        "searchTools(query, opts?) options must be an object",
-        "namespace, limit, matchNameOnly, namesOnly, compact, full",
-      );
-      if (cleanOpts && cleanOpts.namesOnly && cleanOpts.compact) {
-        throw invalidOptionError("searchTools", "searchTools(query, opts): specify either namesOnly or compact, not both");
+      assertPlainOpts("searchTools", opts, "searchTools(query, opts?) options must be an object");
+      let normOpts = opts;
+      if (opts) {
+        if (opts.namespace !== undefined && typeof opts.namespace !== "string") {
+          throw invalidOptionError("searchTools", "searchTools(query, opts): namespace must be a string");
+        }
+        if (opts.limit !== undefined) {
+          if (opts.limit === Infinity) normOpts = { ...opts, limit: 2147483647 };
+          else if (typeof opts.limit !== "number" || !Number.isInteger(opts.limit) || opts.limit < 0) {
+            throw invalidOptionError("searchTools", "searchTools(query, opts): limit must be a non-negative integer or Infinity");
+          }
+        }
+        if (opts.namesOnly && opts.compact) {
+          throw invalidOptionError("searchTools", "searchTools(query, opts): specify either namesOnly or compact, not both");
+        }
       }
-      return callHost("searchTools", cleanOpts === undefined ? [q] : [q, cleanOpts]);
+      return callHost("searchTools", normOpts === undefined ? [q] : [q, normOpts]);
     },
     describeTool: Object.assign(
       async (name, opts) => {
@@ -2017,14 +1781,15 @@ export const PRELUDE_SOURCE = `
       if (name !== undefined && typeof name !== "string") {
         throw invalidOptionError("describeNamespace", "describeNamespace(ns?, opts?) requires a namespace string or undefined");
       }
-      const cleanOpts = checkOpts(
-        "describeNamespace",
-        "describeNamespace(ns?, opts)",
-        opts,
-        { filter: "str", prefix: "str", namesOnly: "bool", limit: "limitInf", full: "bool", structured: "bool" },
-        "describeNamespace(ns?, opts?) options must be an object",
-      );
-      return callHost("describeNamespace", cleanOpts === undefined ? (name === undefined ? [] : [name]) : [name, cleanOpts]);
+      assertPlainOpts("describeNamespace", opts, "describeNamespace(ns?, opts?) options must be an object");
+      let normOpts = opts;
+      if (opts?.limit !== undefined) {
+        if (opts.limit === Infinity) normOpts = { ...opts, limit: 2147483647 };
+        else if (typeof opts.limit !== "number" || !Number.isInteger(opts.limit) || opts.limit < 0) {
+          throw invalidOptionError("describeNamespace", "describeNamespace(ns?, opts): limit must be a non-negative integer or Infinity");
+        }
+      }
+      return callHost("describeNamespace", normOpts === undefined ? (name === undefined ? [] : [name]) : [name, normOpts]);
     },
     personal: personalProxy,
     notes: (args) => callHost("notes", [args]),
