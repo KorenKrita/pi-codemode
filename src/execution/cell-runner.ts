@@ -6,12 +6,16 @@ import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   DEFAULT_TOOL_ADAPTERS,
+  adapterCallKey,
+  buildAdapterBindingsPayload,
   describeNamespace,
   describeTool,
   describeToolSchema,
+  findAdapterByCallKey,
   findAdapterByGlobal,
   findAdapterByTool,
   isAdapterReadOnly,
+  mapAdapterArgs,
   normalizeArgsAgainstSchema,
   formatJsonSchemaAsTs,
   help,
@@ -85,7 +89,7 @@ import {
   type VerifiedEffects,
   type VerifiedWriteReceipt,
 } from "./ledger.ts";
-import type { PageMeta, PageReadOpts, PageStore, SessionSurfaceOp } from "../continuity/index.ts";
+import type { PageMeta, PageReadOpts, PageStore } from "../continuity/index.ts";
 
 export interface NestedToolOutcome {
   isError: boolean;
@@ -147,11 +151,8 @@ export interface CellRunnerDeps {
   jobManager: JobManager;
   batchLatch: AssistantBatchLatch;
   sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number };
-  onVerifiedEffects?: (effects: VerifiedEffects) => void;
   pageStore?: PageStore;
   getVisiblePageContext?: () => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string>; handedOffPageIds?: ReadonlySet<string> };
-  querySession?: (op: SessionSurfaceOp) => unknown;
-  planCurate?: (args: Record<string, unknown>) => unknown;
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
   getNextKeepRevision?: (name: string) => number;
@@ -195,6 +196,8 @@ export interface RunCodemodeCellResult {
   facts?: CodemodeCellFacts;
   touchedPaths?: ReadonlySet<string>;
   verifiedEffects?: VerifiedEffects;
+  pageId?: string;
+  pageIds?: string[];
   cellExec?: CellExecResult;
 }
 
@@ -306,6 +309,7 @@ export class CellRunner {
       localQuietJobIds.has(jobId) || Boolean(this.deps.isJobQuiet?.(jobId));
     const preparedModifies = new Map<string, PreparedModify>();
     const launchedJobIds: string[] = [];
+    const createdPageIds = new Set<string>();
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
     const adapters = this.deps.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
@@ -322,9 +326,7 @@ export class CellRunner {
     const touchedPaths = new Set<string>();
     const verifiedWrites: VerifiedWriteReceipt[] = [];
     const verifiedCommands: VerifiedCommandReceipt[] = [];
-    const emitVerifiedEffects = () => {
-      this.deps.onVerifiedEffects?.({ toolCallId, writes: [...verifiedWrites], commands: [...verifiedCommands] });
-    };
+    const emitVerifiedEffects = () => {};
     const buildVerifiedEffects = (): VerifiedEffects | undefined =>
       verifiedWrites.length > 0 || verifiedCommands.length > 0
         ? { toolCallId, writes: [...verifiedWrites], commands: [...verifiedCommands] }
@@ -1141,7 +1143,7 @@ export class CellRunner {
       explicitAdapter?: ToolAdapterSpec,
     ): Promise<never> => {
       checkAdmission(kind, kind);
-      const adapter = explicitAdapter ?? (kind === "keep_save" ? undefined : findAdapterByGlobal(kind, adapters));
+      const adapter = explicitAdapter ?? (kind === "keep_save" ? undefined : findAdapterByCallKey(kind, adapters));
       // Verify an active terminal adapter AND its backing Pi tool exist BEFORE closing admission,
       // latching siblings, or sealing the cell (so minimal hosts and disabled adapters fail cleanly).
       if (kind !== "keep_save") {
@@ -1189,29 +1191,26 @@ export class CellRunner {
 
     this.deps.vm.setOutputListener(this.deps.onOutput);
     this.deps.vm.setBridge(async (op: string, args: unknown[]) => {
-      const dispatchAdapterGlobal = async (globalName: string, callArgs: unknown[]): Promise<unknown> => {
-        const adapter = findAdapterByGlobal(globalName, adapters);
+      const dispatchAdapterGlobal = async (callKey: string, callArgs: unknown[]): Promise<unknown> => {
+        const adapter = findAdapterByCallKey(callKey, adapters);
         if (!adapter) {
           throw Object.assign(
-            new Error(`Global "${globalName}" is not configured or has been disabled`),
-            { code: "TOOL_NOT_FOUND", toolName: globalName },
+            new Error(`Global "${callKey}" is not configured or has been disabled`),
+            { code: "TOOL_NOT_FOUND", toolName: callKey },
           );
         }
         if (adapter.kind === "terminal") {
-          return triggerTerminalControl(globalName, callArgs, adapter);
+          return triggerTerminalControl(callKey, callArgs, adapter);
         }
-        let toolArgs: unknown;
-        if (adapter.positionalArgKey) {
-          const first = callArgs[0];
-          const key = adapter.positionalArgKey;
-          toolArgs =
-            first && typeof first === "object" && !Array.isArray(first) && key in (first as Record<string, unknown>)
-              ? first
-              : { [key]: first };
-        } else {
-          toolArgs = callArgs[0] ?? {};
-        }
-        const outcome = await runNestedTool(adapter.tool, globalName, toolArgs);
+        const schemaObj = this.deps.nestedTools.getToolSchema(adapter.tool)?.parameters as
+          | { properties?: Record<string, unknown> }
+          | undefined;
+        const schemaProps =
+          schemaObj?.properties && typeof schemaObj.properties === "object"
+            ? new Set(Object.keys(schemaObj.properties))
+            : undefined;
+        const toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps);
+        const outcome = await runNestedTool(adapter.tool, callKey, toolArgs);
         return outcome.structuredContent ?? outcome.text;
       };
 
@@ -1280,15 +1279,7 @@ export class CellRunner {
           // (admission close + batch latch + abandon in-flight + cell seal + post-seal execution).
           const terminalAdapter = findAdapterByTool(toolName, adapters);
           if (terminalAdapter?.kind === "terminal") {
-            const termKind: TerminalControlKind = terminalAdapter.global ?? terminalAdapter.tool;
-            if (terminalAdapter.positionalArgKey) {
-              const key = terminalAdapter.positionalArgKey;
-              const unwrapped =
-                toolArgs && typeof toolArgs === "object" && key in toolArgs
-                  ? (toolArgs as Record<string, unknown>)[key]
-                  : toolArgs;
-              return triggerTerminalControl(termKind, [unwrapped], terminalAdapter);
-            }
+            const termKind: TerminalControlKind = adapterCallKey(terminalAdapter);
             return triggerTerminalControl(termKind, [toolArgs], terminalAdapter);
           }
           const outcome = await runNestedTool(toolName, "tool", toolArgs, undefined, extraOpts);
@@ -2477,6 +2468,7 @@ export class CellRunner {
             label: typeof args[1] === "string" ? args[1] : undefined,
             sourceCallId: toolCallId,
           });
+          createdPageIds.add(meta.id);
           return meta;
         }
         case "page_list": {
@@ -2488,14 +2480,6 @@ export class CellRunner {
           checkAdmission("page", "page.pin");
           if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
           return this.deps.pageStore.pin(String(args[0] ?? ""), args[1] !== false);
-        }
-        case "session_op": {
-          if (!this.deps.querySession) throw Object.assign(new Error("Session query surface unavailable"), { code: "UNAVAILABLE", toolName: "session" });
-          return this.deps.querySession(args[0] as SessionSurfaceOp);
-        }
-        case "curate_plan": {
-          if (!this.deps.planCurate) return { ok: false, error: "pi-curate planner unavailable" };
-          return this.deps.planCurate((args[0] && typeof args[0] === "object" ? args[0] : {}) as Record<string, unknown>);
         }
         case "load": {
           const key = String(args[0] ?? "");
@@ -2731,7 +2715,7 @@ export class CellRunner {
     let cellExec: CellExecResult;
     try {
       await this.deps.vm.setAllTools(initialAllTools);
-      await this.deps.vm.setAdapterGlobals(adapters.flatMap((a) => (a.global ? [a.global] : [])));
+      await this.deps.vm.setAdapterGlobals(buildAdapterBindingsPayload(adapters));
       cellExec = await this.deps.vm.runCell({
         source,
         signal,
@@ -2836,6 +2820,7 @@ export class CellRunner {
         },
         signal,
       );
+      let autoPageId: string | undefined;
       const sections: string[] = [];
       if (outText) {
         const termBudget =
@@ -2851,6 +2836,8 @@ export class CellRunner {
               sourceCallId: toolCallId,
               truncatedUpstream: upstreamClipped,
             });
+            autoPageId = meta.id;
+            createdPageIds.add(meta.id);
             const scopeLabel = upstreamClipped ? "received output" : "full output";
             termPageHint = `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`;
           } catch {}
@@ -2898,6 +2885,8 @@ export class CellRunner {
         ...(termFacts ? { facts: termFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         ...(termVe ? { verifiedEffects: termVe } : {}),
+        ...(autoPageId ? { pageId: autoPageId } : {}),
+        ...(createdPageIds.size > 0 ? { pageIds: Array.from(createdPageIds) } : {}),
         cellExec,
       };
     }
@@ -2999,6 +2988,7 @@ export class CellRunner {
         ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
         : DEFAULT_MAX_OUTPUT_CHARS;
     let pageHint: string | undefined;
+    let autoPageId: string | undefined;
     if (cellExec.ok && finalText.length > charBudget && this.deps.pageStore) {
       const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(finalText);
       try {
@@ -3007,6 +2997,8 @@ export class CellRunner {
           sourceCallId: toolCallId,
           truncatedUpstream: upstreamClipped,
         });
+        autoPageId = meta.id;
+        createdPageIds.add(meta.id);
         const scopeLabel = upstreamClipped ? "received output" : "full output";
         pageHint = `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`;
       } catch {}
@@ -3031,6 +3023,8 @@ export class CellRunner {
       ...(cellFacts ? { facts: cellFacts } : {}),
       ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
       ...(finalVe ? { verifiedEffects: finalVe } : {}),
+      ...(autoPageId ? { pageId: autoPageId } : {}),
+      ...(createdPageIds.size > 0 ? { pageIds: Array.from(createdPageIds) } : {}),
       cellExec,
     };
   }

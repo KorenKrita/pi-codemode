@@ -440,10 +440,15 @@ export class VmClient {
     this.lastAllToolsJson = toolsJson;
   }
 
-  async setAdapterGlobals(names: string[]): Promise<void> {
+  async setAdapterGlobals(
+    spec: string[] | { readonly globals: readonly string[]; readonly namespaces: Readonly<Record<string, readonly string[]>> },
+  ): Promise<void> {
     await this.ensureStarted();
-    const namesJson = JSON.stringify(names);
-    const hasConflict = this.cachedMeta === null || names.some((n) => n in this.cachedMeta!);
+    const namesJson = JSON.stringify(spec);
+    const topNames = Array.isArray(spec)
+      ? spec
+      : [...spec.globals, ...Object.keys(spec.namespaces)];
+    const hasConflict = this.cachedMeta === null || topNames.some((n) => n in this.cachedMeta!);
     if (namesJson === this.lastAdapterGlobalsJson && !hasConflict) return;
     this.cachedMeta = null;
     await this.sendRequest({ type: "set_adapter_globals", namesJson });

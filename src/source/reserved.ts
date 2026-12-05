@@ -37,8 +37,6 @@ export const HOST_GLOBAL_NAMES = [
   "load",
   "models",
   "page",
-  "session",
-  "curate",
   "help",
   "raw",
   "console",

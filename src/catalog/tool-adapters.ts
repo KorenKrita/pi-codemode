@@ -4,14 +4,20 @@ export type ToolReadOnlyRule = boolean | { readonly whenAbsent: readonly string[
 export type ToolFallbackKey = "topLevelAsk" | "topLevelAdvisor" | "topLevelNewContext";
 
 export interface ToolAdapterSpec {
-  /** Backing Pi tool name (e.g. "ask_user_question", "advisor", "new_context", "notes", "history"). */
+  /** Backing Pi tool name (e.g. "ask_user_question", "advisor", "acm_graft"). */
   readonly tool: string;
-  /** Optional codemode guest global alias (e.g. "ask", "advisor", "new_context", "notes", "history"). */
+  /** Optional standalone codemode guest global alias (e.g. "ask", "advisor"). */
   readonly global?: string;
+  /** Optional grouped namespace object on globalThis (e.g. "acm" -> globalThis.acm.<method>). */
+  readonly namespace?: string;
+  /** Method name attached under `namespace` (required when `namespace` is set). */
+  readonly method?: string;
   /** "direct" = regular nested tool call; "terminal" = seals cell, latches batch, runs outside cell. */
   readonly kind: "direct" | "terminal";
-  /** Optional key used when a caller passes a single positional argument (e.g. ask(questions) -> { questions }). */
+  /** Optional single positional argument key (e.g. ask(questions) -> { questions }). */
   readonly positionalArgKey?: string;
+  /** Optional ordered positional argument keys (e.g. ["to", "payload"]). Extra trailing plain object merges as options. */
+  readonly positionalArgs?: readonly string[];
   /** Host context payload injected into tool args when kind === "terminal". */
   readonly inject?: ToolInjectMode;
   /** How a terminal control formats its cell result text. */
@@ -22,6 +28,11 @@ export interface ToolAdapterSpec {
   readonly readOnly?: ToolReadOnlyRule;
   /** One-line description shown under help("state") terminal controls when active. */
   readonly stateDoc?: string;
+}
+
+export interface AdapterBindingsPayload {
+  readonly globals: string[];
+  readonly namespaces: Record<string, string[]>;
 }
 
 export const DEFAULT_TOOL_ADAPTERS: readonly ToolAdapterSpec[] = [
@@ -100,17 +111,32 @@ const CORE_NON_ADAPTER_HOST_GLOBALS: ReadonlySet<string> = new Set<string>(
 );
 
 const VALID_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const RESERVED_PROP_NAMES = new Set(["__proto__", "constructor", "prototype", "then", "toJSON", "valueOf", "toString"]);
 
 export function isValidAdapterGlobal(name: string): boolean {
   if (!VALID_IDENTIFIER_RE.test(name)) return false;
   if (name.startsWith("__")) return false;
+  if (RESERVED_PROP_NAMES.has(name) || name in Object.prototype) return false;
   if (JS_RESERVED_AND_BUILTIN_GLOBALS.has(name)) return false;
   if (CORE_NON_ADAPTER_HOST_GLOBALS.has(name)) return false;
   return true;
 }
 
+function isValidAdapterMethod(name: string): boolean {
+  return (
+    VALID_IDENTIFIER_RE.test(name) &&
+    !name.startsWith("__") &&
+    !RESERVED_PROP_NAMES.has(name) &&
+    !(name in Object.prototype)
+  );
+}
+
 function normName(name: string): string {
   return name.replace(/-/g, "_");
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
 function isValidInject(val: unknown): val is ToolInjectMode {
@@ -134,6 +160,21 @@ function parseReadOnlyRule(val: unknown): ToolReadOnlyRule | undefined {
     }
   }
   return undefined;
+}
+
+function parsePositionalArgs(val: unknown): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  const cleaned = val
+    .filter((k): k is string => typeof k === "string")
+    .map((k) => k.trim())
+    .filter((k) => k.length > 0);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** Canonical guest call expression for an adapter (e.g. "acm.graft", "ask", or backing tool). */
+export function adapterCallKey(adapter: ToolAdapterSpec): string {
+  if (adapter.namespace && adapter.method) return `${adapter.namespace}.${adapter.method}`;
+  return adapter.global ?? adapter.tool;
 }
 
 /**
@@ -161,18 +202,42 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
     const prev = byTool.get(tool);
     const kind = rec.kind === "direct" || rec.kind === "terminal" ? rec.kind : prev?.kind;
     if (!kind) continue;
+
+    const rawNs = typeof rec.namespace === "string" ? rec.namespace.trim() : "";
+    const rawMethod = typeof rec.method === "string" ? rec.method.trim() : "";
+    let namespace = prev?.namespace;
+    let method = prev?.method;
+    if (rawNs && rawMethod && isValidAdapterGlobal(rawNs) && isValidAdapterMethod(rawMethod)) {
+      const nsCollidesWithGlobal = [...byTool.values()].some(
+        (existing) => existing.tool !== tool && existing.global === rawNs,
+      );
+      const methodClaimed = [...byTool.values()].some(
+        (existing) => existing.tool !== tool && existing.namespace === rawNs && existing.method === rawMethod,
+      );
+      if (!nsCollidesWithGlobal && !methodClaimed) {
+        namespace = rawNs;
+        method = rawMethod;
+      }
+    }
+
     const rawGlobal = typeof rec.global === "string" ? rec.global.trim() : "";
     const globalClaimedByOther =
       rawGlobal.length > 0 &&
-      [...byTool.values()].some((existing) => existing.tool !== tool && existing.global === rawGlobal);
+      [...byTool.values()].some(
+        (existing) => existing.tool !== tool && (existing.global === rawGlobal || existing.namespace === rawGlobal),
+      );
     const global =
-      rawGlobal.length > 0 && isValidAdapterGlobal(rawGlobal) && !globalClaimedByOther
+      !namespace && rawGlobal.length > 0 && isValidAdapterGlobal(rawGlobal) && !globalClaimedByOther
         ? rawGlobal
-        : prev?.global;
+        : namespace
+          ? undefined
+          : prev?.global;
+
     const positionalArgKey =
       typeof rec.positionalArgKey === "string" && rec.positionalArgKey.trim()
         ? rec.positionalArgKey.trim()
         : prev?.positionalArgKey;
+    const positionalArgs = parsePositionalArgs(rec.positionalArgs) ?? prev?.positionalArgs;
     const inject = kind === "terminal" ? (isValidInject(rec.inject) ? rec.inject : prev?.inject) : undefined;
     const responseFormat =
       kind === "terminal"
@@ -184,16 +249,21 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
         : undefined;
     const readOnly = parseReadOnlyRule(rec.readOnly) ?? prev?.readOnly;
     const explicitStateDoc = typeof rec.stateDoc === "string" && rec.stateDoc.trim() ? rec.stateDoc.trim() : undefined;
-    const globalRenamed = Boolean(prev?.global && global && global !== prev.global);
+    const prevKey = prev ? adapterCallKey(prev) : undefined;
+    const nextKey = namespace && method ? `${namespace}.${method}` : global ?? tool;
+    const keyRenamed = Boolean(prevKey && prevKey !== nextKey);
     const stateDoc =
       kind === "terminal"
-        ? (explicitStateDoc ?? (globalRenamed ? undefined : prev?.stateDoc))
+        ? (explicitStateDoc ?? (keyRenamed ? undefined : prev?.stateDoc))
         : undefined;
+
     byTool.set(tool, {
       tool,
       ...(global ? { global } : {}),
+      ...(namespace && method ? { namespace, method } : {}),
       kind,
       ...(positionalArgKey ? { positionalArgKey } : {}),
+      ...(positionalArgs ? { positionalArgs } : {}),
       ...(inject ? { inject } : {}),
       ...(responseFormat ? { responseFormat } : {}),
       ...(fallbackKey ? { fallbackKey } : {}),
@@ -219,6 +289,88 @@ export function findAdapterByGlobal(
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
 ): ToolAdapterSpec | undefined {
   return adapters.find((a) => a.global === globalName);
+}
+
+export function findAdapterByCallKey(
+  callKey: string,
+  adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
+): ToolAdapterSpec | undefined {
+  const dot = callKey.indexOf(".");
+  if (dot > 0) {
+    const ns = callKey.slice(0, dot);
+    const method = callKey.slice(dot + 1);
+    return adapters.find((a) => a.namespace === ns && a.method === method);
+  }
+  return findAdapterByGlobal(callKey, adapters);
+}
+
+/**
+ * Maps JS call arguments from a guest adapter invocation onto the backing Pi tool's
+ * named parameter object. Supports:
+ * - `positionalArgs`: e.g. `acm.graft("root", payload)` or `acm.read("L42", { offset: 1 })`,
+ *   while still accepting a single named object `acm.graft({ to: "root", payload })`.
+ * - `positionalArgKey`: legacy single-key positional wrapper (e.g. `ask(questions)`).
+ * - Default: passes first argument if it is a plain object, else `{}`.
+ */
+export function mapAdapterArgs(
+  adapter: ToolAdapterSpec,
+  callArgs: readonly unknown[],
+  schemaProps?: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (adapter.positionalArgs && adapter.positionalArgs.length > 0) {
+    const keys = adapter.positionalArgs;
+    if (callArgs.length === 0) return {};
+    const first = callArgs[0];
+    if (callArgs.length === 1 && isPlainObject(first)) {
+      const objKeys = Object.keys(first);
+      if (
+        keys.some((k) => k in first) ||
+        (schemaProps && schemaProps.size > 0 && objKeys.length > 0 && objKeys.every((k) => schemaProps.has(k)))
+      ) {
+        return { ...first };
+      }
+    }
+    const out: Record<string, unknown> = {};
+    // Optional trailing options object after all positional keys
+    if (callArgs.length === keys.length + 1 && isPlainObject(callArgs[keys.length])) {
+      Object.assign(out, callArgs[keys.length] as Record<string, unknown>);
+    }
+    for (let i = 0; i < Math.min(keys.length, callArgs.length); i++) {
+      if (callArgs[i] !== undefined) {
+        out[keys[i]!] = callArgs[i];
+      }
+    }
+    return out;
+  }
+  if (adapter.positionalArgKey) {
+    const first = callArgs[0];
+    const key = adapter.positionalArgKey;
+    if (isPlainObject(first) && key in first) {
+      return { ...first };
+    }
+    const wrappedVal = key === "questions" ? (Array.isArray(first) ? first : []) : first;
+    return { [key]: wrappedVal };
+  }
+  const first = callArgs[0];
+  return isPlainObject(first) ? { ...first } : {};
+}
+
+export function buildAdapterBindingsPayload(
+  adapters: readonly ToolAdapterSpec[],
+): AdapterBindingsPayload {
+  const globals: string[] = [];
+  const namespaces: Record<string, string[]> = Object.create(null);
+  for (const a of adapters) {
+    if (a.namespace && a.method) {
+      if (!isValidAdapterGlobal(a.namespace) || !isValidAdapterMethod(a.method)) continue;
+      const list = Object.hasOwn(namespaces, a.namespace) ? namespaces[a.namespace]! : (namespaces[a.namespace] = []);
+      if (!list.includes(a.method)) list.push(a.method);
+    } else if (a.global) {
+      if (!isValidAdapterGlobal(a.global)) continue;
+      if (!globals.includes(a.global)) globals.push(a.global);
+    }
+  }
+  return { globals, namespaces: { ...namespaces } };
 }
 
 export function isAdapterReadOnly(adapter: ToolAdapterSpec | undefined, args: unknown): boolean {

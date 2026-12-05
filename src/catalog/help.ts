@@ -2,7 +2,7 @@ import { HOST_GLOBAL_NAMES } from "../source/index.ts";
 import { compactFirstSentence, isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
 import { inferMcpNamespace, resolveMcpServerTools } from "./mcp-resolver.ts";
 import { formatJsonSchemaAsTs } from "./schema-ts.ts";
-import { DEFAULT_TOOL_ADAPTERS, findAdapterByGlobal, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
+import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByCallKey, findAdapterByGlobal, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
 
 export interface KeptHelperInfo {
   name: string;
@@ -108,14 +108,6 @@ const GLOBALS = {
   page: [
     'page(id, opts?) / page.put(val, label?) / page.list() / page.pin(id, pinned?)',
     'Read, write, list, or pin session-scoped L2 paged outputs (@pN). Oversized cell outputs are auto-paged before truncation.',
-  ],
-  session: [
-    'session.branch(opts?) / session.search(query, opts?) / session.get(id, opts?) / session.windows()',
-    'Read-only programmable query surface over the current Pi session (honors context_edit(null) hiding and supports paging without 16 KiB caps).',
-  ],
-  curate: [
-    'curate.plan(args)',
-    'Zero-side-effect dry run of pi-curate new_context(args): previews resolved IDs, token estimate, budget, and refusal errors before committing.',
   ],
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
@@ -247,8 +239,9 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
   const terminalLines = [
     ...activeTerminals.map((a) => {
       if (a.stateDoc) return a.stateDoc;
-      const paramHint = a.positionalArgKey ?? (a.inject === "cellEvidence" ? "" : "args");
-      return `- await ${a.global ? `${a.global}(${paramHint})` : `tools.${scriptToolName(a.tool)}(args)`}: terminal control for ${a.tool}`;
+      const paramHint = a.positionalArgs?.join(", ") ?? a.positionalArgKey ?? (a.inject === "cellEvidence" ? "" : "args");
+      const callExpr = a.namespace && a.method ? `${a.namespace}.${a.method}(${paramHint})` : a.global ? `${a.global}(${paramHint})` : `tools.${scriptToolName(a.tool)}(args)`;
+      return `- await ${callExpr}: terminal control for ${a.tool}`;
     }),
     "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
   ];
@@ -320,9 +313,14 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
     return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true, forceExact)} (or tools.${sName}(args))`;
   }
   const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
+  if (adapter?.namespace && adapter.method) {
+    const paramHint = adapter.positionalArgs?.join(", ") ?? adapter.positionalArgKey ?? "args";
+    return `// Call directly as ${adapter.namespace}.${adapter.method}(${paramHint}) (or tools.${sName}(args))`;
+  }
   if (adapter?.global) {
-    if (adapter.positionalArgKey) {
-      return `// Call directly as ${adapter.global}(${adapter.positionalArgKey}) (or tools.${sName}({ ${adapter.positionalArgKey} }))`;
+    const paramHint = adapter.positionalArgs?.join(", ") ?? adapter.positionalArgKey;
+    if (paramHint) {
+      return `// Call directly as ${adapter.global}(${paramHint}) (or tools.${sName}(args))`;
     }
     return `// Call directly as ${adapter.global}(args) (or tools.${sName}(args))`;
   }
@@ -420,6 +418,11 @@ function toolByName(rawName: string, snapshot: CatalogSnapshot): LoadoutToolInfo
 
   const dot = name.indexOf(".");
   if (dot > 0) {
+    const bound = findAdapterByCallKey(name, adaptersOf(snapshot));
+    if (bound) {
+      const hit = tools.find((t) => t.name === bound.tool || scriptToolName(t.name) === scriptToolName(bound.tool));
+      if (hit) return hit;
+    }
     const res = resolveNamespace(name.slice(0, dot), snapshot, tools);
     const method = name.slice(dot + 1);
     return res?.$call(method) ?? res?.resolveMethod(method);
@@ -483,6 +486,9 @@ function resolveToolCallExpr(
     return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
   }
   const adapter = findAdapterByTool(toolName, adapters);
+  if (adapter?.namespace && adapter.method) {
+    return { call: adapterCallKey(adapter), backendCall: `tools.${sName}` };
+  }
   if (adapter?.global) {
     if (adapter.kind === "terminal" && adapter.global === sName) {
       return { call: adapter.global };
@@ -1052,19 +1058,34 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       `Kept helpers: ${kept.join(", ") || "none"}`,
     ].join("\n");
   }
+  const nsAdapters = adapters.filter((a) => a.namespace === topic && a.method && isAdapterPresent(a, liveNames));
+  const nsSection =
+    nsAdapters.length > 0
+      ? [
+          `Extension namespace: ${topic}`,
+          ...nsAdapters.map((a) => {
+            const t = toolByName(a.tool, snapshot);
+            const paramHint = a.positionalArgs?.join(", ") ?? a.positionalArgKey ?? "args";
+            const summary = compactFirstSentence(t?.description, 120);
+            return `- ${a.namespace}.${a.method}(${paramHint})${a.kind === "terminal" ? " [terminal]" : ""}${summary ? `: ${summary}` : ""}`;
+          }),
+        ].join("\n")
+      : null;
+  const withNs = (base: string) => (nsSection ? `${base}\n\n${nsSection}` : base);
+
   if (topic === "mcp") {
-    return `${GLOBALS.mcp.join("\n")}\n\n${listLiveNamespacesText(snapshot)}`;
+    return withNs(`${GLOBALS.mcp.join("\n")}\n\n${listLiveNamespacesText(snapshot)}`);
   }
   if (topic === "files") {
-    return buildFilesTopic(snapshot);
+    return withNs(buildFilesTopic(snapshot));
   }
   if (topic === "state") {
-    return buildStateTopic(snapshot);
+    return withNs(buildStateTopic(snapshot));
   }
   if (topic === "shell") {
-    return TOPICS.jobs;
+    return withNs(TOPICS.jobs);
   }
-  if (Object.hasOwn(TOPICS, topic)) return TOPICS[topic as keyof typeof TOPICS];
+  if (Object.hasOwn(TOPICS, topic)) return withNs(TOPICS[topic as keyof typeof TOPICS]);
   if (topic === "grep" && !liveNames.has("grep")) {
     return 'grep is not available in this environment (backing tool "grep" is not registered). Use $ instead.';
   }
@@ -1075,7 +1096,10 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     return 'ffind is not available in this environment (backing tool "ffind"/"find" is not registered). Use $ instead.';
   }
   const defaultAdapterGlobalNames = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
-  const adapterForTopic = findAdapterByGlobal(topic, adapters);
+  if (nsSection) {
+    return nsSection;
+  }
+  const adapterForTopic = findAdapterByCallKey(topic, adapters);
   if (adapterForTopic) {
     if (!isAdapterPresent(adapterForTopic, liveNames)) {
       return `${topic} is not available in this environment (backing tool ${JSON.stringify(adapterForTopic.tool)} is not registered).`;

@@ -1,4 +1,4 @@
-import { DEFAULT_TOOL_ADAPTERS, type ToolAdapterSpec } from "./tool-adapters.ts";
+import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
 
 export interface LoadoutToolInfo {
   name: string;
@@ -83,6 +83,14 @@ export function buildCoreCodemodeDescription(
 ): string {
   const activeTerminals = adapters.filter((a) => a.kind === "terminal" && isAdapterLive(a, liveToolNames));
   const activeDirectGlobals = adapters.filter((a) => a.kind === "direct" && a.global && isAdapterLive(a, liveToolNames));
+  const activeNsMap = new Map<string, string[]>();
+  for (const a of adapters) {
+    if (a.namespace && a.method && isAdapterLive(a, liveToolNames)) {
+      const list = activeNsMap.get(a.namespace) ?? [];
+      if (!list.includes(a.method)) list.push(a.method);
+      activeNsMap.set(a.namespace, list);
+    }
+  }
   const hasAsk = activeTerminals.some((a) => a.global === "ask");
   const hasGrep = !liveToolNames || liveToolNames.has("grep");
   const hasFind = !liveToolNames || liveToolNames.has("find");
@@ -102,11 +110,15 @@ export function buildCoreCodemodeDescription(
     ...(hasFind ? [CORE_FIND_SIG] : []),
     ...(hasFfind ? [CORE_FFIND_SIG] : []),
   ];
-  const terminalLabels = [...activeTerminals.map((a) => a.global ?? `tools.${scriptToolName(a.tool)}`), "keep.save"];
-  const directClause =
-    activeDirectGlobals.length > 0
-      ? `; ${activeDirectGlobals.map((a) => `${a.global}(...)`).join(" & ")} ${activeDirectGlobals.length === 1 ? "is also a direct global" : "are also direct globals"}`
-      : "";
+  const terminalLabels = [...activeTerminals.map((a) => (a.namespace && a.method ? `${a.namespace}.${a.method}` : a.global ?? `tools.${scriptToolName(a.tool)}`)), "keep.save"];
+  const directParts: string[] = [];
+  if (activeDirectGlobals.length > 0) {
+    directParts.push(`${activeDirectGlobals.map((a) => `${a.global}(...)`).join(" & ")} ${activeDirectGlobals.length === 1 ? "is also a direct global" : "are also direct globals"}`);
+  }
+  for (const [ns, methods] of activeNsMap) {
+    directParts.push(methods.map((m) => `${ns}.${m}`).join(" / "));
+  }
+  const directClause = directParts.length > 0 ? `; ${directParts.join("; ")}` : "";
   const shellSearchNote = !hasAnySearch ? " Use $ for shell content/file search." : "";
   const reservedExamples = hasAnySearch
     ? "text, raw, read, write, edit, grep, find, trash, diff, job, tools"
@@ -119,7 +131,7 @@ export function buildCoreCodemodeDescription(
     ...(searchParts.length > 0 ? [`- Search: ${searchParts.join("; ")}.`] : []),
     `- Shell ($): await $(cmd) or await $\`... \${arg}\` (leave \${arg} unquoted for safe quoting; $.raw(frag) for raw syntax). Lazy: nothing launches until awaited, and each await runs a new job (save the resolved handle to re-observe). Nonzero exit throws EXIT_NONZERO (err.exitCode, err.output [last 8 KiB], err.truncated, err.outputBytes, err.outputLogPath); chain .nothrow() to return { exitCode, output }. Chain .cwd(dir), .timeout(ms) (also raises sync wait up to 30m & default cell wall timeout when .waitFor()/.background() omitted), .quiet() (output is captured by default; .quiet() blanks .output/.stdout & redacts logs/errors/wakeups while handle.tail()/waitFor() stay readable), .survive(), .waitFor(ms), and .text() | .lines() | .json() (return JobHandle if still running past window [default 45s]). Captures 64 KiB UTF-8 (over 64 KiB keeps head+tail & outputLogPath, full log on disk up to 1 MiB; redirect >1 MiB/binary output to a file).${shellSearchNote}`,
     '- Background jobs: await $(cmd).background({ wake: true | false }) is lazy (must await) and terminal — put .cwd/.timeout/.nothrow/.survive before it (cannot combine with .quiet/.text/.lines/.json/.waitFor). Handle: .status(), .tail({ bytes?, lines? }), .waitFor(ms?) ({ outcome, state, exitCode?, output? }, never throws on nonzero), .kill(), .adopt(reason?). Lookup: await jobs(filter?), job(id).',
-    '- Memory & history: await page("pN", { offset?, limit?, grep?, json? }) / page.put(v, label?) / page.list() / page.pin("pN") for paged outputs; await session.branch() / session.search(q, opts?) / session.get(id) / session.windows() for programmable history; await curate.plan(args) to dry-run context rollover before committing.',
+    '- Memory: await page("pN", { offset?, limit?, grep?, json? }) / page.put(v, label?) / page.list() / page.pin("pN") for paged outputs.',
     '- State: top-level const/let persist across cells ({ ... } blocks do not). vars() (sync), forget(name) / forget.all(), await keep(name, fn) (pure, no local captures; registers name directly — call name(...), NOT the return metadata), personal.<name>, await store(k, v) / load(k) / store.delete / store.keys / store.clear (JSON round-trip), await recycle(), exit(v?) (rethrow in catch), await sleep(ms), _ (prior return).',
     `- Output & formatters: return a value (wrap bare objects as return { a: 1 } or ({ a: 1 })); order: text() -> <console_output> -> return; top-level variables matching host globals (e.g. ${reservedExamples}, personal) stay cell-local and are not persisted across cells. await image(dataUrl | { mimeType, data }) (complete PNG/JPEG/GIF/WebP). Formatters return strings (do not auto-print): await preview(v), await table(rows), await diff(oldText, newText, { labelA?, labelB?, patch?, maxLines? }) (takes content strings, not paths).`,
     '- Literal text (raw): for text containing backslashes, backticks, or ${...} (e.g. long Markdown/prompts, embedded scripts, or shell commands with parameter expansion like ${var#...}), use sync raw("NAME") / raw.NAME with postlude markers on separate lines after all JS (=== raw:NAME === ... === end:NAME ===; pass $(raw.NAME) for shell; literal mechanism, not a third editor).',
@@ -218,9 +230,11 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
       (name.startsWith("mcp__") || namespace.startsWith("mcp__"))
     ) continue;
     if (t3Prefixes.some((prefix) => name.startsWith(prefix))) continue;
+    const boundAdapter = findAdapterByTool(name, adapters);
+    const displayCall = boundAdapter?.namespace && boundAdapter.method ? adapterCallKey(boundAdapter) : scriptToolName(name);
     indexedExternalTools.push({
       name,
-      scriptName: scriptToolName(name),
+      scriptName: displayCall,
       summary: compactFirstSentence(callable.get(name)?.description, 250),
     });
   }

@@ -468,8 +468,7 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       expect((sibRes.details as any).skippedByLatch).toBe(true);
       expect(await stat(join(dir, "should-not-exist.txt")).then(() => true, () => false)).toBe(false);
 
-      // C12: background job wakeup automatically queues on completion and delivers once after pi-note-context:idle
-      eventsBus.emit("pi-note-context:busy");
+      // C12: background job wakeup delivers once on completion
       await emit("tool_execution_start", { toolName: "codemode", toolCallId: "cm-job" }, makeCtx());
       const jobCell = await controller.executeCodemodeCall(
         "cm-job",
@@ -478,18 +477,11 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
         makeCtx("cm-job") as any,
       );
       expect(jobCell.ok).toBe(true);
-      // Wait briefly for background watcher to observe exit.json and enqueue wakeup while busy
       await Bun.sleep(350);
-      expect(sentMessages.length).toBe(0);
-      eventsBus.emit("pi-note-context:idle");
       expect(sentMessages.length).toBe(1);
       expect(sentMessages[0]!.msg.content).toContain("finished");
-      // Duplicate idle/settled must NOT re-deliver
-      eventsBus.emit("pi-note-context:idle");
-      expect(sentMessages.length).toBe(1);
 
       // Observed completion via handle.waitFor() suppresses duplicate background wakeup
-      eventsBus.emit("pi-note-context:busy");
       await emit("tool_execution_start", { toolName: "codemode", toolCallId: "cm-job-obs" }, makeCtx());
       const obsCell = await controller.executeCodemodeCall(
         "cm-job-obs",
@@ -499,7 +491,6 @@ describe("Independent review regressions — Block C (catalog, execution, pi-ada
       );
       expect(obsCell.ok).toBe(true);
       await Bun.sleep(250);
-      eventsBus.emit("pi-note-context:idle");
       expect(sentMessages.length).toBe(1);
 
       // Idle-mode race (S#84 repro): pi-note-context is IDLE (NOT busy); job finishes while

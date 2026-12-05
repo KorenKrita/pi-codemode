@@ -10,9 +10,11 @@ import type {
   ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 import {
+  adapterCallKey,
   buildCodemodeLoadout,
-  findAdapterByGlobal,
+  findAdapterByCallKey,
   findAdapterByTool,
+  mapAdapterArgs,
   type CatalogSnapshot,
   type CodemodeLoadout,
   type ToolAdapterSpec,
@@ -23,7 +25,6 @@ import {
   PageStore,
   collectHandedOffPageIds,
   collectHiddenEntryIds,
-  querySessionSurface,
   PersonalLibraryStore,
   SnapshotStore,
   installTrackAIntoVm,
@@ -31,6 +32,7 @@ import {
   computeBranchHelpersHash,
   type ActiveKeepHelper,
   type BranchMessageRef,
+  type BranchPreservationMeta,
   type KeepBranchEntry,
   type PreparedCheckpoint,
   type ReusableCheckpoint,
@@ -42,14 +44,12 @@ import {
   CodemodeTelemetry,
   CellRunner,
   findAssistantEntryIdForToolCall,
-  formatVerifiedEffectsBlock,
   type BranchEntryLike,
   type NestedToolExecutor,
   type NestedToolOutcome,
   type RunCodemodeCellResult,
   type TerminalControlOutcome,
   type TerminalControlRequest,
-  type VerifiedEffects,
 } from "../execution/index.ts";
 import { ABSENT_PREIMAGE, FileMutationQueue, StaleFileTracker, UndoStore, formatStaleFilesNotice } from "../files/index.ts";
 import { JobManager } from "../jobs/index.ts";
@@ -69,6 +69,9 @@ const REWRITER_HASH = createHash("sha256")
 interface RawBranchEntry extends BranchEntryLike {
   customType?: string;
   data?: unknown;
+  fromId?: string;
+  details?: unknown;
+  summary?: string;
   message?: {
     role?: string;
     content?: unknown;
@@ -133,9 +136,6 @@ export class SessionController {
   private sessionKvStore!: BranchKvStore;
   private pageStore!: PageStore;
   private vmBranchLeafId: string | null = null;
-  private activeCellVerifiedEffects: VerifiedEffects | null = null;
-  private lastPortableDataJson: string | null = null;
-  private pendingCarryByEntryId = new Map<string, string>();
   private undoStore: UndoStore;
   private jobManager: JobManager;
   private lastLoadout: ToolLoadout | null = null;
@@ -143,7 +143,8 @@ export class SessionController {
   private sessionManagerRef: {
     getSessionId?: () => string;
     getLeafId?: () => string | null;
-    getBranch?: () => RawBranchEntry[];
+    getBranch?: (leafId?: string) => RawBranchEntry[];
+    getEntries?: () => RawBranchEntry[];
   } | null = null;
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
@@ -159,8 +160,6 @@ export class SessionController {
   private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
   private initBannerPending: string | null = null;
 
-  // Coordination with pi-curate (and legacy pi-note-context) rollover/idleTidy (SPEC §1.5 & §6.4)
-  private curateBusy = false;
   private pendingWakeups: PendingWakeupNotice[] = [];
   // T3 25-minute idle keepalive while background jobs are running (SPEC §6.4)
   private lastActivityAt = Date.now();
@@ -272,7 +271,6 @@ export class SessionController {
       this.lastActivityAt = Date.now();
       return;
     }
-    if (this.curateBusy) return;
     if (Date.now() - this.lastActivityAt < this.config.t3KeepAliveMs) return;
     this.keepAliveInFlight = true;
     const tickSessionId = this.sessionId;
@@ -290,7 +288,6 @@ export class SessionController {
         this.shutdownAbort.signal.aborted ||
         this.sessionId !== tickSessionId ||
         this.activeCodemodeCallId !== null ||
-        this.curateBusy ||
         Date.now() - this.lastActivityAt < this.config.t3KeepAliveMs
       ) {
         return;
@@ -495,10 +492,6 @@ export class SessionController {
     }
   }
 
-  setCurateBusy(busy: boolean): void {
-    this.curateBusy = busy;
-  }
-
   enqueueJobWakeup(notice: PendingWakeupNotice): void {
     if (this.disposed || this.shutdownAbort.signal.aborted) return;
     const tagged: PendingWakeupNotice = {
@@ -509,21 +502,15 @@ export class SessionController {
     if (tagged.sessionId !== this.sessionId) return;
     if (this.suppressedWakeupJobs.has(tagged.jobId)) return;
     this.pendingWakeups.push(tagged);
-    if (!this.curateBusy && this.activeCodemodeCallId === null) {
+    if (this.activeCodemodeCallId === null) {
       this.flushJobWakeups();
     }
   }
 
-  /**
-   * Drains queued job completion wakeups ONLY when pi-curate / pi-note-context reports idle
-   * AND no codemode cell is actively running (eliminating load-order deadlock on
-   * TIDY_CONTINUE and mid-cell waitFor() observation races, SPEC §1.5 & §6.4).
-   */
   flushJobWakeups(): number {
     if (
       this.disposed ||
       this.shutdownAbort.signal.aborted ||
-      this.curateBusy ||
       this.activeCodemodeCallId !== null ||
       this.pendingWakeups.length === 0
     ) {
@@ -559,7 +546,8 @@ export class SessionController {
     const sm = ctx.sessionManager as {
       getSessionId?: () => string;
       getLeafId?: () => string | null;
-      getBranch?: () => RawBranchEntry[];
+      getBranch?: (leafId?: string) => RawBranchEntry[];
+      getEntries?: () => RawBranchEntry[];
     };
     this.sessionManagerRef = sm;
     const nextSessionId = sm.getSessionId?.() ?? this.sessionId;
@@ -572,8 +560,6 @@ export class SessionController {
       void prevJobManager.disposeAllAttached().catch(() => {});
       this.sessionKvStore.resetAll();
       this.vmBranchLeafId = null;
-      this.lastPortableDataJson = null;
-      this.pendingCarryByEntryId.clear();
       this.pendingWakeups.length = 0;
       this.watchedWakeupJobs.clear();
       this.watchedWakeupAborts.clear();
@@ -584,6 +570,12 @@ export class SessionController {
     }
     this.branchId = sm.getLeafId?.() ?? "root";
     this.latestBranchEntries = sm.getBranch?.() ?? [];
+    const allEntries = sm.getEntries?.();
+    if (allEntries && allEntries.length > 0) {
+      this.pageStore.backfillSourceEntriesFromEntries(allEntries);
+    } else if (this.latestBranchEntries.length > 0) {
+      this.pageStore.backfillSourceEntriesFromEntries(this.latestBranchEntries);
+    }
     if (!this.storagePruneScheduled && !this.disposed) {
       this.storagePruneScheduled = true;
       const activeSeg = sanitizeSessionSegment(this.sessionId);
@@ -679,12 +671,17 @@ export class SessionController {
       const stillOnBranch =
         !this.vmBranchLeafId ||
         this.latestBranchEntries.length === 0 ||
-        this.latestBranchEntries.some((e) => e.id === this.vmBranchLeafId);
+        this.isSameBranchUninterrupted(this.latestBranchEntries, this.vmBranchLeafId);
       if (stillOnBranch) {
         return this.vm;
       }
-      // Branch switched outside session_tree (e.g. branchWithSummary via acm_travel/acm_fold_after):
-      // dispose the departed branch's VM so uncarried sibling variables never leak across branches.
+      if (this.canPreserveVmAcrossBranchSwitch()) {
+        this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? null;
+        this.lastCheckpoint = undefined;
+        this.sessionKvStore.resetOverlay();
+        return this.vm;
+      }
+      // Branch switched without preserveVm opt-in: dispose the departed branch's VM to prevent leakage.
       this.vmGeneration++;
       this.latestCellCallId = null;
       await this.vm.dispose();
@@ -753,22 +750,6 @@ export class SessionController {
       }
     }
     this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? null;
-    if (this.pendingCarryByEntryId.size > 0 && this.vm && this.vm.isRunning) {
-      for (let i = this.latestBranchEntries.length - 1; i >= 0; i--) {
-        const eid = this.latestBranchEntries[i]!.id;
-        const payload = this.pendingCarryByEntryId.get(eid);
-        if (!payload) continue;
-        this.pendingCarryByEntryId.delete(eid);
-        try {
-          const imported = await this.vm.importPortableData(payload);
-          if (imported.imported.length > 0) {
-            const note = `carried variables: ${imported.imported.join(", ")}`;
-            this.initBannerPending = this.initBannerPending ? `${this.initBannerPending} | ${note}` : note;
-          }
-        } catch {}
-        break;
-      }
-    }
     return this.vm;
   }
 
@@ -780,7 +761,9 @@ export class SessionController {
     description?: string,
   ): Promise<RunCodemodeCellResult> {
     this.syncSessionMeta(ctx);
-    const assistantEntryId = findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId);
+    const assistantEntryId =
+      findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId) ??
+      findAssistantEntryIdForToolCall(this.sessionManagerRef?.getEntries?.() ?? [], toolCallId);
 
     // Check batch latch BEFORE even lazily booting the VM!
     if (assistantEntryId && this.batchLatch.checkSibling(assistantEntryId, toolCallId)) {
@@ -931,7 +914,6 @@ export class SessionController {
       jobManager: this.jobManager,
       batchLatch: this.batchLatch,
       sessionKvStore: this.sessionKvStore,
-      onVerifiedEffects: (eff) => { this.activeCellVerifiedEffects = eff; },
       pageStore: this.pageStore,
       getVisiblePageContext: () => {
         const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
@@ -940,16 +922,6 @@ export class SessionController {
           hiddenIds: collectHiddenEntryIds(live),
           handedOffPageIds: collectHandedOffPageIds(live),
         };
-      },
-      querySession: (op) => querySessionSurface({
-        getBranch: () => this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries,
-        getEntries: () => (this.sessionManagerRef as { getEntries?: () => RawBranchEntry[] } | null)?.getEntries?.() ?? this.latestBranchEntries,
-      }, op),
-      planCurate: (args) => {
-        const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
-        const payload: { args: Record<string, unknown>; branch: readonly RawBranchEntry[]; value?: unknown } = { args, branch: live };
-        (this.pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.("pi-curate:plan-sync", payload);
-        return payload.value ?? { ok: false, error: "pi-curate planner unavailable" };
       },
       getCatalogSnapshot,
       getActiveKeepHelpers: () => activeKeepMap,
@@ -986,7 +958,6 @@ export class SessionController {
     const prevOuter = this.activeCodemodeCallId;
     const prevKeepMap = this.currentActiveKeepMap;
     this.activeCodemodeCallId = toolCallId;
-    this.activeCellVerifiedEffects = null;
     this.touchActivity();
     this.currentActiveKeepMap = activeKeepMap;
     let result: RunCodemodeCellResult;
@@ -1001,10 +972,9 @@ export class SessionController {
       });
     } finally {
       this.activeCodemodeCallId = prevOuter;
-      this.activeCellVerifiedEffects = null;
       this.touchActivity();
       this.currentActiveKeepMap = prevKeepMap;
-      if (this.activeCodemodeCallId === null && !this.curateBusy) {
+      if (this.activeCodemodeCallId === null) {
         this.flushJobWakeups();
       }
     }
@@ -1013,7 +983,10 @@ export class SessionController {
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
     const liveAfterCell = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
-    if (liveAfterCell.length > 0 && (!this.vmBranchLeafId || liveAfterCell.some((e) => e.id === this.vmBranchLeafId))) {
+    if (
+      liveAfterCell.length > 0 &&
+      (!this.vmBranchLeafId || this.isSameBranchUninterrupted(liveAfterCell, this.vmBranchLeafId))
+    ) {
       this.vmBranchLeafId = liveAfterCell.at(-1)!.id;
     }
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested && vm.isRunning) {
@@ -1211,23 +1184,25 @@ export class SessionController {
 
     const adapter: ToolAdapterSpec | undefined =
       req.adapter ??
-      findAdapterByGlobal(req.kind, this.config.toolAdapters) ??
+      findAdapterByCallKey(req.kind, this.config.toolAdapters) ??
       findAdapterByTool(req.kind, this.config.toolAdapters);
     if (!adapter || adapter.kind !== "terminal") {
       return { text: `Unsupported terminal control: ${req.kind}`, isError: true };
     }
 
     const dialogId = adapter.inject === "callMeta" || adapter.responseFormat === "dialogEnvelope" ? randomUUID() : undefined;
-    let payload: Record<string, unknown>;
-    if (adapter.positionalArgKey) {
-      const rawVal = req.args[0];
-      const wrappedVal = adapter.positionalArgKey === "questions" ? (Array.isArray(rawVal) ? rawVal : []) : rawVal;
-      payload = { [adapter.positionalArgKey]: wrappedVal };
-    } else if (req.args[0] && typeof req.args[0] === "object" && !Array.isArray(req.args[0])) {
-      payload = { ...(req.args[0] as Record<string, unknown>) };
-    } else {
-      payload = {};
-    }
+    const toolDef =
+      ctx.tools.find((t) => t.name === adapter.tool) ??
+      this.lastLoadout?.callable.find((t) => t.name === adapter.tool);
+    const termSchemaProps =
+      toolDef?.parameters &&
+      typeof toolDef.parameters === "object" &&
+      "properties" in toolDef.parameters &&
+      toolDef.parameters.properties &&
+      typeof toolDef.parameters.properties === "object"
+        ? new Set(Object.keys(toolDef.parameters.properties as Record<string, unknown>))
+        : undefined;
+    const payload = mapAdapterArgs(adapter, req.args, termSchemaProps);
 
     if (adapter.inject === "callMeta") {
       payload.__cmMeta = { processEpoch: this.processEpoch, outerToolCallId, dialogId };
@@ -1307,15 +1282,6 @@ export class SessionController {
       }
     }
 
-    if (adapter.tool === "acm_travel" && this.vm && this.vm.isRunning) {
-      const reqCarry = Array.isArray((payload as { carryVars?: unknown })?.carryVars) ? (payload as { carryVars: unknown[] }).carryVars : [];
-      if (reqCarry.length > 0) {
-        try {
-          const exported = await this.vm.exportPortableData();
-          this.lastPortableDataJson = exported.payloadJson;
-        } catch {}
-      }
-    }
     const outcome = await ctx.executeTool(adapter.tool, payload, { signal });
     const resultObj = (outcome as { result?: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> } }).result;
     const text = (resultObj?.content ?? [])
@@ -1340,7 +1306,7 @@ export class SessionController {
     }
 
     return {
-      text: text || `(${adapter.global ?? adapter.tool} returned no text)`,
+      text: text || `(${adapterCallKey(adapter)} returned no text)`,
       isError: isErr,
     };
   }
@@ -1360,7 +1326,8 @@ export class SessionController {
     if (messageEntryId) this.batchLatch.complete(messageEntryId);
     this.sessionKvStore.resetOverlay();
     if (this.vm && this.vm.isRunning && this.latestBranchEntries.length > 0) {
-      const stillOnBranch = !this.vmBranchLeafId || this.latestBranchEntries.some((e) => e.id === this.vmBranchLeafId);
+      const stillOnBranch =
+        !this.vmBranchLeafId || this.isSameBranchUninterrupted(this.latestBranchEntries, this.vmBranchLeafId);
       if (stillOnBranch) {
         this.vmBranchLeafId = this.latestBranchEntries.at(-1)!.id;
       }
@@ -1409,9 +1376,11 @@ export class SessionController {
     if (durationMs === undefined) return;
     const adapter = findAdapterByTool(toolName, this.config.toolAdapters);
     if (!adapter || adapter.kind !== "terminal") return;
-    const kind = adapter.global ?? adapter.tool;
+    const kind = adapterCallKey(adapter);
     this.syncSessionMeta(ctx);
-    const assistantId = findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId);
+    const assistantId =
+      findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId) ??
+      findAssistantEntryIdForToolCall(this.sessionManagerRef?.getEntries?.() ?? [], toolCallId);
     if (assistantId) {
       this.batchLatch.latch(assistantId, kind, toolCallId);
     }
@@ -1424,55 +1393,51 @@ export class SessionController {
     this.flushJobWakeups();
   }
 
-  queryActivePages(entries?: readonly RawBranchEntry[], limit = 10): string | null {
-    const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
-    const hiddenIds = collectHiddenEntryIds(live);
-    const visible = new Set<string>();
-    for (const e of live) visible.add(e.id);
-    if (entries) for (const e of entries) visible.add(e.id);
-    return this.pageStore.formatActivePagesBlock(visible.size > 0 ? visible : null, hiddenIds, limit, collectHandedOffPageIds(live));
+  /**
+   * Generic branch continuity protocol: preserves the live VM across programmatic
+   * branch switches (branch_summary) that explicitly set details.preserveVm === true
+   * and departed from the branch holding this VM's last known leaf.
+   */
+  private isSameBranchUninterrupted(entries: readonly RawBranchEntry[], leafId: string): boolean {
+    const idx = entries.findIndex((e) => e.id === leafId);
+    if (idx < 0) return false;
+    for (let i = idx + 1; i < entries.length; i++) {
+      if (entries[i]!.type === "branch_summary") return false;
+    }
+    return true;
   }
 
-  queryVerifiedEffects(entries?: readonly RawBranchEntry[], activeToolCallId?: string): string | null {
-    const sourceEntries = entries ?? this.latestBranchEntries;
-    const list: VerifiedEffects[] = [];
-    for (const e of sourceEntries) {
-      const m = e.message as { role?: string; toolName?: string; details?: { verifiedEffects?: VerifiedEffects } } | undefined;
-      if (m?.role === "toolResult" && m.toolName === "codemode" && m.details?.verifiedEffects) {
-        list.push(m.details.verifiedEffects);
+  private canPreserveVmAcrossBranchSwitch(): boolean {
+    if (!this.vmBranchLeafId) return false;
+    const seen = new Set<string>();
+    let branch: readonly RawBranchEntry[] = this.latestBranchEntries;
+    for (let hop = 0; hop < 8; hop++) {
+      const vmIdx = branch.findIndex((e) => e.id === this.vmBranchLeafId);
+      let newest: RawBranchEntry | undefined;
+      for (let i = branch.length - 1; i > vmIdx; i--) {
+        const entry = branch[i]!;
+        if (entry.type === "branch_summary") {
+          newest = entry;
+          break;
+        }
       }
+      if (!newest) return false;
+      const meta = newest.details as BranchPreservationMeta | undefined;
+      if (meta?.preserveVm !== true) return false;
+      if (typeof newest.fromId !== "string" || !newest.fromId || newest.fromId === "root") {
+        return false;
+      }
+      if (newest.fromId === this.vmBranchLeafId) return true;
+      if (seen.has(newest.fromId)) return false;
+      seen.add(newest.fromId);
+      const departed = this.sessionManagerRef?.getBranch?.(newest.fromId);
+      if (!Array.isArray(departed) || departed.length === 0 || departed.at(-1)?.id !== newest.fromId) {
+        return false;
+      }
+      if (this.isSameBranchUninterrupted(departed, this.vmBranchLeafId)) return true;
+      branch = departed;
     }
-    if (this.activeCellVerifiedEffects && (!activeToolCallId || this.activeCellVerifiedEffects.toolCallId === activeToolCallId)) {
-      list.push(this.activeCellVerifiedEffects);
-    }
-    const liveJobs = [...this.watchedWakeupJobs].map((jobId) => ({
-      jobId,
-      quiet: this.quietJobIds.has(jobId),
-    }));
-    return formatVerifiedEffectsBlock(list, liveJobs);
-  }
-
-  async prepareCarrySnapshot(): Promise<void> {
-    if (!this.vm || !this.vm.isRunning) return;
-    try {
-      const exported = await this.vm.exportPortableData();
-      this.lastPortableDataJson = exported.payloadJson;
-    } catch {}
-  }
-
-  bindCarryVars(summaryEntryId: string, names: readonly string[]): string[] {
-    if (!summaryEntryId || !Array.isArray(names) || names.length === 0 || !this.lastPortableDataJson) return [];
-    try {
-      const parsed = JSON.parse(this.lastPortableDataJson) as { v?: number; entries?: Array<{ name?: string; kind?: string; v?: unknown }> };
-      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.entries)) return [];
-      const wanted = new Set(names.map((n) => String(n).trim()).filter(Boolean));
-      const subset = parsed.entries.filter((item) => typeof item?.name === "string" && wanted.has(item.name));
-      if (subset.length === 0) return [];
-      this.pendingCarryByEntryId.set(summaryEntryId, JSON.stringify({ v: 1, entries: subset, dropped: [] }));
-      return subset.map((item) => item.name as string);
-    } catch {
-      return [];
-    }
+    return false;
   }
 
   getCachedVarsInventoryLine(): string | null {

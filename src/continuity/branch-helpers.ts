@@ -95,3 +95,26 @@ export async function installTrackAIntoVm(
   for (const helper of activeBranchHelpers.values()) await install(helper, "branch");
   return { quarantined };
 }
+
+export interface BranchPreservationMeta {
+  /** Generic opt-in marker on branch_summary.details: preserve live VM heap across programmatic branch switch. */
+  preserveVm?: boolean;
+  /** Generic page IDs (e.g. ["p1", "p2"]) explicitly handed off across a branch switch. */
+  handedOffPageIds?: readonly string[];
+}
+
+export function collectHiddenEntryIds(
+  entries: readonly { id?: string; type?: string; targetId?: string; replacement?: unknown }[],
+): Set<string> {
+  const edits = new Map<string, unknown>();
+  for (const e of entries) {
+    if (e.type === "context_edit" && typeof e.targetId === "string") {
+      edits.set(e.targetId, e.replacement ?? null);
+    }
+  }
+  const hidden = new Set<string>();
+  for (const [id, rep] of edits) {
+    if (rep === null) hidden.add(id);
+  }
+  return hidden;
+}

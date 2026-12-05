@@ -75,10 +75,18 @@ function makePreview(text: string): string {
   return compact.length > 90 ? `${compact.slice(0, 89)}…` : compact;
 }
 
-export function collectHandedOffPageIds(entries: readonly { type?: string; summary?: string }[]): Set<string> {
+export function collectHandedOffPageIds(entries: readonly { type?: string; summary?: string; details?: unknown }[]): Set<string> {
   const ids = new Set<string>();
   for (const e of entries) {
     if (e.type !== "branch_summary" && e.type !== "compaction") continue;
+    const rawList = (e.details as { handedOffPageIds?: unknown } | undefined)?.handedOffPageIds;
+    if (Array.isArray(rawList)) {
+      for (const raw of rawList) {
+        if (typeof raw !== "string") continue;
+        const m = /^@?(p\d+)$/i.exec(raw.trim());
+        if (m) ids.add(m[1]!.toLowerCase());
+      }
+    }
     const summary = typeof e.summary === "string" ? e.summary : "";
     let searchFrom = 0;
     while (true) {
@@ -193,6 +201,58 @@ export class PageStore {
         this.writeRecord(rec);
         meta.sourceEntryId = entryId;
       }
+    }
+  }
+
+  backfillSourceEntriesFromEntries(
+    entries: readonly {
+      id?: string;
+      type?: string;
+      message?: { role?: string; toolCallId?: string; details?: Record<string, unknown> };
+    }[],
+  ): void {
+    this.ensureLoaded();
+    let hasUnbound = false;
+    for (const meta of this.metaById.values()) {
+      if (!meta.sourceEntryId) {
+        hasUnbound = true;
+        break;
+      }
+    }
+    if (!hasUnbound) return;
+
+    const entryByCallId = new Map<string, string>();
+    const entryByPageId = new Map<string, string>();
+    for (const e of entries) {
+      if (e.type !== "message" || !e.id || e.message?.role !== "toolResult") continue;
+      if (typeof e.message.toolCallId === "string" && e.message.toolCallId) {
+        entryByCallId.set(e.message.toolCallId, e.id);
+      }
+      const d = e.message.details;
+      if (d && typeof d === "object") {
+        if (typeof d.pageId === "string" && /^@?pd+$/i.test(d.pageId)) {
+          entryByPageId.set(d.pageId.replace(/^@/, "").toLowerCase(), e.id);
+        }
+        if (Array.isArray(d.pageIds)) {
+          for (const raw of d.pageIds) {
+            if (typeof raw === "string" && /^@?pd+$/i.test(raw)) {
+              entryByPageId.set(raw.replace(/^@/, "").toLowerCase(), e.id);
+            }
+          }
+        }
+      }
+    }
+
+    for (const [id, meta] of this.metaById) {
+      if (meta.sourceEntryId) continue;
+      const resolved =
+        entryByPageId.get(id) ?? (meta.sourceCallId ? entryByCallId.get(meta.sourceCallId) : undefined);
+      if (!resolved) continue;
+      const rec = this.loadRecord(id);
+      if (!rec) continue;
+      rec.sourceEntryId = resolved;
+      this.writeRecord(rec);
+      meta.sourceEntryId = resolved;
     }
   }
 

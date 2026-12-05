@@ -1,11 +1,10 @@
 export { validateKeepHelper } from "./keep-ast.ts";
 export { BranchKvStore, KV_BRANCH_ENTRY_TYPE, projectBranchKv, type KvBranchEntry } from "./branch-kv.ts";
 export { PageStore, collectHandedOffPageIds, type PageMeta, type PageReadOpts, type PageReadResult } from "./page-store.ts";
-export { querySessionSurface, collectHiddenEntryIds, type SessionSurfaceOp, type SessionSurfaceProvider } from "./session-surface.ts";
 export { PersonalLibraryStore, type PersonalLibraryEntry } from "./library.ts";
 export {
-  computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
-  type ActiveKeepHelper, type KeepBranchEntry, type KeepBranchReader, type KeepBranchWriter,
+  collectHiddenEntryIds, computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
+  type ActiveKeepHelper, type BranchPreservationMeta, type KeepBranchEntry, type KeepBranchReader, type KeepBranchWriter,
   type PersonalHelperSource, type QuarantinedHelper,
 } from "./branch-helpers.ts";
 export {

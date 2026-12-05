@@ -1716,15 +1716,6 @@ export const PRELUDE_SOURCE = `
         pin: (id, pinned = true) => callHost("page_pin", [id, pinned]),
       },
     ),
-    session: Object.freeze({
-      branch: (opts) => callHost("session_op", [{ op: "branch", ...(opts && typeof opts === "object" ? opts : {}) }]),
-      search: (query, opts) => callHost("session_op", [{ op: "search", query, ...(opts && typeof opts === "object" ? opts : {}) }]),
-      get: (id, opts) => callHost("session_op", [{ op: "get", id, ...(opts && typeof opts === "object" ? opts : {}) }]),
-      windows: () => callHost("session_op", [{ op: "windows" }]),
-    }),
-    curate: Object.freeze({
-      plan: (args) => callHost("curate_plan", [args && typeof args === "object" ? args : {}]),
-    }),
     help: (topic) => {
       if (topic === undefined || topic === null) return callHost("help", []);
       if (typeof topic === "string") return callHost("help", [topic]);
@@ -1846,35 +1837,74 @@ export const PRELUDE_SOURCE = `
     configurable: false,
   });
 
-  const dynamicAdapterGlobals = new Set();
+  const dynamicAdapterGlobals = new Map();
   defineLocked(
     globalThis,
     "__cm_sync_adapter_globals",
-    (namesJson) => {
-      const parsed = JSON.parse(namesJson || "[]");
-      const next = new Set(Array.isArray(parsed) ? parsed : []);
-      for (const oldName of dynamicAdapterGlobals) {
-        if (!next.has(oldName)) {
+    (specJson) => {
+      const parsed = JSON.parse(specJson || "[]");
+      const nextGlobals = Array.isArray(parsed)
+        ? parsed.filter((x) => typeof x === "string" && x)
+        : Array.isArray(parsed?.globals)
+          ? parsed.globals.filter((x) => typeof x === "string" && x)
+          : [];
+      const nextNamespaces =
+        parsed && !Array.isArray(parsed) && parsed.namespaces && typeof parsed.namespaces === "object"
+          ? parsed.namespaces
+          : {};
+      const desired = new Map();
+      for (const name of nextGlobals) desired.set(name, "fn");
+      for (const [nsName, methods] of Object.entries(nextNamespaces)) {
+        if (!nsName || !Array.isArray(methods) || methods.length === 0) continue;
+        const cleanMethods = methods.filter((m) => typeof m === "string" && m);
+        if (cleanMethods.length > 0) desired.set(nsName, "ns:" + cleanMethods.join(","));
+      }
+      for (const [oldName, oldSig] of dynamicAdapterGlobals) {
+        if (desired.get(oldName) !== oldSig) {
           delete globalThis[oldName];
           dynamicAdapterGlobals.delete(oldName);
         }
       }
-      for (const name of next) {
-        if (typeof name !== "string" || !name) continue;
+      for (const [name, sig] of desired) {
         if (Object.hasOwn(meta, name)) {
           delete ns[name];
           delete meta[name];
         }
+        if (dynamicAdapterGlobals.get(name) === sig) continue;
         if (Object.hasOwn(globalThis, name)) continue;
-        const fn = (...args) => callHost("adapter_call", [name, args]);
-        helpTargetNames.set(fn, name);
-        Object.defineProperty(globalThis, name, {
-          value: fn,
-          writable: false,
-          enumerable: true,
-          configurable: true,
-        });
-        dynamicAdapterGlobals.add(name);
+        if (sig === "fn") {
+          const fn = (...args) => callHost("adapter_call", [name, args]);
+          helpTargetNames.set(fn, name);
+          Object.defineProperty(globalThis, name, {
+            value: fn,
+            writable: false,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          const methods = sig.slice(3).split(",");
+          const obj = {};
+          for (const method of methods) {
+            const callKey = name + "." + method;
+            const fn = (...args) => callHost("adapter_call", [callKey, args]);
+            helpTargetNames.set(fn, callKey);
+            Object.defineProperty(obj, method, {
+              value: fn,
+              writable: false,
+              enumerable: true,
+              configurable: false,
+            });
+          }
+          Object.freeze(obj);
+          helpTargetNames.set(obj, name);
+          Object.defineProperty(globalThis, name, {
+            value: obj,
+            writable: false,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        dynamicAdapterGlobals.set(name, sig);
       }
     },
     false,
