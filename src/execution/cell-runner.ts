@@ -918,12 +918,14 @@ export class CellRunner {
         elapsedMs: bodyFailEntry?.elapsedMs ?? 0,
       });
       if (toolName === "bash") {
+        const rec = structuredErr as unknown as Record<string, unknown>;
         const argRecErr = normalizedArgs && typeof normalizedArgs === "object" && !Array.isArray(normalizedArgs) ? (normalizedArgs as Record<string, unknown>) : undefined;
         const isQuietErr = Boolean(runOpts?.quiet || argRecErr?.quiet === true);
         const errExit =
           typeof errSc?.exitCode === "number" ? errSc.exitCode
             : typeof errDetails?.exitCode === "number" ? errDetails.exitCode
-              : null;
+              : typeof rec.exitCode === "number" ? rec.exitCode
+                : null;
         const rawCmdErr = typeof argRecErr?.command === "string" ? argRecErr.command : "";
         verifiedCommands.push({
           cmd: isQuietErr ? "[quiet command]" : redactLedgerDetail(rawCmdErr, 140),
@@ -933,7 +935,6 @@ export class CellRunner {
           ...(isQuietErr ? { quiet: true } : {}),
         });
         emitVerifiedEffects();
-        const rec = structuredErr as unknown as Record<string, unknown>;
         const isQuietBash = Boolean(runOpts?.quiet || (normalizedArgs && typeof normalizedArgs === "object" && (normalizedArgs as Record<string, unknown>).quiet === true));
         if (isQuietBash) {
           delete rec.outputLogPath;
@@ -2827,7 +2828,26 @@ export class CellRunner {
         signal,
       );
       const sections: string[] = [];
-      if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
+      if (outText) {
+        const termBudget =
+          cellExec.maxOutputTokens !== undefined && cellExec.maxOutputTokens > 0
+            ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
+            : DEFAULT_MAX_OUTPUT_CHARS;
+        let termPageHint: string | undefined;
+        if (!termOutcome.isError && outText.length > termBudget && this.deps.pageStore) {
+          const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(outText);
+          try {
+            const meta = this.deps.pageStore.put(outText, {
+              label: "cell-output",
+              sourceCallId: toolCallId,
+              truncatedUpstream: upstreamClipped,
+            });
+            const scopeLabel = upstreamClipped ? "received output" : "full output";
+            termPageHint = `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`;
+          } catch {}
+        }
+        sections.push(boundGuestText(outText, cellExec.maxOutputTokens, false, termPageHint));
+      }
       sections.push(termOutcome.text);
       if (argRepairNotices.length > 0) {
         sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
@@ -2856,6 +2876,7 @@ export class CellRunner {
         }
       }
       const termFacts = buildFacts();
+      const termVe = buildVerifiedEffects();
       return {
         ok: !termOutcome.isError,
         text: joined,
@@ -2867,7 +2888,7 @@ export class CellRunner {
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         ...(termFacts ? { facts: termFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
-        ...(buildVerifiedEffects() ? { verifiedEffects: buildVerifiedEffects() } : {}),
+        ...(termVe ? { verifiedEffects: termVe } : {}),
         cellExec,
       };
     }
@@ -2891,6 +2912,7 @@ export class CellRunner {
         jobPending: true,
       });
       const jobFacts = buildFacts();
+      const jobVe = buildVerifiedEffects();
       return {
         ok: true,
         text: joined,
@@ -2902,6 +2924,7 @@ export class CellRunner {
         ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
         ...(jobFacts ? { facts: jobFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
+        ...(jobVe ? { verifiedEffects: jobVe } : {}),
         cellExec,
       };
     }
@@ -2987,6 +3010,7 @@ export class CellRunner {
       jobPending: false,
     });
     const cellFacts = buildFacts();
+    const finalVe = buildVerifiedEffects();
     return {
       ok: cellExec.ok,
       text: deliveredText,
@@ -2997,7 +3021,7 @@ export class CellRunner {
       ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
       ...(cellFacts ? { facts: cellFacts } : {}),
       ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
-      ...(buildVerifiedEffects() ? { verifiedEffects: buildVerifiedEffects() } : {}),
+      ...(finalVe ? { verifiedEffects: finalVe } : {}),
       cellExec,
     };
   }
@@ -3094,14 +3118,19 @@ function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false
       ? `… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`
       : `… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
   const noticeCore = pageHint ? `${noticeBase} ${pageHint}` : noticeBase;
+  const fitNotice = (rawNotice: string): string =>
+    rawNotice.length <= charBudget ? rawNotice : sliceCodePointsAtOffsets(rawNotice, 0, charBudget);
   if (!keepTail) {
     const notice = `\n${noticeCore}`;
-    return sliceCodePointsAtOffsets(text, 0, Math.max(0, charBudget - notice.length)) + notice;
+    if (notice.length >= charBudget) return fitNotice(noticeCore);
+    return sliceCodePointsAtOffsets(text, 0, charBudget - notice.length) + notice;
   }
   const notice = `\n${noticeCore}\n`;
   const avail = Math.max(0, charBudget - notice.length);
   if (avail < 32) {
-    return sliceCodePointsAtOffsets(text, 0, avail) + `\n${noticeCore}`;
+    const shortNotice = `\n${noticeCore}`;
+    if (shortNotice.length >= charBudget) return fitNotice(noticeCore);
+    return sliceCodePointsAtOffsets(text, 0, charBudget - shortNotice.length) + shortNotice;
   }
   // Keep head (~18K under default 48K cap so a 16 KiB bash head + omission path stays intact) and tail.
   const baseHeadChars =

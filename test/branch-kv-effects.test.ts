@@ -60,5 +60,19 @@ describe("Phase 1: BranchKvStore CoW & VerifiedEffects formatter", () => {
     // Deduplicated: /tmp/a.ts appears once
     expect(out!.split("/tmp/a.ts").length - 1).toBe(1);
     expect(formatVerifiedEffectsBlock([])).toBeNull();
+
+    // B2 regression: re-editing an earlier path after 20+ other writes keeps the re-edited path in top-20 recency window
+    const batchWrites = Array.from({ length: 22 }, (_, i) => ({
+      toolCallId: `batch-${i}`,
+      writes: [{ op: "write" as const, path: `/tmp/item-${i}.ts`, sha256: `hash${i}` }],
+      commands: [],
+    }));
+    const reEditFirst = {
+      toolCallId: "batch-reedit",
+      writes: [{ op: "edit" as const, path: "/tmp/item-0.ts", sha256: "newhash0" }],
+      commands: [],
+    };
+    const recencyOut = formatVerifiedEffectsBlock([...batchWrites, reEditFirst])!;
+    expect(recencyOut).toContain("edit: /tmp/item-0.ts (sha256:newhash0)");
   });
 });

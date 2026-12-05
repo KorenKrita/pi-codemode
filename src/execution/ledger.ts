@@ -289,7 +289,10 @@ export function formatVerifiedEffectsBlock(
     if (!eff || !eff.toolCallId || seenCalls.has(eff.toolCallId)) continue;
     seenCalls.add(eff.toolCallId);
     for (const w of eff.writes ?? []) {
-      if (w?.path) latestWrites.set(w.path, w);
+      if (w?.path) {
+        latestWrites.delete(w.path);
+        latestWrites.set(w.path, w);
+      }
     }
     for (const c of eff.commands ?? []) {
       if (c?.cmd) commands.push(c);

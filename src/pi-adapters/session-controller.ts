@@ -1008,7 +1008,10 @@ export class SessionController {
     this.latestCellCallId = toolCallId;
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
-    this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? this.vmBranchLeafId;
+    const liveAfterCell = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    if (liveAfterCell.length > 0 && (!this.vmBranchLeafId || liveAfterCell.some((e) => e.id === this.vmBranchLeafId))) {
+      this.vmBranchLeafId = liveAfterCell.at(-1)!.id;
+    }
     if (result.cellExec && this.activeContextHash.context && !result.recycleRequested && vm.isRunning) {
       let vars: VarSummary[] | null = result.cellExec.vars ?? null;
       if (vars === null) {
@@ -1353,9 +1356,11 @@ export class SessionController {
     if (messageEntryId) this.batchLatch.complete(messageEntryId);
     this.sessionKvStore.resetOverlay();
     if (this.vm && this.vm.isRunning && this.latestBranchEntries.length > 0) {
-      this.vmBranchLeafId = this.latestBranchEntries.at(-1)!.id;
+      const stillOnBranch = !this.vmBranchLeafId || this.latestBranchEntries.some((e) => e.id === this.vmBranchLeafId);
+      if (stillOnBranch) {
+        this.vmBranchLeafId = this.latestBranchEntries.at(-1)!.id;
+      }
     }
-    if (this.pendingStagedByCallId.size === 0) return;
 
     const byId = new Map<string, RawBranchEntry>();
     for (const entry of this.latestBranchEntries) {
@@ -1368,6 +1373,7 @@ export class SessionController {
       const callId = entry.message.toolCallId;
       if (!callId) continue;
       this.pageStore.bindSourceEntry(callId, entryId);
+      if (this.pendingStagedByCallId.size === 0) continue;
       const stagedEntry = this.pendingStagedByCallId.get(callId);
       if (!stagedEntry) continue;
       this.pendingStagedByCallId.delete(callId);
