@@ -245,4 +245,154 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     expect(filesHelp).toContain("read(");
     expect(filesHelp).toContain("files.list");
   });
+
+  test("cold-start snapshot restoration follows preserveVm: true branch_summary.fromId across chained hops and respects clearVm/non-preserveVm", async () => {
+    const { SessionController } = await import("../src/pi-adapters/session-controller.ts");
+    const { resolveCodemodeConfig } = await import("../src/pi-adapters/config.ts");
+    const { randomBytes } = await import("node:crypto");
+    const dir = mkdtempSync(join(root, "cold-preserve-"));
+    const memKey = randomBytes(32);
+    const keyStore = {
+      available: true,
+      backendName: "memory-test",
+      async getOrCreateKey() { return memKey; },
+      async readKey() { return memKey; },
+      async deleteKey() {},
+    };
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const config = resolveCodemodeConfig(settings);
+
+    const branches = new Map<string, any[]>();
+    let activeBranch: any[] = [];
+    const makePi = (): any => ({
+      registerTool: () => {},
+      on: () => {},
+      appendEntry: (customType: string, data: unknown) => {
+        activeBranch.push({ id: `k_${activeBranch.length}`, type: "custom", customType, data });
+      },
+      sendMessage: () => {},
+      getActiveTools: () => [],
+      setActiveTools: () => {},
+    });
+    const makeCtx = (): any => ({
+      cwd: dir,
+      tools: [],
+      sessionManager: {
+        getSessionId: () => "sess-cold-preserve",
+        getLeafId: () => activeBranch.at(-1)?.id ?? "root",
+        getEntries: () => activeBranch,
+        getBranch: (leafId?: string) => (leafId && branches.has(leafId) ? branches.get(leafId)! : activeBranch),
+      },
+    });
+
+    // Controller 1: create live var + keep helper on Branch A, commit Track B snapshot at turn_end
+    const c1 = new SessionController(makePi(), config, { keyStore });
+    try {
+      activeBranch = [
+        { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call1", name: "codemode" }] } },
+      ];
+      const r1 = await c1.executeCodemodeCall(
+        "call1",
+        `const carried = { val: 42 }; await keep("dbl", (n) => n * 2); return dbl(carried.val);`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.text).toContain("84");
+      activeBranch.push({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "call1", toolName: "codemode" } });
+      branches.set("tr1", [...activeBranch]);
+      await c1.handleTurnEnd(["tr1"], makeCtx(), "a1");
+    } finally {
+      await c1.shutdown();
+    }
+
+    // Simulate 2-hop chained graft (bs1 -> tr1, bs2 -> bs1, both preserveVm: true) followed by T3 idle process recycle!
+    const branchB: any[] = [
+      { id: "bs1", type: "branch_summary", parentId: null, fromId: "tr1", summary: "hop1", details: { preserveVm: true } },
+    ];
+    branches.set("bs1", branchB);
+    activeBranch = [
+      { id: "bs2", type: "branch_summary", parentId: null, fromId: "bs1", summary: "hop2", details: { preserveVm: true } },
+      { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call2", name: "codemode" }] } },
+    ];
+
+    // Controller 2 (fresh cold start): MUST restore carried + dbl from Branch A's encrypted snapshot and commit new checkpoint on Branch C
+    const c2 = new SessionController(makePi(), config, { keyStore });
+    try {
+      const r2 = await c2.executeCodemodeCall(
+        "call2",
+        `return { val: carried.val, d: dbl(carried.val), keepType: typeof dbl };`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.text).toContain("checkpoint restored");
+      expect(r2.cellExec?.value).toEqual({ val: 42, d: 84, keepType: "function" });
+      activeBranch.push({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "call2", toolName: "codemode" } });
+      branches.set("tr2", [...activeBranch]);
+      await c2.handleTurnEnd(["tr2"], makeCtx(), "a2");
+    } finally {
+      await c2.shutdown();
+    }
+
+    // Controller 3 (second cold start on Branch C after call2): restores directly from tr2 on Branch C
+    activeBranch.push({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call3", name: "codemode" }] } });
+    const c3 = new SessionController(makePi(), config, { keyStore });
+    try {
+      const r3 = await c3.executeCodemodeCall("call3", `return carried.val + 1;`, undefined, makeCtx());
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.cellExec?.value).toBe(43);
+    } finally {
+      await c3.shutdown();
+    }
+
+    // Controller 4: branch_summary with preserveVm: false (clearVm: true) must NOT restore departed snapshot
+    activeBranch = [
+      { id: "bsClear", type: "branch_summary", parentId: null, fromId: "tr2", summary: "cleared", details: { preserveVm: false } },
+      { id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call4", name: "codemode" }] } },
+    ];
+    const c4 = new SessionController(makePi(), config, { keyStore });
+    try {
+      const r4 = await c4.executeCodemodeCall("call4", `return { c: typeof carried, d: typeof dbl };`, undefined, makeCtx());
+      expect(r4.ok, r4.text).toBe(true);
+      expect(r4.cellExec?.value).toEqual({ c: "undefined", d: "undefined" });
+    } finally {
+      await c4.shutdown();
+    }
+
+    // A11 regression: when cold-start cannot restore a binary snapshot (e.g. snapshots: off),
+    // fresh Track A must install active branch keep entries, not the departed branch's newer revision.
+    const offConfig = resolveCodemodeConfig({ codemode: { snapshots: "off", baseDir: join(dir, "cm-off"), jobRunDir: join(dir, "run-off") } });
+    const c5a = new SessionController(makePi(), offConfig, { keyStore });
+    try {
+      activeBranch = [
+        { id: "k_a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "kc1", name: "codemode" }] } },
+      ];
+      const rk1 = await c5a.executeCodemodeCall("kc1", `await keep("ver", () => 1); return ver();`, undefined, makeCtx());
+      expect(rk1.ok, rk1.text).toBe(true);
+      const anchorEntries = [...activeBranch];
+      activeBranch.push({ id: "k_a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "kc2", name: "codemode" }] } });
+      const rk2 = await c5a.executeCodemodeCall("kc2", `await keep("ver", () => 2); return ver();`, undefined, makeCtx());
+      expect(rk2.ok, rk2.text).toBe(true);
+      activeBranch.push({ id: "k_tr2", type: "message", message: { role: "toolResult", toolCallId: "kc2", toolName: "codemode" } });
+      branches.set("k_tr2", [...activeBranch]);
+
+      // Graft back to anchorEntries (where ver() === 1) with preserveVm: true, then cold-start with snapshots: off
+      activeBranch = [
+        ...anchorEntries,
+        { id: "bsOff", type: "branch_summary", parentId: anchorEntries.at(-1)?.id ?? null, fromId: "k_tr2", summary: "back", details: { preserveVm: true } },
+        { id: "k_a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "kc3", name: "codemode" }] } },
+      ];
+    } finally {
+      await c5a.shutdown();
+    }
+    const c5b = new SessionController(makePi(), offConfig, { keyStore });
+    try {
+      const rk3 = await c5b.executeCodemodeCall("kc3", `return ver();`, undefined, makeCtx());
+      expect(rk3.ok, rk3.text).toBe(true);
+      expect(rk3.cellExec?.value).toBe(1);
+    } finally {
+      await c5b.shutdown();
+    }
+  });
 });

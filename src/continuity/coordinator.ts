@@ -35,6 +35,8 @@ export interface ContinuityCoordinatorOptions {
 export interface InitializeContinuityOptions {
   sessionId: string;
   keepEntries: readonly KeepBranchEntry[];
+  /** Optional keep entries from the departed branch used solely to match its committed snapshot hash. */
+  snapshotKeepEntries?: readonly KeepBranchEntry[];
   branchEntries: readonly BranchMessageRef[];
   rewriterHash: string;
   trustContext: unknown;
@@ -145,10 +147,13 @@ export class ContinuityCoordinator {
           unknownLoss = true;
         }
         else {
+          const snapshotBranchHash = options.snapshotKeepEntries
+            ? computeBranchHelpersHash(projectActiveKeepHelpers(options.snapshotKeepEntries))
+            : context.branchHelpersHash;
           const checkpoint = await this.store.findExactRestorableCheckpoint({
             branchEntries: options.branchEntries, sessionId,
             expectedFingerprints: context.fingerprints, expectedRewriterHash: rewriterHash,
-            expectedBranchHelpersHash: context.branchHelpersHash, expectedPersonalLibHash: context.personalLibHash,
+            expectedBranchHelpersHash: snapshotBranchHash, expectedPersonalLibHash: context.personalLibHash,
             expectedTrustContext: trustContext,
           });
           if (checkpoint.ok) {

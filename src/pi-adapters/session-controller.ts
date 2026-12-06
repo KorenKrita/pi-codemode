@@ -790,32 +790,21 @@ export class SessionController {
     }
 
     const vmStartT0 = performance.now();
-    const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
-    const rawBranchRefs = this.extractBranchMessageRefs(this.latestBranchEntries);
-    const inFlightIsTailAssistant = (() => {
-      if (!opts.inFlightCall) return false;
-      const targetIdx = this.latestBranchEntries.findIndex(
-        (entry) => entry.id === opts.inFlightCall!.assistantEntryId && entry.message?.role === "assistant",
-      );
-      if (targetIdx < 0) return false;
-      // Check unfiltered branch entries so a subsequent text-only assistant turn still blocks exemption.
-      return !this.latestBranchEntries.slice(targetIdx + 1).some((entry) => entry.message?.role === "assistant");
-    })();
+    const continuityBranch = opts.skipSnapshotRestore
+      ? this.latestBranchEntries
+      : this.resolveColdContinuityBranch(this.latestBranchEntries, opts.inFlightCall);
+    const crossedBranch = continuityBranch !== this.latestBranchEntries;
+    const activeKeepEntries = this.extractKeepEntries(this.latestBranchEntries);
+    const snapshotKeepEntries = crossedBranch ? this.extractKeepEntries(continuityBranch) : undefined;
+    const rawBranchRefs = this.extractBranchMessageRefs(continuityBranch);
     const branchRefs =
-      opts.inFlightCall && inFlightIsTailAssistant
-        ? rawBranchRefs.flatMap((ref) => {
-            if (ref.role !== "assistant" || ref.entryId !== opts.inFlightCall!.assistantEntryId) {
-              return [ref];
-            }
-            const cut = ref.toolCalls.findIndex((tc) => tc.toolCallId === opts.inFlightCall!.toolCallId);
-            if (cut < 0) return [ref];
-            const priorCalls = ref.toolCalls.slice(0, cut);
-            return priorCalls.length > 0 ? [{ ...ref, toolCalls: priorCalls }] : [];
-          })
+      !crossedBranch && opts.inFlightCall && this.isInFlightTailAssistant(this.latestBranchEntries, opts.inFlightCall)
+        ? this.stripInFlightCall(rawBranchRefs, opts.inFlightCall)
         : rawBranchRefs;
     const init = await this.coordinator.initialize({
       sessionId: this.sessionId,
-      keepEntries,
+      keepEntries: activeKeepEntries,
+      ...(snapshotKeepEntries ? { snapshotKeepEntries } : {}),
       branchEntries: branchRefs,
       rewriterHash: REWRITER_HASH,
       trustContext: { cwd: ctx.cwd, mode: this.config.snapshots },
@@ -827,6 +816,9 @@ export class SessionController {
     });
 
     this.vm = init.vm;
+    const keepHashChanged =
+      crossedBranch &&
+      computeBranchHelpersHash(projectActiveKeepHelpers(snapshotKeepEntries!)) !== init.context.branchHelpersHash;
     this.activeContextHash.context = init.context;
     this.telemetry.record(
       {
@@ -838,7 +830,7 @@ export class SessionController {
       { sessionId: this.sessionId, branchId: this.branchId },
     );
     if (init.kind === "restored") {
-      this.lastCheckpoint = init.checkpoint;
+      this.lastCheckpoint = keepHashChanged ? undefined : init.checkpoint;
       this.initBannerPending = init.banner;
     } else {
       this.lastCheckpoint = undefined;
@@ -1486,6 +1478,81 @@ export class SessionController {
    * branch switches (branch_summary) that explicitly set details.preserveVm === true
    * and departed from the branch holding this VM's last known leaf.
    */
+  private isInFlightTailAssistant(
+    entries: readonly RawBranchEntry[],
+    inFlightCall: { assistantEntryId: string; toolCallId: string },
+  ): boolean {
+    const targetIdx = entries.findIndex(
+      (entry) => entry.id === inFlightCall.assistantEntryId && entry.message?.role === "assistant",
+    );
+    if (targetIdx < 0) return false;
+    // Check unfiltered branch entries so a subsequent text-only assistant turn still blocks exemption.
+    return !entries.slice(targetIdx + 1).some((entry) => entry.message?.role === "assistant");
+  }
+
+  private stripInFlightCall(
+    refs: readonly BranchMessageRef[],
+    inFlightCall: { assistantEntryId: string; toolCallId: string },
+  ): BranchMessageRef[] {
+    return refs.flatMap((ref) => {
+      if (ref.role !== "assistant" || ref.entryId !== inFlightCall.assistantEntryId) {
+        return [ref];
+      }
+      const cut = ref.toolCalls.findIndex((tc) => tc.toolCallId === inFlightCall.toolCallId);
+      if (cut < 0) return [ref];
+      const priorCalls = ref.toolCalls.slice(0, cut);
+      return priorCalls.length > 0 ? [{ ...ref, toolCalls: priorCalls }] : [];
+    });
+  }
+
+  /**
+   * Cold-start counterpart to `canPreserveVmAcrossBranchSwitch`: when a process restarts
+   * after a `branch_summary` with `details.preserveVm === true` and no prior `codemode`
+   * turn has executed on the new branch yet, follows `fromId` (up to 8 hops, cycle-checked)
+   * so the departed branch's encrypted snapshot restores seamlessly.
+   */
+  private resolveColdContinuityBranch(
+    entries: readonly RawBranchEntry[],
+    inFlightCall?: { assistantEntryId: string; toolCallId: string },
+  ): readonly RawBranchEntry[] {
+    const seen = new Set<string>();
+    let branch = entries;
+    for (let hop = 0; hop < 8; hop++) {
+      let newestIdx = -1;
+      for (let i = branch.length - 1; i >= 0; i--) {
+        if (branch[i]!.type === "branch_summary") {
+          newestIdx = i;
+          break;
+        }
+      }
+      if (newestIdx < 0) return branch;
+      const newest = branch[newestIdx]!;
+      const meta = newest.details as BranchPreservationMeta | undefined;
+      if (meta?.preserveVm !== true) return branch;
+      if (typeof newest.fromId !== "string" || !newest.fromId || newest.fromId === "root") {
+        return branch;
+      }
+      const tail = branch.slice(newestIdx + 1);
+      const tailRefs = this.extractBranchMessageRefs(tail);
+      const effectiveTailRefs =
+        hop === 0 && inFlightCall && this.isInFlightTailAssistant(branch, inFlightCall)
+          ? this.stripInFlightCall(tailRefs, inFlightCall)
+          : tailRefs;
+      const hasCodemodeAfterSummary =
+        effectiveTailRefs.some((ref) => ref.role === "assistant" && ref.toolCalls.some((tc) => tc.name === "codemode")) ||
+        tail.some((e) => e.message?.role === "toolResult" && (e.message as { toolName?: unknown }).toolName === "codemode");
+      if (hasCodemodeAfterSummary) return branch;
+      if (seen.has(newest.fromId)) return branch;
+      seen.add(newest.fromId);
+      const departed = this.sessionManagerRef?.getBranch?.(newest.fromId);
+      if (!Array.isArray(departed) || departed.length === 0 || departed.at(-1)?.id !== newest.fromId) {
+        return branch;
+      }
+      branch = departed;
+    }
+    return branch;
+  }
+
   private isSameBranchUninterrupted(entries: readonly RawBranchEntry[], leafId: string): boolean {
     const idx = entries.findIndex((e) => e.id === leafId);
     if (idx < 0) return false;
