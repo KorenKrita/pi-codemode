@@ -9,6 +9,7 @@ import {
   JobManager,
   parseColdWakeEnvelope,
   resolveCodemodeConfig,
+  T3_MCP_TOOL_WRAPPER_PREFIX,
 } from "../src/index.ts";
 
 async function createMockT3Cli(dir: string, opts: { archived?: boolean; relationshipToParent?: string | null } = {}) {
@@ -148,6 +149,16 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       exitCode: 0,
       elapsedText: "2m35s",
     });
+
+    // Live T3 E2E regression: T3 prepends T3_MCP_TOOL_WRAPPER_PREFIX for t3 thread send prompts
+    expect(parseColdWakeEnvelope(`${T3_MCP_TOOL_WRAPPER_PREFIX}${valid}`)).toEqual({
+      jobId: "3640d47e",
+      status: "exited",
+      exitCode: 0,
+      elapsedText: "2m35s",
+    });
+    expect(parseColdWakeEnvelope(`${T3_MCP_TOOL_WRAPPER_PREFIX} ${valid}`)).toBeNull();
+    expect(parseColdWakeEnvelope(`${T3_MCP_TOOL_WRAPPER_PREFIX}${valid}\n`)).toBeNull();
 
     // B8 regression: leading/trailing whitespace must not match
     expect(parseColdWakeEnvelope(` ${valid}`)).toBeNull();

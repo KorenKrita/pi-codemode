@@ -97,6 +97,8 @@ export interface HandoffReceipt extends JobMetadata {
 }
 
 export const COLD_WAKE_PREFIX = "[pi-codemode:job-done]";
+export const T3_MCP_TOOL_WRAPPER_PREFIX =
+  "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
 
 export interface ColdWakeEnvelope {
   jobId: string;
@@ -121,8 +123,11 @@ export function formatColdWakeEnvelope(receipt: Pick<ExitReceipt, "jobId" | "exi
 }
 
 export function parseColdWakeEnvelope(text: string): ColdWakeEnvelope | null {
-  if (!text.startsWith(COLD_WAKE_PREFIX)) return null;
-  const match = COLD_WAKE_ENVELOPE_RE.exec(text);
+  const body = text.startsWith(T3_MCP_TOOL_WRAPPER_PREFIX)
+    ? text.slice(T3_MCP_TOOL_WRAPPER_PREFIX.length)
+    : text;
+  if (!body.startsWith(COLD_WAKE_PREFIX)) return null;
+  const match = COLD_WAKE_ENVELOPE_RE.exec(body);
   if (!match) return null;
   const [, jobId, status, rawCode, elapsedText] = match;
   if (!jobId || (status !== "exited" && status !== "killed") || !rawCode || !elapsedText) return null;
