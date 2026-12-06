@@ -65,6 +65,7 @@ All options live under `codemode` (with optional environment variable overrides)
 | `defaultWaitForMs` | — | `45000` | Default shell observation window (ms) |
 | `defaultCpuBudgetMs` | — | `30000` | Default per-cell synchronous CPU budget (ms) |
 | `t3KeepAliveMs` | `PI_CODEMODE_KEEPALIVE_MS` | `1500000` (25m) | Keep-alive follow-up interval in T3 while background jobs run (`0` disables) |
+| `t3ColdWake` | `PI_CODEMODE_T3_COLD_WAKE` | `false` | In T3 Code, auto-detach `.background({ wake: true })` jobs and cold-wake via `t3 thread send` + `input` hook conversion to `custom_message` |
 
 Top-level Pi settings `shellPath`, `images.autoResize`, and `images.blockImages` are also honored.
 

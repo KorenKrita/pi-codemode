@@ -52,7 +52,7 @@ import {
   type TerminalControlRequest,
 } from "../execution/index.ts";
 import { ABSENT_PREIMAGE, FileMutationQueue, StaleFileTracker, UndoStore, formatStaleFilesNotice } from "../files/index.ts";
-import { JobManager } from "../jobs/index.ts";
+import { JobManager, parseColdWakeEnvelope } from "../jobs/index.ts";
 import { VmClient, type VarSummary } from "../runtime/index.ts";
 import { PRELUDE_HASH } from "../runtime/bootstrap-code.ts";
 import { CELL_WRAPPER_HASH } from "../source/index.ts";
@@ -149,6 +149,8 @@ export class SessionController {
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
   private suppressedWakeupJobs = new Set<string>();
+  private coldWakeJobs = new Set<string>();
+  private deliveredColdWakeJobs = new Set<string>();
   private quietJobIds = new Set<string>();
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
@@ -229,7 +231,9 @@ export class SessionController {
 
   notifyJobLaunched(jobId: string): void {
     this.touchActivity();
-    this.ensureKeepAliveTimer();
+    if (!this.jobManager.isColdWakeJob(jobId)) {
+      this.ensureKeepAliveTimer();
+    }
     this.activeJobLaunchListener?.(jobId);
   }
 
@@ -282,7 +286,14 @@ export class SessionController {
       const snaps = await Promise.all(
         ids.map((id) => tickManager.status(id, tickBranchId, ancestors).catch(() => null)),
       );
-      const active = snaps.filter((j): j is NonNullable<typeof j> => Boolean(j && (j.status === "running" || j.status === "starting")));
+      const active = snaps.filter((j): j is NonNullable<typeof j> =>
+        Boolean(
+          j &&
+            (j.status === "running" || j.status === "starting") &&
+            !this.coldWakeJobs.has(j.jobId) &&
+            !tickManager.isColdWakeJob(j.jobId),
+        ),
+      );
       if (
         this.disposed ||
         this.shutdownAbort.signal.aborted ||
@@ -411,6 +422,8 @@ export class SessionController {
     if (isQuiet) this.quietJobIds.add(jobId);
     if (
       this.disposed ||
+      this.coldWakeJobs.has(jobId) ||
+      this.jobManager.isColdWakeJob(jobId) ||
       this.watchedWakeupJobs.has(jobId) ||
       this.suppressedWakeupJobs.has(jobId) ||
       this.shutdownAbort.signal.aborted
@@ -479,8 +492,25 @@ export class SessionController {
     })();
   }
 
+  isT3ColdWakeEligible(): boolean {
+    return Boolean(
+      this.config.inT3 &&
+        this.config.t3ColdWake &&
+        this.config.t3ThreadId &&
+        this.config.t3BinPath,
+    );
+  }
+
+  registerColdWakeJob(jobId: string): void {
+    this.coldWakeJobs.add(jobId);
+  }
+
   cancelJobWakeup(jobId: string): void {
+    if (!this.jobManager.isJobOwnedByBranch(jobId, this.branchId, this.getBranchAncestorIds())) {
+      return;
+    }
     this.suppressedWakeupJobs.add(jobId);
+    this.jobManager.markWakeupConsumed(jobId, "suppressed", this.branchId, this.getBranchAncestorIds());
     const ac = this.watchedWakeupAborts.get(jobId);
     if (ac) {
       this.watchedWakeupAborts.delete(jobId);
@@ -490,6 +520,64 @@ export class SessionController {
     if (this.pendingWakeups.length > 0) {
       this.pendingWakeups = this.pendingWakeups.filter((n) => n.jobId !== jobId);
     }
+    if (this.coldWakeJobs.has(jobId) || this.jobManager.isColdWakeJob(jobId)) {
+      void this.jobManager.suppressWakeup(jobId, this.branchId, this.getBranchAncestorIds()).catch(() => {});
+    }
+  }
+
+  handleIncomingInput(
+    event: { text?: unknown; source?: unknown },
+    ctx: ExtensionContext,
+  ): { action: "continue" } | { action: "handled" } {
+    if (this.disposed || this.shutdownAbort.signal.aborted) return { action: "continue" };
+    if (!this.config.t3ColdWake) return { action: "continue" };
+    if (event.source !== "rpc" || typeof event.text !== "string") return { action: "continue" };
+    const envelope = parseColdWakeEnvelope(event.text);
+    if (!envelope) return { action: "continue" };
+    this.syncSessionMeta(ctx);
+    const { jobId } = envelope;
+    if (
+      this.suppressedWakeupJobs.has(jobId) ||
+      this.deliveredColdWakeJobs.has(jobId) ||
+      this.jobManager.isWakeupConsumed(jobId)
+    ) {
+      return { action: "handled" };
+    }
+    const info = this.jobManager.readExitWakeupInfo(jobId, this.branchId, this.getBranchAncestorIds());
+    if (!info) {
+      return { action: "handled" };
+    }
+    this.deliveredColdWakeJobs.add(jobId);
+    this.jobManager.markWakeupConsumed(jobId, "delivered", this.branchId, this.getBranchAncestorIds());
+    const isQuiet = this.quietJobIds.has(jobId);
+    const exitCode = info.receipt.exitCode;
+    const rawCmd =
+      !isQuiet && typeof info.receipt.commandSummary === "string"
+        ? info.receipt.commandSummary.replace(/\s+/g, " ").trim()
+        : "";
+    const cmdTag = rawCmd ? ` [${rawCmd.length > 48 ? `${rawCmd.slice(0, 47)}…` : rawCmd}]` : "";
+    const rawSummary = isQuiet
+      ? `Background job ${jobId} finished (status=${info.status}${
+          exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
+        }) (quiet).`
+      : `Background job ${jobId}${cmdTag} finished (status=${info.status}${
+          exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
+        }).${info.tail ? `\n${info.tail.slice(-500)}` : ""}`;
+    const summary = rawSummary.endsWith("\n") ? rawSummary : `${rawSummary}\n`;
+    this.pi.sendMessage(
+      {
+        customType: "pi-codemode:job-done",
+        content: summary,
+        display: true,
+        details: { jobId, coldWake: true },
+      },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+    this.telemetry.record(
+      { event: "runtime_lifecycle", kind: "job_wakeup_delivered", detail: "cold_wake=1" },
+      { sessionId: this.sessionId, branchId: this.branchId },
+    );
+    return { action: "handled" };
   }
 
   enqueueJobWakeup(notice: PendingWakeupNotice): void {
@@ -564,6 +652,8 @@ export class SessionController {
       this.watchedWakeupJobs.clear();
       this.watchedWakeupAborts.clear();
       this.suppressedWakeupJobs.clear();
+      this.coldWakeJobs.clear();
+      this.deliveredColdWakeJobs.clear();
       this.quietJobIds.clear();
       this.sessionWakeupAbort.abort();
       this.sessionWakeupAbort = new AbortController();
@@ -909,6 +999,8 @@ export class SessionController {
       branchAncestorIds: this.getBranchAncestorIds(),
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId, opts) => this.watchJobForWakeup(jobId, opts),
+      onJobRegisteredColdWake: (jobId) => this.registerColdWakeJob(jobId),
+      isT3ColdWakeEligible: () => this.isT3ColdWakeEligible(),
       onJobMarkQuiet: (jobId) => this.markJobQuiet(jobId),
       isJobQuiet: (jobId) => this.quietJobIds.has(jobId),
       onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
@@ -1504,6 +1596,8 @@ export class SessionController {
     this.watchedWakeupJobs.clear();
     this.watchedWakeupAborts.clear();
     this.suppressedWakeupJobs.clear();
+    this.coldWakeJobs.clear();
+    this.deliveredColdWakeJobs.clear();
     this.quietJobIds.clear();
     this.pendingWakeups.length = 0;
     if (this.vm) {

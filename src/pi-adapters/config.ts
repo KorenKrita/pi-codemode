@@ -1,5 +1,7 @@
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { parseToolAdapters, type FallbackConfig, type ToolAdapterSpec } from "../catalog/index.ts";
 import type { SnapshotMode } from "../continuity/index.ts";
 import type { ArgRepairApi, ArgRepairConfig, ArgRepairEffort, TelemetryConfig } from "../execution/index.ts";
@@ -20,6 +22,10 @@ export interface CodemodeConfig {
   defaultWaitForMs: number;
   defaultCpuBudgetMs: number;
   t3KeepAliveMs: number;
+  t3ColdWake: boolean;
+  t3ThreadId?: string;
+  t3HomeDir?: string;
+  t3BinPath?: string;
   inT3: boolean;
   shellPath?: string;
   images: {
@@ -48,6 +54,8 @@ export interface RawSettingsLike {
     defaultWaitForMs?: unknown;
     defaultCpuBudgetMs?: unknown;
     t3KeepAliveMs?: unknown;
+    t3ColdWake?: unknown;
+    t3BinPath?: unknown;
     argRepair?: unknown;
     telemetry?: unknown;
   };
@@ -138,6 +146,41 @@ function parseKeepAliveMs(envVal: string | undefined, settingVal: unknown): numb
   return DEFAULT_T3_KEEPALIVE_MS;
 }
 
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveT3BinPath(env: NodeJS.ProcessEnv, settingVal: unknown): string | undefined {
+  const explicitRaw =
+    typeof env.PI_CODEMODE_T3_BIN === "string" && env.PI_CODEMODE_T3_BIN.trim()
+      ? env.PI_CODEMODE_T3_BIN.trim()
+      : typeof settingVal === "string" && settingVal.trim()
+        ? settingVal.trim()
+        : "";
+  if (explicitRaw) {
+    const resolved = explicitRaw.startsWith("~/") ? join(homedir(), explicitRaw.slice(2)) : explicitRaw;
+    return isExecutableFile(resolved) ? resolved : undefined;
+  }
+  const homeCandidate = join(homedir(), ".t3", "bin", "t3");
+  if (isExecutableFile(homeCandidate)) return homeCandidate;
+  if (process.platform !== "win32") {
+    try {
+      const which = spawnSync("which", ["t3"], { encoding: "utf8", timeout: 2000, windowsHide: true });
+      const found = which.status === 0 ? which.stdout.trim().split(/\r?\n/)[0]?.trim() : "";
+      if (found && isAbsolute(found) && isExecutableFile(found)) return found;
+    } catch {
+      // ignore lookup error
+    }
+  }
+  return undefined;
+}
+
 export function resolveCodemodeConfig(
   settings?: RawSettingsLike,
   env: NodeJS.ProcessEnv = process.env,
@@ -199,6 +242,19 @@ export function resolveCodemodeConfig(
         ? cm.defaultCpuBudgetMs
         : 30_000,
     t3KeepAliveMs: parseKeepAliveMs(env.PI_CODEMODE_KEEPALIVE_MS, cm.t3KeepAliveMs),
+    t3ColdWake: boolVal(env.PI_CODEMODE_T3_COLD_WAKE, cm.t3ColdWake),
+    ...(typeof env.T3CODE_THREAD_ID === "string" && env.T3CODE_THREAD_ID.trim()
+      ? { t3ThreadId: env.T3CODE_THREAD_ID.trim() }
+      : {}),
+    ...(typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()
+      ? { t3HomeDir: env.T3CODE_HOME.trim() }
+      : {}),
+    ...(boolVal(env.PI_CODEMODE_T3_COLD_WAKE, cm.t3ColdWake)
+      ? (() => {
+          const bin = resolveT3BinPath(env, cm.t3BinPath);
+          return bin ? { t3BinPath: bin } : {};
+        })()
+      : {}),
     inT3: Boolean(env.T3_MCP_URL),
     ...(shellPath ? { shellPath } : {}),
     images: {

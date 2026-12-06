@@ -1,15 +1,63 @@
 import { execFile, spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  checkSurviveSupport, encodeJsonLine, HEAD_CAPTURE_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES,
+  checkSurviveSupport, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES,
   readJsonLines, resolveControlEndpoint, sliceTail, validateKillAfterMs, writeReceipt,
-  type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
+  type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
   type JobMetadata, type KillReason, type ParentMessage, type Policy, type SupervisorInit, type SupervisorMessage,
 } from "./protocol.ts";
+
+function execFileAsync(
+  file: string,
+  args: readonly string[],
+  opts: { env: Record<string, string>; timeout: number },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      [...args],
+      { env: opts.env, timeout: opts.timeout, maxBuffer: 512 * 1024, windowsHide: true },
+      (error, stdout, stderr) => {
+        if (error) reject(error);
+        else resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      },
+    );
+  });
+}
+
+async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, wakeupMarkerPath: string): Promise<void> {
+  const baseDirArgs = coldWake.t3HomeDir ? ["--base-dir", coldWake.t3HomeDir] : [];
+  const cliEnv: Record<string, string> = {
+    ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+    HOME: coldWake.homeDir,
+    ...(coldWake.t3HomeDir ? { T3CODE_HOME: coldWake.t3HomeDir } : {}),
+  };
+  const showRes = await execFileAsync(
+    coldWake.t3BinPath,
+    ["thread", "show", ...baseDirArgs, coldWake.threadId, "--messages", "0", "--json"],
+    { env: cliEnv, timeout: 10_000 },
+  );
+  const parsed = JSON.parse(showRes.stdout) as {
+    thread?: { archived?: unknown; relationshipToParent?: unknown };
+  };
+  const thread = parsed?.thread;
+  if (!thread || thread.archived === true || thread.relationshipToParent === "subagent") {
+    return;
+  }
+  if (existsSync(wakeupMarkerPath)) {
+    return;
+  }
+  const envelope = formatColdWakeEnvelope(receipt);
+  await execFileAsync(
+    coldWake.t3BinPath,
+    ["thread", "send", ...baseDirArgs, coldWake.threadId, envelope, "--json"],
+    { env: cliEnv, timeout: 15_000 },
+  );
+}
 
 function supervise(init: SupervisorInit): { commit: () => void; disconnect: () => void; fail: () => void } {
   const {
@@ -39,6 +87,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   let logWrapped = false;
   let totalOutputBytes = 0;
   let parentClosed = false;
+  let wakeupSuppressed = false;
   let shutdown: Promise<ExitReceipt> | undefined;
   let stopping: KillReason | null = null;
   let child: ReturnType<typeof spawn> | undefined;
@@ -142,6 +191,20 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
         ...(logWrapped ? { logWrapped: true } : {}),
       };
       writeReceipt(join(receiptDir, "exit.json"), receipt);
+      const shouldColdWake =
+        Boolean(init.coldWake) &&
+        !wakeupSuppressed &&
+        !existsSync(join(receiptDir, "wakeup.done")) &&
+        (stopping === null || stopping === "timeout");
+      if (shouldColdWake && init.coldWake) {
+        process.stdin.destroy();
+        closeServer();
+        try {
+          await deliverColdWake(init.coldWake, receipt, join(receiptDir, "wakeup.done"));
+        } catch (error) {
+          process.stderr.write(`cold-wake delivery skipped/failed for ${jobId}: ${error instanceof Error ? error.message : String(error)}\n`);
+        }
+      }
       return receipt;
     })();
     void shutdown.catch(error => {
@@ -184,6 +247,10 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
         adoptions.push(adoption);
         return { ok: true, type: "adopt", adoption };
       }
+      case "suppress_wakeup":
+        if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
+        wakeupSuppressed = true;
+        return { ok: true, type: "suppress_wakeup" };
       default:
         return { ok: false, error: "Unknown control request" };
     }
@@ -261,6 +328,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
       handoff = {
         ...metadata, policy: "survive", token, socketPath, pid: child.pid, pgid: windows ? null : child.pid,
         committedAt: Date.now(), adoptions: [...adoptions],
+        ...(init.coldWake ? { coldWake: true } : {}),
       };
       writeReceipt(handoffPath, handoff);
       policy = "survive";

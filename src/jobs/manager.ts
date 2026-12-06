@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -10,7 +10,7 @@ import {
   checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
   MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, validateKillAfterMs,
   writeReceipt,
-  type Adoption, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
+  type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
   type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions,
 } from "./protocol.ts";
 
@@ -93,6 +93,7 @@ export interface LaunchOptions {
   killAfterMs?: number;
   waitForMs?: number;
   survive?: boolean;
+  coldWake?: ColdWakeConfig;
   signal?: AbortSignal;
   allowUnsafeLinuxSurvive?: boolean;
   shellPath?: string;
@@ -125,6 +126,7 @@ interface Entry extends JobMetadata {
   launchSettled?: Promise<void>;
   launching?: boolean;
   survived?: boolean;
+  coldWake?: boolean;
 }
 
 interface WaitTail {
@@ -175,6 +177,7 @@ export class JobHandle {
     private readonly branchId: string,
     readonly detached: boolean,
     readonly initial: WaitResult,
+    readonly coldWake: boolean = false,
   ) {}
 
   get status() { return this.initial.status; }
@@ -364,8 +367,9 @@ export class JobManager {
     const summary = summarizeCommand(opts.command);
     const entry: Entry = {
       jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
+      ...(opts.coldWake ? { coldWake: true } : {}),
     };
-    const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial);
+    const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial, Boolean(entry.coldWake && entry.survived));
     if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false, undefined, true) });
     resolveControlEndpoint(this.runDir, jobId);
     mkdirSync(receiptDir, { mode: 0o700 });
@@ -377,6 +381,7 @@ export class JobManager {
       env: { ...process.env, ...opts.env } as Record<string, string>, token,
       killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
       requestSurvive: opts.survive === true, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive,
+      ...(opts.coldWake && opts.survive === true ? { coldWake: opts.coldWake } : {}),
     };
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(SystemRoot|ComSpec|PATH|TEMP|TMP|WINDIR)$/i.test(key)));
@@ -822,6 +827,110 @@ export class JobManager {
       }
       throw error;
     }
+  }
+
+  isJobOwnedByBranch(
+    jobId: string,
+    branchId: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): boolean {
+    const existing = this.jobs.get(jobId);
+    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
+    const ownerBranchId =
+      existing?.ownerBranchId ??
+      readReceipt<ExitReceipt>(join(receiptDir, "exit.json"), jobId)?.ownerBranchId ??
+      readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId)?.ownerBranchId;
+    if (ownerBranchId === undefined) return true;
+    return this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds);
+  }
+
+  isWakeupConsumed(jobId: string): boolean {
+    const existing = this.jobs.get(jobId);
+    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
+    return existsSync(join(receiptDir, "wakeup.done"));
+  }
+
+  markWakeupConsumed(
+    jobId: string,
+    reason: "delivered" | "suppressed",
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): void {
+    const existing = this.jobs.get(jobId);
+    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
+    if (!existsSync(receiptDir)) return;
+    if (branchId !== undefined) {
+      const ownerBranchId =
+        existing?.ownerBranchId ??
+        readReceipt<ExitReceipt>(join(receiptDir, "exit.json"), jobId)?.ownerBranchId ??
+        readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId)?.ownerBranchId;
+      if (ownerBranchId !== undefined && !this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds)) {
+        return;
+      }
+    }
+    try {
+      writeFileSync(join(receiptDir, "wakeup.done"), JSON.stringify({ reason, at: Date.now() }) + "\n", {
+        mode: 0o600,
+        flag: "wx",
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        // Best-effort persistence; never break control flow if directory is gone.
+      }
+    }
+  }
+
+  isColdWakeJob(jobId: string): boolean {
+    const existing = this.jobs.get(jobId);
+    if (existing?.coldWake) return true;
+    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
+    const handoff = readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId);
+    if (handoff?.coldWake) {
+      if (existing) existing.coldWake = true;
+      return true;
+    }
+    return false;
+  }
+
+  async suppressWakeup(jobId: string, branchId: string, branchAncestorIds?: ReadonlySet<string>): Promise<void> {
+    let entry: Entry;
+    try {
+      entry = this.requireJob(jobId);
+    } catch {
+      return;
+    }
+    if (this.exit(entry)) return;
+    const owner = entry.ownerBranchId;
+    if (!this.isBranchOwned(owner, branchId, branchAncestorIds)) return;
+    try {
+      await this.control(entry, { type: "suppress_wakeup", branchId: owner });
+    } catch {
+      // Best-effort suppression; if the job already exited or closed, handleIncomingInput still suppresses locally.
+    }
+  }
+
+  readExitWakeupInfo(
+    jobId: string,
+    branchId: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): { receipt: ExitReceipt; status: "exited" | "killed"; tail: string } | null {
+    let entry: Entry;
+    try {
+      entry = this.requireJob(jobId);
+    } catch {
+      return null;
+    }
+    const receipt = this.exit(entry);
+    if (!receipt) return null;
+    if (!this.isBranchOwned(receipt.ownerBranchId, branchId, branchAncestorIds)) return null;
+    let tail = "";
+    try {
+      tail = this.readOutputLog(entry, { bytes: 2048 });
+    } catch {
+      tail = "";
+    }
+    const status = receipt.killedBy || receipt.signal ? "killed" : "exited";
+    return { receipt, status, tail };
   }
 
   async disposeAllAttached(): Promise<void> {

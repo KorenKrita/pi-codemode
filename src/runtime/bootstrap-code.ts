@@ -795,7 +795,7 @@ export const PRELUDE_SOURCE = `
     if (optWaitForMs !== undefined) cfg.waitForMs = optWaitForMs;
     cfg.nothrow = Boolean((opts?.["nothrow"]));
     cfg.quiet = Boolean((opts?.["quiet"]));
-    cfg.survive = Boolean((opts?.["survive"]));
+    if (opts?.["survive"] !== undefined) cfg.survive = Boolean(opts["survive"]);
     cfg.mode = (opts?.["mode"]) || "full";
     const activeStack = () => (cellGen === activeCellGen ? callStack : (new Error().stack || ""));
     const run = () => {

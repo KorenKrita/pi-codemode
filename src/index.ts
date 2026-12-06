@@ -118,6 +118,8 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     });
 
     // 3. Lifecycle hooks
+    pi.on("input", (event, ctx) => controller.handleIncomingInput(event, ctx));
+
     pi.on("tool_execution_end", (event, ctx) => {
       if (!event.parentToolCallId) {
         controller.handleTopLevelTerminalEnd(event.toolName, event.toolCallId, event.durationMs, ctx);

@@ -141,6 +141,8 @@ export interface CellRunnerDeps {
   branchAncestorIds?: ReadonlySet<string>;
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string, opts?: { quiet?: boolean }) => void;
+  onJobRegisteredColdWake?: (jobId: string) => void;
+  isT3ColdWakeEligible?: () => boolean;
   onJobMarkQuiet?: (jobId: string) => void;
   isJobQuiet?: (jobId: string) => boolean;
   onJobCancelWakeup?: (jobId: string) => void;
@@ -1868,6 +1870,10 @@ export class CellRunner {
           if ((timeoutLinkedWait !== undefined || (explicitWaitFor && waitForMs > 0)) && waitForMs > 0) {
             this.deps.vm.extendDefaultWallTimeout?.(waitForMs + 15_000);
           }
+          const wantColdWake =
+            cfg.backgroundWake === true &&
+            cfg.survive !== false &&
+            this.deps.isT3ColdWakeEligible?.() === true;
           const outcome = await runNestedTool(
             "bash",
             "shell",
@@ -1877,7 +1883,8 @@ export class CellRunner {
               mode: "job",
               timeoutMs: cfg.timeoutMs,
               waitForMs,
-              survive: Boolean(cfg.survive),
+              survive: cfg.survive === true,
+              ...(wantColdWake ? { coldWake: true } : {}),
               nothrow: Boolean(cfg.nothrow),
               ...(cfg.quiet ? { quiet: true } : {}),
             },
@@ -1901,8 +1908,13 @@ export class CellRunner {
           const pending = status === "running" || status === "detached";
           if (cfg.backgroundWake !== undefined) {
             if (!jobId) throw new Error("background() requires a job handle from the active bash tool");
-            if (cfg.backgroundWake && pending) this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
-            else this.deps.onJobCancelWakeup?.(jobId);
+            const coldWakeActive = sc.coldWake === true;
+            if (cfg.backgroundWake && pending) {
+              if (coldWakeActive) this.deps.onJobRegisteredColdWake?.(jobId);
+              else this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
+            } else {
+              this.deps.onJobCancelWakeup?.(jobId);
+            }
             return safeSc;
           }
           const wrapShell = (kind: "job" | "value", value: unknown) => (cfg.envelope ? { kind, value } : value);

@@ -30,6 +30,13 @@ export interface Adoption {
   note?: string;
 }
 
+export interface ColdWakeConfig {
+  threadId: string;
+  t3BinPath: string;
+  homeDir: string;
+  t3HomeDir?: string;
+}
+
 export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {
   jobId: string;
   command: string;
@@ -44,6 +51,7 @@ export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {
   outputLogPath: string;
   requestSurvive: boolean;
   allowUnsafeLinuxSurvive?: boolean;
+  coldWake?: ColdWakeConfig;
 }
 
 export interface ReadyMessage {
@@ -66,6 +74,7 @@ export type ControlRequest = { token: string } & (
   | ({ type: "tail"; branchId: string } & TailOptions)
   | { type: "kill"; branchId: string; reason?: "abort" }
   | { type: "adopt"; newBranchId: string; auditNote?: string }
+  | { type: "suppress_wakeup"; branchId: string }
 );
 
 export type ControlResponse = { ok: false; error: string } | { ok: true } & (
@@ -73,6 +82,7 @@ export type ControlResponse = { ok: false; error: string } | { ok: true } & (
   | { type: "tail"; tail: string; outputRevision?: number }
   | { type: "kill"; receipt: ExitReceipt }
   | { type: "adopt"; adoption: Adoption }
+  | { type: "suppress_wakeup" }
 );
 
 export interface HandoffReceipt extends JobMetadata {
@@ -83,6 +93,42 @@ export interface HandoffReceipt extends JobMetadata {
   pgid: number | null;
   committedAt: number;
   adoptions: Adoption[];
+  coldWake?: boolean;
+}
+
+export const COLD_WAKE_PREFIX = "[pi-codemode:job-done]";
+
+export interface ColdWakeEnvelope {
+  jobId: string;
+  status: "exited" | "killed";
+  exitCode: number | null;
+  elapsedText: string;
+}
+
+const COLD_WAKE_ENVELOPE_RE =
+  /^\[pi-codemode:job-done\] job=([a-f0-9-]+) status=(exited|killed) exit_code=(-?\d+|null) elapsed=(\d+s|\d+m\d+s)$/;
+
+export function formatColdWakeElapsed(ms: number): string {
+  const sec = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m${sec % 60}s`;
+}
+
+export function formatColdWakeEnvelope(receipt: Pick<ExitReceipt, "jobId" | "exitCode" | "signal" | "killedBy" | "elapsedMs">): string {
+  const status = receipt.killedBy || receipt.signal ? "killed" : "exited";
+  const exitCode = receipt.exitCode === null || receipt.exitCode === undefined ? "null" : String(receipt.exitCode);
+  return `${COLD_WAKE_PREFIX} job=${receipt.jobId} status=${status} exit_code=${exitCode} elapsed=${formatColdWakeElapsed(receipt.elapsedMs)}`;
+}
+
+export function parseColdWakeEnvelope(text: string): ColdWakeEnvelope | null {
+  if (!text.startsWith(COLD_WAKE_PREFIX)) return null;
+  const match = COLD_WAKE_ENVELOPE_RE.exec(text);
+  if (!match) return null;
+  const [, jobId, status, rawCode, elapsedText] = match;
+  if (!jobId || (status !== "exited" && status !== "killed") || !rawCode || !elapsedText) return null;
+  const exitCode = rawCode === "null" ? null : Number.parseInt(rawCode, 10);
+  if (exitCode !== null && !Number.isInteger(exitCode)) return null;
+  return { jobId, status, exitCode, elapsedText };
 }
 
 export interface ExitReceipt extends JobMetadata {

@@ -1,4 +1,5 @@
 import { open, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
   detectSupportedImageMimeTypeFromFile,
@@ -29,7 +30,7 @@ import {
   writeIfLocal,
   writeInvalidBase64Error,
 } from "../files/index.ts";
-import { DEFAULT_WAIT_FOR_MS, sliceTail, type JobManager } from "../jobs/index.ts";
+import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, sliceTail, type JobManager } from "../jobs/index.ts";
 import { readTextRange } from "../files/read-range.ts";
 import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
@@ -110,6 +111,7 @@ const BASH_PARAMS = Type.Object({
   timeoutMs: Type.Optional(Type.Number({ minimum: 1 })),
   waitForMs: Type.Optional(Type.Number({ minimum: 0 })),
   survive: Type.Optional(Type.Boolean()),
+  coldWake: Type.Optional(Type.Boolean()),
   nothrow: Type.Optional(Type.Boolean()),
   quiet: Type.Optional(Type.Boolean()),
 });
@@ -512,13 +514,32 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
 
       const killAfterMs =
         params.timeoutMs ?? (params.timeout !== undefined ? Math.max(1, Math.round(params.timeout * 1000)) : undefined);
+      const coldWakeEligible =
+        params.coldWake === true &&
+        refs.config.t3ColdWake &&
+        Boolean(refs.config.t3ThreadId) &&
+        Boolean(refs.config.t3BinPath) &&
+        checkSurviveSupport({
+          platform: process.platform,
+          allowUnsafeLinuxSurvive: refs.config.allowUnsafeLinuxSurvive,
+        }).supported;
       const handle = await jobManager.launch({
         command: params.command,
         cwd: params.cwd ? resolve(ctx.cwd, expandHomePath(params.cwd)) : ctx.cwd,
         branchId,
         killAfterMs,
         waitForMs,
-        survive: Boolean(params.survive),
+        survive: coldWakeEligible ? true : Boolean(params.survive),
+        ...(coldWakeEligible && refs.config.t3ThreadId && refs.config.t3BinPath
+          ? {
+              coldWake: {
+                threadId: refs.config.t3ThreadId,
+                t3BinPath: refs.config.t3BinPath,
+                homeDir: homedir(),
+                ...(refs.config.t3HomeDir ? { t3HomeDir: refs.config.t3HomeDir } : {}),
+              },
+            }
+          : {}),
         allowUnsafeLinuxSurvive: refs.config.allowUnsafeLinuxSurvive,
         shellPath: refs.config.shellPath,
         signal,
@@ -533,6 +554,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           jobId: handle.jobId,
           status: initial.status === "running" ? "running" : "detached",
           ...(handle.detached ? { detached: true } : {}),
+          ...(handle.coldWake ? { coldWake: true } : {}),
           output: params.quiet ? "" : (initial.tail ?? ""),
         };
         return {
