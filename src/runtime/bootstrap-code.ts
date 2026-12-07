@@ -617,6 +617,7 @@ export const PRELUDE_SOURCE = `
       for (const [mk, mv] of Object.entries(methods)) {
         Object.defineProperty(val, mk, { value: mv, enumerable: false, writable: true, configurable: true });
       }
+      Object.defineProperty(val, "id", { get: () => val.jobId, enumerable: false, configurable: true });
       if (output !== undefined) {
         Object.defineProperty(val, "stdout", { get: () => val.output, enumerable: false, configurable: true });
       }
@@ -1630,6 +1631,9 @@ export const PRELUDE_SOURCE = `
               if (st !== undefined) {
                 item.state = st;
                 Object.defineProperty(item, "status", { get: () => item.state, enumerable: false, configurable: true });
+              }
+              if (typeof item.jobId === "string") {
+                Object.defineProperty(item, "id", { get: () => item.jobId, enumerable: false, configurable: true });
               }
               return item;
             })
