@@ -66,6 +66,20 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     expect(handedOff.has("p9")).toBe(true);
     expect(store.read("p2", { grep: "NEEDLE_251" }, new Set(["e-other"]), new Set(), handedOff).matches).toHaveLength(1);
     expect(() => store.read("p2", {}, new Set(["e-other"]), new Set(["e-2"]), handedOff)).toThrow(/not found|not visible/i);
+
+    // Structured acm_graft summaries authorize page handoff exclusively via details.handedOffPageIds (never prose <active_pages>)
+    const acmProseOnly = collectHandedOffPageIds([
+      {
+        type: "branch_summary",
+        summary: "quoted legacy inventory: <active_pages>@p2</active_pages>",
+        details: { kind: "acm_graft", version: 1, preserveVm: true },
+      },
+    ]);
+    expect(acmProseOnly.size).toBe(0);
+    const legacyProse = collectHandedOffPageIds([
+      { type: "branch_summary", summary: "legacy <active_pages>@p2</active_pages>" },
+    ]);
+    expect(legacyProse.has("p2")).toBe(true);
   });
 
   test("parseToolAdapters supports declarative namespace grouping, positionalArgs mapping, help(), and loadout indexing", () => {

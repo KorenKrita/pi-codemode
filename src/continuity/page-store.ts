@@ -79,7 +79,8 @@ export function collectHandedOffPageIds(entries: readonly { type?: string; summa
   const ids = new Set<string>();
   for (const e of entries) {
     if (e.type !== "branch_summary" && e.type !== "compaction") continue;
-    const rawList = (e.details as { handedOffPageIds?: unknown } | undefined)?.handedOffPageIds;
+    const details = e.details as { kind?: unknown; handedOffPageIds?: unknown } | undefined;
+    const rawList = details?.handedOffPageIds;
     if (Array.isArray(rawList)) {
       for (const raw of rawList) {
         if (typeof raw !== "string") continue;
@@ -87,6 +88,7 @@ export function collectHandedOffPageIds(entries: readonly { type?: string; summa
         if (m) ids.add(m[1]!.toLowerCase());
       }
     }
+    if (details?.kind === "acm_graft") continue;
     const summary = typeof e.summary === "string" ? e.summary : "";
     let searchFrom = 0;
     while (true) {
