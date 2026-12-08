@@ -112,6 +112,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
             ...(res.verifiedEffects ? { verifiedEffects: res.verifiedEffects } : {}),
             ...(res.pageId ? { pageId: res.pageId } : {}),
             ...(res.pageIds?.length ? { pageIds: res.pageIds } : {}),
+            ...(res.postBarrier ? { postBarrier: res.postBarrier } : {}),
           },
         };
       },
@@ -130,8 +131,8 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx, event.messageEntryId);
     });
 
-    pi.on("agent_settled", () => {
-      controller.handleAgentSettled();
+    pi.on("agent_settled", async () => {
+      await controller.handleAgentSettled();
     });
 
     pi.on("session_start", async (event, ctx) => {

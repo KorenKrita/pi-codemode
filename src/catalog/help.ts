@@ -237,6 +237,7 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
   const liveNames = liveToolNameSet(snapshot);
   const adapters = adaptersOf(snapshot);
   const activeTerminals = adapters.filter((a) => a.kind === "terminal" && isAdapterPresent(a, liveNames));
+  const activeBarriers = adapters.filter((a) => a.kind === "barrier" && isAdapterPresent(a, liveNames));
   const terminalLines = [
     ...activeTerminals.map((a) => {
       if (a.stateDoc) return a.stateDoc;
@@ -246,6 +247,12 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
     }),
     "- await keep.save(name): prompts user approval to save a branch-kept helper to personal.<name>",
   ];
+  const barrierLines = activeBarriers.map((a) => {
+    if (a.stateDoc) return a.stateDoc;
+    const paramHint = formatAdapterParamHint(a, toolByName(a.tool, snapshot));
+    const callExpr = a.namespace && a.method ? `${a.namespace}.${a.method}(${paramHint})` : a.global ? `${a.global}(${paramHint})` : `tools.${scriptToolName(a.tool)}(${paramHint})`;
+    return `- await ${callExpr}: barrier control for ${a.tool}`;
+  });
   return [
     "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name)/forget.all() clears VM bindings & kept helpers while store.delete()/store.clear() clears session store.",
     "Sync VM helpers:",
@@ -257,6 +264,12 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
     "- await keep(name, fn) -> { kept, revision, sha256 } — registers `name` directly (call `name(...)`, NOT the return metadata); pure/no local captures (params, host globals, _, itself & other kept helpers allowed); replacing a prior-cell helper updates cross-helper calls immediately while direct calls keep the cell-entry binding until next cell (same-cell keeps update immediately).",
     "- await store(key, val) / await load(key) / await store.delete(key) / await store.keys() / await store.clear() — session JSON storage (survives recycle()).",
     "- await sleep(ms) (0..2147483647); await recycle() (resets VM globals, bindings & _ after this cell and appends a recycle notice to cell output; branch-kept helpers & store survive).",
+    ...(barrierLines.length > 0
+      ? [
+          "Barrier controls (run mid-cell, latch sibling tool calls, optionally clear prior VM state, and isolate post-barrier output/errors onto the new branch):",
+          ...barrierLines,
+        ]
+      : []),
     "Terminal controls (immediately seal and end the current cell; code after `await` will not run, and the outcome is returned as the cell's final tool result):",
     ...terminalLines,
     "Sandbox runtime: standard ES plus URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, and performance; no setTimeout (use await sleep(ms)), Buffer (use Uint8Array/TextEncoder), fetch, process, or Intl.",
@@ -338,7 +351,7 @@ function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): st
     return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true, forceExact)} (or tools.${sName}(args))`;
   }
   const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
-  const terminalNote = adapter?.kind === "terminal" ? " [terminal: seals cell]" : "";
+  const terminalNote = adapter?.kind === "terminal" ? " [terminal: seals cell]" : adapter?.kind === "barrier" ? " [barrier: mid-cell crossing]" : "";
   if (adapter?.namespace && adapter.method) {
     const paramHint = formatAdapterParamHint(adapter, tool);
     const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
@@ -1201,6 +1214,17 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       `Kept helpers: ${kept.join(", ") || "none"}`,
     ].join("\n");
   }
+  const sanitizeAdapterDesc = (raw: string | undefined, kind: ToolAdapterSpec["kind"]): string => {
+    const compact = raw?.trim().replace(/\s+/g, " ") ?? "";
+    if (!compact) return "";
+    if (kind === "terminal") {
+      return compact.replace(/\s*Mid-cell barrier:.*$/i, "").trim();
+    }
+    if (kind === "barrier") {
+      return compact.replace(/\s*(?:Terminal control[^.]*\.?|Seals this cell[^.]*\.?)/gi, "").trim();
+    }
+    return compact;
+  };
   const nsAdapters = adapters.filter((a) => a.namespace === topic && a.method && isAdapterPresent(a, liveNames));
   const nsSection =
     nsAdapters.length > 0
@@ -1209,8 +1233,8 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
           ...nsAdapters.map((a) => {
             const t = toolByName(a.tool, snapshot);
             const paramHint = formatAdapterParamHint(a, t);
-            const desc = t?.description?.trim().replace(/\s+/g, " ") ?? "";
-            return `- ${a.namespace}.${a.method}(${paramHint})${a.kind === "terminal" ? " [terminal]" : ""}${desc ? `: ${desc}` : ""}`;
+            const desc = sanitizeAdapterDesc(t?.description, a.kind);
+            return `- ${a.namespace}.${a.method}(${paramHint})${a.kind === "terminal" ? " [terminal]" : a.kind === "barrier" ? " [barrier]" : ""}${desc ? `: ${desc}` : ""}`;
           }),
         ].join("\n")
       : null;
@@ -1260,8 +1284,13 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     }
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
     if (backingTool) {
-      if (adapterForTopic.kind === "terminal") return `Terminal control (seals this cell).\n\n${toolDoc(backingTool, snapshot)}`;
-      return toolDoc(backingTool, snapshot);
+      const cleanedBacking = {
+        ...backingTool,
+        description: sanitizeAdapterDesc(backingTool.description, adapterForTopic.kind),
+      };
+      if (adapterForTopic.kind === "terminal") return `Terminal control (seals this cell).\n\n${toolDoc(cleanedBacking, snapshot)}`;
+      if (adapterForTopic.kind === "barrier") return `Barrier control (mid-cell crossing; post-barrier code continues in this cell and its output/errors land on the new branch).\n\n${toolDoc(cleanedBacking, snapshot)}`;
+      return toolDoc(cleanedBacking, snapshot);
     }
   } else if (!defaultAdapterGlobalNames.has(topic)) {
     if (topic === "models.classify" || topic === "models.generateImages") {

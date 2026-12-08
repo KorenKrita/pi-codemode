@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { Deferred, JSValueHandle, QuickJS as QuickJSType, QuickJSOptions } from "quickjs-wasi";
-import type { BindingKind } from "../source/index.ts";
+import type { BindingKind, CellSourceMap } from "../source/index.ts";
 import { PRELUDE_HASH, PRELUDE_SOURCE } from "./bootstrap-code.ts";
 import {
   CTRL_CANCEL_SLOT,
@@ -194,10 +194,14 @@ function tryWriteVerifiedPreludeCache(cachePath: string, snapBytes: Uint8Array):
 interface ActiveCell {
   reqId: string;
   wrappedSource: string;
+  sourceMap?: CellSourceMap;
   declaredNames: string[];
   promiseHandle: JSValueHandle;
   pendingCalls: Map<string, Deferred>;
+  pendingCallStacks: Map<string, string>;
   outputs: CellOutputEvent[];
+  barrierOutputIndex?: number;
+  barrierCleared?: boolean;
   cpuBudgetMs: number;
   cpuUsedMs: number;
   sliceStartMs: number;
@@ -244,7 +248,7 @@ function invokeCellPublish(
     // Dump directly from QuickJS host API (bypasses guest JSON.stringify / Array.prototype.toJSON tampering).
     const parsed = targetVm
       .evalCode(
-        '(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; return typeof fn === "function" ? fn() : []; })()',
+        '(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; delete globalThis.__cellSnapshotPreBarrier; const out = typeof fn === "function" ? fn() : []; globalThis.__cm_end_cell(); return out; })()',
       )
       .consume((h) => targetVm.dump(h));
     const published = Array.isArray(parsed)
@@ -287,10 +291,18 @@ function readVars(targetVm: QuickJSType): VarSummary[] {
 }
 
 function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void {
-  const hostCallHandler = (opHandle?: JSValueHandle, argsJsonHandle?: JSValueHandle) => {
+  const hostCallHandler = (
+    opHandle?: JSValueHandle,
+    argsJsonHandle?: JSValueHandle,
+    callStackHandle?: JSValueHandle,
+    hostReqIdHandle?: JSValueHandle,
+  ) => {
     // Strictly extract all handles synchronously before returning.
     const op = opHandle ? opHandle.toString() : "";
     const argsJson = argsJsonHandle ? argsJsonHandle.toString() : "[]";
+    const callStack = callStackHandle ? callStackHandle.toString() : "";
+    const rawHostReqId = hostReqIdHandle ? targetVm.dump(hostReqIdHandle) : undefined;
+    const hostReqId = typeof rawHostReqId === "number" && Number.isFinite(rawHostReqId) ? rawHostReqId : undefined;
 
     if (!activeCell || activeCell.settled || Atomics.load(ctrl, CTRL_CANCEL_SLOT) !== 0 || Atomics.load(ctrl, CTRL_SEAL_SLOT) !== 0) {
       throw new Error("Cell admission closed: cannot start new host call");
@@ -301,7 +313,8 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     const deferred = targetVm.newPromise();
     const callId = `c${nextCallSeq++}`;
     activeCell.pendingCalls.set(callId, deferred);
-    post({ type: "host_call", callId, op, argsJson });
+    if (callStack) activeCell.pendingCallStacks.set(callId, callStack);
+    post({ type: "host_call", callId, op, argsJson, ...(hostReqId !== undefined ? { hostReqId } : {}) });
     return deferred.handle;
   };
 
@@ -454,6 +467,7 @@ function clearPendingCellHandles(cell: ActiveCell): void {
     }
   }
   cell.pendingCalls.clear();
+  cell.pendingCallStacks.clear();
   try {
     cell.promiseHandle.dispose();
   } catch {
@@ -461,29 +475,115 @@ function clearPendingCellHandles(cell: ActiveCell): void {
   }
 }
 
-function extractCellLocation(stackText: string | undefined, wrappedSource: string): string | null {
+function mapGeneratedOffsetToUserLoc(
+  genOffset: number,
+  sourceMap: CellSourceMap,
+): { line: number; column: number } | null {
+  const { segments, userLineStarts } = sourceMap;
+  if (segments.length === 0 || userLineStarts.length === 0) return null;
+  let lo = 0;
+  let hi = segments.length - 1;
+  let matched = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const seg = segments[mid]!;
+    if (genOffset < seg.genStart) {
+      hi = mid - 1;
+    } else if (genOffset >= seg.genEnd) {
+      lo = mid + 1;
+    } else {
+      matched = mid;
+      break;
+    }
+  }
+  let origOffset: number;
+  if (matched >= 0) {
+    const seg = segments[matched]!;
+    origOffset = seg.origEnd > seg.origStart
+      ? seg.origStart + Math.min(genOffset - seg.genStart, seg.origEnd - seg.origStart - 1)
+      : seg.origStart;
+  } else if (hi >= 0) {
+    origOffset = segments[hi]!.origEnd;
+  } else {
+    origOffset = segments[0]!.origStart;
+  }
+  let lineIdx = 0;
+  let lLo = 0;
+  let lHi = userLineStarts.length - 1;
+  while (lLo <= lHi) {
+    const mid = (lLo + lHi) >> 1;
+    if (userLineStarts[mid]! <= origOffset) {
+      lineIdx = mid;
+      lLo = mid + 1;
+    } else {
+      lHi = mid - 1;
+    }
+  }
+  return { line: lineIdx + 1, column: origOffset - userLineStarts[lineIdx]! + 1 };
+}
+
+function lineStartOffsetInSource(source: string, oneBasedLine: number): { start: number; lineText: string } | null {
+  let line = 1;
+  let i = 0;
+  while (line < oneBasedLine && i < source.length) {
+    const ch = source.charCodeAt(i);
+    if (ch === 13) {
+      i += source.charCodeAt(i + 1) === 10 ? 2 : 1;
+      line++;
+    } else if (ch === 10 || ch === 0x2028 || ch === 0x2029) {
+      i++;
+      line++;
+    } else {
+      i++;
+    }
+  }
+  if (line !== oneBasedLine) return null;
+  let end = i;
+  while (end < source.length) {
+    const ch = source.charCodeAt(end);
+    if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) break;
+    end++;
+  }
+  return { start: i, lineText: source.slice(i, end) };
+}
+
+function extractCellLocation(
+  stackText: string | undefined,
+  wrappedSource: string,
+  sourceMap?: CellSourceMap,
+): string | null {
   if (!stackText) return null;
   const kept = /\bkept:([^:\n)]+)\.js:(\d+)(?::(\d+))?/.exec(stackText);
   const keptLoc = kept ? `kept helper ${kept[1]} line ${kept[2]}${kept[3] ? `:${kept[3]}` : ""}` : null;
   const m = /\bcell\.js:(\d+)(?::(\d+))?/.exec(stackText);
   if (!m) return keptLoc;
-  // cell-wrapper prepends a 1-line async IIFE header before user line 1.
   const stackLine = Number(m[1]);
-  let cellLoc = `cell line ${Math.max(1, stackLine - 1)}`;
-  if (m[2]) {
-    const line = wrappedSource.split(/\r\n|[\r\n\u2028\u2029]/, stackLine)[stackLine - 1];
-    if (line !== undefined) {
-      // QuickJS reports a one-based UTF-8 byte column; JS source excerpts use UTF-16 offsets.
-      const byteColumn = Number(m[2]);
-      let bytes = 1, column = 1;
-      for (const ch of line) {
-        if (bytes >= byteColumn) break;
-        bytes += Buffer.byteLength(ch);
-        column += ch.length;
-      }
-      cellLoc = `${cellLoc}:${column}`;
+  const lineInfo = lineStartOffsetInSource(wrappedSource, stackLine);
+  let column: number | undefined;
+  if (m[2] && lineInfo) {
+    // QuickJS reports a one-based UTF-8 byte column; JS source excerpts use UTF-16 offsets.
+    const byteColumn = Number(m[2]);
+    let bytes = 1, col = 1;
+    for (const ch of lineInfo.lineText) {
+      if (bytes >= byteColumn) break;
+      bytes += Buffer.byteLength(ch);
+      col += ch.length;
+    }
+    column = col;
+  }
+  if (sourceMap && lineInfo) {
+    const genOffset = lineInfo.start + ((column ?? 1) - 1);
+    const mapped = mapGeneratedOffsetToUserLoc(genOffset, sourceMap);
+    if (mapped) {
+      const cellLoc = column !== undefined
+        ? `cell line ${mapped.line}:${mapped.column}`
+        : `cell line ${mapped.line}`;
+      return keptLoc ? `${cellLoc}; in ${keptLoc}` : cellLoc;
     }
   }
+  // Fallback: cell-wrapper prepends a 1-line async IIFE header before user line 1.
+  let cellLoc = `cell line ${Math.max(1, stackLine - 1)}`;
+  if (column !== undefined) cellLoc = `${cellLoc}:${column}`;
   return keptLoc ? `${cellLoc}; in ${keptLoc}` : cellLoc;
 }
 
@@ -502,6 +602,7 @@ function formatGuestErrorHandle(
   targetVm: QuickJSType,
   errHandle: JSValueHandle,
   wrappedSource: string,
+  sourceMap?: CellSourceMap,
 ): { message: string; errorCode?: string } {
   const base = errHandle.toString() || "Unknown guest error";
   let errorCode: string | undefined;
@@ -509,14 +610,16 @@ function formatGuestErrorHandle(
     targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
     const raw = targetVm
       .evalCode(
-        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify([e && typeof e.name === 'string' ? e.name : '', e && typeof e.stack === 'string' ? e.stack : '']); })()",
+        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify([e && typeof e.name === 'string' ? e.name : '', e && typeof e.stack === 'string' ? e.stack : '', e && typeof e.code === 'string' ? e.code : '']); })()",
       )
       .consume((h) => h.toString());
-    const [errName = "", stack = ""] = JSON.parse(raw) as [string, string];
-    if (errName === "SyntaxError" && isNativeJsonParseStack(stack)) {
+    const [errName = "", stack = "", errCodeProp = ""] = JSON.parse(raw) as [string, string, string];
+    if (errCodeProp) {
+      errorCode = errCodeProp;
+    } else if (errName === "SyntaxError" && isNativeJsonParseStack(stack)) {
       errorCode = "JSON_PARSE";
     }
-    const loc = extractCellLocation(stack, wrappedSource);
+    const loc = extractCellLocation(stack, wrappedSource, sourceMap);
     if (loc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(base)) {
       return { message: `${base} (${loc})`, ...(errorCode ? { errorCode } : {}) };
     }
@@ -532,7 +635,7 @@ function formatGuestErrorHandle(
 
 function safeDeletePublish(targetVm: QuickJSType): void {
   try {
-    targetVm.evalCode("globalThis.__cm_end_cell(); delete globalThis.__cellPublish;").dispose();
+    targetVm.evalCode("globalThis.__cm_end_cell(); delete globalThis.__cellPublish; delete globalThis.__cellSnapshotPreBarrier;").dispose();
   } catch {
     // Best effort if VM is OOM/disposed.
   }
@@ -542,13 +645,14 @@ function captureReturnHandle(
   targetVm: QuickJSType,
   handle: JSValueHandle,
   cell: ActiveCell,
+  skipLastResult = false,
 ): unknown {
   targetVm.setProp(targetVm.global, "__cm_tmp_res", handle);
   const unawaitedKeys = targetVm
     .evalCode(
       `(() => {
         const v = globalThis.__cm_tmp_res;
-        globalThis.__cm_set_last_result(v);
+        ${skipLastResult ? "" : "globalThis.__cm_set_last_result(v);"}
         delete globalThis.__cm_tmp_res;
         if (!v || typeof v !== "object" || Array.isArray(v)) return "";
         const keys = Object.keys(v).filter((k) => {
@@ -626,6 +730,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
+      ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
     });
     return;
   }
@@ -654,6 +759,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
+      ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
     });
     return;
   }
@@ -678,13 +784,27 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       publishedBindings: [],
       discardedBindings: [...cell.declaredNames],
     };
+    let implicitTail = false;
+    let hasPostGlobals = false;
     try {
+      implicitTail = targetVm
+        .evalCode("Boolean(globalThis.__cm_was_implicit_barrier_tail && globalThis.__cm_was_implicit_barrier_tail())")
+        .consume((h) => h.toBoolean());
+      if (cell.barrierCleared) {
+        hasPostGlobals = targetVm
+          .evalCode("Boolean(globalThis.__cm_has_post_globals && globalThis.__cm_has_post_globals())")
+          .consume((h) => h.toBoolean());
+      }
       // Commit __cellPublish ONLY on fulfillment with zero pump errors (SPEC §2.4).
       pubResult = invokeCellPublish(targetVm, cell.declaredNames);
-      val = captureReturnHandle(targetVm, settled.value, cell);
+      val = captureReturnHandle(targetVm, settled.value, cell, Boolean(cell.barrierCleared && implicitTail));
     } finally {
       settled.value.dispose();
     }
+    const hasPostBarrierState = Boolean(
+      cell.barrierCleared &&
+        (pubResult.publishedBindings.length > 0 || hasPostGlobals || (!implicitTail && val !== undefined)),
+    );
     respond(cell.reqId, true, {
       ok: true,
       value: val,
@@ -698,6 +818,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
+      ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
+      ...(implicitTail ? { implicitBarrierTailReturn: true } : {}),
+      ...(hasPostBarrierState ? { hasPostBarrierState: true } : {}),
     });
     return;
   }
@@ -711,7 +834,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     isExit = targetVm.evalCode("Boolean(globalThis.__cm_is_exit_sentinel(globalThis.__cm_tmp_err))").consume((h) => h.toBoolean());
     targetVm.evalCode("delete globalThis.__cm_tmp_err;").dispose();
     if (!isExit) {
-      const formatted = formatGuestErrorHandle(targetVm, settled.error, cell.wrappedSource);
+      const formatted = formatGuestErrorHandle(targetVm, settled.error, cell.wrappedSource, cell.sourceMap);
       errText = formatted.message;
       errCode = formatted.errorCode;
     }
@@ -720,6 +843,11 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   }
 
   if (isExit) {
+    const hasPostGlobals = cell.barrierCleared
+      ? targetVm
+          .evalCode("Boolean(globalThis.__cm_has_post_globals && globalThis.__cm_has_post_globals())")
+          .consume((h) => h.toBoolean())
+      : false;
     const pubResult = invokeCellPublish(targetVm, cell.declaredNames);
     let val: unknown = undefined;
     const hasExitVal = targetVm.evalCode("Boolean(globalThis.__cm_exit_has_value())").consume((h) => h.toBoolean());
@@ -733,6 +861,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     } else {
       targetVm.evalCode("globalThis.__cm_set_last_result(undefined)").dispose();
     }
+    const hasPostBarrierState = Boolean(
+      cell.barrierCleared && (pubResult.publishedBindings.length > 0 || hasPostGlobals || (hasExitVal && val !== undefined)),
+    );
     respond(cell.reqId, true, {
       ok: true,
       value: val,
@@ -746,6 +877,8 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: true,
       sealed: false,
+      ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
+      ...(hasPostBarrierState ? { hasPostBarrierState: true } : {}),
     });
     return;
   }
@@ -767,6 +900,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     vmDisposed: false,
     exitedEarly: false,
     sealed: false,
+    ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
   });
 }
 
@@ -864,9 +998,11 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         const cell: ActiveCell = {
           reqId: cmd.reqId,
           wrappedSource: cmd.wrappedSource,
+          ...(cmd.sourceMap ? { sourceMap: cmd.sourceMap } : {}),
           declaredNames: cmd.declaredNames,
           promiseHandle: vm.undefined, // replaced immediately below
           pendingCalls: new Map(),
+          pendingCallStacks: new Map(),
           outputs: [],
           cpuBudgetMs: cmd.cpuBudgetMs,
           cpuUsedMs: 0,
@@ -885,7 +1021,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           activeCell = null;
           safeDeletePublish(vm);
           const rawMsg = err instanceof Error ? err.message : String(err);
-          const syncLoc = err instanceof Error ? extractCellLocation(err.stack, cmd.wrappedSource) : null;
+          const syncLoc = err instanceof Error ? extractCellLocation(err.stack, cmd.wrappedSource, cmd.sourceMap) : null;
           const msg = syncLoc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(rawMsg) ? `${rawMsg} (${syncLoc})` : rawMsg;
           const reason = Atomics.load(ctrl, CTRL_INTERRUPT_REASON_SLOT);
           let errorKind: "oom" | "cancelled" | "cpu_budget" | "runtime" = "runtime";
@@ -927,6 +1063,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         const deferred = cell.pendingCalls.get(cmd.callId);
         if (!deferred) return;
         cell.pendingCalls.delete(cmd.callId);
+        cell.pendingCallStacks.delete(cmd.callId);
 
         // Critical R3 invariant: if cancelled or sealed, NEVER settle deferred or pump microtasks!
         if (Atomics.load(ctrl, CTRL_CANCEL_SLOT) !== 0 || Atomics.load(ctrl, CTRL_SEAL_SLOT) !== 0) {
@@ -1021,8 +1158,67 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vmDisposed: false,
           exitedEarly: false,
           sealed: true,
+          ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
         });
         respond(cmd.reqId, true, { sealed: true, reason: cmd.reason });
+        return;
+      }
+
+      case "abort_cell": {
+        if (!vm || !activeCell || activeCell.settled) {
+          respond(cmd.reqId, true, { aborted: false });
+          return;
+        }
+        const cell = activeCell;
+        const callStack = cmd.callId ? cell.pendingCallStacks.get(cmd.callId) : undefined;
+        const abortLoc = callStack ? extractCellLocation(callStack, cell.wrappedSource, cell.sourceMap) : null;
+        const abortErrMsg =
+          abortLoc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(cmd.error)
+            ? `${cmd.error} (${abortLoc})`
+            : cmd.error;
+        Atomics.store(ctrl, CTRL_SEAL_SLOT, 1);
+        Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
+        Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
+        cell.settled = true;
+        activeCell = null;
+        clearPendingCellHandles(cell);
+        safeDeletePublish(vm);
+        const stats = sampleMemoryStatsTracked(vm);
+        respond(cell.reqId, true, {
+          ok: false,
+          error: abortErrMsg,
+          errorKind: cmd.errorKind ?? "host_error",
+          ...(cmd.errorCode ? { errorCode: cmd.errorCode } : {}),
+          publishedBindings: [],
+          discardedBindings: cell.declaredNames,
+          outputs: cell.outputs,
+          lintWarnings: [],
+          memoryStats: stats,
+          vars: readVarsSafe(vm),
+          meta: readMetaSafe(vm),
+          vmDisposed: false,
+          exitedEarly: false,
+          sealed: true,
+          ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
+        });
+        respond(cmd.reqId, true, { aborted: true });
+        return;
+      }
+
+      case "barrier_cross": {
+        if (!vm || !activeCell || activeCell.settled) {
+          respond(cmd.reqId, true, { marked: false, outputIndex: 0 });
+          return;
+        }
+        const outputIndex = activeCell.outputs.length;
+        activeCell.barrierOutputIndex = outputIndex;
+        vm.evalCode(`globalThis.__cm_mark_barrier_crossed(${typeof cmd.barrierHostReqId === "number" ? cmd.barrierHostReqId : 0});`).dispose();
+        if (cmd.clearVm) {
+          activeCell.barrierCleared = true;
+          guestDirtySinceLastSample = true;
+          vm.evalCode("globalThis.__cm_barrier_clear();").dispose();
+        }
+        respond(cmd.reqId, true, { marked: true, outputIndex });
         return;
       }
 

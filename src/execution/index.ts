@@ -2,6 +2,7 @@ export {
   EffectLedger,
   classifyImmediateToolError,
   redactLedgerDetail,
+  formatLedgerEntries,
   formatVerifiedEffectsBlock,
   type EffectLedgerEntry,
   type VerifiedCommandReceipt,
@@ -58,6 +59,7 @@ export {
 } from "./telemetry.ts";
 export {
   CellRunner,
+  type BarrierPostResult,
   type CodemodeCellFacts,
   type CellRunnerDeps,
   type NestedToolExecutor,

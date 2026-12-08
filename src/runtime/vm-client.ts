@@ -99,6 +99,7 @@ export class VmClient {
   private cachedMeta: Record<string, BindingKind> | null = null;
   private lastAllToolsJson: string | null = null;
   private lastAdapterGlobalsJson: string | null = null;
+  private adapterProtectedGlobals = new Set<string>();
   private currentKeepCallShadows: {
     byName: Record<string, { any: string[]; nested: string[] }>;
     fallback: { any: string[]; nested: string[] };
@@ -308,7 +309,10 @@ export class VmClient {
 
     // 2. Fetch existing bindings meta (cached locally after init/cell/restore) & wrap cell
     const meta = this.cachedMeta ?? ((await this.sendRequest({ type: "get_meta" })) as Record<string, BindingKind>);
-    const wrapped = wrapCellSource(stripped.jsSource, meta);
+    const wrapped = wrapCellSource(stripped.jsSource, meta, {
+      barrierAware: true,
+      protectedGlobalNames: this.adapterProtectedGlobals,
+    });
     if (options.protectedKeptNames) {
       const protectedSet = new Set(options.protectedKeptNames);
       for (const decl of wrapped.declaredBindings) {
@@ -397,6 +401,7 @@ export class VmClient {
         declaredNames: wrapped.declaredBindings.map((b) => b.name),
         rawBlocks,
         cpuBudgetMs,
+        ...(wrapped.sourceMap ? { sourceMap: wrapped.sourceMap } : {}),
       }) as Promise<CellExecResult>;
 
       if (wallTimeoutMs > 0) {
@@ -448,6 +453,7 @@ export class VmClient {
     const topNames = Array.isArray(spec)
       ? spec
       : [...spec.globals, ...Object.keys(spec.namespaces)];
+    this.adapterProtectedGlobals = new Set(topNames);
     const hasConflict = this.cachedMeta === null || topNames.some((n) => n in this.cachedMeta!);
     if (namesJson === this.lastAdapterGlobalsJson && !hasConflict) return;
     this.cachedMeta = null;
@@ -465,6 +471,34 @@ export class VmClient {
     if (!this.child) return { sealed: false };
     this.cachedMeta = null;
     return (await this.sendRequest({ type: "seal_cell", reason })) as { sealed: boolean };
+  }
+
+  async abortCurrentCell(
+    error: string,
+    opts?: { errorCode?: string; errorKind?: CellExecResult["errorKind"]; callId?: string },
+  ): Promise<{ aborted: boolean }> {
+    if (!this.child) return { aborted: false };
+    this.cachedMeta = null;
+    return (await this.sendRequest({
+      type: "abort_cell",
+      error,
+      ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
+      ...(opts?.errorKind ? { errorKind: opts.errorKind } : {}),
+      ...(opts?.callId ? { callId: opts.callId } : {}),
+    })) as { aborted: boolean };
+  }
+
+  async markBarrierCross(opts: { clearVm: boolean; barrierHostReqId?: number }): Promise<{ marked: boolean; outputIndex: number }> {
+    if (!this.child) return { marked: false, outputIndex: 0 };
+    if (opts.clearVm) this.cachedMeta = null;
+    return (await this.sendRequest({
+      type: "barrier_cross",
+      clearVm: opts.clearVm,
+      ...(opts.barrierHostReqId !== undefined ? { barrierHostReqId: opts.barrierHostReqId } : {}),
+    })) as {
+      marked: boolean;
+      outputIndex: number;
+    };
   }
 
   async evalInternal<T = unknown>(code: string): Promise<T> {
@@ -670,11 +704,11 @@ export class VmClient {
     }
 
     if (msg.type === "host_call") {
-      const { callId, op, argsJson } = msg;
+      const { callId, op, argsJson, hostReqId } = msg;
       void (async () => {
         try {
           const args = JSON.parse(argsJson) as unknown[];
-          const result = await this.bridge(op, args);
+          const result = await this.bridge(op, args, { callId, ...(hostReqId !== undefined ? { hostReqId } : {}) });
           if (this.child === sourceChild && sourceChild.connected) {
             sourceChild.send({
               type: "host_result",

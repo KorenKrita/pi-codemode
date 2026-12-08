@@ -6,8 +6,10 @@ export {
   CellWrapError,
   wrapCellSource,
   type BindingKind,
+  type CellSourceMap,
   type DeclaredBinding,
   type EscapeLintWarning,
+  type SourceSegment,
   type WrapCellResult,
 } from "./cell-wrapper.ts";
 export {

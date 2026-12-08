@@ -12,8 +12,8 @@ export interface ToolAdapterSpec {
   readonly namespace?: string;
   /** Method name attached under `namespace` (required when `namespace` is set). */
   readonly method?: string;
-  /** "direct" = regular nested tool call; "terminal" = seals cell, latches batch, runs outside cell. */
-  readonly kind: "direct" | "terminal";
+  /** "direct" = regular nested tool call; "terminal" = seals cell, latches batch, runs outside cell; "barrier" = runs mid-cell, latches batch, optionally clears VM, and isolates post-barrier output/errors. */
+  readonly kind: "direct" | "terminal" | "barrier";
   /** Optional single positional argument key (e.g. ask(questions) -> { questions }). */
   readonly positionalArgKey?: string;
   /** Optional ordered positional argument keys (e.g. ["to", "payload"]). Extra trailing plain object merges as options. */
@@ -26,7 +26,7 @@ export interface ToolAdapterSpec {
   readonly fallbackKey?: ToolFallbackKey;
   /** Read-only rule used for Effect Ledger safe_retry advice. */
   readonly readOnly?: ToolReadOnlyRule;
-  /** One-line description shown under help("state") terminal controls when active. */
+  /** One-line description shown under help("state") terminal/barrier controls when active. */
   readonly stateDoc?: string;
 }
 
@@ -179,7 +179,7 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
       continue;
     }
     const prev = byTool.get(tool);
-    const kind = rec.kind === "direct" || rec.kind === "terminal" ? rec.kind : prev?.kind;
+    const kind = rec.kind === "direct" || rec.kind === "terminal" || rec.kind === "barrier" ? rec.kind : prev?.kind;
     if (!kind) continue;
 
     const rawNs = typeof rec.namespace === "string" ? rec.namespace.trim() : "";
@@ -232,7 +232,7 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
     const nextKey = namespace && method ? `${namespace}.${method}` : global ?? tool;
     const keyRenamed = Boolean(prevKey && prevKey !== nextKey);
     const stateDoc =
-      kind === "terminal"
+      kind === "terminal" || kind === "barrier"
         ? (explicitStateDoc ?? (keyRenamed ? undefined : prev?.stateDoc))
         : undefined;
 

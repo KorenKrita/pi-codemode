@@ -1,0 +1,1212 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import {
+  AssistantBatchLatch,
+  CellRunner,
+  JobManager,
+  SessionController,
+  UndoStore,
+  VmClient,
+  buildCodemodeLoadout,
+  collectHandedOffPageIds,
+  help,
+  parseToolAdapters,
+  resolveCodemodeConfig,
+  type CatalogSnapshot,
+  type ToolAdapterSpec,
+} from "../src/index.ts";
+function makeMemoryKeyStore() {
+  const memKey = randomBytes(32);
+  return {
+    available: true,
+    backendName: "memory-test",
+    async getOrCreateKey() { return memKey; },
+    async readKey() { return memKey; },
+    async deleteKey() {},
+  };
+}
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const ACM_BARRIER_ADAPTER: ToolAdapterSpec = {
+  tool: "acm_graft",
+  namespace: "acm",
+  method: "graft",
+  kind: "barrier",
+  positionalArgs: ["to", "payload"],
+  stateDoc: "- await acm.graft(to, payload, { preserveVm? }): mid-cell timeline crossing",
+};
+
+describe("generic kind: barrier tool adapter", () => {
+  test("parseToolAdapters, help(), and loadout support kind: barrier cleanly", () => {
+    const parsed = parseToolAdapters([ACM_BARRIER_ADAPTER]);
+    const graft = parsed.find((a) => a.tool === "acm_graft");
+    expect(graft?.kind).toBe("barrier");
+    expect(graft?.stateDoc).toContain("mid-cell timeline crossing");
+
+    const snap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "acm_graft",
+          description: "Cross timeline to ancestor node.",
+          parameters: {
+            type: "object",
+            properties: {
+              to: { type: "string" },
+              payload: { type: "string" },
+              preserveVm: { type: "boolean" },
+            },
+          },
+        },
+        { name: "ask_user_question", description: "Ask user." },
+      ],
+      toolAdapters: parsed,
+    };
+
+    const stateHelp = help("state", snap);
+    expect(stateHelp).toContain("Barrier controls");
+    expect(stateHelp).toContain("await acm.graft(to, payload, { preserveVm? })");
+    // Must not appear under terminal controls
+    const termIdx = stateHelp.indexOf("Terminal controls");
+    expect(stateHelp.indexOf("await acm.graft")).toBeLessThan(termIdx);
+
+    const graftHelp = help("acm.graft", snap);
+    expect(graftHelp).toContain("Barrier control");
+    expect(graftHelp).toContain("acm.graft");
+
+    const nsHelp = help("acm", snap);
+    expect(nsHelp).toContain("[barrier]");
+
+    const loadout = buildCodemodeLoadout(
+      {
+        callable: snap.callable,
+        declared: [{ name: "codemode" }, { name: "acm_graft" }],
+        registered: snap.callable,
+        getExposure: () => "direct",
+        getNamespace: () => undefined,
+        getPromptGuidelines: () => [],
+      },
+      { toolAdapters: parsed },
+    );
+    expect(loadout.description).toContain("acm.graft");
+    expect(loadout.description).not.toContain("Terminal controls (ask / acm.graft");
+  });
+
+  test("barrier failure aborts cell without clearing VM, running post-barrier code, or latching siblings", async () => {
+    const dir = makeTempDir("pi-cm-barrier-fail-");
+    const keyStore = makeMemoryKeyStore();
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [ACM_BARRIER_ADAPTER],
+      },
+    });
+
+    const activeBranch: Array<Record<string, unknown>> = [
+      { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } },
+    ];
+    const makePi = (): ExtensionAPI =>
+      ({
+        appendEntry: () => {},
+        getAllTools: () => [],
+        getActiveTools: () => ["codemode"],
+        setActiveTools: () => {},
+        on: () => {},
+        registerTool: () => {},
+        sendMessage: () => {},
+      }) as unknown as ExtensionAPI;
+
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        sessionManager: {
+          getSessionId: () => "sess-barrier-fail",
+          getLeafId: () => (activeBranch.at(-1)?.id as string) ?? null,
+          getBranch: () => activeBranch,
+          getEntries: () => activeBranch,
+        },
+        tools: [{ name: "acm_graft", description: "graft" }],
+        executeTool: async (name: string) => {
+          if (name === "acm_graft") {
+            return { isError: true, result: { content: [{ type: "text", text: "invalid target L999" }] }, durationMs: 1 };
+          }
+          return { isError: true, result: { content: [{ type: "text", text: "unknown" }] }, durationMs: 1 };
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const ctrl = new SessionController(makePi(), config, { keyStore });
+    try {
+      const r1 = await ctrl.executeCodemodeCall("c1", `const alive = "before"; return alive;`, undefined, makeCtx());
+      expect(r1.ok, r1.text).toBe(true);
+
+      activeBranch.push({
+        id: "a2",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c2", name: "codemode" },
+            { type: "toolCall", id: "c3", name: "codemode" },
+          ],
+        },
+      });
+      const r2 = await ctrl.executeCodemodeCall(
+        "c2",
+        `await acm.graft("L999", "bad");\n\n\ntext("SHOULD_NOT_RUN");\nreturn "after";`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r2.ok).toBe(false);
+      expect(r2.barrierCrossed).toBeUndefined();
+      expect(r2.postBarrier).toBeUndefined();
+      expect(r2.outputs.length).toBe(0);
+      expect(r2.text).toContain("invalid target L999");
+      expect(r2.text).not.toContain("SHOULD_NOT_RUN");
+
+      // Sibling c3 is NOT latched and `alive` is still intact in VM!
+      const r3 = await ctrl.executeCodemodeCall("c3", `return alive;`, undefined, makeCtx());
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.skippedByLatch).toBeUndefined();
+      expect(r3.cellExec?.value).toBe("before");
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
+  test("barrier success clears VM by default, runs post-barrier in clean scope, preserves post-barrier vars across branch_summary, and isolates output/pages/errors", async () => {
+    const dir = makeTempDir("pi-cm-barrier-ok-");
+    const keyStore = makeMemoryKeyStore();
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [ACM_BARRIER_ADAPTER],
+      },
+    });
+
+    let activeBranch: Array<Record<string, unknown>> = [];
+    const branches = new Map<string, Array<Record<string, unknown>>>();
+
+    const makePi = (): ExtensionAPI =>
+      ({
+        appendEntry: () => {},
+        getAllTools: () => [],
+        getActiveTools: () => ["codemode"],
+        setActiveTools: () => {},
+        on: () => {},
+        registerTool: () => {},
+        sendMessage: () => {},
+      }) as unknown as ExtensionAPI;
+
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        sessionManager: {
+          getSessionId: () => "sess-barrier-ok",
+          getLeafId: () => (activeBranch.at(-1)?.id as string) ?? null,
+          getBranch: (id?: string) => (id ? branches.get(id) ?? [] : activeBranch),
+          getEntries: () => activeBranch,
+        },
+        tools: [{ name: "acm_graft", description: "graft" }],
+        executeTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === "acm_graft") {
+            const preserveVm = args?.preserveVm === true;
+            return {
+              isError: false,
+              result: {
+                content: [{ type: "text", text: `Graft queued -> ${String(args.to)} (preserveVm=${preserveVm})` }],
+                details: { to: args.to, preserveVm },
+              },
+              durationMs: 2,
+            };
+          }
+          return { isError: true, result: { content: [{ type: "text", text: "unknown" }] }, durationMs: 1 };
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const ctrl = new SessionController(makePi(), config, { keyStore });
+    try {
+      // Turn 1: seed prior-branch VM state
+      activeBranch = [
+        { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } },
+      ];
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `const oldVar = 123; let oldLet = 456; globalThis.oldAdhoc = "leak"; return "seed";`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      activeBranch.push({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } });
+
+      // Turn 2: cross barrier mid-cell, clear VM, run post-barrier code, create post-barrier page & var, sibling c2b should latch
+      activeBranch.push({
+        id: "a2",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c2", name: "codemode" },
+            { type: "toolCall", id: "c2b", name: "codemode" },
+          ],
+        },
+      });
+      const r2 = await ctrl.executeCodemodeCall(
+        "c2",
+        `
+          const preDeclared = "stale";
+          const preClosure = () => preDeclared;
+          text("PRE_OUT");
+          await page.put("pre-content", "pre");
+          await acm.graft("root", "clean handoff");
+          const postVar = "fresh";
+          function postTimes(n) { return n * 3; }
+          const postPage = await page.put("post-content", "post");
+          text("POST_OUT");
+          return {
+            varsNow: vars().map((v) => v.name),
+            oldVarType: typeof oldVar,
+            oldLetType: typeof oldLet,
+            preDeclaredType: typeof preDeclared,
+            preClosureType: typeof preClosure,
+            adhoc: typeof globalThis.oldAdhoc,
+            prevReturn: typeof _,
+            postPage: postPage.id,
+          };
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.barrierCrossed).toEqual({ tool: "acm_graft", callKey: "acm.graft", preserveVm: false });
+      expect(r2.text).toContain("PRE_OUT");
+      expect(r2.text).toContain("Graft queued -> root");
+      expect(r2.text).not.toContain("POST_OUT");
+      expect(r2.postBarrier?.ok).toBe(true);
+      expect(r2.postBarrier?.hasContent).toBe(true);
+      expect(r2.postBarrier?.text).toContain("POST_OUT");
+      expect(r2.postBarrier?.text).not.toContain("PRE_OUT");
+      const val = r2.cellExec?.value as Record<string, unknown>;
+      expect(val.varsNow).toEqual([]);
+      expect(val.oldVarType).toBe("undefined");
+      expect(val.oldLetType).toBe("undefined");
+      expect(val.preDeclaredType).toBe("undefined");
+      expect(val.preClosureType).toBe("undefined");
+      expect(val.adhoc).toBe("undefined");
+      expect(val.prevReturn).toBe("undefined");
+      expect(r2.pageIds?.length).toBe(1);
+      expect(r2.postBarrier?.pageIds).toEqual([val.postPage as string]);
+
+      // Sibling c2b in same assistant turn must be latched
+      const r2b = await ctrl.executeCodemodeCall("c2b", `return "sibling";`, undefined, makeCtx());
+      expect(r2b.skippedByLatch).toBe(true);
+
+      // Simulate turn_end: toolResult on old branch, then branch_summary (preserveVm: false) + custom_message on new branch
+      activeBranch.push({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } });
+      branches.set("tr2", [...activeBranch]);
+      await ctrl.handleTurnEnd(["tr2"], makeCtx(), "a2");
+
+      activeBranch = [
+        { id: "bs1", type: "branch_summary", parentId: null, fromId: "tr2", summary: "clean handoff", details: { kind: "acm_graft", preserveVm: false } },
+        { id: "cm1", type: "custom_message", parentId: "bs1", customType: "acm:post_barrier", content: r2.postBarrier!.text, details: { pageIds: r2.postBarrier!.pageIds } },
+        { id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } },
+      ];
+      expect(collectHandedOffPageIds(activeBranch).has(val.postPage as string)).toBe(true);
+
+      // Turn 3 on new branch: postVar & postTimes MUST survive, oldVar/oldLet/preDeclared MUST be gone, postPage MUST be readable!
+      const r3 = await ctrl.executeCodemodeCall(
+        "c3",
+        `
+          const readPost = await page(${JSON.stringify(val.postPage)});
+          return {
+            postVar,
+            postTimesVal: postTimes(4),
+            oldVar: typeof oldVar,
+            oldLet: typeof oldLet,
+            preDeclared: typeof preDeclared,
+            postPageText: readPost.text,
+          };
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.cellExec?.value).toEqual({
+        postVar: "fresh",
+        postTimesVal: 12,
+        oldVar: "undefined",
+        oldLet: "undefined",
+        preDeclared: "undefined",
+        postPageText: "post-content",
+      });
+
+      // Turn 4: implicit tail-return barrier call -> postBarrier.hasContent === false
+      activeBranch.push({ id: "tr3", type: "message", message: { role: "toolResult", toolCallId: "c3", toolName: "codemode" } });
+      activeBranch.push({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c4", name: "codemode" }] } });
+      const r4 = await ctrl.executeCodemodeCall("c4", `await acm.graft("root", "tail only");`, undefined, makeCtx());
+      expect(r4.ok, r4.text).toBe(true);
+      expect(r4.postBarrier?.ok).toBe(true);
+      expect(r4.postBarrier?.hasContent).toBe(false);
+      expect(r4.text).toContain("Graft queued -> root");
+
+      // Turn 5: post-barrier throw -> outer ok: true so graft commits, postBarrier.ok: false with error text
+      activeBranch.push({ id: "tr4", type: "message", message: { role: "toolResult", toolCallId: "c4", toolName: "codemode" } });
+      activeBranch.push({ id: "a5", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c5", name: "codemode" }] } });
+      const r5 = await ctrl.executeCodemodeCall(
+        "c5",
+        `
+          await acm.graft("root", "commit before boom");
+          text("BEFORE_BOOM");
+          throw new Error("post-barrier kaboom");
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r5.ok).toBe(true);
+      expect(r5.postBarrier?.ok).toBe(false);
+      expect(r5.postBarrier?.hasContent).toBe(true);
+      expect(r5.postBarrier?.text).toContain("BEFORE_BOOM");
+      expect(r5.postBarrier?.text).toContain("post-barrier kaboom");
+
+      // Turn 6: double barrier call -> first commits, second throws BARRIER_ALREADY_CROSSED in postBarrier
+      activeBranch.push({ id: "tr5", type: "message", message: { role: "toolResult", toolCallId: "c5", toolName: "codemode" } });
+      activeBranch.push({ id: "a6", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c6", name: "codemode" }] } });
+      const r6 = await ctrl.executeCodemodeCall(
+        "c6",
+        `
+          await acm.graft("root", "first");
+          await tools.acm_graft({ to: "root", payload: "second" });
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r6.ok).toBe(true);
+      expect(r6.postBarrier?.ok).toBe(false);
+      expect(r6.postBarrier?.errorCode).toBe("BARRIER_ALREADY_CROSSED");
+
+      // Turn 7: preserveVm: true via tools.acm_graft keeps prior VM vars across barrier & branch_summary
+      activeBranch.push({ id: "tr6", type: "message", message: { role: "toolResult", toolCallId: "c6", toolName: "codemode" } });
+      activeBranch.push({ id: "a7", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c7", name: "codemode" }] } });
+      const r7a = await ctrl.executeCodemodeCall("c7", `const keptAcross = 999; return keptAcross;`, undefined, makeCtx());
+      expect(r7a.ok, r7a.text).toBe(true);
+      activeBranch.push({ id: "tr7", type: "message", message: { role: "toolResult", toolCallId: "c7", toolName: "codemode" } });
+      activeBranch.push({ id: "a8", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c8", name: "codemode" }] } });
+      const r8 = await ctrl.executeCodemodeCall(
+        "c8",
+        `
+          await tools.acm_graft({ to: "root", payload: "keep vm", preserveVm: true });
+          return { keptAcross, vars: vars().map((v) => v.name) };
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r8.ok, r8.text).toBe(true);
+      expect(r8.barrierCrossed?.preserveVm).toBe(true);
+      expect((r8.cellExec?.value as { keptAcross: number }).keptAcross).toBe(999);
+      activeBranch.push({ id: "tr8", type: "message", message: { role: "toolResult", toolCallId: "c8", toolName: "codemode" } });
+      branches.set("tr8", [...activeBranch]);
+      activeBranch = [
+        { id: "bs2", type: "branch_summary", parentId: null, fromId: "tr8", summary: "keep vm", details: { kind: "acm_graft", preserveVm: true } },
+        { id: "a9", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c9", name: "codemode" }] } },
+      ];
+      const r9 = await ctrl.executeCodemodeCall("c9", `return keptAcross;`, undefined, makeCtx());
+      expect(r9.ok, r9.text).toBe(true);
+      expect(r9.cellExec?.value).toBe(999);
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
+  test("review regressions A3/A6/A9/A13/A16/A17/A18: uncatchable failure, concurrent barrier dedup, post state continuity, explicit receipt return, pre auto-page, post page scoping, and initiation-segment effects", async () => {
+    const baseDir = makeTempDir("pi-cm-barrier-reg-");
+    const cwd = makeTempDir("pi-cm-barrier-reg-cwd-");
+    const pi = { appendEntry() {}, sendMessage() {} } as unknown as ExtensionAPI;
+    const adapters = parseToolAdapters([
+      { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier", positionalArgs: ["to", "payload"] },
+    ]);
+    const config = resolveCodemodeConfig(
+      { codemode: { baseDir, snapshots: "off", toolAdapters: adapters } },
+      { PI_CODEMODE_BASE_DIR: baseDir },
+    );
+    const ctrl = new SessionController(pi, config);
+    const allEntries: Array<Record<string, unknown>> = [];
+    let activeBranch: Array<Record<string, unknown>> = [];
+    let graftCalls = 0;
+    let shouldFailGraft = false;
+
+    const makeCtx = () =>
+      ({
+        cwd,
+        sessionManager: {
+          getSessionId: () => "sess-barrier-reg",
+          getLeafId: () => (activeBranch.at(-1)?.id as string | undefined) ?? "root",
+          getBranch: (leafId?: string) => (leafId ? allEntries.filter((e) => e.id === leafId) : activeBranch),
+          getEntries: () => allEntries,
+        },
+        tools: [
+          { name: "acm_graft", description: "Graft", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" }, preserveVm: { type: "boolean" } } } },
+          { name: "write", description: "Write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } } },
+          { name: "bash", description: "Bash", parameters: { type: "object", properties: { command: { type: "string" } } } },
+        ],
+        async executeTool(name: string, args: unknown) {
+          if (name === "acm_graft") {
+            graftCalls++;
+            await new Promise((r) => setTimeout(r, 15));
+            const rec = (args ?? {}) as Record<string, unknown>;
+            if (shouldFailGraft) {
+              return {
+                isError: true,
+                durationMs: 1,
+                result: { content: [{ type: "text", text: "TARGET_NOT_FOUND" }], details: { code: "TARGET_NOT_FOUND" } },
+              };
+            }
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: `Graft staged -> ${String(rec.to ?? "root")}` }],
+                details: { preserveVm: rec.preserveVm === true },
+              },
+            };
+          }
+          if (name === "write") {
+            const rec = (args ?? {}) as { path?: string; content?: string };
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: `wrote ${rec.path}` }], details: { path: join(cwd, String(rec.path ?? "f")) } },
+            };
+          }
+          if (name === "bash") {
+            await new Promise((r) => setTimeout(r, 40));
+            return {
+              isError: false,
+              durationMs: 40,
+              result: { content: [{ type: "text", text: "bash-done" }], details: { exitCode: 0 } },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok" }] } };
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const pushEntry = (e: Record<string, unknown>) => {
+      allEntries.push(e);
+      activeBranch.push(e);
+    };
+
+    try {
+      // A3: first barrier failure inside try/catch MUST abort cell host-side (catch & post-catch write never run)
+      pushEntry({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      shouldFailGraft = true;
+      const rA3 = await ctrl.executeCodemodeCall(
+        "c1",
+        `
+          try { await acm.graft("L999", "bad"); } catch (e) { await write("must-not-run.txt", "nope"); return "swallowed"; }
+          return "unreachable";
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(rA3.ok).toBe(false);
+      expect(rA3.text).toContain("TARGET_NOT_FOUND");
+      expect(rA3.verifiedEffects?.writes ?? []).toEqual([]);
+      shouldFailGraft = false;
+
+      // A6: concurrent Promise.all([acm.graft, tools.acm_graft]) calls backing tool ONCE and rejects second with BARRIER_ALREADY_CROSSED
+      graftCalls = 0;
+      pushEntry({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      const rA6 = await ctrl.executeCodemodeCall(
+        "c2",
+        `
+          const res = await Promise.allSettled([
+            acm.graft("root", "first"),
+            tools.acm_graft({ to: "root", payload: "second" }),
+          ]);
+          return res.map((r) => r.status === "fulfilled" ? r.value : r.reason?.code);
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(rA6.ok, rA6.text).toBe(true);
+      expect(graftCalls).toBe(1);
+      expect(rA6.cellExec?.value).toEqual(["Graft staged -> root", "BARRIER_ALREADY_CROSSED"]);
+
+      // A9 (return scalar _ & globalThis property survive without new const/let) + A13 (explicit `return receipt;` delivered!)
+      pushEntry({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } });
+      const rA13 = await ctrl.executeCodemodeCall(
+        "c3",
+        `
+          const receipt = await acm.graft("root", "explicit-return");
+          globalThis.myPostGlobal = 91;
+          return receipt;
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(rA13.ok, rA13.text).toBe(true);
+      expect(rA13.postBarrier?.hasContent).toBe(true);
+      expect(rA13.postBarrier?.text).toContain("Graft staged -> root");
+      pushEntry({ id: "tr3", type: "message", message: { role: "toolResult", toolCallId: "c3", toolName: "codemode", details: { postBarrier: rA13.postBarrier } } });
+      await ctrl.handleTurnEnd(["tr3"], makeCtx(), "a3");
+      const bs3 = { id: "bs3", type: "branch_summary", parentId: null, fromId: "tr3", summary: "explicit-return", details: { kind: "acm_graft", preserveVm: false } };
+      allEntries.push(bs3);
+      activeBranch = [bs3];
+      pushEntry({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c4", name: "codemode" }] } });
+      const rA9Check = await ctrl.executeCodemodeCall("c4", `return [_, globalThis.myPostGlobal];`, undefined, makeCtx());
+      expect(rA9Check.ok, rA9Check.text).toBe(true);
+      expect(rA9Check.cellExec?.value).toEqual(["Graft staged -> root", 91]);
+
+      // A16 (large pre-barrier output auto-pages into prePageIds) + A17 (post page hidden on old branch & after context_edit(null)) + A18 (pre-started bash finishing post stays in pre; facts.files has only pre.txt)
+      pushEntry({ id: "a5", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c5", name: "codemode" }] } });
+      const rA1618 = await ctrl.executeCodemodeCall(
+        "c5",
+        `// @options: {"max_output_tokens": 64}
+          await tools.write({ path: "pre.txt", content: "old" });
+          text("PRE_LINE ".repeat(120));
+          const [, postPageIdOut] = await Promise.all([
+            tools.bash({ command: "echo pre-late" }),
+            (async () => {
+              await acm.graft("root", "seg-check");
+              await tools.write({ path: "post.txt", content: "new" });
+              const pPost = await page.put({ side: "post" }, "post-only");
+              return pPost.id;
+            })(),
+          ]);
+          return postPageIdOut;
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(rA1618.ok, rA1618.text).toBe(true);
+      expect(rA1618.pageIds?.length).toBe(1);
+      expect(rA1618.text).toContain("paged as @p");
+      expect(rA1618.facts?.files).toEqual([join(cwd, "pre.txt")]);
+      expect(rA1618.verifiedEffects?.writes.map((w) => w.path)).toEqual([join(cwd, "pre.txt")]);
+      expect(rA1618.verifiedEffects?.commands.length).toBe(1);
+      expect(rA1618.postBarrier?.verifiedEffects?.writes.map((w) => w.path)).toEqual([join(cwd, "post.txt")]);
+      expect(rA1618.postBarrier?.verifiedEffects?.commands ?? []).toEqual([]);
+
+      const postPageId = rA1618.cellExec?.value as string;
+      const tr5 = { id: "tr5", type: "message", message: { role: "toolResult", toolCallId: "c5", toolName: "codemode", details: { pageIds: rA1618.pageIds, postBarrier: rA1618.postBarrier } } };
+      pushEntry(tr5);
+      await ctrl.handleTurnEnd(["tr5"], makeCtx(), "a5");
+      const bs5 = { id: "bs5", type: "branch_summary", parentId: null, fromId: "tr5", summary: "seg-check", details: { kind: "acm_graft", preserveVm: false } };
+      const cm5 = { id: "cm5", type: "custom_message", parentId: "bs5", customType: "acm:post_barrier", content: rA1618.postBarrier!.text, details: { pageIds: rA1618.postBarrier!.pageIds } };
+      allEntries.push(bs5, cm5);
+
+      // A17: On OLD branch (without cm5), postPageId must NOT be visible!
+      pushEntry({ id: "a6", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c6", name: "codemode" }] } });
+      const rOldBranchPage = await ctrl.executeCodemodeCall(
+        "c6",
+        `
+          const listed = (await page.list()).map((p) => p.id);
+          let errCode = null;
+          try { await page(${JSON.stringify(postPageId)}); } catch (e) { errCode = e.code; }
+          return { listed, errCode };
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(rOldBranchPage.ok, rOldBranchPage.text).toBe(true);
+      expect((rOldBranchPage.cellExec?.value as { listed: string[] }).listed).not.toContain(postPageId);
+      expect((rOldBranchPage.cellExec?.value as { errCode: string }).errCode).toBe("ENOENT");
+
+      // A17: On NEW branch AFTER context_edit(null) hides cm5, postPageId must also NOT be visible!
+      activeBranch = [
+        bs5,
+        cm5,
+        { id: "ce5", type: "context_edit", parentId: "cm5", targetId: "cm5", replacement: null },
+        { id: "a7", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c7", name: "codemode" }] } },
+      ];
+      const rRedactedPost = await ctrl.executeCodemodeCall(
+        "c7",
+        `
+          const listed = (await page.list()).map((p) => p.id);
+          let errCode = null;
+          try { await page(${JSON.stringify(postPageId)}); } catch (e) { errCode = e.code; }
+          return { listed, errCode };
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(rRedactedPost.ok, rRedactedPost.text).toBe(true);
+      expect((rRedactedPost.cellExec?.value as { listed: string[] }).listed).not.toContain(postPageId);
+      expect((rRedactedPost.cellExec?.value as { errCode: string }).errCode).toBe("ENOENT");
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
+  test("review regression A25: barrier checkpoint anchors on new branch (post_barrier/summary), never old toolResult, so cold restart on old branch does not resurrect post-barrier heap", async () => {
+    const baseDir = makeTempDir("pi-cm-barrier-a25-");
+    const cwd = makeTempDir("pi-cm-barrier-a25-cwd-");
+    const keyStore = makeMemoryKeyStore();
+    const pi = { appendEntry() {}, sendMessage() {} } as unknown as ExtensionAPI;
+    const adapters = parseToolAdapters([
+      { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier", positionalArgs: ["to", "payload"] },
+    ]);
+    const config = resolveCodemodeConfig(
+      { codemode: { baseDir, snapshots: "on", toolAdapters: adapters } },
+      { PI_CODEMODE_BASE_DIR: baseDir },
+    );
+
+    const allEntries: Array<Record<string, unknown>> = [];
+    let activeBranch: Array<Record<string, unknown>> = [];
+    const makeCtx = () =>
+      ({
+        cwd,
+        sessionManager: {
+          getSessionId: () => "sess-barrier-a25",
+          getLeafId: () => (activeBranch.at(-1)?.id as string | undefined) ?? "root",
+          getBranch: () => activeBranch,
+          getEntries: () => allEntries,
+        },
+        tools: [
+          { name: "acm_graft", description: "Graft", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" }, preserveVm: { type: "boolean" } } } },
+        ],
+        async executeTool(name: string, args: unknown) {
+          if (name === "acm_graft") {
+            const rec = (args ?? {}) as Record<string, unknown>;
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: `Graft staged -> ${String(rec.to ?? "root")}` }],
+                details: { preserveVm: rec.preserveVm === true },
+              },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok" }] } };
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const ctrl1 = new SessionController(pi, config, { keyStore });
+    let oldBranch: Array<Record<string, unknown>> = [];
+    let newBranch: Array<Record<string, unknown>> = [];
+    try {
+      const a1 = { id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } };
+      allEntries.push(a1);
+      activeBranch = [a1];
+      const r1 = await ctrl1.executeCodemodeCall(
+        "c1",
+        `
+          const preOnly = "old-branch-val";
+          await acm.graft("root", "a25 handoff");
+          const newBranchOnly = "fresh-on-new";
+          return "NEW_POST_OUT";
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      const tr1 = {
+        id: "tr1",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", details: { postBarrier: r1.postBarrier } },
+      };
+      allEntries.push(tr1);
+      oldBranch = [a1, tr1];
+      activeBranch = [...oldBranch];
+
+      // Simulate pi-codemode turn_end running BEFORE pi-context appends branch_summary + acm:post_barrier!
+      await ctrl1.handleTurnEnd(["tr1"], makeCtx(), "a1");
+      const bs1 = { id: "bs1", type: "branch_summary", parentId: null, fromId: "tr1", summary: "a25 handoff", details: { kind: "acm_graft", preserveVm: false } };
+      const cm1 = { id: "cm1", type: "custom_message", parentId: "bs1", customType: "acm:post_barrier", content: r1.postBarrier!.text, details: {} };
+      allEntries.push(bs1, cm1);
+      newBranch = [bs1, cm1];
+      activeBranch = [...newBranch];
+      await ctrl1.handleAgentSettled();
+    } finally {
+      await ctrl1.shutdown();
+    }
+
+    // Cold restart 1: on NEW branch -> MUST restore newBranchOnly from cm1 anchor!
+    const ctrlNew = new SessionController(pi, config, { keyStore });
+    try {
+      const a2 = { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } };
+      activeBranch = [...newBranch, a2];
+      const rNew = await ctrlNew.executeCodemodeCall("c2", `return typeof newBranchOnly === "string" ? newBranchOnly : null;`, undefined, makeCtx());
+      expect(rNew.ok, rNew.text).toBe(true);
+      expect(rNew.cellExec?.value).toBe("fresh-on-new");
+    } finally {
+      await ctrlNew.shutdown();
+    }
+
+    // Cold restart 2: returning to OLD branch (tr1) -> MUST NOT restore newBranchOnly!
+    const ctrlOld = new SessionController(pi, config, { keyStore });
+    try {
+      const a3 = { id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } };
+      activeBranch = [...oldBranch, a3];
+      const rOld = await ctrlOld.executeCodemodeCall("c3", `return typeof newBranchOnly === "string" ? newBranchOnly : null;`, undefined, makeCtx());
+      expect(rOld.ok, rOld.text).toBe(true);
+      expect(rOld.cellExec?.value).toBe(null);
+    } finally {
+      await ctrlOld.shutdown();
+    }
+  });
+
+  test("round-2 regressions: strict JS hoisting/TDZ/globalThis/closures (A11-A13), exact source locs (A14/INC1), tail dedup (A18), modify seg (A22), sibling batch cold restore (A24)", async () => {
+    const baseDir = makeTempDir("pi-cm-barrier-r2-");
+    const cwd = makeTempDir("pi-cm-barrier-r2-cwd-");
+    const keyStore = makeMemoryKeyStore();
+    const pi = {
+      appendEntry() {},
+      sendMessage() {},
+      getAllTools: () => [],
+      getActiveTools: () => ["codemode"],
+      setActiveTools: () => {},
+      on: () => {},
+      registerTool: () => {},
+    } as unknown as ExtensionAPI;
+    const adapters = parseToolAdapters([ACM_BARRIER_ADAPTER]);
+    const config = resolveCodemodeConfig(
+      { codemode: { baseDir, snapshots: "on", toolAdapters: adapters } },
+      { PI_CODEMODE_BASE_DIR: baseDir },
+    );
+
+    const allEntries: Array<Record<string, unknown>> = [];
+    let activeBranch: Array<Record<string, unknown>> = [];
+    let failNextGraft = false;
+    const makeCtx = () =>
+      ({
+        cwd,
+        sessionManager: {
+          getSessionId: () => "sess-barrier-r2",
+          getLeafId: () => (activeBranch.at(-1)?.id as string | undefined) ?? "root",
+          getBranch: () => activeBranch,
+          getEntries: () => allEntries,
+        },
+        tools: [
+          {
+            name: "acm_graft",
+            description: "Graft",
+            parameters: {
+              type: "object",
+              properties: { to: { type: "string" }, payload: { type: "string" }, preserveVm: { type: "boolean" } },
+            },
+          },
+          { name: "bash", description: "Bash", parameters: { type: "object", properties: { command: { type: "string" } } } },
+          { name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } },
+          {
+            name: "write",
+            description: "Write",
+            parameters: {
+              type: "object",
+              properties: { path: { type: "string" }, content: { type: "string" }, expectedHash: { type: "string" } },
+            },
+          },
+        ],
+        async executeTool(name: string, args: unknown) {
+          const rec = (args ?? {}) as Record<string, unknown>;
+          if (name === "acm_graft") {
+            if (failNextGraft) {
+              return { isError: true, durationMs: 1, result: { content: [{ type: "text", text: "TARGET_NOT_FOUND: L9999" }] } };
+            }
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: `Graft staged -> ${String(rec.to ?? "root")}` }],
+                details: { preserveVm: rec.preserveVm === true },
+              },
+            };
+          }
+          if (name === "bash") {
+            await new Promise((r) => setTimeout(r, 40));
+            return {
+              isError: false,
+              durationMs: 40,
+              result: { content: [{ type: "text", text: "ONLY_BASH_TAIL" }], details: { exitCode: 0 } },
+            };
+          }
+          if (name === "read") {
+            const full = join(cwd, String(rec.path ?? ""));
+            await new Promise((r) => setTimeout(r, 25));
+            const content = readFileSync(full, "utf8");
+            return {
+              isError: false,
+              durationMs: 25,
+              result: { content: [{ type: "text", text: content }], details: { content } },
+            };
+          }
+          if (name === "write") {
+            const full = join(cwd, String(rec.path ?? ""));
+            writeFileSync(full, String(rec.content ?? ""), "utf8");
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: `wrote ${String(rec.path)}` }], details: { path: full } },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok" }] } };
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const push = (e: Record<string, unknown>) => {
+      allEntries.push(e);
+      activeBranch.push(e);
+    };
+
+    const ctrl = new SessionController(pi, config, { keyStore });
+
+    let siblingNewBranch: Array<Record<string, unknown>> = [];
+    try {
+      // A11: function hoisting, var hoisting, duplicate var, let/const TDZ, and post-barrier function hoisting (INC2)
+      push({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      expect((await ctrl.executeCodemodeCall("c1", "return f(); function f(){ return 4; }", undefined, makeCtx())).cellExec?.value).toBe(4);
+      push({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      expect((await ctrl.executeCodemodeCall("c2", "return v === undefined; var v = 10;", undefined, makeCtx())).cellExec?.value).toBe(true);
+      push({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } });
+      expect((await ctrl.executeCodemodeCall("c3", "var n = 3; var n; return n;", undefined, makeCtx())).cellExec?.value).toBe(3);
+      push({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c4", name: "codemode" }] } });
+      const rLetTdz = await ctrl.executeCodemodeCall("c4", "typeof lx; let lx = 1; return 'no TDZ';", undefined, makeCtx());
+      expect(rLetTdz.ok).toBe(false);
+      expect(rLetTdz.text).toContain("ReferenceError");
+      push({ id: "a5", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c5", name: "codemode" }] } });
+      const rConstTdz = await ctrl.executeCodemodeCall("c5", "typeof cx; const cx = 2; return 'no TDZ';", undefined, makeCtx());
+      expect(rConstTdz.ok).toBe(false);
+      expect(rConstTdz.text).toContain("ReferenceError");
+
+      // A12: top-level lexical binding separate from user globalThis property
+      push({ id: "a6", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c6", name: "codemode" }] } });
+      const rA12a = await ctrl.executeCodemodeCall("c6", `globalThis.label = "global"; const label = "local"; return [label, globalThis.label];`, undefined, makeCtx());
+      expect(rA12a.cellExec?.value).toEqual(["local", "global"]);
+      push({ id: "a7", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c7", name: "codemode" }] } });
+      const rA12b = await ctrl.executeCodemodeCall("c7", `return [label, globalThis.label];`, undefined, makeCtx());
+      expect(rA12b.cellExec?.value).toEqual(["local", "global"]);
+
+      // A13: copy-in/copy-out closure capture isolates scalar reassignment while preserving shared object refs
+      push({ id: "a8", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c8", name: "codemode" }] } });
+      await ctrl.executeCodemodeCall("c8", `let cnt = 1; const oldFn = () => cnt; const box = { x: 1 }; const fromBox = () => box.x; return [oldFn(), fromBox()];`, undefined, makeCtx());
+      push({ id: "a9", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c9", name: "codemode" }] } });
+      const rA13 = await ctrl.executeCodemodeCall("c9", `cnt = 7; box.x = 8; return [cnt, oldFn(), box.x, fromBox()];`, undefined, makeCtx());
+      expect(rA13.cellExec?.value).toEqual([7, 1, 8, 8]);
+
+      // A14 (+INC1): multiline declaration keeps exact line/col; single-line post-barrier error keeps exact col; failed barrier preserves call site
+      push({ id: "a10", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c10", name: "codemode" }] } });
+      const rMulti = await ctrl.executeCodemodeCall("c10", `const\n  ml = 1;\ntext(ml);\nthrow Error("BAD_LINE");`, undefined, makeCtx());
+      expect(rMulti.ok).toBe(false);
+      expect(rMulti.text).toContain("(cell line 4:7)");
+
+      push({ id: "a11", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c11", name: "codemode" }] } });
+      const inc1Code = `const before=31; await acm.graft("root","first"); const after=55; throw Error("after-crossing");`;
+      const rInc1 = await ctrl.executeCodemodeCall("c11", inc1Code, undefined, makeCtx());
+      expect(rInc1.ok).toBe(true);
+      expect(rInc1.postBarrier?.ok).toBe(false);
+      expect(rInc1.postBarrier?.text).toContain(`(cell line 1:${inc1Code.indexOf("Error") + 1})`);
+
+      push({ id: "a12", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c12", name: "codemode" }] } });
+      failNextGraft = true;
+      const rFailBar = await ctrl.executeCodemodeCall("c12", `const x = 1;\ntext(x);\ntext("pre");\nawait acm.graft("L9999","bad");`, undefined, makeCtx());
+      failNextGraft = false;
+      expect(rFailBar.ok).toBe(false);
+      expect(rFailBar.text).toContain("TARGET_NOT_FOUND");
+      expect(rFailBar.text).toMatch(/\(cell line 4:\d+\)/);
+
+      // A11 (INC2): post-barrier hoisted function declaration executes and publishes cleanly
+      push({ id: "a13", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c13", name: "codemode" }] } });
+      const rInc2 = await ctrl.executeCodemodeCall("c13", `await acm.graft("root","inc2");\nconst scaled = scaleReading(7);\nfunction scaleReading(x){ return x * 6; }\nreturn scaled;`, undefined, makeCtx());
+      expect(rInc2.ok, rInc2.text).toBe(true);
+      expect(rInc2.postBarrier?.ok).toBe(true);
+      expect(rInc2.cellExec?.value).toBe(42);
+
+      // A18: bare trailing tools.acm_graft deduplicated; tail-awaited slower bash after concurrent graft is NOT suppressed
+      push({ id: "a14", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c14", name: "codemode" }] } });
+      const rBare = await ctrl.executeCodemodeCall("c14", `tools.acm_graft({ to: "root", payload: "bare" });`, undefined, makeCtx());
+      expect(rBare.ok, rBare.text).toBe(true);
+      expect(rBare.postBarrier?.hasContent).toBe(false);
+
+      push({ id: "a15", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c15", name: "codemode" }] } });
+      const rOther = await ctrl.executeCodemodeCall("c15", `const p = acm.graft("root","other");\nawait tools.bash({ command: "echo hi" });`, undefined, makeCtx());
+      expect(rOther.ok, rOther.text).toBe(true);
+      expect(rOther.postBarrier?.hasContent).toBe(true);
+      expect(rOther.postBarrier?.text).toContain("ONLY_BASH_TAIL");
+
+      // A24: sibling toolResult as departed leaf (branch_summary.fromId === sibling) anchors & cold-restores barrier checkpoint
+      const a16 = {
+        id: "a16",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c16", name: "codemode" },
+            { type: "toolCall", id: "c16_sib", name: "codemode" },
+          ],
+        },
+      };
+      push(a16);
+      const rSibCross = await ctrl.executeCodemodeCall(
+        "c16",
+        `await acm.graft("root", "sib-handoff");\nconst postOnly = { answer: 73 };\ntext("MARK73");`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rSibCross.ok, rSibCross.text).toBe(true);
+      const rSibLatched = await ctrl.executeCodemodeCall("c16_sib", `return "SKIP";`, undefined, makeCtx());
+      expect(rSibLatched.skippedByLatch).toBe(true);
+      const tr16 = {
+        id: "tr16",
+        type: "message",
+        parentId: "a16",
+        message: { role: "toolResult", toolCallId: "c16", toolName: "codemode", details: { postBarrier: rSibCross.postBarrier } },
+      };
+      const tr16Sib = {
+        id: "tr16_sib",
+        type: "message",
+        parentId: "tr16",
+        message: { role: "toolResult", toolCallId: "c16_sib", toolName: "codemode", details: { skippedByLatch: true } },
+      };
+      push(tr16);
+      push(tr16Sib);
+      await ctrl.handleTurnEnd(["tr16", "tr16_sib"], makeCtx(), "a16");
+      const bs16 = {
+        id: "bs16",
+        type: "branch_summary",
+        parentId: null,
+        fromId: "tr16_sib",
+        summary: "sib-handoff",
+        details: { kind: "acm_graft", preserveVm: false },
+      };
+      const cm16 = {
+        id: "cm16",
+        type: "custom_message",
+        parentId: "bs16",
+        customType: "acm:post_barrier",
+        content: rSibCross.postBarrier!.text,
+        details: {},
+      };
+      allEntries.push(bs16, cm16);
+      siblingNewBranch = [bs16, cm16];
+      activeBranch = [...siblingNewBranch];
+      await ctrl.handleAgentSettled();
+    } finally {
+      await ctrl.shutdown();
+    }
+
+    // Cold restart on siblingNewBranch MUST restore postOnly.answer === 73 even though bs16.fromId === tr16_sib!
+    const ctrlReopen = new SessionController(pi, config, { keyStore });
+    try {
+      const a17 = { id: "a17", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c17", name: "codemode" }] } };
+      activeBranch = [...siblingNewBranch, a17];
+      const rReopen = await ctrlReopen.executeCodemodeCall("c17", `return typeof postOnly === "object" ? postOnly.answer : null;`, undefined, makeCtx());
+      expect(rReopen.ok, rReopen.text).toBe(true);
+      expect(rReopen.cellExec?.value).toBe(73);
+    } finally {
+      await ctrlReopen.shutdown();
+    }
+  });
+
+  test("round-2 regression A22: concurrent modify() + acm.graft() attributes manifest write/fact/ledger to pre-barrier", async () => {
+    const cwd = makeTempDir("pi-cm-barrier-a22-");
+    writeFileSync(join(cwd, "manifest.txt"), "release=old\n", "utf8");
+    const vm = new VmClient();
+    const jobDir = makeTempDir("pi-cm-barrier-a22-jobs-");
+    const runner = new CellRunner({
+      sessionId: "sess-barrier-a22",
+      branchId: "root",
+      cwd,
+      vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(jobDir, "run"), receiptDir: join(jobDir, "rcpt") }),
+      sessionKvStore: new Map<string, unknown>(),
+      batchLatch: new AssistantBatchLatch(),
+      toolAdapters: [ACM_BARRIER_ADAPTER],
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "acm_graft", description: "Graft", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" } } } },
+          { name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } },
+          { name: "write", description: "Write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } } },
+        ],
+        toolAdapters: [ACM_BARRIER_ADAPTER],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      onTerminalControl: async () => ({ text: "", isError: false }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        async executeTool(name, args) {
+          const rec = (args ?? {}) as Record<string, unknown>;
+          if (name === "acm_graft") {
+            return { text: "Graft staged -> root", isError: false, details: { preserveVm: false } };
+          }
+          if (name === "read") {
+            // Delay pre-read slightly so acm_graft crosses before modify_commit writes.
+            await new Promise((r) => setTimeout(r, 30));
+            const content = readFileSync(join(cwd, String(rec.path ?? "")), "utf8");
+            return { text: content, isError: false, structuredContent: { content } };
+          }
+          if (name === "write") {
+            const full = join(cwd, String(rec.path ?? ""));
+            writeFileSync(full, String(rec.content ?? ""), "utf8");
+            return { text: `wrote ${String(rec.path)}`, isError: false, structuredContent: { path: full } };
+          }
+          return { text: "ok", isError: false };
+        },
+      },
+    });
+    try {
+      const res = await runner.run({
+        toolCallId: "tc-a22",
+        assistantEntryId: "a-a22",
+        source: `
+          await Promise.all([
+            modify("manifest.txt", (s) => s.replace("old", "ready")),
+            acm.graft("root", "rotate"),
+          ]);
+          await write("target-note.txt", "published");
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      expect(readFileSync(join(cwd, "manifest.txt"), "utf8")).toBe("release=ready\n");
+      expect(readFileSync(join(cwd, "target-note.txt"), "utf8")).toBe("published");
+      expect(res.facts?.files).toEqual([join(cwd, "manifest.txt")]);
+      expect(res.verifiedEffects?.writes.map((w) => w.path)).toEqual([join(cwd, "manifest.txt")]);
+      expect(res.postBarrier?.verifiedEffects?.writes.map((w) => w.path)).toEqual([join(cwd, "target-note.txt")]);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("round-3 regression A6: parameter defaults resolve against full parameter scope", async () => {
+    const cwd = makeTempDir("pi-cm-barrier-param-");
+    const jobDir = makeTempDir("pi-cm-barrier-param-jobs-");
+    const vm = new VmClient();
+    const runner = new CellRunner({
+      sessionId: "sess-barrier-param",
+      branchId: "root",
+      cwd,
+      vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(jobDir, "run"), receiptDir: join(jobDir, "rcpt") }),
+      sessionKvStore: new Map<string, unknown>(),
+      batchLatch: new AssistantBatchLatch(),
+      toolAdapters: [ACM_BARRIER_ADAPTER],
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "acm_graft", description: "Graft", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" } } } },
+        ],
+        toolAdapters: [ACM_BARRIER_ADAPTER],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      onTerminalControl: async () => ({ text: "", isError: false }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => false,
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        async executeTool() {
+          return { text: "Graft staged -> root", isError: false, details: { preserveVm: false } };
+        },
+      },
+    });
+    try {
+      const res = await runner.run({
+        toolCallId: "tc-param",
+        assistantEntryId: "a-param",
+        source: `
+          let x = 9;
+          const currency = "USD";
+          const limit = 50;
+
+          function pickTdz(v = x, x = 2) { return v; }
+          function pickDeferred(readX = () => x, x = 2) { return readX(); }
+          function quote({ currency = "EUR", fmt = (n) => n + " " + currency } = {}) { return fmt(10); }
+          function selfDefault(limit = limit) { return limit; }
+
+          let tdzErr = "";
+          try { pickTdz(); } catch (e) { tdzErr = e.name; }
+          let selfErr = "";
+          try { selfDefault(); } catch (e) { selfErr = e.name; }
+
+          return {
+            tdzErr,
+            deferred: pickDeferred(),
+            quoted: quote({ currency: "JPY" }),
+            selfErr,
+          };
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      expect(res.cellExec?.value).toEqual({
+        tdzErr: "ReferenceError",
+        deferred: 2,
+        quoted: "10 JPY",
+        selfErr: "ReferenceError",
+      });
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("round-3 regression A18: parenthesized tail await on barrier graft executes and deduplicates receipt", async () => {
+    const cwd = makeTempDir("pi-cm-barrier-a18-");
+    const jobDir = makeTempDir("pi-cm-barrier-a18-jobs-");
+    const vm = new VmClient();
+    const runner = new CellRunner({
+      sessionId: "sess-barrier-a18",
+      branchId: "root",
+      cwd,
+      vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(jobDir, "run"), receiptDir: join(jobDir, "rcpt") }),
+      sessionKvStore: new Map<string, unknown>(),
+      batchLatch: new AssistantBatchLatch(),
+      toolAdapters: [ACM_BARRIER_ADAPTER],
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "acm_graft", description: "Graft", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" } } } },
+        ],
+        toolAdapters: [ACM_BARRIER_ADAPTER],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      onTerminalControl: async () => ({ text: "", isError: false }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => false,
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        async executeTool() {
+          return { text: "Graft staged -> root", isError: false, details: { preserveVm: false } };
+        },
+      },
+    });
+    try {
+      for (const [idx, src] of [
+        'await (acm.graft("root", "quiet"));',
+        '(await acm.graft("root", "quiet"));',
+        '(await (acm.graft("root", "quiet")));',
+      ].entries()) {
+        const res = await runner.run({
+          toolCallId: `tc-a18-${idx}`,
+          assistantEntryId: `a-a18-${idx}`,
+          source: src,
+        });
+        expect(res.ok, `${src}: ${res.text}`).toBe(true);
+        expect(res.postBarrier?.ok, src).toBe(true);
+        expect(res.postBarrier?.hasContent, src).toBe(false);
+      }
+    } finally {
+      await vm.dispose();
+    }
+  });
+});

@@ -41,6 +41,47 @@ function buildTemplateSyntaxHint(userLines: string[], line: number): string | un
   }
   return undefined;
 }
+export interface SourceSegment {
+  genStart: number;
+  genEnd: number;
+  origStart: number;
+  origEnd: number;
+}
+
+export interface CellSourceMap {
+  segments: SourceSegment[];
+  userLineStarts: number[];
+}
+
+export interface WrapCellOptions {
+  /**
+   * When true, binds non-reserved, non-builtin imported bindings and top-level
+   * declarations through a per-cell lexical slot scope (`__cm_new_scope`) so
+   * mid-cell barrier clears (`preserveVm: false`) invalidate pre-barrier bindings
+   * immediately while preserving strict JS hoisting/TDZ, globalThis separation,
+   * per-cell copy-in/copy-out closure capture, and exact user source locations.
+   */
+  barrierAware?: boolean;
+  /** Additional global names (e.g. dynamic adapter globals/namespaces) that must stay lexical if shadowed. */
+  protectedGlobalNames?: ReadonlySet<string>;
+  // Kept helpers are imported into cell scope like other bindings; direct keep(name, fn) literals stay verbatim.
+}
+
+const JS_BUILTIN_GLOBALS = new Set([
+  "globalThis", "undefined", "NaN", "Infinity", "eval",
+  "isFinite", "isNaN", "parseFloat", "parseInt",
+  "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
+  "Object", "Function", "Boolean", "Symbol",
+  "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "InternalError",
+  "Number", "BigInt", "Math", "Date", "String", "RegExp", "Array",
+  "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+  "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+  "Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Atomics",
+  "JSON", "Promise", "Reflect", "Proxy", "FinalizationRegistry", "WeakRef",
+  "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "crypto", "structuredClone",
+  "atob", "btoa", "performance", "queueMicrotask", "arguments", "this",
+]);
+
 export interface WrapCellResult {
   wrappedSource: string;
   declaredBindings: DeclaredBinding[];
@@ -48,10 +89,12 @@ export interface WrapCellResult {
   importedNames: string[];
   lintWarnings: EscapeLintWarning[];
   hasTailReturnRewrite: boolean;
-  /** 1-indexed user line where `return (...)` was injected, if any (column shifts by +8). */
+  /** 1-indexed user line where `return (...)` was injected, if any. */
   tailReturnUserLine: number | null;
   /** Present only when TypeScript fallback stripping was used; holds the stripped JS body. */
   tsTranspiledBody?: string;
+  /** Piecewise offset map back to original user JS source (present when body rewrites shift positions). */
+  sourceMap?: CellSourceMap;
   /** Scoped shadowed declarations visible at each keep() call site (prevents false rejects from sibling scopes). */
   keepCallShadows: {
     byName: Record<string, { any: string[]; nested: string[] }>;
@@ -280,6 +323,7 @@ function tryStripTypeScriptBody(rawJsSource: string): string | null {
 export function wrapCellSource(
   rawJsSource: string,
   existingBindings: Record<string, BindingKind> = {},
+  opts: WrapCellOptions = {},
 ): WrapCellResult {
   let jsSource = rawJsSource;
   let probeSource = `${PARSE_PREFIX}${jsSource}${PARSE_SUFFIX}`;
@@ -399,10 +443,10 @@ export function wrapCellSource(
   const topScopeDecls = new Set<string>([...declaredMap.keys(), ...shadowedHostMap.keys()]);
   const allCellNestedDecls = new Set<string>();
 
-  const collectDirectScopeDecls = (stmts: AcornNode[], into: Set<string>): void => {
+  const collectDirectScopeDecls = (stmts: AcornNode[], into: Set<string>, lexicalOnly = false): void => {
     for (const s of stmts) {
       if (!s || typeof s !== "object") continue;
-      if (s.type === "VariableDeclaration") {
+      if (s.type === "VariableDeclaration" && (!lexicalOnly || s.kind !== "var")) {
         for (const decl of (s.declarations as AcornNode[]) ?? []) {
           const ids: AcornNode[] = [];
           collectPatternIdentifiers(decl.id as AcornNode, ids);
@@ -540,8 +584,726 @@ export function wrapCellSource(
     collectEscapeLintWarnings(stmt, lintWarnings);
   }
 
-  // 4. Tail ExpressionStatement rewrite (preserve exact line count).
-  let bodySource = jsSource;
+  // 4. Body rewrites (per-cell barrier-clearable scope + tail ExpressionStatement + exact offset map).
+  const barrierAware = opts.barrierAware === true;
+  const isClearableName = (name: string): boolean =>
+    !isReservedHostName(name) &&
+    !JS_BUILTIN_GLOBALS.has(name) &&
+    !(opts.protectedGlobalNames?.has(name));
+
+  const nestedHoistedVarNames = new Set(hoistedVarIdents.map((id) => String(id.name)));
+  const importedEntries = Object.entries(existingBindings)
+    .filter(([name]) => !skipImport.has(name) && !isReservedHostName(name))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const clearableImports = barrierAware
+    ? importedEntries.filter(([name]) => isClearableName(name))
+    : [];
+  const lexicalImports = barrierAware
+    ? importedEntries.filter(([name]) => !isClearableName(name))
+    : importedEntries;
+
+  const rewrittenDeclNames = new Set<string>();
+  const scopedDeclInfo = new Map<string, { kind: BindingKind; tdz: boolean }>();
+  const rewrittenVarStmts = new Set<AcornNode>();
+  const rewrittenFnStmts: AcornNode[] = [];
+  const rewrittenFnStmtIndex = new Map<AcornNode, number>();
+  const rewrittenClassStmts = new Set<AcornNode>();
+
+  if (barrierAware) {
+    for (const stmt of userStmts) {
+      const stmtStart = stmt.start - PARSE_PREFIX.length;
+      const stmtEnd = Math.min(jsSource.length, stmt.end - PARSE_PREFIX.length);
+      if (stmtStart < 0 || stmtStart > jsSource.length) continue;
+
+      if (stmt.type === "VariableDeclaration") {
+        const kind = stmt.kind as BindingKind;
+        const decls = (stmt.declarations as AcornNode[]) ?? [];
+        const allIds: AcornNode[] = [];
+        for (const decl of decls) collectPatternIdentifiers(decl.id as AcornNode, allIds);
+        const allNames = allIds.map((id) => String(id.name));
+        if (
+          allNames.length > 0 &&
+          allNames.every(isClearableName) &&
+          (kind !== "var" || allNames.every((n) => !nestedHoistedVarNames.has(n)))
+        ) {
+          rewrittenVarStmts.add(stmt);
+          for (const n of allNames) {
+            rewrittenDeclNames.add(n);
+            if (!scopedDeclInfo.has(n)) {
+              scopedDeclInfo.set(n, { kind, tdz: kind !== "var" });
+            }
+          }
+        }
+      } else if (stmt.type === "FunctionDeclaration" && stmt.id) {
+        const name = String((stmt.id as AcornNode).name);
+        if (isClearableName(name) && !nestedHoistedVarNames.has(name)) {
+          rewrittenFnStmtIndex.set(stmt, rewrittenFnStmts.length);
+          rewrittenFnStmts.push(stmt);
+          rewrittenDeclNames.add(name);
+          scopedDeclInfo.set(name, { kind: "function", tdz: false });
+        }
+      } else if (stmt.type === "ClassDeclaration" && stmt.id) {
+        const name = String((stmt.id as AcornNode).name);
+        if (isClearableName(name)) {
+          rewrittenClassStmts.add(stmt);
+          rewrittenDeclNames.add(name);
+          if (!scopedDeclInfo.has(name)) {
+            scopedDeclInfo.set(name, { kind: "class", tdz: true });
+          }
+        }
+      }
+    }
+  }
+
+  const scopedNames = new Set<string>([
+    ...clearableImports.map(([name]) => name),
+    ...rewrittenDeclNames,
+  ]);
+
+  type PatchReplace = { start: number; end: number; text: string; anchor: number };
+  type PatchInsert = { text: string; anchor: number };
+  const makePatchSet = () => {
+    const replaces: PatchReplace[] = [];
+    const befores = new Map<number, PatchInsert[]>();
+    const afters = new Map<number, PatchInsert[]>();
+    const pushBefore = (pos: number, text: string, anchor = pos, prepend = false) => {
+      let arr = befores.get(pos);
+      if (!arr) { arr = []; befores.set(pos, arr); }
+      if (prepend) arr.unshift({ text, anchor });
+      else arr.push({ text, anchor });
+    };
+    const pushAfter = (pos: number, text: string, anchor = pos, appendOuter = false) => {
+      let arr = afters.get(pos);
+      if (!arr) { arr = []; afters.set(pos, arr); }
+      if (appendOuter) arr.push({ text, anchor });
+      else arr.unshift({ text, anchor });
+    };
+    const addReplace = (start: number, end: number, text: string, anchor = start) => {
+      replaces.push({ start, end, text, anchor });
+    };
+    const renderRange = (
+      rangeStart: number,
+      rangeEnd: number,
+      baseGenOffset: number,
+      segmentsOut: SourceSegment[],
+    ): string => {
+      const sortedReps = replaces
+        .filter((r) => r.start >= rangeStart && r.end <= rangeEnd)
+        .sort((a, b) => a.start - b.start || a.end - b.end);
+      const repByStart = new Map<number, PatchReplace>();
+      for (const r of sortedReps) repByStart.set(r.start, r);
+      const stopSet = new Set<number>();
+      for (const r of sortedReps) stopSet.add(r.start);
+      for (const p of befores.keys()) if (p >= rangeStart && p <= rangeEnd) stopSet.add(p);
+      for (const p of afters.keys()) if (p >= rangeStart && p <= rangeEnd) stopSet.add(p);
+      const stops = Array.from(stopSet).sort((a, b) => a - b);
+
+      let out = "";
+      let genPos = baseGenOffset;
+      let cursor = rangeStart;
+      const emitCopy = (from: number, to: number) => {
+        if (to <= from) return;
+        const slice = jsSource.slice(from, to);
+        segmentsOut.push({ genStart: genPos, genEnd: genPos + slice.length, origStart: from, origEnd: to });
+        out += slice;
+        genPos += slice.length;
+      };
+      const emitSynth = (text: string, anchor: number) => {
+        if (!text) return;
+        segmentsOut.push({ genStart: genPos, genEnd: genPos + text.length, origStart: anchor, origEnd: anchor });
+        out += text;
+        genPos += text.length;
+      };
+
+      for (const pos of stops) {
+        if (pos < cursor) continue;
+        emitCopy(cursor, pos);
+        cursor = pos;
+        const af = afters.get(pos);
+        if (af) {
+          for (const ins of af) emitSynth(ins.text, ins.anchor);
+        }
+        if (pos === rangeEnd) break;
+        const bf = befores.get(pos);
+        if (bf) {
+          for (const ins of bf) emitSynth(ins.text, ins.anchor);
+        }
+        const rep = repByStart.get(pos);
+        if (rep) {
+          emitSynth(rep.text, rep.anchor);
+          cursor = rep.end;
+        }
+      }
+      if (cursor < rangeEnd) {
+        emitCopy(cursor, rangeEnd);
+        const afEnd = afters.get(rangeEnd);
+        if (afEnd && !stopSet.has(rangeEnd)) {
+          for (const ins of afEnd) emitSynth(ins.text, ins.anchor);
+        }
+      }
+      return out;
+    };
+    return { pushBefore, pushAfter, addReplace, renderRange };
+  };
+
+  const bodyPatches = makePatchSet();
+  const hoistedPatches = makePatchSet();
+
+  const collectLexicalDecls = (stmts: AcornNode[], into: Set<string>): void => collectDirectScopeDecls(stmts, into, true);
+
+  const rewriteScopeRefs = (
+    patches: ReturnType<typeof makePatchSet>,
+    rootNode: AcornNode,
+    initialShadowed: Set<string>[] = [],
+  ): void => {
+    if (scopedNames.size === 0) return;
+    const isScopedRef = (name: string, stack: Set<string>[]): boolean => {
+      if (!scopedNames.has(name)) return false;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i]!.has(name)) return false;
+      }
+      return true;
+    };
+
+    const walkDeclPattern = (pat: AcornNode | null | undefined, stack: Set<string>[]): void => {
+      if (!pat || typeof pat !== "object") return;
+      switch (pat.type) {
+        case "Identifier":
+          return;
+        case "ArrayPattern":
+          for (const el of (pat.elements as Array<AcornNode | null>) ?? []) {
+            if (el) walkDeclPattern(el, stack);
+          }
+          return;
+        case "RestElement":
+          walkDeclPattern(pat.argument as AcornNode, stack);
+          return;
+        case "AssignmentPattern":
+          walkDeclPattern(pat.left as AcornNode, stack);
+          walkExpr(pat.right as AcornNode, stack);
+          return;
+        case "ObjectPattern":
+          for (const prop of (pat.properties as AcornNode[]) ?? []) {
+            if (prop.type === "RestElement") {
+              walkDeclPattern(prop.argument as AcornNode, stack);
+            } else {
+              if (prop.computed) walkExpr(prop.key as AcornNode, stack);
+              walkDeclPattern(prop.value as AcornNode, stack);
+            }
+          }
+          return;
+      }
+    };
+
+    const walkTargetPattern = (pat: AcornNode | null | undefined, stack: Set<string>[]): void => {
+      if (!pat || typeof pat !== "object") return;
+      switch (pat.type) {
+        case "Identifier": {
+          const name = String(pat.name);
+          if (isScopedRef(name, stack)) {
+            const s = pat.start - PARSE_PREFIX.length;
+            const e = pat.end - PARSE_PREFIX.length;
+            patches.addReplace(s, e, `__cm_s.${name}`, s);
+          }
+          return;
+        }
+        case "MemberExpression":
+          walkExpr(pat, stack);
+          return;
+        case "ArrayPattern":
+          for (const el of (pat.elements as Array<AcornNode | null>) ?? []) {
+            if (el) walkTargetPattern(el, stack);
+          }
+          return;
+        case "RestElement":
+          walkTargetPattern(pat.argument as AcornNode, stack);
+          return;
+        case "AssignmentPattern":
+          walkTargetPattern(pat.left as AcornNode, stack);
+          walkExpr(pat.right as AcornNode, stack);
+          return;
+        case "ObjectPattern":
+          for (const prop of (pat.properties as AcornNode[]) ?? []) {
+            if (prop.type === "RestElement") {
+              walkTargetPattern(prop.argument as AcornNode, stack);
+            } else {
+              if (prop.computed) walkExpr(prop.key as AcornNode, stack);
+              if (prop.shorthand) {
+                const keyNode = prop.key as AcornNode;
+                const valNode = prop.value as AcornNode;
+                const name = String(keyNode.name);
+                if (valNode.type === "AssignmentPattern") {
+                  walkExpr(valNode.right as AcornNode, stack);
+                }
+                if (isScopedRef(name, stack)) {
+                  const keyEnd = keyNode.end - PARSE_PREFIX.length;
+                  patches.pushAfter(keyEnd, `:__cm_s.${name}`, keyNode.start - PARSE_PREFIX.length);
+                }
+              } else {
+                walkTargetPattern(prop.value as AcornNode, stack);
+              }
+            }
+          }
+          return;
+      }
+    };
+
+    const walkFunction = (fn: AcornNode, stack: Set<string>[], includeId: boolean): void => {
+      const paramScope = new Set<string>();
+      if (includeId && fn.id && typeof (fn.id as AcornNode).name === "string") {
+        paramScope.add((fn.id as AcornNode).name as string);
+      }
+      stack.push(paramScope);
+      try {
+        const params = (fn.params as AcornNode[]) ?? [];
+        for (const p of params) {
+          const ids: AcornNode[] = [];
+          collectPatternIdentifiers(p, ids);
+          for (const id of ids) if (typeof id.name === "string") paramScope.add(id.name);
+        }
+        for (const p of params) {
+          walkDeclPattern(p, stack);
+        }
+        const body = fn.body as AcornNode;
+        if (body.type === "BlockStatement") {
+          const bodyScope = new Set<string>();
+          const stmts = (body.body as AcornNode[]) ?? [];
+          collectLexicalDecls(stmts, bodyScope);
+          const varIds: AcornNode[] = [];
+          for (const s of stmts) collectHoistedVars(s, varIds);
+          for (const id of varIds) if (typeof id.name === "string") bodyScope.add(id.name);
+          stack.push(bodyScope);
+          try {
+            for (const s of stmts) walkStmt(s, stack);
+          } finally {
+            stack.pop();
+          }
+        } else {
+          walkExpr(body, stack);
+        }
+      } finally {
+        stack.pop();
+      }
+    };
+
+    const walkClass = (cls: AcornNode, stack: Set<string>[]): void => {
+      if (cls.superClass) walkExpr(cls.superClass as AcornNode, stack);
+      const classScope = new Set<string>();
+      if (cls.id && typeof (cls.id as AcornNode).name === "string") {
+        classScope.add((cls.id as AcornNode).name as string);
+      }
+      stack.push(classScope);
+      try {
+        const body = cls.body as AcornNode;
+        for (const el of (body.body as AcornNode[]) ?? []) {
+          if (el.type === "StaticBlock") {
+            const sbScope = new Set<string>();
+            const stmts = (el.body as AcornNode[]) ?? [];
+            collectLexicalDecls(stmts, sbScope);
+            const varIds: AcornNode[] = [];
+            for (const s of stmts) collectHoistedVars(s, varIds);
+            for (const id of varIds) if (typeof id.name === "string") sbScope.add(id.name);
+            stack.push(sbScope);
+            try {
+              for (const s of stmts) walkStmt(s, stack);
+            } finally {
+              stack.pop();
+            }
+          } else {
+            if (el.computed) walkExpr(el.key as AcornNode, stack);
+            if (el.value) walkExpr(el.value as AcornNode, stack);
+          }
+        }
+      } finally {
+        stack.pop();
+      }
+    };
+
+    const walkExpr = (node: AcornNode | null | undefined, stack: Set<string>[]): void => {
+      if (!node || typeof node !== "object") return;
+      switch (node.type) {
+        case "Identifier": {
+          const name = String(node.name);
+          if (isScopedRef(name, stack)) {
+            const s = node.start - PARSE_PREFIX.length;
+            const e = node.end - PARSE_PREFIX.length;
+            patches.addReplace(s, e, `__cm_s.${name}`, s);
+          }
+          return;
+        }
+        case "Literal":
+        case "ThisExpression":
+        case "Super":
+        case "MetaProperty":
+        case "PrivateIdentifier":
+          return;
+        case "UnaryExpression": {
+          const arg = node.argument as AcornNode;
+          if (node.operator === "typeof" && arg.type === "Identifier" && isScopedRef(String(arg.name), stack)) {
+            const s = node.start - PARSE_PREFIX.length;
+            const e = node.end - PARSE_PREFIX.length;
+            patches.addReplace(s, e, `__cm_c.t(${JSON.stringify(String(arg.name))})`, s);
+            return;
+          }
+          walkExpr(arg, stack);
+          return;
+        }
+        case "UpdateExpression":
+          walkExpr(node.argument as AcornNode, stack);
+          return;
+        case "BinaryExpression":
+        case "LogicalExpression":
+          walkExpr(node.left as AcornNode, stack);
+          walkExpr(node.right as AcornNode, stack);
+          return;
+        case "AssignmentExpression":
+          walkTargetPattern(node.left as AcornNode, stack);
+          walkExpr(node.right as AcornNode, stack);
+          return;
+        case "ConditionalExpression":
+          walkExpr(node.test as AcornNode, stack);
+          walkExpr(node.consequent as AcornNode, stack);
+          walkExpr(node.alternate as AcornNode, stack);
+          return;
+        case "SequenceExpression":
+          for (const ex of (node.expressions as AcornNode[]) ?? []) walkExpr(ex, stack);
+          return;
+        case "ArrayExpression":
+          for (const el of (node.elements as Array<AcornNode | null>) ?? []) {
+            if (el) walkExpr(el, stack);
+          }
+          return;
+        case "SpreadElement":
+        case "AwaitExpression":
+        case "YieldExpression":
+        case "ChainExpression":
+          if (node.type === "ChainExpression") walkExpr(node.expression as AcornNode, stack);
+          else if (node.argument) walkExpr(node.argument as AcornNode, stack);
+          return;
+        case "ObjectExpression":
+          for (const prop of (node.properties as AcornNode[]) ?? []) {
+            if (prop.type === "SpreadElement") {
+              walkExpr(prop.argument as AcornNode, stack);
+            } else {
+              if (prop.computed) walkExpr(prop.key as AcornNode, stack);
+              if (prop.shorthand) {
+                const keyNode = prop.key as AcornNode;
+                const name = String(keyNode.name);
+                if (isScopedRef(name, stack)) {
+                  const keyEnd = keyNode.end - PARSE_PREFIX.length;
+                  patches.pushAfter(keyEnd, `:__cm_s.${name}`, keyNode.start - PARSE_PREFIX.length);
+                }
+              } else {
+                walkExpr(prop.value as AcornNode, stack);
+              }
+            }
+          }
+          return;
+        case "MemberExpression":
+          walkExpr(node.object as AcornNode, stack);
+          if (node.computed) walkExpr(node.property as AcornNode, stack);
+          return;
+        case "CallExpression": {
+          const callee = node.callee as AcornNode;
+          const isDirectKeep =
+            callee.type === "Identifier" && callee.name === "keep" && !isScopedRef("keep", stack);
+          if (callee.type === "Identifier" && isScopedRef(String(callee.name), stack)) {
+            const s = callee.start - PARSE_PREFIX.length;
+            const e = callee.end - PARSE_PREFIX.length;
+            patches.addReplace(s, e, `(0,__cm_s.${String(callee.name)})`, s);
+          } else {
+            walkExpr(callee, stack);
+          }
+          const callArgs = (node.arguments as AcornNode[]) ?? [];
+          for (let i = 0; i < callArgs.length; i++) {
+            // Preserve direct keep(name, fn) function literal verbatim for purity validation.
+            const arg = callArgs[i];
+            if (
+              isDirectKeep &&
+              i === 1 &&
+              arg &&
+              (arg.type === "FunctionExpression" || arg.type === "ArrowFunctionExpression")
+            ) {
+              continue;
+            }
+            walkExpr(callArgs[i], stack);
+          }
+          return;
+        }
+        case "NewExpression":
+          walkExpr(node.callee as AcornNode, stack);
+          for (const a of (node.arguments as AcornNode[]) ?? []) walkExpr(a, stack);
+          return;
+        case "TaggedTemplateExpression": {
+          const tag = node.tag as AcornNode;
+          if (tag.type === "Identifier" && isScopedRef(String(tag.name), stack)) {
+            const s = tag.start - PARSE_PREFIX.length;
+            const e = tag.end - PARSE_PREFIX.length;
+            patches.addReplace(s, e, `(0,__cm_s.${String(tag.name)})`, s);
+          } else {
+            walkExpr(tag, stack);
+          }
+          walkExpr(node.quasi as AcornNode, stack);
+          return;
+        }
+        case "TemplateLiteral":
+          for (const ex of (node.expressions as AcornNode[]) ?? []) walkExpr(ex, stack);
+          return;
+
+        case "FunctionExpression":
+        case "ArrowFunctionExpression":
+          walkFunction(node, stack, node.type === "FunctionExpression");
+          return;
+        case "ClassExpression":
+          walkClass(node, stack);
+          return;
+      }
+    };
+
+    const walkStmt = (stmt: AcornNode | null | undefined, stack: Set<string>[]): void => {
+      if (!stmt || typeof stmt !== "object") return;
+      switch (stmt.type) {
+        case "EmptyStatement":
+        case "DebuggerStatement":
+        case "BreakStatement":
+        case "ContinueStatement":
+          return;
+        case "ExpressionStatement":
+          walkExpr(stmt.expression as AcornNode, stack);
+          return;
+        case "ReturnStatement":
+        case "ThrowStatement":
+          if (stmt.argument) walkExpr(stmt.argument as AcornNode, stack);
+          return;
+        case "BlockStatement": {
+          const blockScope = new Set<string>();
+          const stmts = (stmt.body as AcornNode[]) ?? [];
+          collectLexicalDecls(stmts, blockScope);
+          stack.push(blockScope);
+          try {
+            for (const s of stmts) walkStmt(s, stack);
+          } finally {
+            stack.pop();
+          }
+          return;
+        }
+        case "VariableDeclaration":
+          for (const decl of (stmt.declarations as AcornNode[]) ?? []) {
+            walkDeclPattern(decl.id as AcornNode, stack);
+            if (decl.init) walkExpr(decl.init as AcornNode, stack);
+          }
+          return;
+        case "FunctionDeclaration":
+          walkFunction(stmt, stack, false);
+          return;
+        case "ClassDeclaration":
+          walkClass(stmt, stack);
+          return;
+        case "IfStatement":
+          walkExpr(stmt.test as AcornNode, stack);
+          walkStmt(stmt.consequent as AcornNode, stack);
+          if (stmt.alternate) walkStmt(stmt.alternate as AcornNode, stack);
+          return;
+        case "SwitchStatement": {
+          walkExpr(stmt.discriminant as AcornNode, stack);
+          const swScope = new Set<string>();
+          for (const c of (stmt.cases as AcornNode[]) ?? []) {
+            collectLexicalDecls((c.consequent as AcornNode[]) ?? [], swScope);
+          }
+          stack.push(swScope);
+          try {
+            for (const c of (stmt.cases as AcornNode[]) ?? []) {
+              if (c.test) walkExpr(c.test as AcornNode, stack);
+              for (const s of (c.consequent as AcornNode[]) ?? []) walkStmt(s, stack);
+            }
+          } finally {
+            stack.pop();
+          }
+          return;
+        }
+        case "WhileStatement":
+        case "DoWhileStatement":
+          walkExpr(stmt.test as AcornNode, stack);
+          walkStmt(stmt.body as AcornNode, stack);
+          return;
+        case "ForStatement": {
+          const loopScope = new Set<string>();
+          const init = stmt.init as AcornNode | null | undefined;
+          if (init && init.type === "VariableDeclaration" && init.kind !== "var") {
+            collectLexicalDecls([init], loopScope);
+          }
+          stack.push(loopScope);
+          try {
+            if (init) {
+              if (init.type === "VariableDeclaration") walkStmt(init, stack);
+              else walkExpr(init, stack);
+            }
+            if (stmt.test) walkExpr(stmt.test as AcornNode, stack);
+            if (stmt.update) walkExpr(stmt.update as AcornNode, stack);
+            walkStmt(stmt.body as AcornNode, stack);
+          } finally {
+            stack.pop();
+          }
+          return;
+        }
+        case "ForInStatement":
+        case "ForOfStatement": {
+          const loopScope = new Set<string>();
+          const left = stmt.left as AcornNode;
+          if (left.type === "VariableDeclaration" && left.kind !== "var") {
+            collectLexicalDecls([left], loopScope);
+          }
+          stack.push(loopScope);
+          try {
+            if (left.type === "VariableDeclaration") walkStmt(left, stack);
+            else walkTargetPattern(left, stack);
+            walkExpr(stmt.right as AcornNode, stack);
+            walkStmt(stmt.body as AcornNode, stack);
+          } finally {
+            stack.pop();
+          }
+          return;
+        }
+        case "TryStatement": {
+          walkStmt(stmt.block as AcornNode, stack);
+          const handler = stmt.handler as AcornNode | null | undefined;
+          if (handler) {
+            const catchScope = new Set<string>();
+            if (handler.param) {
+              const ids: AcornNode[] = [];
+              collectPatternIdentifiers(handler.param as AcornNode, ids);
+              for (const id of ids) if (typeof id.name === "string") catchScope.add(id.name);
+            }
+            stack.push(catchScope);
+            try {
+              if (handler.param) walkDeclPattern(handler.param as AcornNode, stack);
+              walkStmt(handler.body as AcornNode, stack);
+            } finally {
+              stack.pop();
+            }
+          }
+          if (stmt.finalizer) walkStmt(stmt.finalizer as AcornNode, stack);
+          return;
+        }
+        case "LabeledStatement":
+          walkStmt(stmt.body as AcornNode, stack);
+          return;
+
+      }
+    };
+
+    if (rootNode.type === "FunctionDeclaration") {
+      walkFunction(rootNode, [...initialShadowed], false);
+    } else if (rootNode.type === "ClassDeclaration") {
+      walkClass(rootNode, [...initialShadowed]);
+    } else if (rootNode.type === "ExpressionStatement") {
+      walkExpr(rootNode.expression as AcornNode, [...initialShadowed]);
+    } else {
+      walkStmt(rootNode, [...initialShadowed]);
+    }
+  };
+
+  // Rewrite top-level statements & references in bodyPatches / hoistedPatches.
+  if (barrierAware) {
+    for (const stmt of userStmts) {
+      const stmtStart = stmt.start - PARSE_PREFIX.length;
+      const stmtEnd = Math.min(jsSource.length, stmt.end - PARSE_PREFIX.length);
+      if (stmtStart < 0 || stmtStart > jsSource.length) continue;
+
+      if (rewrittenVarStmts.has(stmt)) {
+        const kind = stmt.kind as BindingKind;
+        const decls = (stmt.declarations as AcornNode[]) ?? [];
+        const blockKw = kind === "const" ? "const" : "let";
+        let prevEnd = stmtStart;
+        let lastClosedEnd = stmtStart;
+        for (let idx = 0; idx < decls.length; idx++) {
+          const decl = decls[idx]!;
+          const idNode = decl.id as AcornNode;
+          const initNode = decl.init as AcornNode | null | undefined;
+          const dStart = decl.start - PARSE_PREFIX.length;
+          const dEnd = Math.min(jsSource.length, decl.end - PARSE_PREFIX.length);
+          const sep = idx > 0 ? ";" : "";
+          if (idNode.type === "Identifier") {
+            const name = String(idNode.name);
+            if (initNode) {
+              const idEnd = idNode.end - PARSE_PREFIX.length;
+              const initStart = initNode.start - PARSE_PREFIX.length;
+              let eqScan = idEnd;
+              let afterEq = initStart;
+              while (eqScan < initStart) {
+                const ch = jsSource[eqScan]!;
+                if (/\s/.test(ch)) {
+                  eqScan++;
+                } else if (ch === "/" && jsSource[eqScan + 1] === "/") {
+                  eqScan += 2;
+                  while (eqScan < initStart && jsSource[eqScan] !== "\n" && jsSource[eqScan] !== "\r" && jsSource[eqScan] !== "\u2028" && jsSource[eqScan] !== "\u2029") eqScan++;
+                } else if (ch === "/" && jsSource[eqScan + 1] === "*") {
+                  eqScan += 2;
+                  while (eqScan + 1 < initStart && !(jsSource[eqScan] === "*" && jsSource[eqScan + 1] === "/")) eqScan++;
+                  eqScan += 2;
+                } else if (ch === "=") {
+                  afterEq = eqScan + 1;
+                  break;
+                } else {
+                  break;
+                }
+              }
+              bodyPatches.addReplace(prevEnd, afterEq, `${sep}__cm_c.i(${JSON.stringify(name)},${JSON.stringify(kind)},(`, dStart);
+              rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+              bodyPatches.pushAfter(dEnd, "))", dEnd);
+              prevEnd = dEnd;
+              lastClosedEnd = dEnd;
+            } else {
+              const noInitCall =
+                kind === "var"
+                  ? `${sep}(__cm_c.t(${JSON.stringify(name)})==="undefined"&&__cm_c.i(${JSON.stringify(name)},"var",undefined))`
+                  : `${sep}__cm_c.i(${JSON.stringify(name)},${JSON.stringify(kind)},undefined)`;
+              bodyPatches.addReplace(prevEnd, dEnd, noInitCall, dStart);
+              prevEnd = dEnd;
+              lastClosedEnd = dEnd;
+            }
+          } else {
+            const dIds: AcornNode[] = [];
+            collectPatternIdentifiers(idNode, dIds);
+            const dNames = dIds.map((id) => String(id.name));
+            const idStart = idNode.start - PARSE_PREFIX.length;
+            bodyPatches.addReplace(prevEnd, idStart, `${sep}{ ${blockKw} `, dStart);
+            if (initNode) {
+              rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+            }
+            // Walk defaults/computed keys inside destructuring pattern with pattern-bound names shadowed.
+            const patShadow = new Set<string>(dNames);
+            const fakeVarStmt: AcornNode = { type: "VariableDeclaration", kind: blockKw, declarations: [{ type: "VariableDeclarator", id: idNode, init: null, start: decl.start, end: decl.end }], start: decl.start, end: decl.end };
+            rewriteScopeRefs(bodyPatches, fakeVarStmt, [patShadow]);
+            const regCalls = dNames.map((n) => `__cm_c.i(${JSON.stringify(n)},${JSON.stringify(kind)},${n});`).join("");
+            bodyPatches.pushAfter(dEnd, `; ${regCalls} }`, dEnd);
+            prevEnd = dEnd;
+            lastClosedEnd = dEnd;
+          }
+        }
+        bodyPatches.pushAfter(lastClosedEnd, ";", lastClosedEnd, true);
+      } else if (rewrittenFnStmtIndex.has(stmt)) {
+        const idNode = stmt.id as AcornNode;
+        const fnIdx = rewrittenFnStmtIndex.get(stmt)!;
+        const idStart = idNode.start - PARSE_PREFIX.length;
+        const idEnd = idNode.end - PARSE_PREFIX.length;
+        // Strip name from hoisted FunctionExpression so internal self-references go through __cm_s[name].
+        hoistedPatches.addReplace(idStart, idEnd, "", idStart);
+        rewriteScopeRefs(hoistedPatches, stmt);
+        // Mark declaration site reached so post-barrier hoisted functions survive barrier clear while pre-barrier ones clear.
+        bodyPatches.addReplace(stmtStart, stmtEnd, `__cm_fr[${fnIdx}]=1;`, stmtStart);
+      } else if (rewrittenClassStmts.has(stmt)) {
+        const name = String((stmt.id as AcornNode).name);
+        bodyPatches.pushBefore(stmtStart, `__cm_c.i(${JSON.stringify(name)},"class",(`, stmtStart);
+        rewriteScopeRefs(bodyPatches, stmt);
+        bodyPatches.pushAfter(stmtEnd, "));", stmtEnd, true);
+      } else {
+        rewriteScopeRefs(bodyPatches, stmt);
+      }
+    }
+  }
+
   let hasTailReturnRewrite = false;
   let tailReturnUserLine: number | null = null;
   let lastNonEmpty: AcornNode | null = null;
@@ -576,40 +1338,122 @@ export function wrapCellSource(
           break;
         }
       }
-      const exprText = jsSource.slice(stmtStart, exprEnd);
-      bodySource = `${jsSource.slice(0, stmtStart)}return (${exprText})${jsSource.slice(exprEnd)}`;
+      const rawExprEnd = Math.min(jsSource.length, expr.end - PARSE_PREFIX.length);
+      if (barrierAware && expr.type === "AwaitExpression" && jsSource.slice(exprStart, exprStart + 5) === "await") {
+        if (stmtStart === exprStart) {
+          bodyPatches.addReplace(exprStart, exprStart + 5, "return await __cm_tail_await((", exprStart);
+        } else {
+          bodyPatches.pushBefore(stmtStart, "return ", stmtStart, true);
+          bodyPatches.addReplace(exprStart, exprStart + 5, "await __cm_tail_await((", exprStart);
+        }
+        bodyPatches.pushAfter(rawExprEnd, "))", rawExprEnd, true);
+      } else if (barrierAware) {
+        bodyPatches.pushBefore(stmtStart, "return __cm_tail_return((", stmtStart, true);
+        bodyPatches.pushAfter(exprEnd, "))", exprEnd, true);
+      } else {
+        bodyPatches.pushBefore(stmtStart, "return (", stmtStart, true);
+        bodyPatches.pushAfter(exprEnd, ")", exprEnd, true);
+      }
       hasTailReturnRewrite = true;
       tailReturnUserLine = lastNonEmpty.loc ? Math.max(1, lastNonEmpty.loc.start.line - 1) : 1;
     }
   }
 
-  // 5. Build single-line `"use strict";` wrapper header (zero newlines before user source).
-  const importedEntries = Object.entries(existingBindings)
-    .filter(([name]) => !skipImport.has(name) && !isReservedHostName(name))
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  // 5. Build single-line `"use strict";` wrapper header + hoisted functions + transformed body + exact sourceMap.
+  const declSpecs = Array.from(scopedDeclInfo.entries()).map(([name, info]) => [
+    name,
+    info.kind,
+    info.tdz ? 1 : 0,
+  ]);
+  const useCellScope = barrierAware && (clearableImports.length > 0 || declSpecs.length > 0);
 
-  const importStmts = importedEntries.map(([name, kind]) => {
+  const importStmts: string[] = [];
+  if (useCellScope) {
+    importStmts.push(
+      `const [__cm_s, __cm_c] = __cm_new_scope(${JSON.stringify(clearableImports)}, ${JSON.stringify(declSpecs)});`,
+    );
+  }
+  if (rewrittenFnStmts.length > 0) {
+    importStmts.push(`const __cm_fn=[],__cm_fr=[];`);
+  }
+  for (const [name, kind] of lexicalImports) {
     const declKw = kind === "const" ? "const" : "let";
-    return `${declKw} ${name} = __cm_get(${JSON.stringify(name)});`;
-  });
+    importStmts.push(`${declKw} ${name} = __cm_get(${JSON.stringify(name)});`);
+  }
 
-  const writeBackStmts = importedEntries
+  const writeBackStmts = lexicalImports
     .filter(([, kind]) => kind !== "const")
     .map(([name, kind]) => `if (!__cm_has || __cm_has(${JSON.stringify(name)})) __cm_set(${JSON.stringify(name)}, ${name}, ${JSON.stringify(kind)});`);
 
-  const publishNewStmts = declaredBindings.map(
-    (d) => `try { __cm_set(${JSON.stringify(d.name)}, ${d.name}, ${JSON.stringify(d.kind)}); __cm_pub.push(${JSON.stringify(d.name)}); } catch {}`,
+  const lexicalDeclared = barrierAware
+    ? declaredBindings.filter((d) => !rewrittenDeclNames.has(d.name))
+    : declaredBindings;
+
+  const snapshotPreStmts = lexicalDeclared.map(
+    (d) => `try { __cm_pre.set(${JSON.stringify(d.name)}, ${d.name}); } catch {}`,
   );
 
-  const publishBody = `const __cm_pub = []; ${[...writeBackStmts, ...publishNewStmts].join(" ")} return __cm_pub;`;
+  const publishNewStmts = lexicalDeclared.map(
+    (d) => `try { const __cm_v = ${d.name}; if (!__cm_pre || !__cm_pre.has(${JSON.stringify(d.name)}) || !Object.is(__cm_pre.get(${JSON.stringify(d.name)}), __cm_v)) { __cm_set(${JSON.stringify(d.name)}, __cm_v, ${JSON.stringify(d.kind)}); __cm_pub.push(${JSON.stringify(d.name)}); } } catch {}`,
+  );
+
+  const publishCellCall = useCellScope ? "const __cm_pub = __cm_c.pub();" : "const __cm_pub = [];";
+  const publishBody = `${publishCellCall} ${[...writeBackStmts, ...publishNewStmts].join(" ")} return __cm_pub;`;
+  const rehoistPostFns = rewrittenFnStmts.length > 0
+    ? `for(let __i=0;__i<__cm_fn.length;__i++){if(!__cm_fr[__i])__cm_c.i(__cm_fn[__i][0],"function",__cm_fn[__i][1]);}`
+    : "";
+  const snapshotBody = `__cm_pre = new Map(); ${snapshotPreStmts.join(" ")} ${rehoistPostFns}`;
+  const headerParams = barrierAware
+    ? "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_new_scope, __cm_tail_await, __cm_tail_return)"
+    : "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has)";
+  const headerArgs = barrierAware
+    ? "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_new_scope, globalThis.__cm_tail_await, globalThis.__cm_tail_return"
+    : "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has";
   const headerParts = [
-    '((__cm_g, __cm_def, __cm_get, __cm_set, __cm_has) => (async () => { "use strict";',
+    `(${headerParams} => (async () => { "use strict"; let __cm_pre = null;`,
     ...importStmts,
+    `__cm_def(__cm_g, "__cellSnapshotPreBarrier", { value: () => { ${snapshotBody} }, configurable: true, writable: true, enumerable: false });`,
     `__cm_def(__cm_g, "__cellPublish", { value: () => { ${publishBody} }, configurable: true, writable: true, enumerable: false });`,
   ];
   const singleLineHeader = headerParts.join(" ");
 
-  const wrappedSource = `${singleLineHeader}\n${bodySource}\n;})())(globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has)`;
+  const segments: SourceSegment[] = [];
+  let genCursor = singleLineHeader.length + 1; // +1 for `\n` after header
+  let hoistedPrefix = "";
+  for (let fnIdx = 0; fnIdx < rewrittenFnStmts.length; fnIdx++) {
+    const fnStmt = rewrittenFnStmts[fnIdx]!;
+    const fnStart = fnStmt.start - PARSE_PREFIX.length;
+    const fnEnd = fnStmt.end - PARSE_PREFIX.length;
+    const name = String((fnStmt.id as AcornNode).name);
+    const open = `{const __f=(`;
+    segments.push({ genStart: genCursor, genEnd: genCursor + open.length, origStart: fnStart, origEnd: fnStart });
+    hoistedPrefix += open;
+    genCursor += open.length;
+
+    const renderedFn = hoistedPatches.renderRange(fnStart, fnEnd, genCursor, segments);
+    hoistedPrefix += renderedFn;
+    genCursor += renderedFn.length;
+
+    const close = `);try{__cm_def(__f,"name",{value:${JSON.stringify(name)},configurable:true});}catch{}__cm_fn[${fnIdx}]=[${JSON.stringify(name)},__f];__cm_c.i(${JSON.stringify(name)},"function",__f);}\n`;
+    segments.push({ genStart: genCursor, genEnd: genCursor + close.length, origStart: fnEnd, origEnd: fnEnd });
+    hoistedPrefix += close;
+    genCursor += close.length;
+  }
+
+  const bodySource = bodyPatches.renderRange(0, jsSource.length, genCursor, segments);
+  const wrappedSource = `${singleLineHeader}\n${hoistedPrefix}${bodySource}\n;})())(${headerArgs})`;
+
+  const userLineStarts: number[] = [0];
+  for (let i = 0; i < jsSource.length; i++) {
+    const ch = jsSource.charCodeAt(i);
+    if (ch === 13) {
+      if (jsSource.charCodeAt(i + 1) === 10) i++;
+      userLineStarts.push(i + 1);
+    } else if (ch === 10 || ch === 0x2028 || ch === 0x2029) {
+      userLineStarts.push(i + 1);
+    }
+  }
+  const sourceMap: CellSourceMap = { segments, userLineStarts };
 
   return {
     wrappedSource,
@@ -620,6 +1464,7 @@ export function wrapCellSource(
     hasTailReturnRewrite,
     tailReturnUserLine,
     ...(tsTranspiledBody !== undefined ? { tsTranspiledBody } : {}),
+    sourceMap,
     keepCallShadows,
   };
 }

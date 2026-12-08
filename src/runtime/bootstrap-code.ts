@@ -129,10 +129,21 @@ export const PRELUDE_SOURCE = `
         : fn;
     return nativePromiseThen.call(this, guard(onFulfilled), guard(onRejected));
   };
+  let activeCellScope = null;
+  let nextHostReqId = 1;
+  let barrierCrossedHostReqId = 0;
+  let barrierClearedThisCell = false;
+  let postBarrierGlobalKeys = null;
+  let implicitTailCrossed = false;
   defineLocked(globalThis, "__cm_begin_cell", () => {
+    activeCellScope = null;
     activeCellGen += 1;
     activeCellRunning = true;
     suppressPublishThisCell = false;
+    barrierCrossedHostReqId = 0;
+    barrierClearedThisCell = false;
+    postBarrierGlobalKeys = null;
+    implicitTailCrossed = false;
     keptThisCell = Object.create(null);
     exitHasValue = false;
     exitValue = undefined;
@@ -140,6 +151,7 @@ export const PRELUDE_SOURCE = `
   }, false);
   let keptThisCell = Object.create(null);
   defineLocked(globalThis, "__cm_end_cell", () => {
+    activeCellScope = null;
     activeCellRunning = false;
     keptThisCell = Object.create(null);
   }, false);
@@ -513,15 +525,19 @@ export const PRELUDE_SOURCE = `
     return err;
   };
 
+  const promiseToHostReqId = new WeakMap();
   const callHost = (op, args, explicitCallStack) => {
     const safeArgs = Array.isArray(args) ? args.slice() : [];
     while (safeArgs.length > 0 && safeArgs[safeArgs.length - 1] === undefined) {
       safeArgs.pop();
     }
     const callStack = explicitCallStack || (new Error().stack || "");
-    return globalThis.__cm_host_call(op, JSON.stringify(safeArgs)).catch((err) => {
+    const reqId = nextHostReqId++;
+    const p = globalThis.__cm_host_call(op, JSON.stringify(safeArgs), callStack, reqId).catch((err) => {
       throw attachCallSiteStack(err, callStack);
     });
+    if (op === "adapter_call" || op === "tool") promiseToHostReqId.set(p, reqId);
+    return p;
   };
 
   const emitSync = (kind, payload) => {
@@ -1911,6 +1927,174 @@ export const PRELUDE_SOURCE = `
     },
     false,
   );
+
+  const BARRIER_TEMP_KEYS = new Set(["__cellPublish", "__cellSnapshotPreBarrier", "__cm_tmp_err", "__cm_tmp_res"]);
+  let initialGlobalKeys = null;
+  defineLocked(
+    globalThis,
+    "__cm_new_scope",
+    (importsSpec, declsSpec) => {
+      const slots = new Map();
+      const acc = Object.create(null);
+      const defineSlot = (name, slot) => {
+        slots.set(name, slot);
+        Object.defineProperty(acc, name, {
+          configurable: false,
+          enumerable: true,
+          get() {
+            if (slot.state === "tdz") throw new ReferenceError("Cannot access '" + name + "' before initialization");
+            if (slot.state === "cleared") throw new ReferenceError("'" + name + "' is not defined");
+            return slot.value;
+          },
+          set(v) {
+            if (slot.state === "tdz") throw new ReferenceError("Cannot access '" + name + "' before initialization");
+            if (slot.state === "cleared") throw new ReferenceError("'" + name + "' is not defined");
+            if (slot.kind === "const") throw new TypeError("'" + name + "' is read-only");
+            slot.value = v;
+            slot.dirty = true;
+          },
+        });
+      };
+      if (Array.isArray(importsSpec)) {
+        for (const item of importsSpec) {
+          if (!Array.isArray(item) || item.length < 2) continue;
+          const name = item[0];
+          const kind = item[1];
+          if (typeof name !== "string" || !Object.hasOwn(meta, name)) continue;
+          defineSlot(name, { state: "init", value: ns[name], kind, origin: "import", dirty: false });
+        }
+      }
+      if (Array.isArray(declsSpec)) {
+        for (const item of declsSpec) {
+          if (!Array.isArray(item) || item.length < 3) continue;
+          const name = item[0];
+          const kind = item[1];
+          const tdz = item[2] === 1;
+          if (typeof name !== "string") continue;
+          defineSlot(name, { state: tdz ? "tdz" : "init", value: undefined, kind, origin: "decl", dirty: !tdz });
+        }
+      }
+      const ctrl = {
+        t(name) {
+          const slot = slots.get(name);
+          if (!slot || slot.state === "cleared") return "undefined";
+          if (slot.state === "tdz") throw new ReferenceError("Cannot access '" + name + "' before initialization");
+          return typeof slot.value;
+        },
+        i(name, kind, val) {
+          const slot = slots.get(name);
+          if (slot) {
+            slot.value = val;
+            slot.kind = kind;
+            slot.state = "init";
+            slot.origin = "decl";
+            slot.dirty = true;
+          }
+          return val;
+        },
+        clear() {
+          for (const slot of slots.values()) {
+            if (slot.state === "tdz") continue;
+            slot.state = "cleared";
+            slot.value = undefined;
+            slot.dirty = false;
+          }
+        },
+        pub() {
+          const pub = [];
+          for (const [name, slot] of slots) {
+            if (slot.state !== "init") continue;
+            if (slot.origin === "import") {
+              if (slot.kind !== "const" && slot.dirty && Object.hasOwn(meta, name)) {
+                globalThis.__cm_set(name, slot.value, slot.kind);
+              }
+            } else {
+              globalThis.__cm_set(name, slot.value, slot.kind);
+              pub.push(name);
+            }
+          }
+          return pub;
+        },
+      };
+      activeCellScope = ctrl;
+      return [acc, ctrl];
+    },
+    false,
+  );
+  const tailAwaitImpl = async (p) => {
+    const reqId = p != null && (typeof p === "object" || typeof p === "function") ? promiseToHostReqId.get(p) : undefined;
+    const val = await p;
+    if (reqId !== undefined && reqId === barrierCrossedHostReqId) implicitTailCrossed = true;
+    return val;
+  };
+  defineLocked(globalThis, "__cm_tail_await", tailAwaitImpl, false);
+  defineLocked(
+    globalThis,
+    "__cm_tail_return",
+    (v) => {
+      const reqId = v != null && (typeof v === "object" || typeof v === "function") ? promiseToHostReqId.get(v) : undefined;
+      if (reqId !== undefined) return tailAwaitImpl(v);
+      return v;
+    },
+    false,
+  );
+  defineLocked(globalThis, "__cm_was_implicit_barrier_tail", () => implicitTailCrossed, false);
+  defineLocked(
+    globalThis,
+    "__cm_mark_barrier_crossed",
+    (hostReqId) => {
+      barrierCrossedHostReqId = typeof hostReqId === "number" ? hostReqId : 0;
+      return barrierCrossedHostReqId;
+    },
+    false,
+  );
+  defineLocked(
+    globalThis,
+    "__cm_has_post_globals",
+    () => {
+      if (!barrierClearedThisCell || !postBarrierGlobalKeys) return false;
+      for (const k of Object.getOwnPropertyNames(globalThis)) {
+        if (postBarrierGlobalKeys.has(k) || dynamicAdapterGlobals.has(k) || BARRIER_TEMP_KEYS.has(k)) {
+          continue;
+        }
+        return true;
+      }
+      return false;
+    },
+    false,
+  );
+  defineLocked(
+    globalThis,
+    "__cm_barrier_clear",
+    () => {
+      if (activeCellScope) activeCellScope.clear();
+      for (const k of Object.keys(meta)) {
+        delete ns[k];
+        delete meta[k];
+      }
+      for (const k of Object.keys(keptGlobals)) {
+        try { delete globalThis[k]; } catch {}
+        delete keptGlobals[k];
+      }
+      keptThisCell = Object.create(null);
+      suppressPublishThisCell = false;
+      lastResult = undefined;
+      if (initialGlobalKeys) {
+        for (const k of Object.getOwnPropertyNames(globalThis)) {
+          if (initialGlobalKeys.has(k) || dynamicAdapterGlobals.has(k) || BARRIER_TEMP_KEYS.has(k)) continue;
+          try { delete globalThis[k]; } catch {}
+        }
+      }
+      barrierClearedThisCell = true;
+      postBarrierGlobalKeys = new Set(Object.getOwnPropertyNames(globalThis));
+      if (typeof globalThis.__cellSnapshotPreBarrier === "function") {
+        try { globalThis.__cellSnapshotPreBarrier(); } catch {}
+      }
+      return true;
+    },
+    false,
+  );
+  initialGlobalKeys = new Set(Object.getOwnPropertyNames(globalThis));
 })();
 `;
 

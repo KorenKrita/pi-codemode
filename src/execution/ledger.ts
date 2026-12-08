@@ -187,19 +187,23 @@ export class EffectLedger {
   }
 
   formatSummary(): string {
-    if (this.entries.length === 0) return "";
-    return this.entries
-      .map((e) => {
-        const loc = e.location ? ` ${e.location.filename}:${e.location.line}:${e.location.column}` : "";
-        const job = e.jobId ? ` job=${e.jobId}` : "";
-        const advice = e.retryAdvice !== "none" ? ` retry=${e.retryAdvice}` : "";
-        const cleanDetail = e.detail ? e.detail.replace(/(?:\r?\n)+$/, "") : "";
-        const detail = cleanDetail ? ` — ${cleanDetail}` : "";
-        const opTag = e.op && e.op !== e.toolName && e.op !== "mcp_call" && e.op !== "tool_call" ? `[${e.op}]` : "";
-        return `[${e.status}] ${e.toolName}${opTag}${loc} (${e.elapsedMs}ms${job}${advice})${detail}`;
-      })
-      .join("\n");
+    return formatLedgerEntries(this.entries);
   }
+}
+
+export function formatLedgerEntries(entries: readonly EffectLedgerEntry[]): string {
+  if (entries.length === 0) return "";
+  return entries
+    .map((e) => {
+      const loc = e.location ? ` ${e.location.filename}:${e.location.line}:${e.location.column}` : "";
+      const job = e.jobId ? ` job=${e.jobId}` : "";
+      const advice = e.retryAdvice !== "none" ? ` retry=${e.retryAdvice}` : "";
+      const cleanDetail = e.detail ? e.detail.replace(/(?:\r?\n)+$/, "") : "";
+      const detail = cleanDetail ? ` — ${cleanDetail}` : "";
+      const opTag = e.op && e.op !== e.toolName && e.op !== "mcp_call" && e.op !== "tool_call" ? `[${e.op}]` : "";
+      return `[${e.status}] ${e.toolName}${opTag}${loc} (${e.elapsedMs}ms${job}${advice})${detail}`;
+    })
+    .join("\n");
 }
 
 function defaultRetryAdvice(status: EffectStatus): RetryAdvice {

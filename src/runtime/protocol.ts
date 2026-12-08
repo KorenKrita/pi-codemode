@@ -1,4 +1,4 @@
-import type { BindingKind, EscapeLintWarning } from "../source/index.ts";
+import type { BindingKind, CellSourceMap, EscapeLintWarning } from "../source/index.ts";
 
 /**
  * SharedArrayBuffer Int32 slot indices shared between `vm-host.ts` (IPC receiver)
@@ -50,9 +50,15 @@ export interface HostBridgeCall {
   args: unknown[];
 }
 
+export interface HostBridgeCallMeta {
+  callId: string;
+  hostReqId?: number;
+}
+
 export type HostBridgeHandler = (
   op: string,
   args: unknown[],
+  meta?: HostBridgeCallMeta,
 ) => Promise<unknown> | unknown;
 
 export interface RunCellOptions {
@@ -81,6 +87,9 @@ export interface CellExecResult {
   vmDisposed: boolean;
   exitedEarly: boolean;
   sealed: boolean;
+  barrierOutputIndex?: number;
+  implicitBarrierTailReturn?: boolean;
+  hasPostBarrierState?: boolean;
   maxOutputTokens?: number;
   vars?: VarSummary[];
   meta?: Record<string, BindingKind>;
@@ -112,9 +121,12 @@ export type WorkerCommand =
       declaredNames: string[];
       rawBlocks: Record<string, string>;
       cpuBudgetMs: number;
+      sourceMap?: CellSourceMap;
     }
   | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string; errorPropsJson?: string }
   | { type: "seal_cell"; reqId: string; reason: string }
+  | { type: "abort_cell"; reqId: string; error: string; errorCode?: string; errorKind?: CellExecResult["errorKind"]; callId?: string }
+  | { type: "barrier_cross"; reqId: string; clearVm: boolean; barrierHostReqId?: number }
   | { type: "eval_internal"; reqId: string; code: string }
   | { type: "get_meta"; reqId: string }
   | { type: "get_vars"; reqId: string }
@@ -131,7 +143,7 @@ export type WorkerCommand =
 // ---- Messages: Worker -> Host ----
 export type WorkerEvent =
   | { type: "response"; reqId: string; ok: boolean; payload?: unknown; error?: string }
-  | { type: "host_call"; callId: string; op: string; argsJson: string }
+  | { type: "host_call"; callId: string; op: string; argsJson: string; hostReqId?: number }
   | { type: "output"; event: CellOutputEvent }
   | { type: "forget_notice"; name: string };
 

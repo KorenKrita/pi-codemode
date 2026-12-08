@@ -78,6 +78,18 @@ function makePreview(text: string): string {
 export function collectHandedOffPageIds(entries: readonly { type?: string; summary?: string; details?: unknown }[]): Set<string> {
   const ids = new Set<string>();
   for (const e of entries) {
+    if (e.type === "custom_message") {
+      const details = e.details as { pageIds?: unknown; handedOffPageIds?: unknown } | undefined;
+      for (const rawList of [details?.pageIds, details?.handedOffPageIds]) {
+        if (!Array.isArray(rawList)) continue;
+        for (const raw of rawList) {
+          if (typeof raw !== "string") continue;
+          const m = /^@?(p\d+)$/i.exec(raw.trim());
+          if (m) ids.add(m[1]!.toLowerCase());
+        }
+      }
+      continue;
+    }
     if (e.type !== "branch_summary" && e.type !== "compaction") continue;
     const details = e.details as { kind?: unknown; handedOffPageIds?: unknown } | undefined;
     const rawList = details?.handedOffPageIds;
@@ -210,6 +222,7 @@ export class PageStore {
     entries: readonly {
       id?: string;
       type?: string;
+      details?: unknown;
       message?: { role?: string; toolCallId?: string; details?: Record<string, unknown> };
     }[],
   ): void {
@@ -225,24 +238,31 @@ export class PageStore {
 
     const entryByCallId = new Map<string, string>();
     const entryByPageId = new Map<string, string>();
-    for (const e of entries) {
-      if (e.type !== "message" || !e.id || e.message?.role !== "toolResult") continue;
-      if (typeof e.message.toolCallId === "string" && e.message.toolCallId) {
-        entryByCallId.set(e.message.toolCallId, e.id);
+    const indexDetailsPages = (d: unknown, entryId: string): void => {
+      if (!d || typeof d !== "object") return;
+      const rec = d as Record<string, unknown>;
+      if (typeof rec.pageId === "string" && /^@?p\d+$/i.test(rec.pageId)) {
+        entryByPageId.set(rec.pageId.replace(/^@/, "").toLowerCase(), entryId);
       }
-      const d = e.message.details;
-      if (d && typeof d === "object") {
-        if (typeof d.pageId === "string" && /^@?p\d+$/i.test(d.pageId)) {
-          entryByPageId.set(d.pageId.replace(/^@/, "").toLowerCase(), e.id);
-        }
-        if (Array.isArray(d.pageIds)) {
-          for (const raw of d.pageIds) {
-            if (typeof raw === "string" && /^@?p\d+$/i.test(raw)) {
-              entryByPageId.set(raw.replace(/^@/, "").toLowerCase(), e.id);
-            }
+      if (Array.isArray(rec.pageIds)) {
+        for (const raw of rec.pageIds) {
+          if (typeof raw === "string" && /^@?p\d+$/i.test(raw)) {
+            entryByPageId.set(raw.replace(/^@/, "").toLowerCase(), entryId);
           }
         }
       }
+    };
+    for (const e of entries) {
+      if (!e.id) continue;
+      if (e.type === "custom_message") {
+        indexDetailsPages(e.details, e.id);
+        continue;
+      }
+      if (e.type !== "message" || e.message?.role !== "toolResult") continue;
+      if (typeof e.message.toolCallId === "string" && e.message.toolCallId) {
+        entryByCallId.set(e.message.toolCallId, e.id);
+      }
+      indexDetailsPages(e.message.details, e.id);
     }
 
     for (const [id, meta] of this.metaById) {
@@ -276,9 +296,17 @@ export class PageStore {
     visibleEntryIds: ReadonlySet<string> | null,
     hiddenIds: ReadonlySet<string>,
     handedOffPageIds?: ReadonlySet<string>,
+    activeCallId?: string | null,
   ): boolean {
     if (meta.sourceEntryId && hiddenIds.has(meta.sourceEntryId)) return false;
-    if (meta.pinned || !meta.sourceEntryId || !visibleEntryIds) return true;
+    if (meta.pinned || !visibleEntryIds) return true;
+    if (!meta.sourceEntryId) {
+      if (meta.sourceCallId && meta.sourceCallId.endsWith(":post")) {
+        if (activeCallId && meta.sourceCallId === `${activeCallId}:post`) return true;
+        return Boolean(handedOffPageIds?.has(meta.id));
+      }
+      return true;
+    }
     if (handedOffPageIds?.has(meta.id)) return true;
     return visibleEntryIds.has(meta.sourceEntryId);
   }
@@ -289,10 +317,11 @@ export class PageStore {
     visibleEntryIds: ReadonlySet<string> | null = null,
     hiddenIds: ReadonlySet<string> = new Set(),
     handedOffPageIds?: ReadonlySet<string>,
+    activeCallId?: string | null,
   ): PageReadResult {
     const id = normalizePageId(idOrRef);
     const rec = this.loadRecord(id);
-    if (!rec || !this.isVisible(rec, visibleEntryIds, hiddenIds, handedOffPageIds)) {
+    if (!rec || !this.isVisible(rec, visibleEntryIds, hiddenIds, handedOffPageIds, activeCallId)) {
       throw Object.assign(new Error(`Page "${idOrRef}" not found or not visible on this branch`), {
         code: "ENOENT",
         toolName: "page",
@@ -343,10 +372,10 @@ export class PageStore {
     };
   }
 
-  list(visibleEntryIds: ReadonlySet<string> | null = null, hiddenIds: ReadonlySet<string> = new Set(), handedOffPageIds?: ReadonlySet<string>): PageMeta[] {
+  list(visibleEntryIds: ReadonlySet<string> | null = null, hiddenIds: ReadonlySet<string> = new Set(), handedOffPageIds?: ReadonlySet<string>, activeCallId?: string | null): PageMeta[] {
     this.ensureLoaded();
     return [...this.metaById.values()]
-      .filter((m) => this.isVisible(m, visibleEntryIds, hiddenIds, handedOffPageIds))
+      .filter((m) => this.isVisible(m, visibleEntryIds, hiddenIds, handedOffPageIds, activeCallId))
       .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt - a.createdAt);
   }
 

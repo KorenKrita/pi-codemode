@@ -81,6 +81,7 @@ import {
 import {
   EffectLedger,
   classifyImmediateToolError,
+  formatLedgerEntries,
   redactLedgerDetail,
   sliceCodePointsAtOffsets,
   type EffectLedgerEntry,
@@ -184,6 +185,19 @@ export interface CodemodeCellFacts {
   answers?: Array<{ question: string; answer: string }>;
 }
 
+export interface BarrierPostResult {
+  tool: string;
+  callKey: string;
+  ok: boolean;
+  hasContent: boolean;
+  text: string;
+  images?: Array<{ data: string; mimeType: string }>;
+  pageIds?: string[];
+  verifiedEffects?: VerifiedEffects;
+  errorKind?: CellExecResult["errorKind"];
+  errorCode?: string;
+}
+
 export interface RunCodemodeCellResult {
   ok: boolean;
   skippedByLatch?: boolean;
@@ -192,6 +206,8 @@ export interface RunCodemodeCellResult {
   ledger: EffectLedgerEntry[];
   outputs: CellOutputEvent[];
   terminalControl?: { kind: TerminalControlKind; outcome: TerminalControlOutcome };
+  barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean };
+  postBarrier?: BarrierPostResult;
   jobPending?: { jobIds: string[] };
   recycleRequested: boolean;
   argRepairNotices?: ArgRepairNotice[];
@@ -229,10 +245,13 @@ function pushRecentBounded(list: string[], item: string, max: number): void {
   if (list.length > max) list.splice(0, list.length - max);
 }
 
+type BarrierSegment = "pre" | "post";
+
 interface PreparedModify {
   filePath: string;
   preBytes: Buffer;
   preHash: string;
+  seg: BarrierSegment;
 }
 
 interface ShellBuilderConfig {
@@ -295,13 +314,15 @@ export class CellRunner {
 
     const admission = new CellAdmissionController();
     const cellAbort = new AbortController();
+    // BarrierSegment declared at module scope
     const ledger = new EffectLedger();
-    const images: Array<{ data: string; mimeType: string }> = [];
-    const argRepairNotices: ArgRepairNotice[] = [];
+    const ledgerSegmentById = new Map<string, BarrierSegment>();
+    const images: Array<{ data: string; mimeType: string; seg: BarrierSegment }> = [];
+    const argRepairNotices: Array<{ notice: ArgRepairNotice; seg: BarrierSegment }> = [];
     let argRepairAttempts = 0;
     let lastFailedToolName: string | undefined;
     let lastFailedErrorCode: string | undefined;
-    const failedBashLogs = new Map<string, { path: string; wrapped: boolean }>();
+    const failedBashLogs = new Map<string, { path: string; wrapped: boolean; seg: BarrierSegment }>();
     const localQuietJobIds = new Set<string>();
     const markQuietJob = (jobId: string): void => {
       localQuietJobIds.add(jobId);
@@ -316,23 +337,70 @@ export class CellRunner {
 
     const adapters = this.deps.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
     let pendingTerminal: { kind: TerminalControlKind; adapter?: ToolAdapterSpec; args: unknown[] } | null = null;
+    interface ActiveBarrierState {
+      tool: string;
+      callKey: string;
+      preserveVm: boolean;
+      outputIndex: number;
+      prePageIds: Set<string>;
+      resultValue: unknown;
+    }
+    let barrierState: ActiveBarrierState | null = null;
+    let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
+    const currentSegment = (): BarrierSegment => (barrierState !== null ? "post" : "pre");
+    const origLedgerStart = ledger.start.bind(ledger);
+    const startLedgerInSeg = (inp: Parameters<EffectLedger["start"]>[0], seg: BarrierSegment): string => {
+      const id = origLedgerStart(inp);
+      ledgerSegmentById.set(id, seg);
+      return id;
+    };
+    ledger.start = (inp) => startLedgerInSeg(inp, currentSegment());
+    const origLedgerNotStarted = ledger.recordNotStarted.bind(ledger);
+    const recordNotStartedInSeg = (
+      inp: Parameters<EffectLedger["recordNotStarted"]>[0],
+      seg: BarrierSegment,
+    ): EffectLedgerEntry => {
+      const entry = origLedgerNotStarted(inp);
+      ledgerSegmentById.set(entry.id, seg);
+      return entry;
+    };
+    ledger.recordNotStarted = (inp) => recordNotStartedInSeg(inp, currentSegment());
     let jobPendingSeal = false;
     let sealedWaitForMs = defaultWaitForMs;
     let recycleRequested = false;
 
     const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
-    const factFiles: string[] = [];
-    const factSkills: string[] = [];
-    const factCommits: string[] = [];
-    const factAnswers: Array<{ question: string; answer: string }> = [];
+    const factFiles: Array<{ value: string; seg: BarrierSegment }> = [];
+    const factSkills: Array<{ value: string; seg: BarrierSegment }> = [];
+    const factCommits: Array<{ value: string; seg: BarrierSegment }> = [];
+    const factAnswers: Array<{ question: string; answer: string; seg: BarrierSegment }> = [];
+    const pushSegmentedFact = (
+      list: Array<{ value: string; seg: BarrierSegment }>,
+      value: string,
+      seg: BarrierSegment,
+      max: number,
+    ): void => {
+      const idx = list.findIndex((item) => item.value === value && item.seg === seg);
+      if (idx >= 0) list.splice(idx, 1);
+      list.push({ value, seg });
+      let countForSeg = 0;
+      for (const item of list) if (item.seg === seg) countForSeg++;
+      while (countForSeg > max) {
+        const dropIdx = list.findIndex((item) => item.seg === seg);
+        if (dropIdx < 0) break;
+        list.splice(dropIdx, 1);
+        countForSeg--;
+      }
+    };
     const touchedPaths = new Set<string>();
-    const verifiedWrites: VerifiedWriteReceipt[] = [];
-    const verifiedCommands: VerifiedCommandReceipt[] = [];
+    const verifiedWrites: Array<{ receipt: VerifiedWriteReceipt; seg: BarrierSegment }> = [];
+    const verifiedCommands: Array<{ receipt: VerifiedCommandReceipt; seg: BarrierSegment }> = [];
     const emitVerifiedEffects = () => {};
-    const buildVerifiedEffects = (): VerifiedEffects | undefined =>
-      verifiedWrites.length > 0 || verifiedCommands.length > 0
-        ? { toolCallId, writes: [...verifiedWrites], commands: [...verifiedCommands] }
-        : undefined;
+    const buildVerifiedEffects = (seg?: BarrierSegment): VerifiedEffects | undefined => {
+      const writes = (seg ? verifiedWrites.filter((w) => w.seg === seg) : verifiedWrites).map((w) => w.receipt);
+      const commands = (seg ? verifiedCommands.filter((c) => c.seg === seg) : verifiedCommands).map((c) => c.receipt);
+      return writes.length > 0 || commands.length > 0 ? { toolCallId, writes, commands } : undefined;
+    };
     const staleGen = this.deps.staleTracker?.generation;
 
     const recordSucceededFact = async (
@@ -341,7 +409,8 @@ export class CellRunner {
       outcome: NestedToolOutcome,
       okStatus: "ok" | "detached" | "killed",
       exitCode: number | null | undefined,
-      runOpts?: { quiet?: boolean },
+      runOpts: { quiet?: boolean } | undefined,
+      seg: BarrierSegment,
     ): Promise<void> => {
       const argRec =
         toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)
@@ -363,7 +432,7 @@ export class CellRunner {
             : argPath ?? snapPath ?? detailsPath ?? scPath;
       if (FACT_EDIT_TOOLS.has(toolName) && rawPath && rawPath.trim()) {
         const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
-        pushRecentBounded(factFiles, safePath, FACT_MAX_FILES);
+        pushSegmentedFact(factFiles, safePath, seg, FACT_MAX_FILES);
         touchedPaths.add(safePath);
         const writeHash =
           typeof outcome.structuredContent?.hash === "string"
@@ -379,12 +448,15 @@ export class CellRunner {
           if (canonicalKey) touchedPaths.add(canonicalKey);
         }
         const wOp: VerifiedWriteReceipt["op"] = toolName === "edit" ? "edit" : "write";
-        verifiedWrites.push({ op: wOp, path: safePath, ...(writeHash && writeHash !== ABSENT_PREIMAGE ? { sha256: writeHash } : {}) });
+        verifiedWrites.push({
+          seg,
+          receipt: { op: wOp, path: safePath, ...(writeHash && writeHash !== ABSENT_PREIMAGE ? { sha256: writeHash } : {}) },
+        });
         emitVerifiedEffects();
       } else if (toolName === "read" && rawPath && rawPath.trim()) {
         const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
         if (/(^|\/)SKILL\.md$/.test(rawPath)) {
-          pushRecentBounded(factSkills, safePath, FACT_MAX_FILES);
+          pushSegmentedFact(factSkills, safePath, seg, FACT_MAX_FILES);
         }
         touchedPaths.add(safePath);
         const readHash =
@@ -413,12 +485,15 @@ export class CellRunner {
           ? String(typeof sc?.output === "string" ? sc.output : outcome.text).trim().split(/\r?\n/).filter((l) => l.trim()).slice(-2).join(" | ")
           : "";
         verifiedCommands.push({
-          cmd: isQuiet ? "[quiet command]" : redactLedgerDetail(rawCmd, 140),
-          state: cmdState,
-          exitCode: cmdState === "exited" && typeof effectiveExit === "number" ? effectiveExit : null,
-          ...(jobId ? { jobId } : {}),
-          ...(isQuiet ? { quiet: true } : {}),
-          ...(okOutRaw ? { errTail: redactLedgerDetail(okOutRaw, 180) } : {}),
+          seg,
+          receipt: {
+            cmd: isQuiet ? "[quiet command]" : redactLedgerDetail(rawCmd, 140),
+            state: cmdState,
+            exitCode: cmdState === "exited" && typeof effectiveExit === "number" ? effectiveExit : null,
+            ...(jobId ? { jobId } : {}),
+            ...(isQuiet ? { quiet: true } : {}),
+            ...(okOutRaw ? { errTail: redactLedgerDetail(okOutRaw, 180) } : {}),
+          },
         });
         emitVerifiedEffects();
         if (isQuiet || okStatus !== "ok") return;
@@ -439,26 +514,41 @@ export class CellRunner {
               : outcome.text;
           for (const m of rawOut.matchAll(FACT_GIT_COMMIT_LINE)) {
             const line = redactLedgerDetail(`${m[2]} ${m[3]} (${m[1]})`, 200);
-            pushRecentBounded(factCommits, line, FACT_MAX_COMMITS);
+            pushSegmentedFact(factCommits, line, seg, FACT_MAX_COMMITS);
           }
         }
       }
     };
 
-    const buildFacts = (): CodemodeCellFacts | undefined => {
+    const buildFacts = (seg?: BarrierSegment): CodemodeCellFacts | undefined => {
+      const files: string[] = [];
+      for (const item of factFiles) {
+        if (!seg || item.seg === seg) pushRecentBounded(files, item.value, FACT_MAX_FILES);
+      }
+      const skills: string[] = [];
+      for (const item of factSkills) {
+        if (!seg || item.seg === seg) pushRecentBounded(skills, item.value, FACT_MAX_FILES);
+      }
+      const commits: string[] = [];
+      for (const item of factCommits) {
+        if (!seg || item.seg === seg) pushRecentBounded(commits, item.value, FACT_MAX_COMMITS);
+      }
+      const answers = (seg ? factAnswers.filter((a) => a.seg === seg) : factAnswers)
+        .slice(-FACT_MAX_ANSWERS)
+        .map(({ question, answer }) => ({ question, answer }));
       if (
-        factFiles.length === 0 &&
-        factSkills.length === 0 &&
-        factCommits.length === 0 &&
-        factAnswers.length === 0
+        files.length === 0 &&
+        skills.length === 0 &&
+        commits.length === 0 &&
+        answers.length === 0
       ) {
         return undefined;
       }
       return {
-        ...(factFiles.length > 0 ? { files: [...factFiles] } : {}),
-        ...(factSkills.length > 0 ? { skills: [...factSkills] } : {}),
-        ...(factCommits.length > 0 ? { commits: [...factCommits] } : {}),
-        ...(factAnswers.length > 0 ? { answers: [...factAnswers] } : {}),
+        ...(files.length > 0 ? { files } : {}),
+        ...(skills.length > 0 ? { skills } : {}),
+        ...(commits.length > 0 ? { commits } : {}),
+        ...(answers.length > 0 ? { answers } : {}),
       };
     };
 
@@ -475,8 +565,15 @@ export class CellRunner {
         ...(extra ?? {}),
       });
 
-    const failLedger = (toolName: string, op: string, msg: string, code?: string, extra?: Record<string, unknown>): Error => {
-      const eff = ledger.start({ toolName, op });
+    const failLedger = (
+      toolName: string,
+      op: string,
+      msg: string,
+      code?: string,
+      extra?: Record<string, unknown>,
+      seg?: BarrierSegment,
+    ): Error => {
+      const eff = seg ? startLedgerInSeg({ toolName, op }, seg) : ledger.start({ toolName, op });
       ledger.finish(eff, { status: "failed", detail: msg });
       return taggedError(msg, code, toolName, false, extra);
     };
@@ -595,10 +692,11 @@ export class CellRunner {
       args: unknown,
       overrideSignal?: AbortSignal,
       extraOpts?: unknown,
-      runOpts?: { suppressImageAttach?: boolean; ledgerDetailOverride?: string; quiet?: boolean },
+      runOpts?: { suppressImageAttach?: boolean; ledgerDetailOverride?: string; quiet?: boolean; segmentOverride?: BarrierSegment },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
-      const effectId = ledger.start({ toolName, op });
+      const initiatedSeg = runOpts?.segmentOverride ?? currentSegment();
+      const effectId = startLedgerInSeg({ toolName, op }, initiatedSeg);
       const effectiveSignal = overrideSignal ?? signal;
       const toolSchema = this.deps.nestedTools.getToolSchema(toolName);
       const normalizedArgs = toolSchema?.parameters
@@ -634,7 +732,7 @@ export class CellRunner {
       }
 
       if (outcome.images?.length && !runOpts?.suppressImageAttach) {
-        images.push(...outcome.images);
+        for (const img of outcome.images) images.push({ ...img, seg: initiatedSeg });
       }
 
       if (!outcome.isError) {
@@ -676,7 +774,7 @@ export class CellRunner {
         });
         const rawExitCode =
           exitCode !== undefined ? exitCode : sc?.exitCode === null ? null : undefined;
-        await recordSucceededFact(toolName, normalizedArgs, outcome, okStatus, rawExitCode, runOpts);
+        await recordSucceededFact(toolName, normalizedArgs, outcome, okStatus, rawExitCode, runOpts, initiatedSeg);
         return outcome;
       }
 
@@ -764,7 +862,7 @@ export class CellRunner {
                 const reason = effectiveSignal?.aborted
                   ? "Operation aborted during arg-repair"
                   : `skipped: cell admission closed during arg-repair (${admission.closeDetail ?? admission.closeReason})`;
-                ledger.recordNotStarted({ toolName, op: `${op}:repaired`, detail: reason });
+                recordNotStartedInSeg({ toolName, op: `${op}:repaired`, detail: reason }, initiatedSeg);
                 recordRepairTel("aborted", reason);
                 throw new Error(reason);
               }
@@ -776,14 +874,17 @@ export class CellRunner {
                 retryAdvice: "safe_retry",
                 detail: `arg-repair (${repair.elapsedMs}ms) -> auto-replaying read-only tool`,
               });
-              const replayEffectId = ledger.start({ toolName, op: `${op}:repaired` });
+              const replayEffectId = startLedgerInSeg({ toolName, op: `${op}:repaired` }, initiatedSeg);
               argRepairNotices.push({
-                toolName,
-                changes: safeChanges,
-                sentSummary,
-                usedSummary,
-                elapsedMs: repair.elapsedMs,
-                classificationSource: repair.classificationSource ?? "llm",
+                seg: initiatedSeg,
+                notice: {
+                  toolName,
+                  changes: safeChanges,
+                  sentSummary,
+                  usedSummary,
+                  elapsedMs: repair.elapsedMs,
+                  classificationSource: repair.classificationSource ?? "llm",
+                },
               });
               let replayOutcome: NestedToolOutcome;
               try {
@@ -805,7 +906,7 @@ export class CellRunner {
                 throw new Error(annotatedMsg);
               }
               if (replayOutcome.images?.length && !runOpts?.suppressImageAttach) {
-                images.push(...replayOutcome.images);
+                for (const img of replayOutcome.images) images.push({ ...img, seg: initiatedSeg });
               }
               if (!replayOutcome.isError) {
                 const baseDetail = runOpts?.ledgerDetailOverride ?? redactLedgerDetail(replayOutcome.text, 120);
@@ -819,7 +920,7 @@ export class CellRunner {
                   replayOutcome.structuredContent?.exitCode === null
                     ? (replayOutcome.structuredContent.exitCode as number | null)
                     : undefined;
-                await recordSucceededFact(toolName, repair.repairedArgs, replayOutcome, "ok", replayExit, runOpts);
+                await recordSucceededFact(toolName, repair.repairedArgs, replayOutcome, "ok", replayExit, runOpts, initiatedSeg);
                 return replayOutcome;
               }
               const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
@@ -940,12 +1041,15 @@ export class CellRunner {
           ? String(errText).trim().split(/\r?\n/).filter((l) => l.trim()).slice(0, 3).join(" | ")
           : "";
         verifiedCommands.push({
-          cmd: isQuietErr ? "[quiet command]" : redactLedgerDetail(rawCmdErr, 140),
-          state: wasKilled ? "killed" : errExit !== null ? "exited" : "unknown",
-          exitCode: wasKilled ? null : errExit,
-          ...(errJobId ? { jobId: errJobId } : {}),
-          ...(isQuietErr ? { quiet: true } : {}),
-          ...(errOutRaw ? { errTail: redactLedgerDetail(errOutRaw, 180) } : {}),
+          seg: initiatedSeg,
+          receipt: {
+            cmd: isQuietErr ? "[quiet command]" : redactLedgerDetail(rawCmdErr, 140),
+            state: wasKilled ? "killed" : errExit !== null ? "exited" : "unknown",
+            exitCode: wasKilled ? null : errExit,
+            ...(errJobId ? { jobId: errJobId } : {}),
+            ...(isQuietErr ? { quiet: true } : {}),
+            ...(errOutRaw ? { errTail: redactLedgerDetail(errOutRaw, 180) } : {}),
+          },
         });
         emitVerifiedEffects();
         const isQuietBash = Boolean(runOpts?.quiet || (normalizedArgs && typeof normalizedArgs === "object" && (normalizedArgs as Record<string, unknown>).quiet === true));
@@ -1021,7 +1125,7 @@ export class CellRunner {
           }
         }
         if (!isQuietBash && failedJobId && typeof rec.outputLogPath === "string" && rec.truncated === true) {
-          failedBashLogs.set(failedJobId, { path: rec.outputLogPath, wrapped: Boolean(rec.logWrapped) });
+          failedBashLogs.set(failedJobId, { path: rec.outputLogPath, wrapped: Boolean(rec.logWrapped), seg: initiatedSeg });
         }
       }
       throw structuredErr;
@@ -1178,6 +1282,98 @@ export class CellRunner {
       return new Promise<never>(() => {});
     };
 
+    const runBarrierControl = async (
+      callKey: string,
+      callArgs: unknown[],
+      adapter: ToolAdapterSpec,
+      rawToolArgs?: unknown,
+      callMeta?: { callId: string; hostReqId?: number },
+    ): Promise<unknown> => {
+      checkAdmission(adapter.tool, callKey);
+      if (barrierState !== null) {
+        throw Object.assign(
+          new Error(`Barrier control "${callKey}" cannot be called more than once in the same cell`),
+          { code: "BARRIER_ALREADY_CROSSED", toolName: callKey },
+        );
+      }
+      if (barrierSlot !== null) {
+        const firstOutcome = await barrierSlot.settled;
+        if (firstOutcome === "crossed") {
+          throw Object.assign(
+            new Error(`Barrier control "${callKey}" cannot be called more than once in the same cell`),
+            { code: "BARRIER_ALREADY_CROSSED", toolName: callKey },
+          );
+        }
+        throw Object.assign(
+          new Error(`Barrier control "${callKey}" aborted because an earlier barrier call failed`),
+          { code: "BARRIER_ABORTED", toolName: callKey },
+        );
+      }
+      let resolveSlot!: (status: "crossed" | "failed") => void;
+      const settled = new Promise<"crossed" | "failed">((r) => {
+        resolveSlot = r;
+      });
+      barrierSlot = { settled };
+      try {
+        if (adapter.kind !== "barrier") {
+          throw Object.assign(
+            new Error(`Barrier control "${callKey}" is not configured or has been disabled`),
+            { code: "TOOL_NOT_FOUND", toolName: callKey },
+          );
+        }
+        const hooks = this.deps.nestedTools.getValidationHooks(adapter.tool);
+        if (!hooks.exists) {
+          throw Object.assign(
+            new Error(`Tool "${adapter.tool}" is not available in this environment`),
+            { code: "TOOL_NOT_FOUND", toolName: callKey },
+          );
+        }
+        let toolArgs: unknown;
+        if (rawToolArgs !== undefined) {
+          toolArgs = rawToolArgs;
+        } else {
+          const schemaObj = this.deps.nestedTools.getToolSchema(adapter.tool)?.parameters as
+            | { properties?: Record<string, unknown> }
+            | undefined;
+          const schemaProps =
+            schemaObj?.properties && typeof schemaObj.properties === "object"
+              ? new Set(Object.keys(schemaObj.properties))
+              : undefined;
+          toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps);
+        }
+        // Run barrier tool mid-cell; on failure, abort the cell host-side before resuming guest so catch cannot swallow it.
+        const outcome = await runNestedTool(adapter.tool, callKey, toolArgs);
+        const preserveVm = outcome.details?.preserveVm === true;
+        // Latch sibling tool calls in the same assistant turn without sealing this cell.
+        if (assistantEntryId) {
+          this.deps.batchLatch.latch(assistantEntryId, callKey, toolCallId);
+        }
+        const mark = await this.deps.vm.markBarrierCross({ clearVm: !preserveVm, barrierHostReqId: callMeta?.hostReqId });
+        const resultValue = unwrapToolOutcome(outcome);
+        barrierState = {
+          tool: adapter.tool,
+          callKey,
+          preserveVm,
+          outputIndex: mark.marked ? mark.outputIndex : 0,
+          prePageIds: new Set(createdPageIds),
+          resultValue,
+        };
+        resolveSlot("crossed");
+        return resultValue;
+      } catch (err) {
+        resolveSlot("failed");
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errCode =
+          err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string"
+            ? (err as { code: string }).code
+            : undefined;
+        admission.close("terminal_control", `barrier failed: ${callKey}`);
+        cancelAllTimers();
+        await this.deps.vm.abortCurrentCell(errMsg, { errorCode: errCode, errorKind: "host_error", callId: callMeta?.callId }).catch(() => {});
+        throw err;
+      }
+    };
+
     const cancelAllTimers = (): void => {
       for (const t of activeTimers) clearTimeout(t);
       activeTimers.clear();
@@ -1192,7 +1388,7 @@ export class CellRunner {
     }
 
     this.deps.vm.setOutputListener(this.deps.onOutput);
-    this.deps.vm.setBridge(async (op: string, args: unknown[]) => {
+    this.deps.vm.setBridge(async (op: string, args: unknown[], callMeta) => {
       const dispatchAdapterGlobal = async (callKey: string, callArgs: unknown[]): Promise<unknown> => {
         const adapter = findAdapterByCallKey(callKey, adapters);
         if (!adapter) {
@@ -1203,6 +1399,9 @@ export class CellRunner {
         }
         if (adapter.kind === "terminal") {
           return triggerTerminalControl(callKey, callArgs, adapter);
+        }
+        if (adapter.kind === "barrier") {
+          return runBarrierControl(callKey, callArgs, adapter, undefined, callMeta);
         }
         const schemaObj = this.deps.nestedTools.getToolSchema(adapter.tool)?.parameters as
           | { properties?: Record<string, unknown> }
@@ -1278,10 +1477,14 @@ export class CellRunner {
           }
           // Generic tools.<terminal> calls MUST route through the full terminal-control lifecycle
           // (admission close + batch latch + abandon in-flight + cell seal + post-seal execution).
-          const terminalAdapter = findAdapterByTool(toolName, adapters);
-          if (terminalAdapter?.kind === "terminal") {
-            const termKind: TerminalControlKind = adapterCallKey(terminalAdapter);
-            return triggerTerminalControl(termKind, [toolArgs], terminalAdapter);
+          const boundAdapter = findAdapterByTool(toolName, adapters);
+          if (boundAdapter?.kind === "terminal") {
+            const termKind: TerminalControlKind = adapterCallKey(boundAdapter);
+            return triggerTerminalControl(termKind, [toolArgs], boundAdapter);
+          }
+          if (boundAdapter?.kind === "barrier") {
+            const barrierKey = adapterCallKey(boundAdapter);
+            return runBarrierControl(barrierKey, [toolArgs], boundAdapter, toolArgs, callMeta);
           }
           const outcome = await runNestedTool(toolName, "tool", toolArgs, undefined, extraOpts);
           if (
@@ -1599,6 +1802,7 @@ export class CellRunner {
 
         case "modify_prepare": {
           checkAdmission("modify", "modify_prepare");
+          const initiatedSeg = currentSegment();
           const filePath = String(args[0] ?? "");
           if (
             !this.deps.nestedTools.isOwnFileOverrideActive("write") ||
@@ -1615,14 +1819,14 @@ export class CellRunner {
             const readSig = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
             readOutcome = await this.deps.nestedTools.executeTool("read", { path: filePath }, readSig);
           } catch (err) {
-            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            const eff = startLedgerInSeg({ toolName: "modify", op: "modify" }, initiatedSeg);
             const msg = err instanceof Error ? err.message : String(err);
             ledger.finish(eff, { status: "failed", detail: msg });
             if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "modify" });
             throw err;
           }
           if (readOutcome.isError) {
-            const eff = ledger.start({ toolName: "modify", op: "modify" });
+            const eff = startLedgerInSeg({ toolName: "modify", op: "modify" }, initiatedSeg);
             const detail = readOutcome.text || `Cannot modify "${filePath}": read denied or failed`;
             const dCode = readOutcome.details?.code ?? readOutcome.structuredContent?.code;
             const code = typeof dCode === "string"
@@ -1637,10 +1841,10 @@ export class CellRunner {
             throw Object.assign(new Error(msg), { ...(code ? { code } : {}), toolName: "modify" });
           }
           if (readOutcome.images?.length) {
-            throw failLedger("modify", "modify", `Cannot modify "${filePath}": file is a binary image, not UTF-8 text`, "INVALID_ENCODING");
+            throw failLedger("modify", "modify", `Cannot modify "${filePath}": file is a binary image, not UTF-8 text`, "INVALID_ENCODING", undefined, initiatedSeg);
           }
           if (!readOutcome.structuredContent || typeof readOutcome.structuredContent.content !== "string") {
-            throw failLedger("modify", "modify", `Fail-closed modify("${filePath}"): read tool did not return structuredContent.content.`, "BACKEND_UNSUPPORTED");
+            throw failLedger("modify", "modify", `Fail-closed modify("${filePath}"): read tool did not return structuredContent.content.`, "BACKEND_UNSUPPORTED", undefined, initiatedSeg);
           }
           const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const preBytes = Buffer.from(readOutcome.structuredContent.content, "utf8");
@@ -1663,7 +1867,7 @@ export class CellRunner {
             throw err;
           }
           const prepareId = randomUUID();
-          preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash });
+          preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash, seg: initiatedSeg });
           return { prepareId, lfText: lfView };
         }
 
@@ -1688,12 +1892,19 @@ export class CellRunner {
           const nextText = nextBytes.toString("utf8");
           let outcome: NestedToolOutcome;
           try {
-            outcome = await runNestedTool("write", "modify", {
-              path: filePath,
-              content: nextText,
-              expectedHash: prep.preHash,
-              ...(this.deps.nestedTools.isOwnFileOverrideActive("write") ? { mutationOp: "modify" } : {}),
-            });
+            outcome = await runNestedTool(
+              "write",
+              "modify",
+              {
+                path: filePath,
+                content: nextText,
+                expectedHash: prep.preHash,
+                ...(this.deps.nestedTools.isOwnFileOverrideActive("write") ? { mutationOp: "modify" } : {}),
+              },
+              undefined,
+              undefined,
+              { segmentOverride: prep.seg },
+            );
           } catch (err) {
             if (err && typeof err === "object" && (err as { toolName?: unknown }).toolName === "write") {
               (err as { toolName: string }).toolName = "modify";
@@ -1739,8 +1950,9 @@ export class CellRunner {
               toolName: "trash",
             });
           }
+          const trashSeg = currentSegment();
           const abs = resolvePath(filePath);
-          const eff = ledger.start({ toolName: "trash", op: "trash" });
+          const eff = startLedgerInSeg({ toolName: "trash", op: "trash" }, trashSeg);
           const entryExists = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
           if (!entryExists(abs)) {
             if (opts?.ignoreMissing === true) {
@@ -1762,7 +1974,7 @@ export class CellRunner {
             touchedPaths.add(canonicalTrashPath);
             const removed = await this.deps.staleTracker?.recordDeleted(canonicalTrashPath, staleGen);
             if (removed) for (const k of removed) touchedPaths.add(k);
-            verifiedWrites.push({ op: "trash", path: canonicalTrashPath });
+            verifiedWrites.push({ seg: trashSeg, receipt: { op: "trash", path: canonicalTrashPath } });
             emitVerifiedEffects();
             ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
             return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
@@ -1780,6 +1992,7 @@ export class CellRunner {
 
         // ---- Privacy-Aligned Multi-Step Undo (undoToken zero-leak) ----
         case "undo": {
+          const undoSeg = currentSegment();
           const filePath = String(args[0] ?? "");
           const steps = Number(args[1] ?? 1);
           if (!this.deps.nestedTools.isOwnFileOverrideActive("write")) {
@@ -1833,7 +2046,10 @@ export class CellRunner {
           const post = deleted ? null : await readLocalFileWithHash(abs);
           const fmt = post && post.exists && post.bytes ? inspectTextFormatIfUtf8(post.bytes) : null;
           const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
-          verifiedWrites.push({ op: "undo", path: abs, ...(restoredHash && restoredHash !== ABSENT_PREIMAGE ? { sha256: restoredHash } : {}) });
+          verifiedWrites.push({
+            seg: undoSeg,
+            receipt: { op: "undo", path: abs, ...(restoredHash && restoredHash !== ABSENT_PREIMAGE ? { sha256: restoredHash } : {}) },
+          });
           emitVerifiedEffects();
           return {
             undone: steps,
@@ -2425,7 +2641,7 @@ export class CellRunner {
               `image() decoded bytes are not a valid complete ${mimeType} image (refusing to attach corrupt or truncated image data)`,
             );
           }
-          images.push({ mimeType, data: cleanB64 });
+          images.push({ mimeType, data: cleanB64, seg: currentSegment() });
           ledger.finish(eff, { status: "ok", detail: `attached ${mimeType}` });
           return { attached: true, mimeType };
         }
@@ -2468,14 +2684,22 @@ export class CellRunner {
         case "page_read": {
           if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
           const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
-          return this.deps.pageStore.read(String(args[0] ?? ""), (args[1] as PageReadOpts | undefined) ?? {}, vis.visibleEntryIds, vis.hiddenIds, vis.handedOffPageIds);
+          return this.deps.pageStore.read(
+            String(args[0] ?? ""),
+            (args[1] as PageReadOpts | undefined) ?? {},
+            vis.visibleEntryIds,
+            vis.hiddenIds,
+            vis.handedOffPageIds,
+            toolCallId,
+          );
         }
         case "page_put": {
           checkAdmission("page", "page.put");
           if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
+          const pageSeg = currentSegment();
           const meta: PageMeta = this.deps.pageStore.put(args[0], {
             label: typeof args[1] === "string" ? args[1] : undefined,
-            sourceCallId: toolCallId,
+            sourceCallId: pageSeg === "post" ? `${toolCallId}:post` : toolCallId,
           });
           createdPageIds.add(meta.id);
           return meta;
@@ -2483,7 +2707,7 @@ export class CellRunner {
         case "page_list": {
           if (!this.deps.pageStore) return [];
           const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
-          return this.deps.pageStore.list(vis.visibleEntryIds, vis.hiddenIds, vis.handedOffPageIds);
+          return this.deps.pageStore.list(vis.visibleEntryIds, vis.hiddenIds, vis.handedOffPageIds, toolCallId);
         }
         case "page_pin": {
           checkAdmission("page", "page.pin");
@@ -2810,6 +3034,254 @@ export class CellRunner {
       });
     };
 
+    // Barrier control crossed mid-cell: partition pre-barrier (old branch) vs post-barrier (new branch)
+    // and isolate post-barrier errors so the host still commits the timeline crossing cleanly.
+    const charBudget =
+      cellExec.maxOutputTokens !== undefined && cellExec.maxOutputTokens > 0
+        ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
+        : DEFAULT_MAX_OUTPUT_CHARS;
+    const autoPageIfNeeded = (
+      text: string,
+      label: string,
+      sourceCallId: string,
+    ): { pageId?: string; pageHint?: string } => {
+      if (text.length <= charBudget || !this.deps.pageStore) return {};
+      const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(text);
+      try {
+        const meta = this.deps.pageStore.put(text, {
+          label,
+          sourceCallId,
+          truncatedUpstream: upstreamClipped,
+        });
+        createdPageIds.add(meta.id);
+        const scopeLabel = upstreamClipped ? "received output" : "full output";
+        return {
+          pageId: meta.id,
+          pageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`,
+        };
+      } catch {
+        return {};
+      }
+    };
+
+    const crossedBarrier = barrierState as ActiveBarrierState | null;
+    if (crossedBarrier && !signal?.aborted) {
+      const b = crossedBarrier;
+      const barrierOutputIdx = cellExec.barrierOutputIndex ?? b.outputIndex;
+      const preOutputs = cellExec.outputs.slice(0, barrierOutputIdx);
+      const postOutputs = cellExec.outputs.slice(barrierOutputIdx);
+      const preOutText = formatCellOutputs(preOutputs);
+      const postOutText = formatCellOutputs(postOutputs);
+
+      const preImages = images.filter((i) => i.seg === "pre").map(({ data, mimeType }) => ({ data, mimeType }));
+      const postImages = images.filter((i) => i.seg === "post").map(({ data, mimeType }) => ({ data, mimeType }));
+
+      const preLedgerEntries = ledgerEntries.filter((e) => (ledgerSegmentById.get(e.id) ?? "pre") === "pre");
+      const postLedgerEntries = ledgerEntries.filter((e) => ledgerSegmentById.get(e.id) === "post");
+
+      const preArgRepairs = argRepairNotices.filter((n) => n.seg === "pre").map((n) => n.notice);
+      const postArgRepairs = argRepairNotices.filter((n) => n.seg === "post").map((n) => n.notice);
+
+      const prePageIds = Array.from(b.prePageIds);
+      const postPageIdSet = new Set<string>();
+      for (const pid of createdPageIds) {
+        if (!b.prePageIds.has(pid)) postPageIdSet.add(pid);
+      }
+
+      const preVe = buildVerifiedEffects("pre");
+      const postVe = buildVerifiedEffects("post");
+
+      const barrierResultText =
+        b.resultValue === undefined
+          ? ""
+          : typeof b.resultValue === "string"
+            ? b.resultValue
+            : safeJsonStringify(b.resultValue);
+
+      const preSections: string[] = [];
+      if (preOutText) {
+        const prePaged = autoPageIfNeeded(
+          preOutText,
+          input.description?.trim() ? `${input.description.trim()} (pre-barrier)` : "pre-barrier-output",
+          toolCallId,
+        );
+        if (prePaged.pageId) prePageIds.push(prePaged.pageId);
+        preSections.push(boundGuestText(preOutText, cellExec.maxOutputTokens, false, prePaged.pageHint));
+      }
+      if (barrierResultText) preSections.push(barrierResultText);
+      if (preArgRepairs.length > 0) {
+        preSections.push(
+          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${preArgRepairs.map(formatArgRepairNotice).join("\n")}`,
+        );
+      }
+      const preText = preSections.join("\n\n") || "(barrier crossed)";
+
+      let postOk = cellExec.ok;
+      let postHasContent = false;
+      let postDeliveredText = "";
+      let postErrorKind: CellExecResult["errorKind"] | undefined;
+      let postErrorCode: string | undefined;
+      let terminalControlResult: { kind: TerminalControlKind; outcome: TerminalControlOutcome } | undefined;
+
+      if (pendingTerminal) {
+        const { kind, adapter, args } = pendingTerminal as {
+          kind: TerminalControlKind;
+          adapter?: ToolAdapterSpec;
+          args: unknown[];
+        };
+        const vars = await this.deps.vm.getVars().catch(() => []);
+        const termOutcome = await this.deps.onTerminalControl(
+          {
+            kind,
+            adapter,
+            args,
+            publishedOutputs: postOutputs,
+            ledgerEntries: postLedgerEntries,
+            vars,
+          },
+          signal,
+        );
+        terminalControlResult = { kind, outcome: termOutcome };
+        postOk = !termOutcome.isError;
+        postHasContent = true;
+        const postSections: string[] = [];
+        if (postOutText) postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+        postSections.push(termOutcome.text);
+        if (postArgRepairs.length > 0) {
+          postSections.push(
+            `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
+          );
+        }
+        const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
+        if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
+        postDeliveredText = postSections.join("\n\n");
+      } else if (jobPendingSeal) {
+        postOk = true;
+        postHasContent = true;
+        const postSections: string[] = [];
+        if (postOutText) postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+        postSections.push(
+          `job_pending: implicit observation budget (${sealedWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`,
+        );
+        if (postArgRepairs.length > 0) {
+          postSections.push(
+            `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
+          );
+        }
+        const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
+        if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
+        postDeliveredText = postSections.join("\n\n");
+      } else if (cellExec.ok) {
+        const isImplicitBarrierTailReturn =
+          cellExec.value === undefined || Boolean(cellExec.implicitBarrierTailReturn);
+
+        const postSections: string[] = [];
+        if (postOutText) postSections.push(postOutText);
+        if (!isImplicitBarrierTailReturn && cellExec.value !== undefined) {
+          postSections.push(
+            typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
+          );
+        }
+        if (postArgRepairs.length > 0) {
+          postSections.push(
+            `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
+          );
+        }
+        if (postSections.length === 0 && (postLedgerEntries.length > 0 || postVe !== undefined)) {
+          const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
+          if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
+        }
+        if (postSections.length > 0 || postImages.length > 0 || postPageIdSet.size > 0) {
+          postHasContent = true;
+          const postRawText = postSections.join("\n\n");
+          const postPaged = autoPageIfNeeded(
+            postRawText,
+            input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
+            `${toolCallId}:post`,
+          );
+          if (postPaged.pageId) postPageIdSet.add(postPaged.pageId);
+          postDeliveredText = postRawText
+            ? boundGuestText(postRawText, cellExec.maxOutputTokens, true, postPaged.pageHint)
+            : "";
+        }
+      } else {
+        postOk = false;
+        postHasContent = true;
+        postErrorKind = cellExec.errorKind;
+        postErrorCode = cellExec.errorCode;
+        const postSections: string[] = [];
+        if (postOutText) postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+        const rawErrMsg = cellExec.error ?? "unknown error";
+        const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(rawErrMsg);
+        const sourceSnippet = lineMatch
+          ? formatSourceSnippet(
+              Number(lineMatch[1]),
+              lineMatch[2] ? Number(lineMatch[2]) : undefined,
+              false,
+              cellExec.errorSnippetSource ?? source,
+            )
+          : "";
+        const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens, true);
+        const failedJobHeaderMatch = /^(?:Error:\s*)?Command failed \(job=([^,\n)]+)/.exec(rawErrMsg);
+        const failedJobId = failedJobHeaderMatch?.[1];
+        const logRec = failedJobId ? failedBashLogs.get(failedJobId) : undefined;
+        const matchedBashLog = logRec && logRec.seg === "post" ? logRec : undefined;
+        const logPathNote = matchedBashLog
+          ? `\n${matchedBashLog.wrapped ? "Rolled tail output log" : "Full output log"}: ${matchedBashLog.path}`
+          : "";
+        postSections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}`);
+        if (postArgRepairs.length > 0) {
+          postSections.push(
+            `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
+          );
+        }
+        const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
+        if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
+        postDeliveredText = postSections.join("\n\n");
+      }
+
+      const postPageIds = Array.from(postPageIdSet);
+      const postBarrier: BarrierPostResult = {
+        tool: b.tool,
+        callKey: b.callKey,
+        ok: postOk,
+        hasContent: postHasContent,
+        text: postDeliveredText,
+        ...(postImages.length > 0 ? { images: postImages } : {}),
+        ...(postPageIds.length > 0 ? { pageIds: postPageIds } : {}),
+        ...(postVe ? { verifiedEffects: postVe } : {}),
+        ...(postErrorKind ? { errorKind: postErrorKind } : {}),
+        ...(postErrorCode ? { errorCode: postErrorCode } : {}),
+      };
+
+      recordCellSummary({
+        ok: true,
+        text: preText,
+        truncated: preText.includes("[output truncated"),
+        jobPending: jobPendingSeal,
+        ...(terminalControlResult ? { terminalControl: terminalControlResult.kind } : {}),
+      });
+      const barrierFacts = buildFacts("pre");
+      return {
+        ok: true,
+        text: preText,
+        images: preImages,
+        ledger: preLedgerEntries,
+        outputs: preOutputs,
+        ...(terminalControlResult ? { terminalControl: terminalControlResult } : {}),
+        barrierCrossed: { tool: b.tool, callKey: b.callKey, preserveVm: b.preserveVm },
+        postBarrier,
+        ...(jobPendingSeal ? { jobPending: { jobIds: launchedJobIds } } : {}),
+        recycleRequested,
+        ...(preArgRepairs.length > 0 ? { argRepairNotices: preArgRepairs } : {}),
+        ...(barrierFacts ? { facts: barrierFacts } : {}),
+        ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
+        ...(preVe ? { verifiedEffects: preVe } : {}),
+        ...(prePageIds.length > 0 ? { pageIds: prePageIds } : {}),
+        cellExec,
+      };
+    }
+
     // Execute terminal control AFTER guest cell ends (still within outer codemode call, SPEC §1.2.3)
     if (pendingTerminal) {
       const { kind, adapter, args } = pendingTerminal as {
@@ -2832,30 +3304,17 @@ export class CellRunner {
       let autoPageId: string | undefined;
       const sections: string[] = [];
       if (outText) {
-        const termBudget =
-          cellExec.maxOutputTokens !== undefined && cellExec.maxOutputTokens > 0
-            ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
-            : DEFAULT_MAX_OUTPUT_CHARS;
-        let termPageHint: string | undefined;
-        if (!termOutcome.isError && outText.length > termBudget && this.deps.pageStore) {
-          const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(outText);
-          try {
-            const meta = this.deps.pageStore.put(outText, {
-              label: input.description?.trim() || "cell-output",
-              sourceCallId: toolCallId,
-              truncatedUpstream: upstreamClipped,
-            });
-            autoPageId = meta.id;
-            createdPageIds.add(meta.id);
-            const scopeLabel = upstreamClipped ? "received output" : "full output";
-            termPageHint = `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`;
-          } catch {}
-        }
-        sections.push(boundGuestText(outText, cellExec.maxOutputTokens, false, termPageHint));
+        const termPaged = !termOutcome.isError
+          ? autoPageIfNeeded(outText, input.description?.trim() || "cell-output", toolCallId)
+          : {};
+        autoPageId = termPaged.pageId;
+        sections.push(boundGuestText(outText, cellExec.maxOutputTokens, false, termPaged.pageHint));
       }
       sections.push(termOutcome.text);
-      if (argRepairNotices.length > 0) {
-        sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
+      const plainArgRepairs = argRepairNotices.map((n) => n.notice);
+      const plainImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
+      if (plainArgRepairs.length > 0) {
+        sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainArgRepairs.map(formatArgRepairNotice).join("\n")}`);
       }
       if (!termOutcome.isError) {
         const shadowNote = formatShadowedGlobalsNote();
@@ -2875,7 +3334,7 @@ export class CellRunner {
       if (!termOutcome.isError && Array.isArray(termOutcome.details?.answers)) {
         for (const a of termOutcome.details.answers as Array<{ question?: unknown; answer?: unknown }>) {
           if (typeof a?.question === "string" && typeof a?.answer === "string") {
-            factAnswers.push({ question: a.question, answer: a.answer });
+            factAnswers.push({ question: a.question, answer: a.answer, seg: "pre" });
             if (factAnswers.length > FACT_MAX_ANSWERS) factAnswers.shift();
           }
         }
@@ -2885,12 +3344,12 @@ export class CellRunner {
       return {
         ok: !termOutcome.isError,
         text: joined,
-        images,
+        images: plainImages,
         ledger: ledgerEntries,
         outputs: cellExec.outputs,
         terminalControl: { kind, outcome: termOutcome },
         recycleRequested,
-        ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
+        ...(plainArgRepairs.length > 0 ? { argRepairNotices: plainArgRepairs } : {}),
         ...(termFacts ? { facts: termFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         ...(termVe ? { verifiedEffects: termVe } : {}),
@@ -2904,8 +3363,10 @@ export class CellRunner {
       const sections: string[] = [];
       if (outText) sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
       sections.push(`job_pending: implicit observation budget (${sealedWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
-      if (argRepairNotices.length > 0) {
-        sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`);
+      const plainArgRepairs = argRepairNotices.map((n) => n.notice);
+      const plainImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
+      if (plainArgRepairs.length > 0) {
+        sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainArgRepairs.map(formatArgRepairNotice).join("\n")}`);
       }
       const shadowNote = formatShadowedGlobalsNote();
       if (shadowNote) sections.push(shadowNote);
@@ -2923,12 +3384,12 @@ export class CellRunner {
       return {
         ok: true,
         text: joined,
-        images,
+        images: plainImages,
         ledger: ledgerEntries,
         outputs: cellExec.outputs,
         jobPending: { jobIds: launchedJobIds },
         recycleRequested,
-        ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
+        ...(plainArgRepairs.length > 0 ? { argRepairNotices: plainArgRepairs } : {}),
         ...(jobFacts ? { facts: jobFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         ...(jobVe ? { verifiedEffects: jobVe } : {}),
@@ -2945,9 +3406,10 @@ export class CellRunner {
           typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
         );
       }
-      if (argRepairNotices.length > 0) {
+      const plainOkRepairs = argRepairNotices.map((n) => n.notice);
+      if (plainOkRepairs.length > 0) {
         sections.push(
-          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`,
+          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainOkRepairs.map(formatArgRepairNotice).join("\n")}`,
         );
       }
       if (cellExec.shadowedHostGlobals && cellExec.shadowedHostGlobals.length > 0) {
@@ -2982,9 +3444,10 @@ export class CellRunner {
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
       sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${discarded}`);
-      if (argRepairNotices.length > 0) {
+      const plainErrRepairs = argRepairNotices.map((n) => n.notice);
+      if (plainErrRepairs.length > 0) {
         sections.push(
-          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${argRepairNotices.map(formatArgRepairNotice).join("\n")}`,
+          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainErrRepairs.map(formatArgRepairNotice).join("\n")}`,
         );
       }
       const ledgerSummary = ledger.formatSummary();
@@ -2992,27 +3455,13 @@ export class CellRunner {
     }
 
     const finalText = sections.join("\n\n") || "(no output)";
-    const charBudget =
-      cellExec.maxOutputTokens !== undefined && cellExec.maxOutputTokens > 0
-        ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
-        : DEFAULT_MAX_OUTPUT_CHARS;
-    let pageHint: string | undefined;
-    let autoPageId: string | undefined;
-    if (cellExec.ok && finalText.length > charBudget && this.deps.pageStore) {
-      const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(finalText);
-      try {
-        const meta = this.deps.pageStore.put(finalText, {
-          label: input.description?.trim() || "cell-output",
-          sourceCallId: toolCallId,
-          truncatedUpstream: upstreamClipped,
-        });
-        autoPageId = meta.id;
-        createdPageIds.add(meta.id);
-        const scopeLabel = upstreamClipped ? "received output" : "full output";
-        pageHint = `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`;
-      } catch {}
-    }
-    const deliveredText = cellExec.ok ? boundGuestText(finalText, cellExec.maxOutputTokens, true, pageHint) : finalText;
+    const finalPaged = cellExec.ok
+      ? autoPageIfNeeded(finalText, input.description?.trim() || "cell-output", toolCallId)
+      : {};
+    const autoPageId = finalPaged.pageId;
+    const deliveredText = cellExec.ok
+      ? boundGuestText(finalText, cellExec.maxOutputTokens, true, finalPaged.pageHint)
+      : finalText;
     recordCellSummary({
       ok: cellExec.ok,
       text: deliveredText,
@@ -3020,15 +3469,17 @@ export class CellRunner {
       jobPending: false,
     });
     const cellFacts = buildFacts();
+    const plainFinalImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
+    const plainFinalRepairs = argRepairNotices.map((n) => n.notice);
     const finalVe = buildVerifiedEffects();
     return {
       ok: cellExec.ok,
       text: deliveredText,
-      images,
+      images: plainFinalImages,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
       recycleRequested,
-      ...(argRepairNotices.length > 0 ? { argRepairNotices } : {}),
+      ...(plainFinalRepairs.length > 0 ? { argRepairNotices: plainFinalRepairs } : {}),
       ...(cellFacts ? { facts: cellFacts } : {}),
       ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
       ...(finalVe ? { verifiedEffects: finalVe } : {}),
