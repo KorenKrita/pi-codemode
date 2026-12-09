@@ -34,6 +34,7 @@ export {
 export {
   ArgRepairEngine,
   checkBidirectionalValueConservation,
+  defaultLlmCaller,
   formatArgRepairNotice,
   hasRepairableInput,
   resolveModelsConfigSecret,

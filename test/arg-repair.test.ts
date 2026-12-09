@@ -8,6 +8,7 @@ import {
   AssistantBatchLatch,
   CellRunner,
   checkBidirectionalValueConservation,
+  defaultLlmCaller,
   resolveModelsConfigSecret,
   type ArgRepairConfig,
   type ArgRepairLlmCall,
@@ -558,6 +559,140 @@ describe("CellRunner + ArgRepair end-to-end", () => {
   });
 });
 
+describe("defaultLlmCaller protocol formatting & error propagation", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("openai-responses sends native json_object format, ensures json in input, and propagates HTTP errors", async () => {
+    const captured: Array<{ url: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      captured.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      if (captured.length === 1) {
+        return new Response(JSON.stringify({ output_text: '{"fixable":false,"reason":"nope"}' }), { status: 200 });
+      }
+      return new Response('{"error":{"message":"rate limit hit"}}', { status: 429 });
+    }) as typeof fetch;
+
+    const cfg: ArgRepairConfig = {
+      enabled: true,
+      provider: "local-responses",
+      model: "gpt-6-sol",
+      effort: "low",
+      api: "openai-responses",
+      baseUrl: "http://127.0.0.1:8317/v1",
+      apiKey: "test-key",
+      timeoutMs: 5000,
+      readOnlyTools: [],
+      nonReadOnlyTools: [],
+    };
+    const ac = new AbortController();
+
+    const ok = await defaultLlmCaller(cfg, {
+      purpose: "repair",
+      provider: "local-responses",
+      model: "gpt-6-sol",
+      effort: "low",
+      systemPrompt: "Return a JSON object.",
+      userPrompt: '{"tool":"demo","rawArgs":{"q":"hi"}}',
+      signal: ac.signal,
+    });
+    expect(ok).toBe('{"fixable":false,"reason":"nope"}');
+    expect(captured[0]!.url).toBe("http://127.0.0.1:8317/v1/responses");
+    expect(captured[0]!.body.text).toEqual({ format: { type: "json_object" } });
+    expect(captured[0]!.body.reasoning).toEqual({ effort: "low" });
+    expect(String(captured[0]!.body.input)).toMatch(/\bjson\b/i);
+
+    await expect(
+      defaultLlmCaller(cfg, {
+        purpose: "repair",
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        systemPrompt: "Return a JSON object.",
+        userPrompt: '{"tool":"demo"}',
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow(/arg-repair HTTP 429 \(openai-responses\/gpt-6-sol\).*rate limit hit/);
+  });
+
+  test("openai-completions avoids Anthropic thinking/temperature, uses max_tokens 4096 + json_object, and propagates HTTP errors", async () => {
+    const captured: Array<{ url: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      captured.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      if (captured.length <= 2) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"kind":"read_only","reason":"ok"}' } }] }),
+          { status: 200 },
+        );
+      }
+      return new Response("upstream bad request", { status: 400 });
+    }) as typeof fetch;
+
+    const cfg: ArgRepairConfig = {
+      enabled: true,
+      provider: "local-openai",
+      model: "gemini-4-neon",
+      effort: "none",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8317/v1",
+      apiKey: "test-key",
+      timeoutMs: 5000,
+      readOnlyTools: [],
+      nonReadOnlyTools: [],
+    };
+    const ac = new AbortController();
+
+    const rNone = await defaultLlmCaller(cfg, {
+      purpose: "classify",
+      provider: "local-openai",
+      model: "gemini-4-neon",
+      effort: "none",
+      systemPrompt: "Reply with JSON.",
+      userPrompt: '{"tool_name":"search"}',
+      signal: ac.signal,
+    });
+    expect(rNone).toBe('{"kind":"read_only","reason":"ok"}');
+    expect(captured[0]!.url).toBe("http://127.0.0.1:8317/v1/chat/completions");
+    expect(captured[0]!.body.max_tokens).toBe(4096);
+    expect(captured[0]!.body.response_format).toEqual({ type: "json_object" });
+    expect("temperature" in captured[0]!.body).toBe(false);
+    expect("thinking" in captured[0]!.body).toBe(false);
+    expect("reasoning_effort" in captured[0]!.body).toBe(false);
+
+    await defaultLlmCaller(cfg, {
+      purpose: "classify",
+      provider: "local-openai",
+      model: "gemini-4-neon",
+      effort: "low",
+      systemPrompt: "Reply with JSON.",
+      userPrompt: '{"tool_name":"search"}',
+      signal: ac.signal,
+    });
+    expect(captured[1]!.body.reasoning_effort).toBe("low");
+    expect("thinking" in captured[1]!.body).toBe(false);
+
+    await expect(
+      defaultLlmCaller(cfg, {
+        purpose: "classify",
+        provider: "local-openai",
+        model: "gemini-4-neon",
+        effort: "low",
+        systemPrompt: "Reply with JSON.",
+        userPrompt: '{"tool_name":"search"}',
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow(/arg-repair HTTP 400 \(openai-completions\/gemini-4-neon\): upstream bad request/);
+  });
+});
 describe("resolveCodemodeConfig argRepair", () => {
   test("defaults to disabled gpt-6-sol/low and respects settings + env overrides", () => {
     const def = resolveCodemodeConfig({}, {});
