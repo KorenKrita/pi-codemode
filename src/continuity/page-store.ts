@@ -31,27 +31,62 @@ interface StoredPage extends PageMeta {
 export interface PageReadOpts {
   offset?: number;
   limit?: number;
+  lineNumbers?: boolean;
+  charOffset?: number;
+  maxChars?: number;
   grep?: string;
   regex?: boolean;
+  literal?: boolean;
   ignoreCase?: boolean;
+  caseSensitive?: boolean;
   json?: boolean;
+}
+
+export interface PageReadNext {
+  offset: number;
+  limit: number;
+  charOffset?: number;
+  lineNumbers?: boolean;
 }
 
 export interface PageReadResult {
   id: string;
   ref: string;
   label: string;
+  totalLines: number;
   chars: number;
-  offset: number;
+  offset?: number;
+  returnedLines?: number;
+  totalChars?: number;
+  charOffset?: number;
+  returnedChars?: number;
   truncated: boolean;
+  next?: PageReadNext;
   truncatedUpstream?: boolean;
   text?: string;
   json?: unknown;
   matches?: Array<{ line: number; text: string }>;
 }
 
-const DEFAULT_PAGE_READ_CHARS = 12_000;
+const DEFAULT_PAGE_READ_LINES = 200;
+const MAX_PAGE_READ_LINES = 2_000;
+const DEFAULT_PAGE_READ_CHARS = 16_000;
 const MAX_PAGE_READ_CHARS = 100_000;
+
+function invalidPageOption(message: string): Error {
+  return Object.assign(new Error(`page(): ${message}`), {
+    code: "INVALID_OPTION",
+    toolName: "page",
+  });
+}
+
+function assertPageInt(val: unknown, name: string, min: number, max?: number, hint?: string): number {
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min || (max !== undefined && val > max)) {
+    const range = max !== undefined ? `integer in ${min}..${max}` : `integer >= ${min}`;
+    throw invalidPageOption(`${name} must be an ${range} (got ${JSON.stringify(val)})${hint ? `; ${hint}` : ""}`);
+  }
+  return val;
+}
 const PAGE_ID_RE = /^@?(p\d+)$/i;
 
 function normalizePageId(raw: string): string {
@@ -328,10 +363,18 @@ export class PageStore {
         toolName: "page",
       });
     }
+    const allLines = rec.text.split(/\r?\n/);
+    const totalLines = allLines.length;
+
     if (opts.json) {
+      const forbidden = (["offset", "limit", "lineNumbers", "charOffset", "maxChars", "grep", "regex", "literal", "ignoreCase", "caseSensitive"] as const)
+        .filter((k) => opts[k] !== undefined);
+      if (forbidden.length > 0) {
+        throw invalidPageOption(`json: true parses the whole page and cannot be combined with ${forbidden.join(", ")}`);
+      }
       try {
         return {
-          id: rec.id, ref: rec.ref, label: rec.label, chars: rec.chars, offset: 0, truncated: false,
+          id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars, truncated: false,
           ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
           json: JSON.parse(rec.text),
         };
@@ -342,34 +385,112 @@ export class PageStore {
         });
       }
     }
-    if (typeof opts.grep === "string" && opts.grep.length > 0) {
-      const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
-      const lines = rec.text.split(/\r?\n/);
-      const matcher = opts.regex
-        ? new RegExp(opts.grep, opts.ignoreCase !== false ? "i" : "")
-        : null;
-      const needle = opts.ignoreCase !== false ? opts.grep.toLowerCase() : opts.grep;
+
+    if (opts.grep !== undefined) {
+      if (typeof opts.grep !== "string" || opts.grep.length === 0) {
+        throw invalidPageOption("grep must be a non-empty string");
+      }
+      const forbidden = (["offset", "charOffset", "maxChars", "lineNumbers"] as const)
+        .filter((k) => opts[k] !== undefined);
+      if (forbidden.length > 0) {
+        throw invalidPageOption(`grep mode cannot be combined with ${forbidden.join(", ")}`);
+      }
+      if (opts.literal !== undefined && opts.regex !== undefined && Boolean(opts.literal) === Boolean(opts.regex)) {
+        throw invalidPageOption(`conflicting options literal=${Boolean(opts.literal)} and regex=${Boolean(opts.regex)}`);
+      }
+      if (opts.ignoreCase !== undefined && opts.caseSensitive !== undefined && Boolean(opts.ignoreCase) === Boolean(opts.caseSensitive)) {
+        throw invalidPageOption(`conflicting options ignoreCase=${Boolean(opts.ignoreCase)} and caseSensitive=${Boolean(opts.caseSensitive)}`);
+      }
+      const useRegex = opts.regex !== undefined ? Boolean(opts.regex) : (opts.literal !== undefined ? !Boolean(opts.literal) : false);
+      const ignoreCase = opts.ignoreCase !== undefined ? Boolean(opts.ignoreCase) : (opts.caseSensitive !== undefined ? !Boolean(opts.caseSensitive) : true);
+      const limit = opts.limit !== undefined ? assertPageInt(opts.limit, "limit", 1, 200) : 50;
+      let matcher: RegExp | null = null;
+      if (useRegex) {
+        try {
+          matcher = new RegExp(opts.grep, ignoreCase ? "i" : "");
+        } catch (err) {
+          throw Object.assign(new Error(`page(): invalid regex ${JSON.stringify(opts.grep)}: ${err instanceof Error ? err.message : String(err)}`), {
+            code: "INVALID_REGEX",
+            toolName: "page",
+          });
+        }
+      }
+      const needle = ignoreCase ? opts.grep.toLowerCase() : opts.grep;
       const matches: Array<{ line: number; text: string }> = [];
-      for (let i = 0; i < lines.length && matches.length < limit; i++) {
-        const l = lines[i]!;
-        const hit = matcher ? matcher.test(l) : (opts.ignoreCase !== false ? l.toLowerCase().includes(needle) : l.includes(needle));
-        if (hit) matches.push({ line: i + 1, text: l.length > 400 ? `${l.slice(0, 399)}…` : l });
+      let truncated = false;
+      for (let i = 0; i < allLines.length; i++) {
+        const l = allLines[i]!;
+        const hit = matcher ? matcher.test(l) : (ignoreCase ? l.toLowerCase().includes(needle) : l.includes(needle));
+        if (!hit) continue;
+        if (matches.length >= limit) {
+          truncated = true;
+          break;
+        }
+        matches.push({ line: i + 1, text: l.length > 400 ? `${l.slice(0, 399)}…` : l });
       }
       return {
-        id: rec.id, ref: rec.ref, label: rec.label, chars: rec.chars, offset: 0,
-        truncated: matches.length >= limit,
+        id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars,
+        truncated,
         ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
         matches,
       };
     }
-    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
-    const limit = Math.max(1, Math.min(MAX_PAGE_READ_CHARS, Math.floor(opts.limit ?? DEFAULT_PAGE_READ_CHARS)));
-    const slice = rec.text.slice(offset, offset + limit);
+
+    const searchOnly = (["regex", "literal", "ignoreCase", "caseSensitive"] as const)
+      .filter((k) => opts[k] !== undefined);
+    if (searchOnly.length > 0) {
+      throw invalidPageOption(`${searchOnly.join(", ")} require grep`);
+    }
+
+    const offset = opts.offset !== undefined
+      ? assertPageInt(opts.offset, "offset", 1, undefined, "offset is 1-based line number (use charOffset >= 0 for characters)")
+      : 1;
+    const limit = opts.limit !== undefined
+      ? assertPageInt(opts.limit, "limit", 1, MAX_PAGE_READ_LINES)
+      : DEFAULT_PAGE_READ_LINES;
+    const charOffset = opts.charOffset !== undefined
+      ? assertPageInt(opts.charOffset, "charOffset", 0)
+      : 0;
+    const rawMaxChars = opts.maxChars !== undefined
+      ? assertPageInt(opts.maxChars, "maxChars", 0)
+      : DEFAULT_PAGE_READ_CHARS;
+    const effectiveMaxChars = rawMaxChars === 0
+      ? MAX_PAGE_READ_CHARS
+      : Math.min(MAX_PAGE_READ_CHARS, rawMaxChars);
+
+    const startIdx = offset - 1;
+    const sliced = allLines.slice(startIdx, startIdx + limit);
+    const formattedLines = opts.lineNumbers
+      ? sliced.map((l, i) => `${offset + i}: ${l}`)
+      : sliced;
+    const lineSlicedText = formattedLines.join("\n");
+    const totalChars = lineSlicedText.length;
+    const text = lineSlicedText.slice(charOffset, charOffset + effectiveMaxChars);
+    const charTruncated = charOffset + text.length < totalChars;
+    const lineTruncated = startIdx + sliced.length < totalLines;
+    const truncated = charTruncated || lineTruncated;
+    const lnOpt = opts.lineNumbers ? { lineNumbers: true } : {};
+    const next: PageReadNext | undefined = charTruncated
+      ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+      : lineTruncated
+        ? { offset: offset + sliced.length, limit, ...lnOpt }
+        : undefined;
+
     return {
-      id: rec.id, ref: rec.ref, label: rec.label, chars: rec.chars, offset,
-      truncated: offset + limit < rec.chars,
+      id: rec.id,
+      ref: rec.ref,
+      label: rec.label,
+      totalLines,
+      offset,
+      returnedLines: sliced.length,
+      totalChars,
+      charOffset,
+      returnedChars: text.length,
+      chars: rec.chars,
+      truncated,
+      ...(next ? { next } : {}),
       ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
-      text: slice,
+      text,
     };
   }
 
@@ -393,7 +514,7 @@ export class PageStore {
       const flags = [m.pinned ? "pinned" : "", m.truncatedUpstream ? "partial-upstream" : ""].filter(Boolean).join(",");
       lines.push(`- ${m.ref} [${m.label}${flags ? ` · ${flags}` : ""}] (${m.chars} chars): ${m.preview}`);
     }
-    lines.push("Use await page(\"pN\", { grep?, offset?, limit?, json? }) to inspect any page directly without re-reading disk.");
+    lines.push("Use await page(\"pN\", { offset?, limit?, lineNumbers?, charOffset?, maxChars?, grep?, json? }) to inspect any page (1-based line offset; 0-based charOffset).");
     lines.push("</active_pages>");
     return lines.join("\n");
   }

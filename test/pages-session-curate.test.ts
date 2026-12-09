@@ -42,6 +42,70 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     const rGrep = store.read("p2", { grep: "NEEDLE_251" }, new Set(["e-1", "e-2"]));
     expect(rGrep.matches).toEqual([{ line: 251, text: "line-251: NEEDLE_251" }]);
     expect(rGrep.truncatedUpstream).toBe(true);
+    expect(rGrep.truncated).toBe(false);
+    expect(rGrep.offset).toBeUndefined();
+
+    // 1-based line paging aligned with read() & acm.read(), plus lineNumbers
+    const rLine = store.read("p2", { offset: 250, limit: 3, lineNumbers: true }, new Set(["e-1", "e-2"]));
+    expect(rLine.offset).toBe(250);
+    expect(rLine.returnedLines).toBe(3);
+    expect(rLine.totalLines).toBe(300);
+    expect(rLine.truncated).toBe(true);
+    expect(rLine.next).toEqual({ offset: 253, limit: 3, lineNumbers: true });
+    expect(rLine.text).toBe("250: line-250: filler\n251: line-251: NEEDLE_251\n252: line-252: filler");
+
+    // Reject 0 / negative / non-integer offset and incompatible mode options
+    expect(() => store.read("p2", { offset: 0 }, new Set(["e-1", "e-2"]))).toThrow(/1-based line/i);
+    expect(() => store.read("p2", { offset: -1 }, new Set(["e-1", "e-2"]))).toThrow(/integer >= 1/i);
+    expect(() => store.read("p2", { offset: 1.5 }, new Set(["e-1", "e-2"]))).toThrow(/integer >= 1/i);
+    expect(() => store.read("@p1", { json: true, offset: 1 }, new Set(["e-1", "e-2"]))).toThrow(/cannot be combined/i);
+    expect(() => store.read("p2", { grep: "line", offset: 1 }, new Set(["e-1", "e-2"]))).toThrow(/cannot be combined/i);
+    expect(() => store.read("p2", { grep: "line", literal: true, regex: true }, new Set(["e-1", "e-2"]))).toThrow(/conflicting/i);
+    expect(() => store.read("p2", { grep: "line", ignoreCase: true, caseSensitive: true }, new Set(["e-1", "e-2"]))).toThrow(/conflicting/i);
+
+    // Grep caseSensitive / literal / exact-limit truncated lookahead
+    const rCaseHit = store.read("p2", { grep: "needle_251", caseSensitive: true }, new Set(["e-1", "e-2"]));
+    expect(rCaseHit.matches).toEqual([]);
+    const rExactLimit = store.read("p2", { grep: "NEEDLE_251", limit: 1 }, new Set(["e-1", "e-2"]));
+    expect(rExactLimit.matches).toHaveLength(1);
+    expect(rExactLimit.truncated).toBe(false);
+    const rTruncLimit = store.read("p2", { grep: "filler", limit: 2 }, new Set(["e-1", "e-2"]));
+    expect(rTruncLimit.matches).toHaveLength(2);
+    expect(rTruncLimit.truncated).toBe(true);
+
+    // Minified single-line >16k JSON reassembles losslessly by following res.next
+    const bigOneLineJson = JSON.stringify({ rows: Array.from({ length: 1200 }, (_, i) => ({ id: i, val: "payload_" + i })) });
+    expect(bigOneLineJson.includes("\n")).toBe(false);
+    expect(bigOneLineJson.length).toBeGreaterThan(25_000);
+    const mBig = store.put(bigOneLineJson, { label: "minified", sourceEntryId: "e-1" });
+    let assembled = "";
+    let cursor: { offset: number; limit: number; charOffset?: number } | undefined = undefined;
+    let chunks = 0;
+    while (true) {
+      const res = store.read(mBig.id, cursor ?? {}, new Set(["e-1"]));
+      assembled += res.text ?? "";
+      chunks++;
+      if (!res.truncated) {
+        expect(res.next).toBeUndefined();
+        break;
+      }
+      expect(res.next).toBeDefined();
+      cursor = res.next;
+      expect(chunks).toBeLessThan(10);
+    }
+    expect(chunks).toBeGreaterThanOrEqual(2);
+    expect(assembled).toBe(bigOneLineJson);
+
+    // CRLF and trailing empty line preserved across line boundaries
+    const mCrlf = store.put("alpha\r\nbeta\r\n", { label: "crlf", sourceEntryId: "e-1" });
+    const rCrlf1 = store.read(mCrlf.id, { offset: 1, limit: 2 }, new Set(["e-1"]));
+    expect(rCrlf1.totalLines).toBe(3);
+    expect(rCrlf1.text).toBe("alpha\nbeta");
+    expect(rCrlf1.next).toEqual({ offset: 3, limit: 2 });
+    const rCrlf2 = store.read(mCrlf.id, rCrlf1.next!, new Set(["e-1"]));
+    expect(rCrlf2.text).toBe("");
+    expect(rCrlf2.returnedLines).toBe(1);
+    expect(rCrlf2.truncated).toBe(false);
 
     store.pin("p1", true);
     const blk = store.formatActivePagesBlock(new Set(["e-1", "e-2"]), new Set(), 10)!;
