@@ -58,6 +58,20 @@ export {
   type TelemetryEvent,
 } from "./telemetry.ts";
 export {
+  fitStructuredNotice,
+  formatStructuredSummary,
+  looksLikeJsonContainer,
+  shortenStructuredJson,
+  tryCompactJsonContainerLosslessly,
+  utf8Length,
+  type StructuredFallbackReason,
+  type StructuredPathCount,
+  type StructuredShortenOptions,
+  type StructuredShortenPhase,
+  type StructuredShortenReport,
+  type StructuredShortenResult,
+} from "./structured-return.ts";
+export {
   CellRunner,
   type BarrierPostResult,
   type CodemodeCellFacts,

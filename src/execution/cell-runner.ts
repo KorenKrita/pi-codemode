@@ -91,6 +91,12 @@ import {
   type VerifiedWriteReceipt,
 } from "./ledger.ts";
 import type { PageMeta, PageReadOpts, PageStore } from "../continuity/index.ts";
+import {
+  fitStructuredNotice,
+  looksLikeJsonContainer,
+  shortenStructuredJson,
+  tryCompactJsonContainerLosslessly,
+} from "./structured-return.ts";
 
 export interface NestedToolOutcome {
   isError: boolean;
@@ -3045,10 +3051,7 @@ export class CellRunner {
 
     // Barrier control crossed mid-cell: partition pre-barrier (old branch) vs post-barrier (new branch)
     // and isolate post-barrier errors so the host still commits the timeline crossing cleanly.
-    const charBudget =
-      cellExec.maxOutputTokens !== undefined && cellExec.maxOutputTokens > 0
-        ? Math.max(128, Math.floor(cellExec.maxOutputTokens * 4))
-        : DEFAULT_MAX_OUTPUT_CHARS;
+    const charBudget = computeCharBudget(cellExec.maxOutputTokens);
     const autoPageIfNeeded = (
       text: string,
       label: string,
@@ -3108,14 +3111,24 @@ export class CellRunner {
             : safeJsonStringify(b.resultValue);
 
       const preSections: string[] = [];
+      let preTruncated = false;
       if (preOutText) {
-        const prePaged = autoPageIfNeeded(
-          preOutText,
-          input.description?.trim() ? `${input.description.trim()} (pre-barrier)` : "pre-barrier-output",
-          toolCallId,
-        );
-        if (prePaged.pageId) prePageIds.push(prePaged.pageId);
-        preSections.push(boundGuestText(preOutText, cellExec.maxOutputTokens, false, prePaged.pageHint));
+        const preDelivered = deliverBoundedSections({
+          sections: [preOutText],
+          jsonSectionIndex: 0,
+          singleTextPrefix: extractSingleTextPrefix(preOutputs, 0),
+          maxOutputTokens: cellExec.maxOutputTokens,
+          keepTailOnFallback: false,
+          autoPage: (fullText) =>
+            autoPageIfNeeded(
+              fullText,
+              input.description?.trim() ? `${input.description.trim()} (pre-barrier)` : "pre-barrier-output",
+              toolCallId,
+            ),
+        });
+        preTruncated = preDelivered.truncated;
+        if (preDelivered.pageId) prePageIds.push(preDelivered.pageId);
+        preSections.push(preDelivered.text);
       }
       if (barrierResultText) preSections.push(barrierResultText);
       if (preArgRepairs.length > 0) {
@@ -3154,7 +3167,27 @@ export class CellRunner {
         postOk = !termOutcome.isError;
         postHasContent = true;
         const postSections: string[] = [];
-        if (postOutText) postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+        if (postOutText) {
+          if (termOutcome.isError) {
+            postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+          } else {
+            const postTermDelivered = deliverBoundedSections({
+              sections: [postOutText],
+              jsonSectionIndex: 0,
+              singleTextPrefix: extractSingleTextPrefix(postOutputs, 0),
+              maxOutputTokens: cellExec.maxOutputTokens,
+              keepTailOnFallback: false,
+              autoPage: (fullText) =>
+                autoPageIfNeeded(
+                  fullText,
+                  input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
+                  `${toolCallId}:post`,
+                ),
+            });
+            if (postTermDelivered.pageId) postPageIdSet.add(postTermDelivered.pageId);
+            postSections.push(postTermDelivered.text);
+          }
+        }
         postSections.push(termOutcome.text);
         if (postArgRepairs.length > 0) {
           postSections.push(
@@ -3185,8 +3218,10 @@ export class CellRunner {
           cellExec.value === undefined || Boolean(cellExec.implicitBarrierTailReturn);
 
         const postSections: string[] = [];
+        let postReturnSectionIndex = -1;
         if (postOutText) postSections.push(postOutText);
         if (!isImplicitBarrierTailReturn && cellExec.value !== undefined) {
+          postReturnSectionIndex = postSections.length;
           postSections.push(
             typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
           );
@@ -3202,16 +3237,25 @@ export class CellRunner {
         }
         if (postSections.length > 0 || postImages.length > 0 || postPageIdSet.size > 0) {
           postHasContent = true;
-          const postRawText = postSections.join("\n\n");
-          const postPaged = autoPageIfNeeded(
-            postRawText,
-            input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
-            `${toolCallId}:post`,
-          );
-          if (postPaged.pageId) postPageIdSet.add(postPaged.pageId);
-          postDeliveredText = postRawText
-            ? boundGuestText(postRawText, cellExec.maxOutputTokens, true, postPaged.pageHint)
-            : "";
+          if (postSections.length > 0) {
+            const postDelivered = deliverBoundedSections({
+              sections: postSections,
+              jsonSectionIndex: postReturnSectionIndex >= 0 ? postReturnSectionIndex : postSections.length === 1 ? 0 : -1,
+              singleTextPrefix: postOutText ? extractSingleTextPrefix(postOutputs, 0) : undefined,
+              maxOutputTokens: cellExec.maxOutputTokens,
+              keepTailOnFallback: true,
+              autoPage: (fullText) =>
+                autoPageIfNeeded(
+                  fullText,
+                  input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
+                  `${toolCallId}:post`,
+                ),
+            });
+            if (postDelivered.pageId) postPageIdSet.add(postDelivered.pageId);
+            postDeliveredText = postDelivered.text;
+          } else {
+            postDeliveredText = "";
+          }
         }
       } else {
         postOk = false;
@@ -3266,7 +3310,7 @@ export class CellRunner {
       recordCellSummary({
         ok: true,
         text: preText,
-        truncated: preText.includes("[output truncated"),
+        truncated: preTruncated,
         jobPending: jobPendingSeal,
         ...(terminalControlResult ? { terminalControl: terminalControlResult.kind } : {}),
       });
@@ -3313,13 +3357,24 @@ export class CellRunner {
         signal,
       );
       let autoPageId: string | undefined;
+      let termTruncated = false;
       const sections: string[] = [];
       if (outText) {
-        const termPaged = !termOutcome.isError
-          ? autoPageIfNeeded(outText, input.description?.trim() || "cell-output", toolCallId)
-          : {};
-        autoPageId = termPaged.pageId;
-        sections.push(boundGuestText(outText, cellExec.maxOutputTokens, false, termPaged.pageHint));
+        if (termOutcome.isError) {
+          sections.push(boundGuestText(outText, cellExec.maxOutputTokens));
+        } else {
+          const termDelivered = deliverBoundedSections({
+            sections: [outText],
+            jsonSectionIndex: 0,
+            singleTextPrefix: extractSingleTextPrefix(cellExec.outputs, 0),
+            maxOutputTokens: cellExec.maxOutputTokens,
+            keepTailOnFallback: false,
+            autoPage: (fullText) => autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId),
+          });
+          termTruncated = termDelivered.truncated;
+          autoPageId = termDelivered.pageId;
+          sections.push(termDelivered.text);
+        }
       }
       sections.push(termOutcome.text);
       const plainArgRepairs = argRepairNotices.map((n) => n.notice);
@@ -3337,7 +3392,7 @@ export class CellRunner {
       recordCellSummary({
         ok: !termOutcome.isError,
         text: joined,
-        truncated: joined.includes("[output truncated"),
+        truncated: termOutcome.isError ? joined.includes("[output truncated") : termTruncated,
         jobPending: false,
         terminalControl: kind,
         ...(termOutcome.isError ? { errorHead: termOutcome.text.split(/\r?\n/, 1)[0] ?? "" } : {}),
@@ -3413,10 +3468,12 @@ export class CellRunner {
     }
 
     const sections: string[] = [];
+    let returnSectionIndex = -1;
     if (outText) sections.push(cellExec.ok ? outText : boundGuestText(outText, cellExec.maxOutputTokens));
 
     if (cellExec.ok) {
       if (cellExec.value !== undefined) {
+        returnSectionIndex = sections.length;
         sections.push(
           typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
         );
@@ -3469,18 +3526,32 @@ export class CellRunner {
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
     }
 
-    const finalText = sections.join("\n\n") || "(no output)";
-    const finalPaged = cellExec.ok
-      ? autoPageIfNeeded(finalText, input.description?.trim() || "cell-output", toolCallId)
-      : {};
-    const autoPageId = finalPaged.pageId;
-    const deliveredText = cellExec.ok
-      ? boundGuestText(finalText, cellExec.maxOutputTokens, true, finalPaged.pageHint)
-      : finalText;
+    const rawJoined = sections.join("\n\n");
+    const finalText = rawJoined || "(no output)";
+    let autoPageId: string | undefined;
+    let deliveredText: string;
+    let wasTruncated: boolean;
+    if (cellExec.ok && rawJoined.length > 0) {
+      const delivered = deliverBoundedSections({
+        sections,
+        jsonSectionIndex: returnSectionIndex >= 0 ? returnSectionIndex : sections.length === 1 ? 0 : -1,
+        singleTextPrefix: outText ? extractSingleTextPrefix(cellExec.outputs, 0) : undefined,
+        maxOutputTokens: cellExec.maxOutputTokens,
+        keepTailOnFallback: true,
+        autoPage: (fullText) =>
+          autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId),
+      });
+      autoPageId = delivered.pageId;
+      deliveredText = delivered.text;
+      wasTruncated = delivered.truncated;
+    } else {
+      deliveredText = finalText;
+      wasTruncated = deliveredText.includes("[output truncated");
+    }
     recordCellSummary({
       ok: cellExec.ok,
       text: deliveredText,
-      truncated: deliveredText !== finalText || deliveredText.includes("[output truncated"),
+      truncated: wasTruncated,
       jobPending: false,
     });
     const cellFacts = buildFacts();
@@ -3587,16 +3658,189 @@ function isReadOnlyLedgerToolCall(
 }
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 
+function computeCharBudget(maxOutputTokens?: number): number {
+  return maxOutputTokens !== undefined && maxOutputTokens > 0
+    ? Math.max(128, Math.floor(maxOutputTokens * 4))
+    : DEFAULT_MAX_OUTPUT_CHARS;
+}
+
+function makeTruncNoticeBase(originalLength: number, maxOutputTokens?: number): string {
+  return maxOutputTokens !== undefined && maxOutputTokens > 0
+    ? `… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${originalLength} chars]`
+    : `… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${originalLength} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
+}
+
+function tryBoundStructuredJson(opts: {
+  readonly jsonText: string;
+  readonly sectionBudget: number;
+  readonly noticeBase: string;
+  readonly pageHint?: string;
+  readonly label: string;
+}): { readonly json: string; readonly notice: string } | null {
+  const { jsonText, sectionBudget, noticeBase, pageHint, label } = opts;
+  if (!looksLikeJsonContainer(jsonText)) return null;
+  const fixedNoticeLen = noticeBase.length + (pageHint ? 1 + pageHint.length : 0);
+  const avail = sectionBudget - fixedNoticeLen - 1;
+  if (avail < 64) return null;
+  const summaryReserve = Math.min(768, Math.floor(avail * 0.25));
+  const jsonBudget = avail - summaryReserve;
+  const shortened = shortenStructuredJson(jsonText, jsonBudget);
+  if (shortened.report.mode !== "structured") return null;
+  const maxNoticeChars = sectionBudget - shortened.text.length - 1;
+  if (maxNoticeChars < fixedNoticeLen) return null;
+  const notice = fitStructuredNotice({
+    noticeBase,
+    report: shortened.report,
+    pageHint,
+    maxNoticeChars,
+    label,
+  });
+  if (shortened.text.length + 1 + notice.length > sectionBudget) return null;
+  return { json: shortened.text, notice };
+}
+
+function extractSingleTextPrefix(
+  outputs: readonly CellOutputEvent[],
+  sectionIndex: number,
+): { readonly sectionIndex: number; readonly text: string } | undefined {
+  const texts = outputs.filter((o) => o.kind === "text");
+  return texts.length === 1 && texts[0]!.text.length > 0
+    ? { sectionIndex, text: texts[0]!.text }
+    : undefined;
+}
+
+function deliverBoundedSections(opts: {
+  readonly sections: readonly string[];
+  readonly jsonSectionIndex: number;
+  readonly singleTextPrefix?: { readonly sectionIndex: number; readonly text: string };
+  readonly maxOutputTokens?: number;
+  readonly keepTailOnFallback: boolean;
+  readonly autoPage: (fullText: string) => { pageId?: string; pageHint?: string };
+}): { readonly text: string; readonly truncated: boolean; readonly pageId?: string } {
+  const { sections, jsonSectionIndex, singleTextPrefix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
+  const charBudget = computeCharBudget(maxOutputTokens);
+  const fullText = sections.join("\n\n");
+  if (fullText.length <= charBudget) {
+    return { text: fullText, truncated: false };
+  }
+
+  const candidateJson =
+    jsonSectionIndex >= 0 && jsonSectionIndex < sections.length
+      ? sections[jsonSectionIndex]!
+      : undefined;
+  const otherChars = candidateJson !== undefined ? fullText.length - candidateJson.length : 0;
+  const remBudget = candidateJson !== undefined ? charBudget - otherChars : 0;
+
+  // Phase 0: lossless whitespace compaction when pretty-printing alone pushed JSON over budget.
+  if (candidateJson !== undefined && remBudget >= 2 && looksLikeJsonContainer(candidateJson)) {
+    const compacted = tryCompactJsonContainerLosslessly(candidateJson, remBudget);
+    if (compacted !== null) {
+      if (sections.length === 1) {
+        return { text: compacted, truncated: false };
+      }
+      const next = sections.slice();
+      next[jsonSectionIndex] = compacted;
+      const joined = next.join("\n\n");
+      if (joined.length <= charBudget) {
+        return { text: joined, truncated: false };
+      }
+    }
+  }
+  if (
+    singleTextPrefix &&
+    singleTextPrefix.sectionIndex >= 0 &&
+    singleTextPrefix.sectionIndex < sections.length &&
+    sections[singleTextPrefix.sectionIndex]!.startsWith(singleTextPrefix.text) &&
+    looksLikeJsonContainer(singleTextPrefix.text)
+  ) {
+    const isSameAsCandidate =
+      singleTextPrefix.sectionIndex === jsonSectionIndex &&
+      sections[singleTextPrefix.sectionIndex] === singleTextPrefix.text;
+    if (!isSameAsCandidate) {
+      const textOtherChars = fullText.length - singleTextPrefix.text.length;
+      const textRemBudget = charBudget - textOtherChars;
+      if (textRemBudget >= 2) {
+        const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, textRemBudget);
+        if (compactedText !== null) {
+          const next = sections.slice();
+          next[singleTextPrefix.sectionIndex] =
+            compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
+          const joined = next.join("\n\n");
+          if (joined.length <= charBudget) {
+            return { text: joined, truncated: false };
+          }
+        }
+      }
+      if (
+        candidateJson !== undefined &&
+        jsonSectionIndex !== singleTextPrefix.sectionIndex &&
+        looksLikeJsonContainer(candidateJson)
+      ) {
+        const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, charBudget - 2);
+        if (compactedText !== null) {
+          const remaining =
+            charBudget - (fullText.length - singleTextPrefix.text.length - candidateJson.length + compactedText.length);
+          if (remaining >= 2) {
+            const compactedRet = tryCompactJsonContainerLosslessly(candidateJson, remaining);
+            if (compactedRet !== null) {
+              const next = sections.slice();
+              next[singleTextPrefix.sectionIndex] =
+                compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
+              next[jsonSectionIndex] = compactedRet;
+              const joined = next.join("\n\n");
+              if (joined.length <= charBudget) {
+                return { text: joined, truncated: false };
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Real truncation needed: page full output first so @pN holds the lossless text.
+  const paged = autoPage(fullText);
+
+  if (candidateJson !== undefined && remBudget >= 64 && looksLikeJsonContainer(candidateJson)) {
+    const noticeBase = makeTruncNoticeBase(fullText.length, maxOutputTokens);
+    const structured = tryBoundStructuredJson({
+      jsonText: candidateJson,
+      sectionBudget: remBudget,
+      noticeBase,
+      pageHint: paged.pageHint,
+      label: sections.length === 1 ? "structured JSON" : "structured return JSON",
+    });
+    if (structured !== null) {
+      if (sections.length === 1) {
+        return {
+          text: `${structured.json}\n${structured.notice}`,
+          truncated: true,
+          pageId: paged.pageId,
+        };
+      }
+      const next = sections.slice();
+      next[jsonSectionIndex] = structured.json;
+      return {
+        text: `${next.join("\n\n")}\n${structured.notice}`,
+        truncated: true,
+        pageId: paged.pageId,
+      };
+    }
+  }
+
+  // Phase 5 fallback: existing character truncation (head/tail + pageHint).
+  const delivered = boundGuestText(fullText, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+  return {
+    text: delivered,
+    truncated: delivered !== fullText || delivered.includes("[output truncated"),
+    pageId: paged.pageId,
+  };
+}
+
 function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false, pageHint?: string): string {
-  const charBudget =
-    maxOutputTokens !== undefined && maxOutputTokens > 0
-      ? Math.max(128, Math.floor(maxOutputTokens * 4))
-      : DEFAULT_MAX_OUTPUT_CHARS;
+  const charBudget = computeCharBudget(maxOutputTokens);
   if (text.length <= charBudget) return text;
-  const noticeBase =
-    maxOutputTokens !== undefined && maxOutputTokens > 0
-      ? `… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${text.length} chars]`
-      : `… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${text.length} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
+  const noticeBase = makeTruncNoticeBase(text.length, maxOutputTokens);
   const noticeCore = pageHint ? `${noticeBase} ${pageHint}` : noticeBase;
   const fitNotice = (rawNotice: string): string =>
     rawNotice.length <= charBudget ? rawNotice : sliceCodePointsAtOffsets(rawNotice, 0, charBudget);
