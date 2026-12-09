@@ -1241,4 +1241,126 @@ describe("formatCompactToolSignature & tiered pinnedTools", () => {
     expect(pinned.description).not.toContain("hidden_op");
     expect(pinned.description).not.toContain("model_only_op");
   });
+
+  test("review regressions A20/A26/A30: terminal Controls isolation, exact full-name pin priority, and full-namespace/reserved $call rendering", () => {
+    const tools = [
+      {
+        name: "ask_user_question",
+        description: "Ask the user.",
+        parameters: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] } } }, required: ["questions"] },
+      },
+      {
+        name: "question",
+        description: "Third-party question helper.",
+        parameters: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },
+      },
+      {
+        name: "mcp__files__read-file",
+        description: "Dash implementation.",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+      {
+        name: "mcp__files__read_file",
+        description: "Underscore implementation.",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+      {
+        name: "mcp__lab__inspect",
+        description: "Inspect state.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      {
+        name: "mcp__lab__toJSON",
+        description: "Serialize state.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      {
+        name: "mcp__mixed__read-file",
+        description: "Direct mixed dash.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      {
+        name: "mcp__mixed__read_file",
+        description: "Deferred mixed underscore.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      {
+        name: "mcp__secret__op-a",
+        description: "Hidden exact tool.",
+        parameters: { type: "object", properties: {} },
+      },
+      {
+        name: "mcp__secret__op_a",
+        description: "Deferred sibling tool.",
+        parameters: { type: "object", properties: {} },
+      },
+    ];
+    const exposures: Record<string, string> = {
+      ask_user_question: "direct",
+      question: "direct",
+      "mcp__files__read-file": "deferred",
+      mcp__files__read_file: "deferred",
+      mcp__lab__inspect: "deferred",
+      mcp__lab__toJSON: "deferred",
+      "mcp__mixed__read-file": "direct",
+      mcp__mixed__read_file: "deferred",
+      "mcp__secret__op-a": "hidden",
+      mcp__secret__op_a: "deferred",
+    };
+    const namespaces: Record<string, { name: string; aliases: string[] }> = {
+      "mcp__files__read-file": { name: "mcp__files", aliases: ["files"] },
+      mcp__files__read_file: { name: "mcp__files", aliases: ["files"] },
+      mcp__lab__inspect: { name: "mcp__lab", aliases: ["lab"] },
+      mcp__lab__toJSON: { name: "mcp__lab", aliases: ["lab"] },
+      "mcp__mixed__read-file": { name: "mcp__mixed", aliases: ["mixed"] },
+      mcp__mixed__read_file: { name: "mcp__mixed", aliases: ["mixed"] },
+      "mcp__secret__op-a": { name: "mcp__secret", aliases: ["secret"] },
+      mcp__secret__op_a: { name: "mcp__secret", aliases: ["secret"] },
+    };
+
+    const res = buildCodemodeLoadout(
+      {
+        declared: tools.filter((t) => exposures[t.name] === "direct"),
+        callable: tools.filter((t) => exposures[t.name] !== "hidden"),
+        registered: tools,
+        getExposure: (name) => exposures[name],
+        getNamespace: (name) => namespaces[name],
+        getPromptGuidelines: () => [],
+      },
+      {
+        toolAdapters: [
+          {
+            tool: "ask_user_question",
+            kind: "terminal",
+            global: "question",
+            positionalArgKey: "questions",
+          },
+        ],
+        pinnedTools: [
+          "mcp__files__read-file",
+          "mcp__secret__op-a",
+          "lab.*",
+          "mcp__mixed__read_file",
+        ],
+      },
+    );
+
+    // A20: renamed global "question" for ask_user_question MUST NOT misclassify unrelated tools.question into Controls
+    const controlsSection = res.description.split("Pinned MCP tools:")[0] ?? "";
+    expect(controlsSection).toContain("question(questions:");
+    expect(controlsSection).not.toContain("tools.question(");
+
+    // A26 & A29: exact full-name pin selects ONLY the exact tool, and hidden exact name does NOT pull in normalized sibling
+    expect(res.pinnedTools.map((p) => p.name)).toEqual([
+      "mcp__files__read-file",
+      "mcp__lab__inspect",
+      "mcp__lab__toJSON",
+      "mcp__mixed__read_file",
+    ]);
+
+    // A30: reserved proxy props (inspect, toJSON) and cross-section runtime collision (mixed.read_file vs direct mixed.read-file) must use $call
+    expect(res.description).toContain('$call("inspect", { id })');
+    expect(res.description).toContain('$call("toJSON", { id })');
+    expect(res.description).toContain('$call("read_file", { id })');
+  });
 });

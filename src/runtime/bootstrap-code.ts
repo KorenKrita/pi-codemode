@@ -2682,7 +2682,26 @@ export const PRELUDE_SOURCE = `
       generateImages: (args) => callHost("models_generate_images", [args]),
     }),
     page: Object.assign(
-      (id, opts) => callHost("page_read", opts === undefined ? [id] : [id, opts]),
+      async (id, opts) => {
+        if (opts !== undefined) {
+          const proto = opts !== null && typeof opts === "object" ? Object.getPrototypeOf(opts) : undefined;
+          if (opts === null || typeof opts !== "object" || Array.isArray(opts) || (proto !== Object.prototype && proto !== null)) {
+            throw invalidOptionError("page", "page(id, opts) requires opts to be a plain object");
+          }
+          for (const key of ["json", "lineNumbers", "regex", "literal", "ignoreCase", "caseSensitive"]) {
+            if (opts[key] !== undefined && typeof opts[key] !== "boolean") {
+              throw invalidOptionError("page", "page() " + key + " must be a boolean");
+            }
+          }
+          for (const key of ["offset", "limit", "charOffset", "maxChars"]) {
+            if (opts[key] !== undefined && typeof opts[key] !== "number") {
+              throw invalidOptionError("page", "page() " + key + " must be a number");
+            }
+          }
+          return callHost("page_read", [id, opts]);
+        }
+        return callHost("page_read", [id]);
+      },
       {
         put: (val, label) => callHost("page_put", label === undefined ? [val] : [val, label]),
         list: () => callHost("page_list", []),

@@ -162,7 +162,7 @@ export function buildCoreCodemodeDescription(
     ...(searchParts.length > 0 ? [`- Search: ${searchParts.join("; ")}.`] : []),
     `- Shell ($): await $(cmd) or await $\`... \${arg}\` (leave \${arg} unquoted for safe quoting — arrays expand as separate quoted args; $.raw(frag) for raw syntax; JS templates cook backslashes — put regexes in String.raw\`...\` variables before interpolating into tagged $\`...\` or use $(raw.NAME)). Lazy: nothing launches until awaited, and each await runs a new job (save the resolved handle to re-observe). Nonzero exit throws EXIT_NONZERO (err.exitCode, err.output [last 8 KiB], err.truncated, err.outputBytes, err.outputLogPath); chain .nothrow() to return { exitCode, output } (e.g. rg/grep exit 1 = no match; still check other nonzero exits). Chain .cwd(dir), .timeout(ms) (also raises sync wait up to 30m & default cell wall timeout when .waitFor()/.background() omitted), .quiet() (output is captured by default; .quiet() blanks .output/.stdout & redacts logs/errors/wakeups while handle.tail()/waitFor() stay readable), .survive(), .waitFor(ms), and .text() | .lines() | .json() (return JobHandle if still running past window [default 45s]). Captures 64 KiB UTF-8 (over 64 KiB keeps head+tail & outputLogPath, full log on disk up to 1 MiB; redirect >1 MiB/binary output to a file).${shellSearchNote}`,
     '- Background jobs: await $(cmd).background({ wake: true | false }) is lazy (must await) and terminal — put .cwd/.timeout/.nothrow/.survive before it (cannot combine with .quiet/.text/.lines/.json/.waitFor). Handle: .jobId (alias .id), .status(), .tail({ bytes?, lines? }), .waitFor(ms?) ({ outcome, state, exitCode?, output? }, never throws on nonzero), .kill(), .adopt(reason?). Lookup: await jobs(filter?), job(id).',
-    '- Memory: await page("pN", { offset?, limit?, lineNumbers?, charOffset?, maxChars?, grep?, regex?, literal?, ignoreCase?, caseSensitive?, json? }) (1-based line offset, 0-based charOffset; truncated reads return next) / page.put(v, label?) / page.list() / page.pin("pN") for paged outputs.',
+    '- Memory: await page("pN", { offset?, limit?, lineNumbers?, charOffset?, maxChars?, grep?, regex?, literal?, ignoreCase?, caseSensitive?, json? }) (1-based line offset, 0-based charOffset; truncated text reads return next; grep returns up to limit matches without next) / page.put(v, label?) / page.list() / page.pin("pN") for paged outputs.',
     '- State: top-level const/let persist across cells ({ ... } blocks do not). vars() (sync), forget(name) / forget.all({ includeKept? }) (clears bindings & reclaims VM memory; keeps keep() helpers by default), await keep(name, fn) (pure, no local captures; registers name directly — call name(...), NOT the return metadata), personal.<name>, await store(k, v) / load(k) / store.delete / store.keys / store.clear (JSON round-trip), exit(v?) (rethrow in catch), await sleep(ms), _ (prior return).',
     `- Output & formatters: return a value (wrap bare objects as return { a: 1 } or ({ a: 1 })); order: text() -> <console_output> -> return; top-level variables matching host globals (e.g. ${reservedExamples}, personal) stay cell-local and are not persisted across cells. await image(dataUrl | { mimeType, data }) (complete PNG/JPEG/GIF/WebP). Formatters return strings (do not auto-print): await preview(v), await table(rows), await diff(oldText, newText, { labelA?, labelB?, patch?, maxLines? }) (takes content strings, not paths).`,
     '- Literal text (raw): for text containing backslashes, backticks, or ${...} (e.g. long Markdown/prompts, embedded scripts, or shell commands with parameter expansion like ${var#...}), use sync raw("NAME") / raw.NAME with postlude markers on separate lines after all JS (=== raw:NAME === ... === end:NAME ===; pass $(raw.NAME) for shell; literal mechanism, not a third editor).',
@@ -260,10 +260,10 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     const tool = callable.get(name)!;
     const boundAdapter = findAdapterByTool(name, adapters);
 
-    if (terminalNames.has(scriptToolName(name))) {
-      const ctrlCall = boundAdapter?.namespace && boundAdapter.method
+    if (boundAdapter?.kind === "terminal") {
+      const ctrlCall = boundAdapter.namespace && boundAdapter.method
         ? adapterCallKey(boundAdapter)
-        : boundAdapter?.global ?? `tools.${scriptToolName(name)}`;
+        : boundAdapter.global ?? `tools.${scriptToolName(name)}`;
       const summary = compactFirstSentence(tool.description, 250);
       const sig = formatCompactToolSignature({
         toolName: name,
@@ -277,6 +277,7 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
       shownToolNames.add(name);
       continue;
     }
+    if (terminalNames.has(scriptToolName(name))) continue;
 
     const namespace = namespaceName(loadout.getNamespace(name));
     if (
@@ -345,7 +346,8 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
 }
 
 const PINNED_RESERVED_MCP_METHODS = new Set([
-  "$tools", "$help", "$schema", "$call", "then", "catch", "finally",
+  "$tools", "$help", "$schema", "$call",
+  "then", "catch", "finally", "toJSON", "constructor", "valueOf", "toString", "inspect",
 ]);
 const PINNED_VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
@@ -390,12 +392,29 @@ function resolvePinnedTools(
 ): PinnedToolEntry[] {
   if (patterns.length === 0) return [];
 
+  // Build full runtime callable namespace method sets (matching mcp-resolver) so cross-section collisions emit $call
+  const methodsByNs = new Map<string, Set<string>>();
+  for (const name of callable.keys()) {
+    const mcp = extractMcpInfo(name, loadout.getNamespace(name));
+    if (!mcp) continue;
+    let set = methodsByNs.get(mcp.shortNs);
+    if (!set) {
+      set = new Set();
+      methodsByNs.set(mcp.shortNs, set);
+    }
+    set.add(mcp.method);
+  }
+
+  const registeredNames = new Set<string>([
+    ...callable.keys(),
+    ...loadout.registered.map((t) => t.name),
+  ]);
+
   // Collect discoverable candidates (includes "deferred" like T3 tools; never "hidden" or "model-only")
   const candidates: Array<{
     tool: LoadoutToolInfo;
     mcp?: { shortNs: string; method: string; aliases: string[] };
   }> = [];
-  const methodsByNs = new Map<string, Set<string>>();
 
   for (const name of [...callable.keys()].sort()) {
     if (name === "codemode" || WRAPPED_TOOLS.has(name) || alreadyShown.has(name)) continue;
@@ -406,14 +425,6 @@ function resolvePinnedTools(
     const tool = callable.get(name)!;
     const mcp = extractMcpInfo(name, loadout.getNamespace(name));
     candidates.push({ tool, mcp });
-    if (mcp) {
-      let set = methodsByNs.get(mcp.shortNs);
-      if (!set) {
-        set = new Set();
-        methodsByNs.set(mcp.shortNs, set);
-      }
-      set.add(mcp.method);
-    }
   }
 
   const picked = new Set<string>();
@@ -443,11 +454,16 @@ function resolvePinnedTools(
       if (isWildcard) {
         matched.sort((a, b) => (a.mcp!.method < b.mcp!.method ? -1 : a.mcp!.method > b.mcp!.method ? 1 : 0));
       }
+    } else if (registeredNames.has(pattern)) {
+      for (const c of candidates) {
+        if (!picked.has(c.tool.name) && c.tool.name === pattern) {
+          matched.push(c);
+        }
+      }
     } else {
       const normExact = normToken(pattern);
       for (const c of candidates) {
-        if (picked.has(c.tool.name)) continue;
-        if (c.tool.name === pattern || normToken(c.tool.name) === normExact) {
+        if (!picked.has(c.tool.name) && normToken(c.tool.name) === normExact) {
           matched.push(c);
         }
       }

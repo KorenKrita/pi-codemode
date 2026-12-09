@@ -106,7 +106,7 @@ const GLOBALS = {
   mcp: ["mcp(name: string)", TOPICS.mcp],
   page: [
     'await page(id: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; charOffset?: number; maxChars?: number; grep?: string; regex?: boolean; literal?: boolean; ignoreCase?: boolean; caseSensitive?: boolean; json?: boolean }): Promise<{ id, ref, label, totalLines, chars, offset?, returnedLines?, totalChars?, charOffset?, returnedChars?, truncated, next?, truncatedUpstream?, text? | json? | matches? }>',
-    'Read a session-scoped L2 paged output (@pN or "pN"). Defaults: offset=1 (1-based line), limit=200 lines (max 2000), charOffset=0 (0-based char within slice), maxChars=16000 (0 = cap 100000); truncated reads include `next` continuation params. grep mode searches lines (default literal, case-insensitive; limit=50, max 200); json: true parses full page as JSON. See also page.put(), page.list(), page.pin().',
+    'Read a session-scoped L2 paged output (@pN or "pN"). Defaults: offset=1 (1-based line), limit=200 lines (max 2000), charOffset=0 (0-based char within slice), maxChars=16000 (0 = cap 100000); truncated text reads include `next` continuation params. grep mode searches lines (default literal, case-insensitive; limit=50, max 200; truncated indicates more matches exist without a `next` cursor); json: true parses full page as JSON. See also page.put(), page.list(), page.pin().',
   ],
   models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
