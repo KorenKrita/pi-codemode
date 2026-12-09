@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 export class RawBlockError extends Error {
   readonly line: number;
 
@@ -557,3 +559,23 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
 
   return { jsSource, rawBlocks, hasRawBlocks: true };
 }
+
+export const RAW_BLOCKS_HASH = createHash("sha256")
+  .update(
+    [
+      RAW_OPEN_RE.source,
+      RAW_OPEN_RE.flags,
+      JSON.stringify([...REGEX_PRECEDING_KEYWORDS]),
+      JSON.stringify([...CONTROL_COND_KEYWORDS]),
+      UNICODE_ID_START_RE.source,
+      UNICODE_ID_PART_RE.source,
+      readCharAt.toString(),
+      isIdentStart.toString(),
+      isIdentPart.toString(),
+      isRegexAllowedAfter.toString(),
+      scanLineSpans.toString(),
+      findPostludeStart.toString(),
+      stripPostludeRawBlocks.toString(),
+    ].join("\0"),
+  )
+  .digest("hex");

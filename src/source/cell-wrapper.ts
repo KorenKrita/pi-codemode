@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import * as acorn from "acorn";
-import { stripPostludeRawBlocks } from "./raw-blocks.ts";
-import { isReservedHostName } from "./reserved.ts";
+import { RAW_BLOCKS_HASH, stripPostludeRawBlocks } from "./raw-blocks.ts";
+import { HOST_GLOBAL_NAMES, isReservedHostName } from "./reserved.ts";
 
 export type BindingKind = "const" | "let" | "var" | "function" | "class";
 
@@ -1469,7 +1469,61 @@ export function wrapCellSource(
   };
 }
 
-export const CELL_WRAPPER_HASH = createHash("sha256")
-  .update(wrapCellSource.toString())
-  .update(stripPostludeRawBlocks.toString())
-  .digest("hex");
+export const CELL_WRAPPER_PROTOCOL_VERSION = "cell-wrapper-v2";
+
+export interface CellWrapperHashInputs {
+  protocolVersion: string;
+  jsBuiltinGlobals: readonly string[];
+  parsePrefix: string;
+  parseSuffix: string;
+  lintTargetCallees: readonly string[];
+  tsBodySentinel: string;
+  hostGlobalNames: readonly string[];
+  isReservedHostNameSource: string;
+  rawBlocksHash: string;
+  helperSources: readonly string[];
+}
+
+export function computeCellWrapperHash(overrides?: Partial<CellWrapperHashInputs>): string {
+  const inputs: CellWrapperHashInputs = {
+    protocolVersion: CELL_WRAPPER_PROTOCOL_VERSION,
+    jsBuiltinGlobals: [...JS_BUILTIN_GLOBALS],
+    parsePrefix: PARSE_PREFIX,
+    parseSuffix: PARSE_SUFFIX,
+    lintTargetCallees: [...LINT_TARGET_CALLEES],
+    tsBodySentinel: TS_BODY_SENTINEL,
+    hostGlobalNames: HOST_GLOBAL_NAMES,
+    isReservedHostNameSource: isReservedHostName.toString(),
+    rawBlocksHash: RAW_BLOCKS_HASH,
+    helperSources: [
+      buildTemplateSyntaxHint.toString(),
+      collectPatternIdentifiers.toString(),
+      collectHoistedVars.toString(),
+      getCalleeLeafName.toString(),
+      inspectTemplateLiteralEscapes.toString(),
+      collectEscapeLintWarnings.toString(),
+      tryStripTypeScriptBody.toString(),
+      wrapCellSource.toString(),
+    ],
+    ...overrides,
+  };
+  const h = createHash("sha256");
+  for (const part of [
+    inputs.protocolVersion,
+    JSON.stringify(inputs.jsBuiltinGlobals),
+    inputs.parsePrefix,
+    inputs.parseSuffix,
+    JSON.stringify(inputs.lintTargetCallees),
+    inputs.tsBodySentinel,
+    JSON.stringify(inputs.hostGlobalNames),
+    inputs.isReservedHostNameSource,
+    inputs.rawBlocksHash,
+    ...inputs.helperSources,
+  ]) {
+    h.update(part);
+    h.update("\0");
+  }
+  return h.digest("hex");
+}
+
+export const CELL_WRAPPER_HASH = computeCellWrapperHash();

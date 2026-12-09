@@ -13,6 +13,10 @@ import {
   stripPostludeRawBlocks,
   wrapCellSource,
   type BindingKind,
+  CELL_WRAPPER_HASH,
+  CELL_WRAPPER_PROTOCOL_VERSION,
+  computeCellWrapperHash,
+  RAW_BLOCKS_HASH,
 } from "../src/source/index.ts";
 
 const QJS_WASM = readFileSync(
@@ -478,5 +482,25 @@ describe("DP1 src/source: SyntaxError location formatting", () => {
     expect(() => wrapCellSource("const a = 1;\nif (true) {")).toThrow(
       /^SyntaxError at line 2:12: Unexpected token$/,
     );
+  });
+});
+
+describe("DP1 src/source: CELL_WRAPPER_HASH completeness", () => {
+  test("incorporates explicit protocol version, wrapping/transpiling constants, reserved globals, raw-blocks hash, and helper sources", () => {
+    expect(CELL_WRAPPER_PROTOCOL_VERSION).toBe("cell-wrapper-v2");
+    expect(CELL_WRAPPER_HASH).toMatch(/^[0-9a-f]{64}$/);
+    expect(RAW_BLOCKS_HASH).toMatch(/^[0-9a-f]{64}$/);
+    expect(computeCellWrapperHash()).toBe(CELL_WRAPPER_HASH);
+
+    // Every category of wrapper/transpiler input must perturb the hash.
+    expect(computeCellWrapperHash({ protocolVersion: "cell-wrapper-v3" })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ parsePrefix: "(async () => {\n" })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ parseSuffix: "\n})()" })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ tsBodySentinel: "__cm_ts_body_v2__" })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ jsBuiltinGlobals: ["Object"] })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ lintTargetCallees: ["edit"] })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ hostGlobalNames: ["read"] })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ rawBlocksHash: "0".repeat(64) })).not.toBe(CELL_WRAPPER_HASH);
+    expect(computeCellWrapperHash({ helperSources: ["function mutated() {}"] })).not.toBe(CELL_WRAPPER_HASH);
   });
 });
