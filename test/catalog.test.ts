@@ -104,6 +104,11 @@ describe("buildCodemodeLoadout", () => {
     expect(CORE_CODEMODE_DESCRIPTION).toContain("write.bytes");
     expect(CORE_CODEMODE_DESCRIPTION).toContain("top-level variables matching host globals (e.g. text, raw");
     expect(CORE_CODEMODE_DESCRIPTION).not.toMatch(/\bmodels\b/);
+    expect(buildCoreCodemodeDescription(new Set(["read", "bash", "grep", "find"]))).toContain("Prefer built-in grep()/find() over $ rg/grep/find");
+    expect(buildCoreCodemodeDescription(new Set(["read", "bash", "grep"]))).toContain("Prefer built-in grep() over $ rg/grep");
+    expect(buildCoreCodemodeDescription(new Set(["read", "bash", "find"]))).toContain("Prefer built-in find() over $ find/fd");
+    expect(buildCoreCodemodeDescription(new Set(["read", "bash"]))).toContain("Use $ for shell content/file search.");
+    expect(buildCoreCodemodeDescription(new Set(["read", "bash"]))).not.toContain("Prefer built-in grep");
 
     const names = (t3IndexPrefixes?: string[]) => buildCodemodeLoadout(loadout, {
       hasMcpServersSection: false, t3IndexPrefixes,

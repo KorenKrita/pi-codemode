@@ -124,7 +124,16 @@ export function buildCoreCodemodeDescription(
     directParts.push(methods.map((m) => `${ns}.${m}`).join(" / "));
   }
   const directClause = directParts.length > 0 ? `; ${directParts.join("; ")}` : "";
-  const shellSearchNote = !hasAnySearch ? " Use $ for shell content/file search." : "";
+  const shellSearchNote =
+    hasGrep && hasFind
+      ? " Prefer built-in grep()/find() over $ rg/grep/find for code and file search."
+      : hasGrep
+        ? " Prefer built-in grep() over $ rg/grep for content search."
+        : hasFind
+          ? " Prefer built-in find() over $ find/fd for file search."
+          : !hasAnySearch
+            ? " Use $ for shell content/file search."
+            : "";
   const reservedExamples = hasAnySearch
     ? "text, raw, read, write, edit, grep, find, trash, diff, job, tools"
     : "text, raw, read, write, edit, trash, diff, job, tools";
@@ -134,7 +143,7 @@ export function buildCoreCodemodeDescription(
     '- Read: await read(path, { offset?, limit?, lineNumbers?, attach?, includeData? }) -> string (text) | { text, attached, images } (images attach natively; whole-file text preserves BOM & CRLF while slices/lineNumbers normalize CRLF to LF); read.json(path); read.lines(path, startLine?, endLine? | { offset?, limit?, lineNumbers? }) -> string[]; read.hex(path, { offsetBytes?, maxBytes? }) -> string.',
     '- Write & edit: await write(path, content, { expectedHash? }) (creates parent dirs; expectedHash guards with prior SHA-256 or "absent"; write.json / write.bytes / write.base64); await edit(path, old, new | [[old, new], ...]) (unique matches in original text; matches raw EOL literally — use \\r\\n or modify() on CRLF); await modify(path, lfText => nextLf) (LF without BOM; preserves BOM & per-line EOL); await undo(path, steps?) / undo.list(path?); await trash(path, { ignoreMissing? }) (throws ENOENT unless ignoreMissing: true).',
     ...(searchParts.length > 0 ? [`- Search: ${searchParts.join("; ")}.`] : []),
-    `- Shell ($): await $(cmd) or await $\`... \${arg}\` (leave \${arg} unquoted for safe quoting; $.raw(frag) for raw syntax). Lazy: nothing launches until awaited, and each await runs a new job (save the resolved handle to re-observe). Nonzero exit throws EXIT_NONZERO (err.exitCode, err.output [last 8 KiB], err.truncated, err.outputBytes, err.outputLogPath); chain .nothrow() to return { exitCode, output }. Chain .cwd(dir), .timeout(ms) (also raises sync wait up to 30m & default cell wall timeout when .waitFor()/.background() omitted), .quiet() (output is captured by default; .quiet() blanks .output/.stdout & redacts logs/errors/wakeups while handle.tail()/waitFor() stay readable), .survive(), .waitFor(ms), and .text() | .lines() | .json() (return JobHandle if still running past window [default 45s]). Captures 64 KiB UTF-8 (over 64 KiB keeps head+tail & outputLogPath, full log on disk up to 1 MiB; redirect >1 MiB/binary output to a file).${shellSearchNote}`,
+    `- Shell ($): await $(cmd) or await $\`... \${arg}\` (leave \${arg} unquoted for safe quoting — arrays expand as separate quoted args; $.raw(frag) for raw syntax; JS templates cook backslashes so use $(String.raw\`...\`) or $(raw.NAME) for regexes with \\(). Lazy: nothing launches until awaited, and each await runs a new job (save the resolved handle to re-observe). Nonzero exit throws EXIT_NONZERO (err.exitCode, err.output [last 8 KiB], err.truncated, err.outputBytes, err.outputLogPath); chain .nothrow() to return { exitCode, output } (e.g. rg/grep exit 1 on no match). Chain .cwd(dir), .timeout(ms) (also raises sync wait up to 30m & default cell wall timeout when .waitFor()/.background() omitted), .quiet() (output is captured by default; .quiet() blanks .output/.stdout & redacts logs/errors/wakeups while handle.tail()/waitFor() stay readable), .survive(), .waitFor(ms), and .text() | .lines() | .json() (return JobHandle if still running past window [default 45s]). Captures 64 KiB UTF-8 (over 64 KiB keeps head+tail & outputLogPath, full log on disk up to 1 MiB; redirect >1 MiB/binary output to a file).${shellSearchNote}`,
     '- Background jobs: await $(cmd).background({ wake: true | false }) is lazy (must await) and terminal — put .cwd/.timeout/.nothrow/.survive before it (cannot combine with .quiet/.text/.lines/.json/.waitFor). Handle: .jobId (alias .id), .status(), .tail({ bytes?, lines? }), .waitFor(ms?) ({ outcome, state, exitCode?, output? }, never throws on nonzero), .kill(), .adopt(reason?). Lookup: await jobs(filter?), job(id).',
     '- Memory: await page("pN", { offset?, limit?, grep?, json? }) / page.put(v, label?) / page.list() / page.pin("pN") for paged outputs.',
     '- State: top-level const/let persist across cells ({ ... } blocks do not). vars() (sync), forget(name) / forget.all(), await keep(name, fn) (pure, no local captures; registers name directly — call name(...), NOT the return metadata), personal.<name>, await store(k, v) / load(k) / store.delete / store.keys / store.clear (JSON round-trip), await recycle(), exit(v?) (rethrow in catch), await sleep(ms), _ (prior return).',
