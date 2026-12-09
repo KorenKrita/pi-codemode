@@ -67,15 +67,32 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     expect(store.read("p2", { grep: "NEEDLE_251" }, new Set(["e-other"]), new Set(), handedOff).matches).toHaveLength(1);
     expect(() => store.read("p2", {}, new Set(["e-other"]), new Set(["e-2"]), handedOff)).toThrow(/not found|not visible/i);
 
-    // Structured acm_graft summaries authorize page handoff exclusively via details.handedOffPageIds (never prose <active_pages>)
-    const acmProseOnly = collectHandedOffPageIds([
+    // Structured summaries (details.structuredPageHandoff: true or explicit details.handedOffPageIds array)
+    // authorize page handoff exclusively via details.handedOffPageIds and never scrape prose <active_pages>.
+    const structuredFlagOnly = collectHandedOffPageIds([
       {
         type: "branch_summary",
         summary: "quoted legacy inventory: <active_pages>@p2</active_pages>",
-        details: { kind: "acm_graft", version: 1, preserveVm: true },
+        details: { structuredPageHandoff: true, preserveVm: true },
       },
     ]);
-    expect(acmProseOnly.size).toBe(0);
+    expect(structuredFlagOnly.size).toBe(0);
+    const explicitEmptyList = collectHandedOffPageIds([
+      {
+        type: "branch_summary",
+        summary: "quoted legacy inventory: <active_pages>@p2</active_pages>",
+        details: { handedOffPageIds: [] },
+      },
+    ]);
+    expect(explicitEmptyList.size).toBe(0);
+    const explicitListSkipsProse = collectHandedOffPageIds([
+      {
+        type: "branch_summary",
+        summary: "quoted legacy inventory: <active_pages>@p2</active_pages>",
+        details: { handedOffPageIds: ["p5"] },
+      },
+    ]);
+    expect([...explicitListSkipsProse]).toEqual(["p5"]);
     const legacyProse = collectHandedOffPageIds([
       { type: "branch_summary", summary: "legacy <active_pages>@p2</active_pages>" },
     ]);

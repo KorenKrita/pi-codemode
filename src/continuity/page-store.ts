@@ -91,16 +91,17 @@ export function collectHandedOffPageIds(entries: readonly { type?: string; summa
       continue;
     }
     if (e.type !== "branch_summary" && e.type !== "compaction") continue;
-    const details = e.details as { kind?: unknown; handedOffPageIds?: unknown } | undefined;
+    const details = e.details as { handedOffPageIds?: unknown; structuredPageHandoff?: unknown } | undefined;
     const rawList = details?.handedOffPageIds;
-    if (Array.isArray(rawList)) {
+    const hasExplicitList = Array.isArray(rawList);
+    if (hasExplicitList) {
       for (const raw of rawList) {
         if (typeof raw !== "string") continue;
         const m = /^@?(p\d+)$/i.exec(raw.trim());
         if (m) ids.add(m[1]!.toLowerCase());
       }
     }
-    if (details?.kind === "acm_graft") continue;
+    if (details?.structuredPageHandoff === true || hasExplicitList) continue;
     const summary = typeof e.summary === "string" ? e.summary : "";
     let searchFrom = 0;
     while (true) {
