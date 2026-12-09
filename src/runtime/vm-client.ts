@@ -27,6 +27,7 @@ import {
 import type {
   CellExecResult,
   CellOutputEvent,
+  CompactVmResult,
   HostBridgeHandler,
   HostToParentMessage,
   ParentToHostMessage,
@@ -92,7 +93,7 @@ export class VmClient {
   private readonly stderrLogPath?: string;
   private bridge: HostBridgeHandler;
   private onOutput?: (event: CellOutputEvent) => void;
-  private onForget?: (name: string) => void;
+  private onForget?: (name: string, includeKept?: boolean, all?: boolean) => void;
 
   private child: ChildProcess | null = null;
   private initInfo: VmInitInfo | null = null;
@@ -139,7 +140,7 @@ export class VmClient {
     this.onOutput = listener;
   }
 
-  setForgetListener(listener: ((name: string) => void) | undefined): void {
+  setForgetListener(listener: ((name: string, includeKept?: boolean, all?: boolean) => void) | undefined): void {
     this.onForget = listener;
   }
 
@@ -555,6 +556,25 @@ export class VmClient {
     return { imported: res.imported, vars: res.vars };
   }
 
+  async compactVm(options?: {
+    maxBytes?: number;
+    trackAScripts?: string[];
+  }): Promise<CompactVmResult> {
+    if (this.disposed || !this.child || !this.initInfo) {
+      throw new Error("Cannot compact VM: VM is not running");
+    }
+    const res = (await this.sendRequest({
+      type: "compact_vm",
+      ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      ...(options?.trackAScripts !== undefined ? { trackAScripts: options.trackAScripts } : {}),
+      ...(this.memoryLimitBytes !== undefined ? { memoryLimitBytes: this.memoryLimitBytes } : {}),
+    })) as CompactVmResult;
+    if (res.compacted) {
+      this.cachedMeta = res.meta ? { ...res.meta } : null;
+    }
+    return res;
+  }
+
   async restoreSnapshot(
     snapshotBytes: Uint8Array,
     memoryLimitBytes?: number,
@@ -699,7 +719,7 @@ export class VmClient {
     }
 
     if (msg.type === "forget_notice") {
-      this.onForget?.(msg.name);
+      this.onForget?.(msg.name, msg.includeKept, msg.all === true);
       return;
     }
 

@@ -1362,11 +1362,11 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         { path: "src/**/*.ts", pattern: "" },
       ]);
 
-      // 6. forget.all() clears all VM bindings + kept helpers without creating new bindings
+      // 6. forget.all({ includeKept: true }) clears all VM bindings + kept helpers without creating new bindings
       const res2 = await runner.run({
         toolCallId: "tc-v4-2",
         assistantEntryId: "a-v4-2",
-        source: "return forget.all();",
+        source: "return forget.all({ includeKept: true });",
       });
       expect(res2.ok).toBe(true);
       expect(Array.isArray(res2.cellExec?.value)).toBe(true);

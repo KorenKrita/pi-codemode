@@ -357,8 +357,9 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
         makeCtx(),
       );
       expect(r2.ok, r2.text).toBe(true);
-      expect(r2.text).toContain("checkpoint restored");
+      expect(r2.text).not.toContain("checkpoint restored");
       expect(r2.cellExec?.value).toEqual({ val: 42, d: 84, keepType: "function" });
+      expect(c2.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
       activeBranch.push({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "call2", toolName: "codemode" } });
       branches.set("tr2", [...activeBranch]);
       await c2.handleTurnEnd(["tr2"], makeCtx(), "a2");

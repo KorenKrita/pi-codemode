@@ -156,89 +156,267 @@ export const PRELUDE_SOURCE = `
     keptThisCell = Object.create(null);
   }, false);
 
+  const safeOwnCtorName = (proto) => {
+    if (!proto || proto === nativeObjectProto) return "Object";
+    const cDesc = nativeGetOwnPropertyDescriptor(proto, "constructor");
+    if (!cDesc || !("value" in cDesc) || typeof cDesc.value !== "function") return "Object";
+    const nDesc = nativeGetOwnPropertyDescriptor(cDesc.value, "name");
+    return nDesc && "value" in nDesc && typeof nDesc.value === "string" && nDesc.value ? nDesc.value : "Object";
+  };
+
   const describeSafe = (val) => {
     if (val === null) return { typeSummary: "null", sizeSummary: "-" };
     const t = typeof val;
     if (t === "string") return { typeSummary: "string", sizeSummary: val.length + " chars" };
     if (t !== "object") return { typeSummary: t, sizeSummary: "-" };
     try {
-      if (Array.isArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
-      if (ArrayBuffer.isView(val)) return { typeSummary: val.constructor?.name || "TypedArray", sizeSummary: val.byteLength + " B" };
-      if (val instanceof ArrayBuffer) return { typeSummary: "ArrayBuffer", sizeSummary: val.byteLength + " B" };
-      if (val instanceof Map) return { typeSummary: "Map", sizeSummary: val.size + " entries" };
-      if (val instanceof Set) return { typeSummary: "Set", sizeSummary: val.size + " items" };
-      if (val instanceof RegExp) return { typeSummary: "RegExp", sizeSummary: "-" };
-      if (val instanceof Date) return { typeSummary: "Date", sizeSummary: "-" };
-      return { typeSummary: val.constructor?.name || "Object", sizeSummary: Object.keys(val).length + " keys" };
+      if (nativeIsArray(val)) return { typeSummary: "Array", sizeSummary: val.length + " items" };
+      const proto = nativeGetPrototypeOf(val);
+      if (nativeIsView(val)) {
+        const tag = VIEW_PROTO_TO_TAG.get(proto) || safeOwnCtorName(proto) || "TypedArray";
+        const byteLen =
+          tag === "DataView"
+            ? nativeDataViewByteLengthGet.call(val)
+            : nativeTypedArrayByteLengthGet.call(val);
+        return { typeSummary: tag, sizeSummary: byteLen + " B" };
+      }
+      if (proto === nativeArrayBufferProto) {
+        return { typeSummary: "ArrayBuffer", sizeSummary: nativeArrayBufferByteLengthGet.call(val) + " B" };
+      }
+      if (proto === nativeMapProto) {
+        return { typeSummary: "Map", sizeSummary: nativeMapSizeGet.call(val) + " entries" };
+      }
+      if (proto === nativeSetProto) {
+        return { typeSummary: "Set", sizeSummary: nativeSetSizeGet.call(val) + " items" };
+      }
+      if (proto === nativeRegExpProto) return { typeSummary: "RegExp", sizeSummary: "-" };
+      if (proto === nativeDateProto) return { typeSummary: "Date", sizeSummary: "-" };
+      const errTag = ERROR_PROTO_TO_TAG.get(proto);
+      if (errTag) return { typeSummary: errTag, sizeSummary: nativeObjectKeys(val).length + " keys" };
+      return { typeSummary: safeOwnCtorName(proto), sizeSummary: nativeObjectKeys(val).length + " keys" };
     } catch {
       return { typeSummary: "Object", sizeSummary: "uninspectable" };
     }
   };
 
+  const keptBindings = Object.create(null);
+  const keptGlobals = Object.create(null);
   defineLocked(globalThis, "__cm_get", (k) => ns[k], false);
   defineLocked(globalThis, "__cm_has", (k) => Object.hasOwn(meta, k), false);
-  defineLocked(globalThis, "__cm_set", (k, v, kind) => {
-    if (suppressPublishThisCell || Object.hasOwn(keptThisCell, k)) return;
+  defineLocked(globalThis, "__cm_set", (k, v, kind, isKept = false) => {
+    if (!isKept && (suppressPublishThisCell || Object.hasOwn(keptThisCell, k))) return;
     ns[k] = v;
     meta[k] = kind;
+    if (isKept) {
+      keptBindings[k] = true;
+      if (!Object.hasOwn(globalThis, k) || Object.hasOwn(keptGlobals, k)) {
+        keptGlobals[k] = true;
+        Object.defineProperty(globalThis, k, {
+          get: () => ns[k],
+          enumerable: false,
+          configurable: true,
+        });
+      }
+    }
   }, false);
-  const keptGlobals = Object.create(null);
   defineLocked(globalThis, "__cm_delete", (k) => {
     const existed = Object.hasOwn(meta, k);
     delete ns[k];
     delete meta[k];
+    delete keptBindings[k];
     if (Object.hasOwn(keptGlobals, k)) {
       try { delete globalThis[k]; } catch {}
       delete keptGlobals[k];
     }
     return existed;
   }, false);
-  defineLocked(globalThis, "__cm_meta_json", () => JSON.stringify(meta), false);
+  defineLocked(globalThis, "__cm_meta_json", () => safeJsonStringify(meta), false);
   defineLocked(globalThis, "__cm_vars_json", () => {
-    const list = Object.keys(meta).sort().map((name) => {
+    const names = nativeObjectKeys(meta).sort();
+    const list = [];
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
       const info = describeSafe(ns[name]);
-      const rec = { name, kind: meta[name], typeSummary: info.typeSummary, sizeSummary: info.sizeSummary };
-      if (Object.hasOwn(keptGlobals, name)) rec.kept = true;
-      return rec;
-    });
-    return JSON.stringify(list);
+      const rec = nativeObjectCreate(null);
+      rec.name = name;
+      rec.kind = meta[name];
+      rec.typeSummary = info.typeSummary;
+      rec.sizeSummary = info.sizeSummary;
+      if (nativeObjectHasOwn(keptBindings, name)) rec.kept = true;
+      list.push(rec);
+    }
+    return safeJsonStringify(list);
   }, false);
+
+  // Native built-in captures for prototype-tampering-resistant serialization & integrity checks.
+  const nativeJsonStringify = JSON.stringify;
+  const nativeJsonParse = JSON.parse;
+  const nativeReflectOwnKeys = Reflect.ownKeys;
+  const nativeGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+  const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const nativeGetPrototypeOf = Object.getPrototypeOf;
+  const nativeObjectKeys = Object.keys;
+  const nativeObjectIs = Object.is;
+  const nativeObjectHasOwn = Object.hasOwn;
+  const nativeObjectDefineProperty = Object.defineProperty;
+  const nativeObjectCreate = Object.create;
+  const nativeObjectIsExtensible = Object.isExtensible;
+  const nativeObjectPreventExtensions = Object.preventExtensions;
+  const nativeIsArray = Array.isArray;
+  const nativeIsView = ArrayBuffer.isView;
+  const nativeMapEntries = Map.prototype.entries;
+  const nativeSetValues = Set.prototype.values;
+  const nativeDateGetTime = Date.prototype.getTime;
+  const nativeRegExpSourceGet = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+  const nativeRegExpFlagsGet = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get;
+  const nativeTypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const nativeTypedArrayBufferGet = Object.getOwnPropertyDescriptor(nativeTypedArrayProto, "buffer")?.get;
+  const nativeTypedArrayByteOffsetGet = Object.getOwnPropertyDescriptor(nativeTypedArrayProto, "byteOffset")?.get;
+  const nativeTypedArrayByteLengthGet = Object.getOwnPropertyDescriptor(nativeTypedArrayProto, "byteLength")?.get;
+  const nativeTypedArrayLengthGet = Object.getOwnPropertyDescriptor(nativeTypedArrayProto, "length")?.get;
+  const nativeDataViewBufferGet = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")?.get;
+  const nativeDataViewByteOffsetGet = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")?.get;
+  const nativeDataViewByteLengthGet = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get;
+  const nativeArrayBufferByteLengthGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+  const nativeMapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
+  const nativeSetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
+  const nativeObjectProto = Object.prototype;
+  const nativeArrayProto = Array.prototype;
+  const nativeDateProto = Date.prototype;
+  const nativeRegExpProto = RegExp.prototype;
+  const nativeMapProto = Map.prototype;
+  const nativeSetProto = Set.prototype;
+  const nativeArrayBufferProto = ArrayBuffer.prototype;
+  const nativeDataViewProto = DataView.prototype;
+  const nativeUint8ArrayCtor = Uint8Array;
+  const nativeDataViewCtor = DataView;
+  const nativeDateCtor = Date;
+  const nativeRegExpCtor = RegExp;
+  const nativeMapCtor = Map;
+  const nativeSetCtor = Set;
+  const nativeBigIntCtor = BigInt;
+
+  const VIEW_PROTO_TO_TAG = new Map();
+  const VIEW_TAG_TO_CTOR = Object.create(null);
+  for (const [tag, Ctor] of [
+    ["Int8Array", Int8Array],
+    ["Uint8Array", Uint8Array],
+    ["Uint8ClampedArray", Uint8ClampedArray],
+    ["Int16Array", Int16Array],
+    ["Uint16Array", Uint16Array],
+    ["Int32Array", Int32Array],
+    ["Uint32Array", Uint32Array],
+    ["Float32Array", Float32Array],
+    ["Float64Array", Float64Array],
+    ["BigInt64Array", BigInt64Array],
+    ["BigUint64Array", BigUint64Array],
+    ["DataView", DataView],
+  ]) {
+    if (typeof Ctor === "function" && Ctor.prototype) {
+      VIEW_PROTO_TO_TAG.set(Ctor.prototype, tag);
+      VIEW_TAG_TO_CTOR[tag] = Ctor;
+    }
+  }
+  if (typeof Float16Array === "function" && Float16Array.prototype) {
+    VIEW_PROTO_TO_TAG.set(Float16Array.prototype, "Float16Array");
+    VIEW_TAG_TO_CTOR.Float16Array = Float16Array;
+  }
+
+  const ERROR_PROTO_TO_TAG = new Map();
+  const ERROR_TAG_TO_CTOR = Object.create(null);
+  for (const [tag, Ctor] of [
+    ["Error", Error],
+    ["TypeError", TypeError],
+    ["RangeError", RangeError],
+    ["SyntaxError", SyntaxError],
+    ["ReferenceError", ReferenceError],
+    ["URIError", URIError],
+    ["EvalError", EvalError],
+    ["AggregateError", AggregateError],
+  ]) {
+    if (typeof Ctor === "function" && Ctor.prototype) {
+      ERROR_PROTO_TO_TAG.set(Ctor.prototype, tag);
+      ERROR_TAG_TO_CTOR[tag] = Ctor;
+    }
+  }
+  const STD_ERROR_PROPS = new Set(["name", "message", "stack", "cause"]);
 
   const PORTABLE_TAG = "__cm_pt";
   const PORTABLE_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_ENC = new Uint8Array(64);
+  const B64_DEC = new Int16Array(128).fill(-1);
+  for (let i = 0; i < 64; i++) {
+    const code = PORTABLE_B64.charCodeAt(i);
+    B64_ENC[i] = code;
+    B64_DEC[code] = i;
+  }
+  const nativeTextDecoder = typeof TextDecoder === "function" ? new TextDecoder() : null;
+  const nativeTextDecoderDecode = nativeTextDecoder ? TextDecoder.prototype.decode : null;
+  const nativeTextEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+  const nativeTextEncoderEncode = nativeTextEncoder ? TextEncoder.prototype.encode : null;
   const encodeU8B64 = (bytes) => {
-    let out = "";
     const len = bytes.length;
-    for (let i = 0; i < len; i += 3) {
-      const a = bytes[i];
-      const hasB = i + 1 < len;
-      const hasC = i + 2 < len;
-      const b = hasB ? bytes[i + 1] : 0;
-      const c = hasC ? bytes[i + 2] : 0;
-      const t = (a << 16) | (b << 8) | c;
-      out += PORTABLE_B64[(t >> 18) & 63] + PORTABLE_B64[(t >> 12) & 63] + (hasB ? PORTABLE_B64[(t >> 6) & 63] : "=") + (hasC ? PORTABLE_B64[t & 63] : "=");
+    if (len === 0) return "";
+    const outLen = Math.ceil(len / 3) * 4;
+    const out = new nativeUint8ArrayCtor(outLen);
+    let o = 0;
+    const fullEnd = len - (len % 3);
+    for (let i = 0; i < fullEnd; i += 3) {
+      const t = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out[o++] = B64_ENC[(t >> 18) & 63];
+      out[o++] = B64_ENC[(t >> 12) & 63];
+      out[o++] = B64_ENC[(t >> 6) & 63];
+      out[o++] = B64_ENC[t & 63];
     }
-    return out;
+    if (fullEnd < len) {
+      const a = bytes[fullEnd];
+      const hasB = fullEnd + 1 < len;
+      const b = hasB ? bytes[fullEnd + 1] : 0;
+      const t = (a << 16) | (b << 8);
+      out[o++] = B64_ENC[(t >> 18) & 63];
+      out[o++] = B64_ENC[(t >> 12) & 63];
+      out[o++] = hasB ? B64_ENC[(t >> 6) & 63] : 61;
+      out[o++] = 61;
+    }
+    if (nativeTextDecoder && nativeTextDecoderDecode) {
+      return nativeTextDecoderDecode.call(nativeTextDecoder, out);
+    }
+    const chunks = [];
+    const CHUNK = 8192;
+    for (let i = 0; i < outLen; i += CHUNK) {
+      chunks.push(String.fromCharCode.apply(null, out.subarray(i, Math.min(outLen, i + CHUNK))));
+    }
+    return chunks.length === 1 ? chunks[0] : chunks.join("");
   };
   const decodeU8B64 = (str) => {
-    const clean = String(str).replace(/=+$/, "");
-    const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
+    const s = String(str);
+    let end = s.length;
+    while (end > 0 && s.charCodeAt(end - 1) === 61) end--;
+    const out = new nativeUint8ArrayCtor(Math.floor((end * 3) / 4));
     let o = 0;
-    for (let i = 0; i < clean.length; i += 4) {
-      const c0 = PORTABLE_B64.indexOf(clean[i]);
-      const c1 = PORTABLE_B64.indexOf(clean[i + 1]);
-      const c2 = i + 2 < clean.length ? PORTABLE_B64.indexOf(clean[i + 2]) : 0;
-      const c3 = i + 3 < clean.length ? PORTABLE_B64.indexOf(clean[i + 3]) : 0;
+    for (let i = 0; i < end; i += 4) {
+      const k0 = s.charCodeAt(i);
+      const k1 = s.charCodeAt(i + 1);
+      const c0 = k0 < 128 ? B64_DEC[k0] : -1;
+      const c1 = k1 < 128 ? B64_DEC[k1] : -1;
+      const k2 = i + 2 < end ? s.charCodeAt(i + 2) : 65;
+      const k3 = i + 3 < end ? s.charCodeAt(i + 3) : 65;
+      const c2 = i + 2 < end ? (k2 < 128 ? B64_DEC[k2] : -1) : 0;
+      const c3 = i + 3 < end ? (k3 < 128 ? B64_DEC[k3] : -1) : 0;
       if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new Error("Invalid base64");
       const t = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
       out[o++] = (t >> 16) & 255;
-      if (i + 2 < clean.length) out[o++] = (t >> 8) & 255;
-      if (i + 3 < clean.length) out[o++] = t & 255;
+      if (i + 2 < end) out[o++] = (t >> 8) & 255;
+      if (i + 3 < end) out[o++] = t & 255;
     }
     return out;
   };
   const UNPORTABLE = Symbol("unportable");
+  const BUDGET_EXCEEDED = Symbol("budget_exceeded");
   const utf8ByteLength = (str) => {
+    if (nativeTextEncoder && nativeTextEncoderEncode) {
+      return nativeTextEncoderEncode.call(nativeTextEncoder, str).byteLength;
+    }
     let bytes = 0;
     for (let i = 0; i < str.length; i++) {
       const code = str.charCodeAt(i);
@@ -258,167 +436,880 @@ export const PRELUDE_SOURCE = `
     }
     return bytes;
   };
-  const encodePortableVal = (val, depth, seen) => {
-    if (depth > 32) return UNPORTABLE;
-    if (val === null || typeof val === "string" || typeof val === "boolean") return val;
-    if (val === undefined) return { [PORTABLE_TAG]: "undef" };
-    if (typeof val === "number") {
-      if (Number.isNaN(val)) return { [PORTABLE_TAG]: "num", v: "NaN" };
-      if (!Number.isFinite(val)) return { [PORTABLE_TAG]: "num", v: val > 0 ? "Inf" : "-Inf" };
-      if (Object.is(val, -0)) return { [PORTABLE_TAG]: "num", v: "-0" };
-      return val;
+  const safeJsonStringify = (val) => {
+    // Fast C-native path when Array.prototype.toJSON and Object.prototype.toJSON are untouched.
+    if (
+      nativeGetOwnPropertyDescriptor(nativeArrayProto, "toJSON") === undefined &&
+      nativeGetOwnPropertyDescriptor(nativeObjectProto, "toJSON") === undefined
+    ) {
+      return nativeJsonStringify(val);
     }
-    if (typeof val === "bigint") return { [PORTABLE_TAG]: "bigint", v: val.toString() };
-    if (typeof val !== "object") return UNPORTABLE;
-    if (seen.has(val)) return UNPORTABLE;
-    if (val instanceof Date) return { [PORTABLE_TAG]: "date", v: val.getTime() };
-    if (val instanceof RegExp) return { [PORTABLE_TAG]: "regexp", s: val.source, f: val.flags };
-    if (val instanceof Uint8Array && Object.getPrototypeOf(val) === Uint8Array.prototype) {
-      return { [PORTABLE_TAG]: "u8", v: encodeU8B64(val) };
+    const ser = (v) => {
+      if (v === null) return "null";
+      const t = typeof v;
+      if (t === "string") return nativeJsonStringify(v);
+      if (t === "boolean") return v ? "true" : "false";
+      if (t === "number") return Number.isFinite(v) ? String(v) : "null";
+      if (nativeIsArray(v)) {
+        const parts = [];
+        for (let i = 0; i < v.length; i++) parts.push(v[i] === undefined ? "null" : ser(v[i]));
+        return "[" + parts.join(",") + "]";
+      }
+      const keys = nativeObjectKeys(v);
+      const parts = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const pv = v[k];
+        if (pv !== undefined) parts.push(nativeJsonStringify(k) + ":" + ser(pv));
+      }
+      return "{" + parts.join(",") + "}";
+    };
+    return ser(val);
+  };
+
+  let builtinProtoFingerprints = null;
+  const captureBuiltinFingerprints = () => {
+    const targets = [
+      nativeObjectProto,
+      nativeArrayProto,
+      String.prototype,
+      Number.prototype,
+      Boolean.prototype,
+      Function.prototype,
+      nativeMapProto,
+      nativeSetProto,
+      nativeRegExpProto,
+      nativeDateProto,
+      Promise.prototype,
+      nativeArrayBufferProto,
+      nativeDataViewProto,
+      nativeTypedArrayProto,
+      ...ERROR_PROTO_TO_TAG.keys(),
+      ...VIEW_PROTO_TO_TAG.keys(),
+    ];
+    const seenTargets = new Set();
+    const out = [];
+    for (const target of targets) {
+      if (!target || seenTargets.has(target)) continue;
+      seenTargets.add(target);
+      const keys = nativeReflectOwnKeys(target);
+      const descs = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const d = nativeGetOwnPropertyDescriptor(target, k);
+        descs.push([
+          k,
+          Boolean(d?.enumerable),
+          Boolean(d?.configurable),
+          Boolean(d?.writable),
+          Boolean(d && "value" in d),
+          d?.value,
+          d?.get,
+          d?.set,
+        ]);
+      }
+      out.push([target, nativeGetPrototypeOf(target), nativeObjectIsExtensible(target), descs]);
     }
-    seen.add(val);
-    try {
-      if (val instanceof Map) {
+    return out;
+  };
+  const areBuiltinsIntact = () => {
+    if (!builtinProtoFingerprints) return false;
+    for (let i = 0; i < builtinProtoFingerprints.length; i++) {
+      const [target, wasProto, wasExtensible, descs] = builtinProtoFingerprints[i];
+      if (nativeGetPrototypeOf(target) !== wasProto) return false;
+      if (nativeObjectIsExtensible(target) !== wasExtensible) return false;
+      const keys = nativeReflectOwnKeys(target);
+      if (keys.length !== descs.length) return false;
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j];
+        const rec = descs[j];
+        if (k !== rec[0]) return false;
+        const d = nativeGetOwnPropertyDescriptor(target, k);
+        if (!d) return false;
+        if (
+          Boolean(d.enumerable) !== rec[1] ||
+          Boolean(d.configurable) !== rec[2] ||
+          Boolean(d.writable) !== rec[3] ||
+          ("value" in d) !== rec[4] ||
+          !nativeObjectIs(d.value, rec[5]) ||
+          !nativeObjectIs(d.get, rec[6]) ||
+          !nativeObjectIs(d.set, rec[7])
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const createGraphEncoder = (maxBytes) => {
+    const nodes = [];
+    const buffers = [];
+    const objToId = new Map();
+    const bufObjToId = new Map();
+    let estBytes = 96;
+    let addedObjs = null;
+    let addedBufs = null;
+
+    const addBudget = (delta) => {
+      estBytes += delta;
+      return estBytes <= maxBytes;
+    };
+
+    const allocBufferId = (ab) => {
+      const existing = bufObjToId.get(ab);
+      if (existing !== undefined) return existing;
+      if (nativeGetPrototypeOf(ab) !== nativeArrayBufferProto) return UNPORTABLE;
+      if (!nativeObjectIsExtensible(ab) || nativeReflectOwnKeys(ab).length !== 0) return UNPORTABLE;
+      let byteLen;
+      let view;
+      try {
+        if (ab.detached === true) return UNPORTABLE;
+        byteLen = nativeArrayBufferByteLengthGet.call(ab);
+        view = new nativeUint8ArrayCtor(ab);
+      } catch {
+        return UNPORTABLE;
+      }
+      const b64Bytes = Math.ceil(byteLen / 3) * 4 + 3;
+      if (!addBudget(b64Bytes)) return BUDGET_EXCEEDED;
+      const b64 = encodeU8B64(view);
+      const id = buffers.length;
+      buffers.push(b64);
+      bufObjToId.set(ab, id);
+      if (addedBufs) addedBufs.push(ab);
+      return id;
+    };
+
+    const encode = (val, depth) => {
+      if (depth > 128) return UNPORTABLE;
+      if (val === null) {
+        if (!addBudget(5)) return BUDGET_EXCEEDED;
+        return null;
+      }
+      const t = typeof val;
+      if (t === "boolean") {
+        if (!addBudget(6)) return BUDGET_EXCEEDED;
+        return val;
+      }
+      if (t === "string") {
+        const len = val.length;
+        // Fast O(1) path for strings well below cap; compute exact UTF-8 only when near limit.
+        const byteCost = (estBytes + len * 3 + 4 <= maxBytes) ? (len + 4) : (utf8ByteLength(val) + 4);
+        if (!addBudget(byteCost)) return BUDGET_EXCEEDED;
+        return val;
+      }
+      if (t === "undefined") {
+        if (!addBudget(22)) return BUDGET_EXCEEDED;
+        const o = nativeObjectCreate(null);
+        o[PORTABLE_TAG] = "undef";
+        return o;
+      }
+      if (t === "number") {
+        if (Number.isNaN(val)) {
+          if (!addBudget(30)) return BUDGET_EXCEEDED;
+          const o = nativeObjectCreate(null); o[PORTABLE_TAG] = "num"; o.v = "NaN"; return o;
+        }
+        if (!Number.isFinite(val)) {
+          if (!addBudget(32)) return BUDGET_EXCEEDED;
+          const o = nativeObjectCreate(null); o[PORTABLE_TAG] = "num"; o.v = val > 0 ? "Inf" : "-Inf"; return o;
+        }
+        if (nativeObjectIs(val, -0)) {
+          if (!addBudget(30)) return BUDGET_EXCEEDED;
+          const o = nativeObjectCreate(null); o[PORTABLE_TAG] = "num"; o.v = "-0"; return o;
+        }
+        if (!addBudget(16)) return BUDGET_EXCEEDED;
+        return val;
+      }
+      if (t === "bigint") {
+        const s = val.toString();
+        if (!addBudget(s.length + 28)) return BUDGET_EXCEEDED;
+        const o = nativeObjectCreate(null); o[PORTABLE_TAG] = "bigint"; o.v = s; return o;
+      }
+      if (t !== "object") return UNPORTABLE;
+
+      const existingId = objToId.get(val);
+      if (existingId !== undefined) {
+        if (!addBudget(26)) return BUDGET_EXCEEDED;
+        const r = nativeObjectCreate(null); r[PORTABLE_TAG] = "ref"; r.id = existingId; return r;
+      }
+
+      const proto = nativeGetPrototypeOf(val);
+      const id = nodes.length;
+      const placeholder = nativeObjectCreate(null);
+      nodes.push(placeholder);
+      objToId.set(val, id);
+      if (addedObjs) addedObjs.push(val);
+      if (!addBudget(36)) return BUDGET_EXCEEDED;
+
+      const makeRef = () => {
+        const r = nativeObjectCreate(null);
+        r[PORTABLE_TAG] = "ref";
+        r.id = id;
+        return r;
+      };
+
+      // Date
+      if (proto === nativeDateProto) {
+        if (!nativeObjectIsExtensible(val) || nativeReflectOwnKeys(val).length !== 0) return UNPORTABLE;
+        let ms;
+        try { ms = nativeDateGetTime.call(val); } catch { return UNPORTABLE; }
+        placeholder.t = "date";
+        placeholder.v = Number.isNaN(ms) ? "NaN" : ms;
+        return makeRef();
+      }
+      // RegExp
+      if (proto === nativeRegExpProto) {
+        if (!nativeObjectIsExtensible(val)) return UNPORTABLE;
+        const keys = nativeReflectOwnKeys(val);
+        if (keys.length !== 1 || keys[0] !== "lastIndex") return UNPORTABLE;
+        const liDesc = nativeGetOwnPropertyDescriptor(val, "lastIndex");
+        if (!liDesc || !("value" in liDesc) || typeof liDesc.value !== "number" || !Number.isInteger(liDesc.value) || liDesc.value < 0) {
+          return UNPORTABLE;
+        }
+        let src;
+        let flg;
+        try {
+          src = nativeRegExpSourceGet.call(val);
+          flg = nativeRegExpFlagsGet.call(val);
+        } catch {
+          return UNPORTABLE;
+        }
+        if (!addBudget(utf8ByteLength(src) + flg.length + 24)) return BUDGET_EXCEEDED;
+        placeholder.t = "regexp";
+        placeholder.s = src;
+        placeholder.f = flg;
+        placeholder.li = liDesc.value;
+        return makeRef();
+      }
+      // ArrayBuffer
+      if (proto === nativeArrayBufferProto) {
+        const bufId = allocBufferId(val);
+        if (bufId === UNPORTABLE || bufId === BUDGET_EXCEEDED) return bufId;
+        placeholder.t = "ab";
+        placeholder.b = bufId;
+        return makeRef();
+      }
+      // TypedArray & DataView
+      if (nativeIsView(val)) {
+        const viewTag = VIEW_PROTO_TO_TAG.get(proto);
+        if (!viewTag || !nativeObjectIsExtensible(val)) return UNPORTABLE;
+        let ab;
+        let byteOffset;
+        let lenOrByteLen;
+        try {
+          if (viewTag === "DataView") {
+            if (nativeReflectOwnKeys(val).length !== 0) return UNPORTABLE;
+            ab = nativeDataViewBufferGet.call(val);
+            byteOffset = nativeDataViewByteOffsetGet.call(val);
+            lenOrByteLen = nativeDataViewByteLengthGet.call(val);
+          } else {
+            const taLen = nativeTypedArrayLengthGet.call(val);
+            if (nativeGetOwnPropertySymbols(val).length !== 0) return UNPORTABLE;
+            ab = nativeTypedArrayBufferGet.call(val);
+            byteOffset = nativeTypedArrayByteOffsetGet.call(val);
+            lenOrByteLen = taLen;
+            // Touch byteLength to ensure view is not detached.
+            nativeTypedArrayByteLengthGet.call(val);
+            // Check backing buffer budget in O(1) before scanning own keys on large views.
+            if (!bufObjToId.has(ab)) {
+              const abLen = nativeArrayBufferByteLengthGet.call(ab);
+              if (estBytes + Math.ceil(abLen / 3) * 4 + 3 > maxBytes) return BUDGET_EXCEEDED;
+            }
+            if (taLen <= 16384) {
+              if (nativeReflectOwnKeys(val).length !== taLen) return UNPORTABLE;
+            } else if (typeof globalThis.__cm_ta_has_extra_keys !== "function" || globalThis.__cm_ta_has_extra_keys(val, taLen)) {
+              return UNPORTABLE;
+            }
+          }
+        } catch {
+          return UNPORTABLE;
+        }
+        const bufId = allocBufferId(ab);
+        if (bufId === UNPORTABLE || bufId === BUDGET_EXCEEDED) return bufId;
+        placeholder.t = "view";
+        placeholder.vt = viewTag;
+        placeholder.b = bufId;
+        placeholder.o = byteOffset;
+        placeholder.l = lenOrByteLen;
+        return makeRef();
+      }
+      // Map
+      if (proto === nativeMapProto) {
+        if (!nativeObjectIsExtensible(val) || nativeReflectOwnKeys(val).length !== 0) return UNPORTABLE;
         const entries = [];
-        for (const [mk, mv] of val.entries()) {
-          const ek = encodePortableVal(mk, depth + 1, seen);
-          const ev = encodePortableVal(mv, depth + 1, seen);
-          if (ek === UNPORTABLE || ev === UNPORTABLE) return UNPORTABLE;
+        let iter;
+        try { iter = nativeMapEntries.call(val); } catch { return UNPORTABLE; }
+        for (const [mk, mv] of iter) {
+          const ek = encode(mk, depth + 1);
+          if (ek === UNPORTABLE || ek === BUDGET_EXCEEDED) return ek;
+          const ev = encode(mv, depth + 1);
+          if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
           entries.push([ek, ev]);
         }
-        return { [PORTABLE_TAG]: "map", entries };
+        placeholder.t = "map";
+        placeholder.e = entries;
+        return makeRef();
       }
-      if (val instanceof Set) {
+      // Set
+      if (proto === nativeSetProto) {
+        if (!nativeObjectIsExtensible(val) || nativeReflectOwnKeys(val).length !== 0) return UNPORTABLE;
         const values = [];
-        for (const sv of val.values()) {
-          const ev = encodePortableVal(sv, depth + 1, seen);
-          if (ev === UNPORTABLE) return UNPORTABLE;
+        let iter;
+        try { iter = nativeSetValues.call(val); } catch { return UNPORTABLE; }
+        for (const sv of iter) {
+          const ev = encode(sv, depth + 1);
+          if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
           values.push(ev);
         }
-        return { [PORTABLE_TAG]: "set", values };
+        placeholder.t = "set";
+        placeholder.v = values;
+        return makeRef();
       }
-      if (Array.isArray(val)) {
-        const lenDesc = Object.getOwnPropertyDescriptor(val, "length");
+      // Built-in Error subclasses
+      const errTag = ERROR_PROTO_TO_TAG.get(proto);
+      if (errTag) {
+        if (!nativeObjectIsExtensible(val)) return UNPORTABLE;
+        const keys = nativeReflectOwnKeys(val);
+        const std = [];
+        const props = [];
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (typeof k !== "string") return UNPORTABLE;
+          const desc = nativeGetOwnPropertyDescriptor(val, k);
+          if (!desc || !("value" in desc)) return UNPORTABLE;
+          if (!desc.enumerable) {
+            const isStd = STD_ERROR_PROPS.has(k) || (errTag === "AggregateError" && k === "errors");
+            if (!isStd || !desc.writable || !desc.configurable) return UNPORTABLE;
+            const ev = encode(desc.value, depth + 1);
+            if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
+            if (!addBudget(utf8ByteLength(k) + 8)) return BUDGET_EXCEEDED;
+            std.push([k, ev]);
+          } else {
+            const ev = encode(desc.value, depth + 1);
+            if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
+            if (!addBudget(utf8ByteLength(k) + 12)) return BUDGET_EXCEEDED;
+            if (!desc.writable || !desc.configurable) {
+              props.push([k, ev, desc.writable ? 1 : 0, desc.configurable ? 1 : 0]);
+            } else {
+              props.push([k, ev]);
+            }
+          }
+        }
+        placeholder.t = "err";
+        placeholder.et = errTag;
+        placeholder.std = std;
+        placeholder.p = props;
+        return makeRef();
+      }
+      // Dense plain Array
+      if (nativeIsArray(val)) {
+        if (proto !== nativeArrayProto || !nativeObjectIsExtensible(val)) return UNPORTABLE;
+        const lenDesc = nativeGetOwnPropertyDescriptor(val, "length");
         if (!lenDesc || !("value" in lenDesc) || typeof lenDesc.value !== "number" || !Number.isInteger(lenDesc.value) || lenDesc.value < 0) {
           return UNPORTABLE;
         }
-        const out = [];
-        for (let i = 0; i < lenDesc.value; i++) {
-          const desc = Object.getOwnPropertyDescriptor(val, i);
-          if (!desc || !("value" in desc)) return UNPORTABLE;
-          const ev = encodePortableVal(desc.value, depth + 1, seen);
-          if (ev === UNPORTABLE) return UNPORTABLE;
-          out.push(ev);
+        const len = lenDesc.value;
+        const ownKeys = nativeReflectOwnKeys(val);
+        if (ownKeys.length !== len + 1) return UNPORTABLE; // sparse holes, expando props, or symbols
+        const items = [];
+        for (let i = 0; i < len; i++) {
+          const desc = nativeGetOwnPropertyDescriptor(val, i);
+          if (!desc || !("value" in desc) || !desc.enumerable || !desc.writable || !desc.configurable) return UNPORTABLE;
+          const ev = encode(desc.value, depth + 1);
+          if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
+          items.push(ev);
         }
-        return out;
+        placeholder.t = "arr";
+        placeholder.v = items;
+        return makeRef();
       }
-      const proto = Object.getPrototypeOf(val);
-      if (proto !== Object.prototype && proto !== null) return UNPORTABLE;
-      const keys = Object.keys(val);
-      const needsEscape = proto === null || Object.hasOwn(val, PORTABLE_TAG);
-      if (needsEscape) {
-        const entries = [];
-        for (const k of keys) {
-          const desc = Object.getOwnPropertyDescriptor(val, k);
-          if (!desc || !("value" in desc)) return UNPORTABLE;
-          const ev = encodePortableVal(desc.value, depth + 1, seen);
-          if (ev === UNPORTABLE) return UNPORTABLE;
+      // Plain / null-prototype object
+      if (proto !== nativeObjectProto && proto !== null) return UNPORTABLE;
+      const keys = nativeReflectOwnKeys(val);
+      const entries = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (typeof k !== "string") return UNPORTABLE;
+        const desc = nativeGetOwnPropertyDescriptor(val, k);
+        if (!desc || !("value" in desc) || !desc.enumerable) return UNPORTABLE;
+        const ev = encode(desc.value, depth + 1);
+        if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
+        if (!addBudget(utf8ByteLength(k) + 12)) return BUDGET_EXCEEDED;
+        if (!desc.writable || !desc.configurable) {
+          entries.push([k, ev, desc.writable ? 1 : 0, desc.configurable ? 1 : 0]);
+        } else {
           entries.push([k, ev]);
         }
-        return { [PORTABLE_TAG]: proto === null ? "nullObj" : "escObj", entries };
       }
-      const out = Object.create(null);
-      for (const k of keys) {
-        const desc = Object.getOwnPropertyDescriptor(val, k);
-        if (!desc || !("value" in desc)) return UNPORTABLE;
-        const ev = encodePortableVal(desc.value, depth + 1, seen);
-        if (ev === UNPORTABLE) return UNPORTABLE;
-        out[k] = ev;
-      }
-      return out;
-    } finally {
-      seen.delete(val);
-    }
+      placeholder.t = "obj";
+      if (proto === null) placeholder.np = 1;
+      if (!nativeObjectIsExtensible(val)) placeholder.ne = 1;
+      placeholder.e = entries;
+      return makeRef();
+    };
+
+    const beginTx = () => {
+      const snapNodes = nodes.length;
+      const snapBufs = buffers.length;
+      const snapBytes = estBytes;
+      const txObjs = [];
+      const txBufs = [];
+      addedObjs = txObjs;
+      addedBufs = txBufs;
+      return {
+        snapNodes,
+        snapBufs,
+        commit() {
+          addedObjs = null;
+          addedBufs = null;
+        },
+        rollback() {
+          nodes.length = snapNodes;
+          buffers.length = snapBufs;
+          estBytes = snapBytes;
+          for (let i = 0; i < txObjs.length; i++) objToId.delete(txObjs[i]);
+          for (let i = 0; i < txBufs.length; i++) bufObjToId.delete(txBufs[i]);
+          addedObjs = null;
+          addedBufs = null;
+        },
+      };
+    };
+
+    const encodeTransactional = (val) => {
+      const tx = beginTx();
+      const res = encode(val, 0);
+      if (res === UNPORTABLE || res === BUDGET_EXCEEDED) tx.rollback();
+      else tx.commit();
+      return res;
+    };
+
+    return { nodes, buffers, encode, beginTx, encodeTransactional, addBudget, getEstBytes: () => estBytes };
   };
-  const decodePortableVal = (val) => {
+
+  const decodePortableValV1 = (val) => {
     if (val === null || typeof val !== "object") return val;
-    if (Array.isArray(val)) return val.map(decodePortableVal);
-    if (Object.hasOwn(val, PORTABLE_TAG)) {
+    if (nativeIsArray(val)) return val.map(decodePortableValV1);
+    if (nativeObjectHasOwn(val, PORTABLE_TAG)) {
       const tag = val[PORTABLE_TAG];
       if (tag === "undef") return undefined;
       if (tag === "num") return val.v === "NaN" ? NaN : val.v === "Inf" ? Infinity : val.v === "-Inf" ? -Infinity : -0;
-      if (tag === "bigint") return BigInt(val.v);
-      if (tag === "date") return new Date(val.v);
-      if (tag === "regexp") return new RegExp(val.s, val.f);
+      if (tag === "bigint") return nativeBigIntCtor(val.v);
+      if (tag === "date") return new nativeDateCtor(val.v);
+      if (tag === "regexp") return new nativeRegExpCtor(val.s, val.f);
       if (tag === "u8") return decodeU8B64(val.v);
-      if (tag === "map") return new Map(val.entries.map(([k, v]) => [decodePortableVal(k), decodePortableVal(v)]));
-      if (tag === "set") return new Set(val.values.map(decodePortableVal));
+      if (tag === "map") return new nativeMapCtor(val.entries.map(([k, v]) => [decodePortableValV1(k), decodePortableValV1(v)]));
+      if (tag === "set") return new nativeSetCtor(val.values.map(decodePortableValV1));
       if (tag === "nullObj" || tag === "escObj") {
-        const obj = tag === "nullObj" ? Object.create(null) : {};
+        const obj = tag === "nullObj" ? nativeObjectCreate(null) : {};
         for (const [k, v] of val.entries) {
-          Object.defineProperty(obj, k, { value: decodePortableVal(v), enumerable: true, writable: true, configurable: true });
+          nativeObjectDefineProperty(obj, k, { value: decodePortableValV1(v), enumerable: true, writable: true, configurable: true });
         }
         return obj;
       }
     }
     const obj = {};
-    for (const k of Object.keys(val)) {
-      Object.defineProperty(obj, k, { value: decodePortableVal(val[k]), enumerable: true, writable: true, configurable: true });
+    for (const k of nativeObjectKeys(val)) {
+      nativeObjectDefineProperty(obj, k, { value: decodePortableValV1(val[k]), enumerable: true, writable: true, configurable: true });
     }
     return obj;
   };
+
+  const createGraphDecoder = (nodes, buffers) => {
+    const decodedBuffers = new Array(buffers.length);
+    for (let i = 0; i < buffers.length; i++) {
+      decodedBuffers[i] = decodeU8B64(buffers[i]).buffer;
+    }
+    const decodedNodes = new Array(nodes.length);
+    // Pass 1: pre-allocate all containers so cycles & shared refs resolve cleanly.
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (!n || typeof n !== "object") throw new Error("Invalid portable node");
+      switch (n.t) {
+        case "obj":
+          decodedNodes[i] = n.np ? nativeObjectCreate(null) : {};
+          break;
+        case "arr":
+          decodedNodes[i] = new Array(n.v.length);
+          break;
+        case "map":
+          decodedNodes[i] = new nativeMapCtor();
+          break;
+        case "set":
+          decodedNodes[i] = new nativeSetCtor();
+          break;
+        case "date":
+          decodedNodes[i] = new nativeDateCtor(n.v === "NaN" ? NaN : n.v);
+          break;
+        case "regexp": {
+          const r = new nativeRegExpCtor(n.s, n.f);
+          if (typeof n.li === "number") r.lastIndex = n.li;
+          decodedNodes[i] = r;
+          break;
+        }
+        case "ab":
+          decodedNodes[i] = decodedBuffers[n.b];
+          break;
+        case "view": {
+          const Ctor = VIEW_TAG_TO_CTOR[n.vt];
+          if (!Ctor) throw new Error("Unsupported typed view: " + n.vt);
+          decodedNodes[i] = new Ctor(decodedBuffers[n.b], n.o, n.l);
+          break;
+        }
+        case "err": {
+          const Ctor = ERROR_TAG_TO_CTOR[n.et];
+          if (!Ctor) throw new Error("Unsupported error type: " + n.et);
+          decodedNodes[i] = n.et === "AggregateError" ? new Ctor([], "") : new Ctor();
+          break;
+        }
+        default:
+          throw new Error("Unsupported portable node type: " + n.t);
+      }
+    }
+
+    const resolve = (val) => {
+      if (val === null || typeof val !== "object") return val;
+      if (nativeObjectHasOwn(val, PORTABLE_TAG)) {
+        const tag = val[PORTABLE_TAG];
+        if (tag === "ref") return decodedNodes[val.id];
+        if (tag === "undef") return undefined;
+        if (tag === "num") return val.v === "NaN" ? NaN : val.v === "Inf" ? Infinity : val.v === "-Inf" ? -Infinity : -0;
+        if (tag === "bigint") return nativeBigIntCtor(val.v);
+      }
+      return val;
+    };
+
+    // Pass 2: populate containers.
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const target = decodedNodes[i];
+      if (n.t === "obj") {
+        for (let j = 0; j < n.e.length; j++) {
+          const item = n.e[j];
+          nativeObjectDefineProperty(target, item[0], {
+            value: resolve(item[1]),
+            enumerable: true,
+            writable: item.length > 2 ? Boolean(item[2]) : true,
+            configurable: item.length > 3 ? Boolean(item[3]) : true,
+          });
+        }
+      } else if (n.t === "arr") {
+        for (let j = 0; j < n.v.length; j++) {
+          target[j] = resolve(n.v[j]);
+        }
+      } else if (n.t === "map") {
+        for (let j = 0; j < n.e.length; j++) {
+          target.set(resolve(n.e[j][0]), resolve(n.e[j][1]));
+        }
+      } else if (n.t === "set") {
+        for (let j = 0; j < n.v.length; j++) {
+          target.add(resolve(n.v[j]));
+        }
+      } else if (n.t === "err") {
+        const hasStd = new Set();
+        for (let j = 0; j < n.std.length; j++) {
+          const k = n.std[j][0];
+          hasStd.add(k);
+          nativeObjectDefineProperty(target, k, {
+            value: resolve(n.std[j][1]),
+            enumerable: false,
+            writable: true,
+            configurable: true,
+          });
+        }
+        if (!hasStd.has("stack") && nativeObjectHasOwn(target, "stack")) {
+          try { delete target.stack; } catch {}
+        }
+        if (!hasStd.has("message") && nativeObjectHasOwn(target, "message")) {
+          try { delete target.message; } catch {}
+        }
+        for (let j = 0; j < n.p.length; j++) {
+          const item = n.p[j];
+          nativeObjectDefineProperty(target, item[0], {
+            value: resolve(item[1]),
+            enumerable: true,
+            writable: item.length > 2 ? Boolean(item[2]) : true,
+            configurable: item.length > 3 ? Boolean(item[3]) : true,
+          });
+        }
+      }
+    }
+
+    // Pass 3: apply non-extensibility after all cyclic properties are populated.
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].t === "obj" && nodes[i].ne) {
+        nativeObjectPreventExtensions(decodedNodes[i]);
+      }
+    }
+
+    return resolve;
+  };
+
   defineLocked(globalThis, "__cm_export_portable_json", (maxBytes = 4 * 1024 * 1024) => {
+    const enc = createGraphEncoder(maxBytes);
     const entries = [];
     const dropped = [];
-    let used = 40;
     const recordDropped = (name) => {
       dropped.push(name);
-      used += utf8ByteLength(JSON.stringify(name)) + 1;
+      enc.addBudget(utf8ByteLength(name) + 6);
     };
-    for (const name of Object.keys(meta).sort()) {
-      if (Object.hasOwn(keptGlobals, name)) continue;
-      const encoded = encodePortableVal(ns[name], 0, new Set());
-      if (encoded === UNPORTABLE) {
+    const names = nativeObjectKeys(meta).sort().filter((n) => !nativeObjectHasOwn(keptBindings, n));
+    // Exact final UTF-8 budget accounting: {"v":2,"nodes":[],"buffers":[],"entries":[],"dropped":[]} is 56 B.
+    let exactBytes = 56;
+    const droppedStrLens = [];
+    let remainingDroppedSum = 0;
+    for (let i = 0; i < names.length; i++) {
+      const len = utf8ByteLength(safeJsonStringify(names[i]));
+      droppedStrLens.push(len);
+      remainingDroppedSum += len;
+    }
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const nameJsonLen = droppedStrLens[i];
+      remainingDroppedSum -= nameJsonLen;
+      const remainingCount = names.length - 1 - i;
+      const reserveIfAllRemainingDropped =
+        remainingCount === 0
+          ? 0
+          : remainingDroppedSum + (dropped.length > 0 ? remainingCount : remainingCount - 1);
+      const dropThis = () => {
+        const comma = dropped.length > 0 ? 1 : 0;
         recordDropped(name);
+        exactBytes += nameJsonLen + comma;
+      };
+      const tx = enc.beginTx();
+      const encoded = enc.encode(ns[name], 0);
+      if (encoded === UNPORTABLE || encoded === BUDGET_EXCEEDED) {
+        tx.rollback();
+        dropThis();
         continue;
       }
-      const item = { name, kind: meta[name], v: encoded };
-      const piece = JSON.stringify(item);
-      if (typeof piece !== "string") {
-        recordDropped(name);
+      const item = nativeObjectCreate(null);
+      item.name = name;
+      item.kind = meta[name];
+      item.v = encoded;
+      let deltaBytes = utf8ByteLength(safeJsonStringify(item)) + (entries.length > 0 ? 1 : 0);
+      for (let k = tx.snapNodes; k < enc.nodes.length; k++) {
+        deltaBytes += utf8ByteLength(safeJsonStringify(enc.nodes[k])) + (k > 0 ? 1 : 0);
+      }
+      for (let k = tx.snapBufs; k < enc.buffers.length; k++) {
+        deltaBytes += utf8ByteLength(safeJsonStringify(enc.buffers[k])) + (k > 0 ? 1 : 0);
+      }
+      if (exactBytes + deltaBytes + reserveIfAllRemainingDropped > maxBytes) {
+        tx.rollback();
+        dropThis();
         continue;
       }
-      const pieceBytes = utf8ByteLength(piece);
-      if (used + pieceBytes + 2 > maxBytes) {
-        recordDropped(name);
-        continue;
-      }
-      used += pieceBytes + 1;
+      tx.commit();
+      exactBytes += deltaBytes;
       entries.push(item);
     }
-    return JSON.stringify({ v: 1, entries, dropped });
+    const payload = nativeObjectCreate(null);
+    payload.v = 2;
+    payload.nodes = enc.nodes;
+    payload.buffers = enc.buffers;
+    payload.entries = entries;
+    payload.dropped = dropped;
+    return safeJsonStringify(payload);
   }, false);
+
+  defineLocked(globalThis, "__cm_export_compact_json", (maxBytes = 48 * 1024 * 1024) => {
+    if (!areBuiltinsIntact()) {
+      const fail = nativeObjectCreate(null);
+      fail.ok = false;
+      fail.reason = "prototype_mutated";
+      fail.blockers = [];
+      return safeJsonStringify(fail);
+    }
+    const enc = createGraphEncoder(maxBytes);
+    const entries = [];
+    const globals = [];
+    const blockers = [];
+    let failReason = null;
+
+    const addBlocker = (label) => {
+      if (blockers.length < 5) blockers.push(label);
+    };
+
+    const names = nativeObjectKeys(meta).sort();
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (nativeObjectHasOwn(keptBindings, name)) continue;
+      if (failReason === "budget_exceeded") break;
+      const encoded = failReason === null ? enc.encode(ns[name], 0) : enc.encodeTransactional(ns[name]);
+      if (encoded === UNPORTABLE) {
+        failReason = "unportable";
+        addBlocker(name);
+        continue;
+      }
+      if (encoded === BUDGET_EXCEEDED) {
+        if (failReason === null) failReason = "budget_exceeded";
+        continue;
+      }
+      const item = nativeObjectCreate(null);
+      item.name = name;
+      item.kind = meta[name];
+      item.v = encoded;
+      entries.push(item);
+    }
+
+    let encodedLastResult = null;
+    if (failReason !== "budget_exceeded") {
+      const lr = failReason === null ? enc.encode(lastResult, 0) : enc.encodeTransactional(lastResult);
+      if (lr === UNPORTABLE) {
+        failReason = "unportable";
+        addBlocker("_");
+      } else if (lr === BUDGET_EXCEEDED) {
+        if (failReason === null) failReason = "budget_exceeded";
+      } else {
+        encodedLastResult = lr;
+      }
+    }
+
+    if (failReason !== "budget_exceeded" && initialGlobalKeys) {
+      const gKeys = nativeReflectOwnKeys(globalThis);
+      for (let i = 0; i < gKeys.length; i++) {
+        const k = gKeys[i];
+        if (
+          initialGlobalKeys.has(k) ||
+          dynamicAdapterGlobals.has(k) ||
+          (typeof k === "string" && (nativeObjectHasOwn(keptGlobals, k) || BARRIER_TEMP_KEYS.has(k)))
+        ) {
+          continue;
+        }
+        if (typeof k !== "string") {
+          failReason = "unportable";
+          addBlocker("globalThis[Symbol]");
+          continue;
+        }
+        const desc = nativeGetOwnPropertyDescriptor(globalThis, k);
+        if (!desc || !("value" in desc)) {
+          failReason = "unportable";
+          addBlocker("globalThis." + k);
+          continue;
+        }
+        const gv = failReason === null ? enc.encode(desc.value, 0) : enc.encodeTransactional(desc.value);
+        if (gv === UNPORTABLE) {
+          failReason = "unportable";
+          addBlocker("globalThis." + k);
+          continue;
+        }
+        if (gv === BUDGET_EXCEEDED) {
+          if (failReason === null) failReason = "budget_exceeded";
+          break;
+        }
+        const gItem = nativeObjectCreate(null);
+        gItem.name = k;
+        gItem.v = gv;
+        gItem.w = desc.writable ? 1 : 0;
+        gItem.e = desc.enumerable ? 1 : 0;
+        gItem.c = desc.configurable ? 1 : 0;
+        globals.push(gItem);
+      }
+    }
+
+    if (failReason !== null) {
+      const fail = nativeObjectCreate(null);
+      fail.ok = false;
+      fail.reason = failReason;
+      fail.blockers = blockers;
+      return safeJsonStringify(fail);
+    }
+
+    const payload = nativeObjectCreate(null);
+    payload.ok = true;
+    payload.v = 2;
+    payload.nodes = enc.nodes;
+    payload.buffers = enc.buffers;
+    payload.entries = entries;
+    payload.dropped = [];
+    payload.hasLastResult = true;
+    payload.lastResult = encodedLastResult;
+    payload.globals = globals;
+    const json = safeJsonStringify(payload);
+    if (utf8ByteLength(json) > maxBytes) {
+      const fail = nativeObjectCreate(null);
+      fail.ok = false;
+      fail.reason = "budget_exceeded";
+      fail.blockers = [];
+      return safeJsonStringify(fail);
+    }
+    return json;
+  }, false);
+
+  defineLocked(globalThis, "__cm_track_a_inventory_json", () => {
+    const inv = nativeObjectCreate(null);
+    inv.kept = nativeObjectKeys(keptBindings).sort();
+    inv.personal = nativeObjectKeys(personalLib).sort();
+    return safeJsonStringify(inv);
+  }, false);
+
   defineLocked(globalThis, "__cm_import_portable_json", (jsonStr) => {
-    const parsed = JSON.parse(String(jsonStr));
-    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.entries)) {
+    const parsed = nativeJsonParse(String(jsonStr));
+    jsonStr = "";
+    if (!parsed || (parsed.v !== 1 && parsed.v !== 2) || !nativeIsArray(parsed.entries)) {
       throw new Error("Invalid portable state payload");
     }
     const VALID_KINDS = new Set(["const", "let", "var", "function", "class"]);
     const imported = [];
+    if (parsed.v === 1) {
+      for (const item of parsed.entries) {
+        if (!item || typeof item.name !== "string" || !item.name || item.name.startsWith("__")) continue;
+        if (nativeObjectHasOwn(keptBindings, item.name) || nativeObjectHasOwn(meta, item.name)) continue;
+        if (typeof globalsMap === "object" && nativeObjectHasOwn(globalsMap, item.name)) continue;
+        if (!VALID_KINDS.has(item.kind)) continue;
+        try {
+          ns[item.name] = decodePortableValV1(item.v);
+          meta[item.name] = item.kind;
+          imported.push(item.name);
+        } catch {
+          // Skip malformed entry without aborting remaining portable bindings.
+        }
+      }
+      return nativeJsonStringify({ imported });
+    }
+    if (!nativeIsArray(parsed.nodes) || !nativeIsArray(parsed.buffers)) {
+      throw new Error("Invalid portable v2 state payload");
+    }
+    const resolve = createGraphDecoder(parsed.nodes, parsed.buffers);
     for (const item of parsed.entries) {
       if (!item || typeof item.name !== "string" || !item.name || item.name.startsWith("__")) continue;
-      if (Object.hasOwn(keptGlobals, item.name) || Object.hasOwn(meta, item.name)) continue;
-      if (typeof globalsMap === "object" && Object.hasOwn(globalsMap, item.name)) continue;
+      if (nativeObjectHasOwn(keptBindings, item.name) || nativeObjectHasOwn(meta, item.name)) continue;
+      if (typeof globalsMap === "object" && nativeObjectHasOwn(globalsMap, item.name)) continue;
       if (!VALID_KINDS.has(item.kind)) continue;
       try {
-        ns[item.name] = decodePortableVal(item.v);
+        ns[item.name] = resolve(item.v);
         meta[item.name] = item.kind;
         imported.push(item.name);
       } catch {
         // Skip malformed entry without aborting remaining portable bindings.
       }
     }
-    return JSON.stringify({ imported });
+    if (parsed.hasLastResult === true) {
+      lastResult = resolve(parsed.lastResult);
+    }
+    if (nativeIsArray(parsed.globals)) {
+      for (const g of parsed.globals) {
+        if (!g || typeof g.name !== "string" || !g.name) continue;
+        if (
+          (initialGlobalKeys && initialGlobalKeys.has(g.name)) ||
+          dynamicAdapterGlobals.has(g.name) ||
+          BARRIER_TEMP_KEYS.has(g.name)
+        ) {
+          continue;
+        }
+        if (nativeObjectHasOwn(keptGlobals, g.name)) {
+          delete globalThis[g.name];
+          delete keptGlobals[g.name];
+        }
+        nativeObjectDefineProperty(globalThis, g.name, {
+          value: resolve(g.v),
+          writable: Boolean(g.w),
+          enumerable: Boolean(g.e),
+          configurable: Boolean(g.c),
+        });
+      }
+    }
+    return nativeJsonStringify({ imported });
   }, false);
 
   defineLocked(globalThis, "__cm_set_raw", (blocksJson) => {
@@ -1442,6 +2333,7 @@ export const PRELUDE_SOURCE = `
       } catch {}
       ns[name] = wrappedKept;
       meta[name] = "const";
+      keptBindings[name] = true;
       if (!Object.hasOwn(globalThis, name) || Object.hasOwn(keptGlobals, name)) {
         keptGlobals[name] = true;
         Object.defineProperty(globalThis, name, {
@@ -1626,17 +2518,57 @@ export const PRELUDE_SOURCE = `
           throw invalidOptionError("forget", "forget(name) requires a non-empty variable or helper name string");
         }
         const existed = globalThis.__cm_delete(name);
-        emitSync("forget", { name });
+        emitSync("forget", { name, all: false });
         return existed;
       },
       {
-        all: () => {
-          const names = Object.keys(meta).sort();
+        all: (opts) => {
+          if (opts !== undefined) {
+            if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+              throw invalidOptionError("forget.all", "forget.all(opts?) options must be a plain object ({ includeKept?: boolean })");
+            }
+            const proto = nativeGetPrototypeOf(opts);
+            if (proto !== nativeObjectProto && proto !== null) {
+              throw invalidOptionError("forget.all", "forget.all(opts?) options must be a plain object ({ includeKept?: boolean })");
+            }
+            if (opts.includeKept !== undefined && typeof opts.includeKept !== "boolean") {
+              throw invalidOptionError("forget.all", "forget.all(opts): includeKept must be a boolean");
+            }
+          }
+          const includeKept = Boolean(opts?.includeKept);
+          const globalsToDelete = [];
+          if (initialGlobalKeys) {
+            for (const k of nativeReflectOwnKeys(globalThis)) {
+              if (initialGlobalKeys.has(k) || dynamicAdapterGlobals.has(k)) continue;
+              if (typeof k === "string" && BARRIER_TEMP_KEYS.has(k)) continue;
+              if (!includeKept && typeof k === "string" && nativeObjectHasOwn(keptGlobals, k)) continue;
+              const desc = nativeGetOwnPropertyDescriptor(globalThis, k);
+              if (desc && desc.configurable === false) {
+                throw new TypeError("forget.all() cannot synchronously delete non-configurable globalThis property: " + String(k));
+              }
+              globalsToDelete.push(k);
+            }
+          }
+          const names = Object.keys(meta)
+            .filter((k) => includeKept || !nativeObjectHasOwn(keptBindings, k))
+            .sort();
           for (const key of names) {
             globalThis.__cm_delete(key);
-            emitSync("forget", { name: key });
           }
-          emitSync("forget", { name: "*" });
+          lastResult = undefined;
+          for (let i = 0; i < globalsToDelete.length; i++) {
+            const k = globalsToDelete[i];
+            delete globalThis[k];
+            if (!includeKept && typeof k === "string" && nativeObjectHasOwn(keptBindings, k)) {
+              keptGlobals[k] = true;
+              nativeObjectDefineProperty(globalThis, k, {
+                get: () => ns[k],
+                enumerable: false,
+                configurable: true,
+              });
+            }
+          }
+          emitSync("forget", { name: "*", all: true, includeKept });
           // Suppress publishing newly declared bindings from this cleanup cell so
           // 'const cleared = forget.all(); return cleared;' leaves vars() empty.
           suppressPublishThisCell = true;
@@ -1644,7 +2576,6 @@ export const PRELUDE_SOURCE = `
         },
       },
     ),
-    recycle: () => callHost("recycle", []),
     ask: (...args) => callHost("ask", args),
     advisor: (...args) => callHost("advisor", args),
     keep: keepFn,
@@ -1764,7 +2695,7 @@ export const PRELUDE_SOURCE = `
       if (typeof topic === "function" || typeof topic === "object") {
         const mapped = helpTargetNames.get(topic);
         if (mapped) return callHost("help", [mapped]);
-        for (const k of Object.keys(keptGlobals)) {
+        for (const k of Object.keys(keptBindings)) {
           if (ns[k] === topic) return callHost("help", [k]);
         }
         for (const k of Object.keys(ns)) {
@@ -2067,6 +2998,7 @@ export const PRELUDE_SOURCE = `
     "__cm_mark_barrier_crossed",
     (hostReqId) => {
       barrierCrossedHostReqId = typeof hostReqId === "number" ? hostReqId : 0;
+      suppressPublishThisCell = false;
       return barrierCrossedHostReqId;
     },
     false,
@@ -2095,6 +3027,9 @@ export const PRELUDE_SOURCE = `
         delete ns[k];
         delete meta[k];
       }
+      for (const k of Object.keys(keptBindings)) {
+        delete keptBindings[k];
+      }
       for (const k of Object.keys(keptGlobals)) {
         try { delete globalThis[k]; } catch {}
         delete keptGlobals[k];
@@ -2117,7 +3052,8 @@ export const PRELUDE_SOURCE = `
     },
     false,
   );
-  initialGlobalKeys = new Set(Object.getOwnPropertyNames(globalThis));
+  initialGlobalKeys = new Set(nativeReflectOwnKeys(globalThis));
+  builtinProtoFingerprints = captureBuiltinFingerprints();
 })();
 `;
 

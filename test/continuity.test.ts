@@ -313,7 +313,7 @@ describe("Track B", () => {
         const skipped = await coordinator.prepareCheckpoint({ ...next, memoryStats: { ...memory, [flag]: true } });
         if (skipped.kind !== "gap") throw new Error(JSON.stringify(skipped));
         expect(skipped.banner).toContain("checkpoint skipped");
-        expect(skipped.banner).toContain("recycle()");
+        expect(skipped.banner).toContain("forget.all()");
       }
       expect(await coordinator.prepareCheckpoint({ ...next, bridgeSealed: false })).toMatchObject({ kind: "gap", reason: "not_quiescent" });
       expect(await coordinator.prepareCheckpoint({ ...next, guestQuiescent: false, nonQuiescentReason: "cell_error" }))
@@ -785,7 +785,7 @@ describe("Track B", () => {
           throw new Error("Expected gap with fallbackPrepared");
         }
         expect(hardCapPrep.banner).toContain("checkpoint skipped (memory_hard_cap)");
-        expect(hardCapPrep.banner).toContain("recycle()");
+        expect(hardCapPrep.banner).toContain("forget.all()");
         const comm2 = await coord.commitCheckpoint(hardCapPrep.fallbackPrepared, "result-c2");
         expect(comm2.kind).toBe("committed");
       } finally {

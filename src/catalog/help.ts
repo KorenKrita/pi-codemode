@@ -95,7 +95,7 @@ const GLOBALS = {
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value). Implemented as a control signal — rethrow inside catch blocks and do not return from finally."],
   ffind: ["ffind(pattern: string, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit?, cursor?, structured?, includeRaw? })", "Fuzzy frecency path search (aliases find when no separate ffind tool is registered). See help(\"files\")."],
   find: ["find(pattern: string, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit?, cursor?, structured?, includeRaw? })", "Find paths (bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching; structured: true returns { paths, cursor?, truncated, raw? }). See also find.paths() and help(\"files\")."],
-  forget: ["forget(name: string): boolean", "Remove a VM binding."],
+  forget: ["forget(name: string): boolean", "Remove a single VM binding or kept helper (reclaims memory via post-cell compaction when linear memory is high)."],
   grep: ["grep(pattern: string, pathOrOpts?) | grep({ pattern, path?, glob?, exclude?, context?, limit?, cursor?, literal?, regex?, ignoreCase?, caseSensitive?, structured?, includeRaw? })", "Search file contents (pass literal: true or regex: true explicitly when exact semantics matter; structured: true returns { matches, cursor?, truncated, raw? }; with FFF, limit is a page target — follow cursor until absent). See help(\"files\")."],
   help: ["help(topic?: string)", "List the directory or inspect an exact topic, tool, namespace, or helper."],
   image: ["await image(base64DataUrl: string | { mimeType: string; data: string }): Promise<{ attached: true; mimeType: string }>", "Attach a complete PNG, JPEG, GIF, or WebP image to the cell result. Invalid image data rejects asynchronously with code: 'INVALID_IMAGE', toolName: 'image'; if an input getter throws, the promise rejects with that exception unchanged."],
@@ -115,10 +115,9 @@ const GLOBALS = {
   preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
   raw: ["raw(name: string): string; raw.NAME", 'Append a literal block after the JS: "=== raw:NAME ===", then the text, then "=== end:NAME ===" on its own line. Not an editor.'],
   read: ["read(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; attach?: boolean; includeData?: boolean }): Promise<string | { text, attached, images }>", "Read text or an image (1-based offset; whole-file text preserves BOM & CRLF; offset/limit slices and read.lines normalize CRLF to LF while preserving BOM, and lineNumbers: true also strips leading UTF-8 BOM on line 1; image reads attach natively by default and return metadata without base64 unless includeData: true). See also read.json(path), read.lines(path, start?, end?), read.hex(path, opts?)."],
-  recycle: ["recycle()", "After this cell, reset guest globals, bindings, and `_` to reclaim memory; branch-kept helpers and session store survive."],
   searchTools: ["searchTools(query: string, opts?: { namespace?: string; limit?: number; matchNameOnly?: boolean; namesOnly?: boolean; compact?: boolean; full?: boolean })", "Search callable tools (default limit 15; multi-word queries AND-match; pass { full: true } for untruncated descriptions and no default limit). Each hit includes copy-ready `call` (e.g. mcp(\"t3_code\").t3_project_read). `matchNameOnly` restricts matching to names; `namesOnly`/`compact` returns lean `{ call, params? }[]` objects without descriptions."],
   sleep: ["sleep(ms: number)", "Wait before continuing the cell."],
-  store: ["await store(key: string, val: unknown): Promise<void>", "Store a JSON round-trip of val under a non-empty string key for this session (survives recycle()). Standard toJSON() applies; convert raw Map/Set first. Retrieve with await load(key)."],
+  store: ["await store(key: string, val: unknown): Promise<void>", "Store a JSON round-trip of val under a non-empty string key for this session (survives forget.all()). Standard toJSON() applies; convert raw Map/Set first. Retrieve with await load(key)."],
   table: ["table(rows: unknown[], opts?: { columns?: string[]; maxRows?: number; maxCellChars?: number; maxColumns?: number; maxTotalChars?: number }): Promise<string>", "Return a formatted Markdown table string (does not auto-print; emit via text(await table(rows)) or return)."],
   text: ["text(val: unknown)", "Emit text or a JSON representation of the value."],
   tools: ["tools.<scriptName>(args)", "Call a tool by its script name. Use help(name) for the parameter declaration and any guidelines."],
@@ -142,7 +141,7 @@ const SUBHELPERS = {
 
   "read.hex": ["read.hex(path: string, opts?: { offsetBytes?: number; maxBytes?: number })", "Read raw bytes as lowercase hex."],
   "find.paths": ["find.paths(pattern: string | { pattern?, path?, glob?, exclude?, limit? }, pathOrOpts?)", "Return a single-page path array; external FFF paths are absolute. No matches returns []. For cursor pagination, use find({ ..., structured: true })."],
-  "forget.all": ["forget.all(): string[]", "Remove all VM bindings and branch-kept helpers in one call without creating new top-level bindings."],
+  "forget.all": ["forget.all(opts?: { includeKept?: boolean }): string[]", "Clear all ephemeral VM bindings, `_`, and custom globalThis properties, and rebuild a clean VM after this cell without publishing new bindings (preserves keep() helpers & store() by default; pass { includeKept: true } to also remove branch-kept helpers)."],
   "store.delete": ["store.delete(key: string): Promise<boolean>", "Delete a key from session storage."],
   "store.keys": ["store.keys(): Promise<string[]>", "List all keys in session storage."],
   "store.clear": ["store.clear(): Promise<number>", "Clear all keys from session storage and return how many were removed."],
@@ -254,16 +253,16 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
     return `- await ${callExpr}: barrier control for ${a.tool}`;
   });
   return [
-    "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name)/forget.all() clears VM bindings & kept helpers while store.delete()/store.clear() clears session store.",
+    "Persistence TL;DR: top-level const/let, keep(name, fn), and store(k, v) persist across cells; { ... } block-scoped locals do NOT; forget(name) drops one binding/helper, forget.all({ includeKept? }) resets the VM cleanly (keeping keep() helpers by default), and store.delete()/store.clear() clears session store.",
     "Sync VM helpers:",
-    "- vars(): VarSummary[] — prior cells' bindings + any keep() registered in this cell (kept helpers carry kept: true). Top-level const/let/var persist across cells (and globalThis properties persist until recycle()); `{ ... }` block scope does not. Persisted top-level let/var are copied per cell so earlier closures keep their own copy — share mutable state via an object or store().",
+    "- vars(): VarSummary[] — prior cells' bindings + any keep() registered in this cell (kept helpers carry kept: true). Top-level const/let/var persist across cells (and globalThis properties persist until forget.all()); `{ ... }` block scope does not. Persisted top-level let/var are copied per cell so earlier closures keep their own copy — share mutable state via an object or store().",
     "- forget(name): boolean — removes a saved var or kept helper from vars(), future cells & cross-helper/self-recursive calls (prior-cell bindings stay lexically bound until next cell; same-cell keep() helpers unbind immediately).",
-    "- forget.all(): string[] — clears vars() & branch-kept helpers and suppresses publishing this cell's declarations.",
+    "- forget.all(opts?: { includeKept?: boolean }): string[] — clears ephemeral vars(), `_`, and custom globalThis properties immediately, suppresses publishing this cell's declarations, and rebuilds a clean VM after this cell to reclaim linear memory (branch-kept helpers & store() survive by default; pass { includeKept: true } to also remove branch-kept helpers).",
     "- _ (previous cell's return value), exit(value?) (exits early, committing prior bindings — rethrow in catch, do not return in finally), personal.<name> (approved read-only personal helpers).",
     "Async helpers:",
     "- await keep(name, fn) -> { kept, revision, sha256 } — registers `name` directly (call `name(...)`, NOT the return metadata); pure/no local captures (params, host globals, _, itself & other kept helpers allowed); replacing a prior-cell helper updates cross-helper calls immediately while direct calls keep the cell-entry binding until next cell (same-cell keeps update immediately).",
-    "- await store(key, val) / await load(key) / await store.delete(key) / await store.keys() / await store.clear() — session JSON storage (survives recycle()).",
-    "- await sleep(ms) (0..2147483647); await recycle() (resets VM globals, bindings & _ after this cell and appends a recycle notice to cell output; branch-kept helpers & store survive).",
+    "- await store(key, val) / await load(key) / await store.delete(key) / await store.keys() / await store.clear() — session JSON storage (survives forget.all()).",
+    "- await sleep(ms) (0..2147483647).",
     ...(barrierLines.length > 0
       ? [
           "Barrier controls (run mid-cell, clear or preserve prior VM bindings per adapter, and isolate post-barrier output/errors onto the new branch):",
@@ -1207,7 +1206,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       });
     return [
       `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models")`,
-      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, page/page.put/page.list/page.pin, recycle, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
+      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, page/page.put/page.list/page.pin, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
       `External tools: ${externalTools.join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => `${scriptToolName(ns)} (${nsCounts.get(ns)})`).join(", ") || "none"}`,
       mcpToolsLine,

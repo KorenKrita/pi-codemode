@@ -60,15 +60,21 @@ export function computeBranchHelpersHash(activeHelpers: ReadonlyMap<string, Acti
   }))).digest("hex");
 }
 
-export async function installTrackAIntoVm(
-  vm: VmClient,
+export interface CompiledTrackAScript {
+  track: QuarantinedHelper["track"];
+  name: string;
+  script: string;
+}
+
+export function buildTrackAInstallScripts(
   activeBranchHelpers: ReadonlyMap<string, ActiveKeepHelper>,
   personalHelpers: Iterable<PersonalHelperSource>,
-): Promise<{ quarantined: QuarantinedHelper[] }> {
+): { scripts: CompiledTrackAScript[]; quarantined: QuarantinedHelper[] } {
+  const scripts: CompiledTrackAScript[] = [];
   const quarantined: QuarantinedHelper[] = [];
   const branchNames = new Set(activeBranchHelpers.keys());
   const noNames = new Set<string>();
-  async function install(helper: PersonalHelperSource, track: QuarantinedHelper["track"]): Promise<void> {
+  const compileOne = (helper: PersonalHelperSource, track: QuarantinedHelper["track"]): void => {
     const { name, source, sha256 } = helper;
     try {
       const validated = analyzeKeepHelper(name, source, track === "branch" ? branchNames : noNames);
@@ -77,22 +83,38 @@ export async function installTrackAIntoVm(
       const literal = JSON.stringify(name);
       const definition = `(() => { "use strict"; const ${name} = (${validated.canonicalSource}\n); return ${name}; })()`;
       // The strict function closes over lazy, read-only views of referenced kept helpers.
-      // This supports forward references without defining or replacing guest globals.
       const deps = JSON.stringify([...validated.dependencies]);
       const compiled = validated.dependencies.size === 0 ? definition : `(function () {
         const bindings = Object.create(null);
         for (const name of ${deps}) Object.defineProperty(bindings, name, { get: () => globalThis.__cm_get(name) });
         with (bindings) { return ${definition}; }
       })()`;
-      await vm.evalInternal(track === "branch"
-        ? `globalThis.__cm_set(${literal}, ${compiled}, "const")`
-        : `globalThis.__cm_set_personal(${literal}, ${compiled})`);
+      const script = track === "branch"
+        ? `globalThis.__cm_set(${literal}, ${compiled}, "const", true)`
+        : `globalThis.__cm_set_personal(${literal}, ${compiled})`;
+      scripts.push({ track, name, script });
     } catch (err) {
       quarantined.push({ track, name, error: err instanceof Error ? err.message : String(err) });
     }
+  };
+  for (const helper of personalHelpers) compileOne(helper, "personal");
+  for (const helper of activeBranchHelpers.values()) compileOne(helper, "branch");
+  return { scripts, quarantined };
+}
+
+export async function installTrackAIntoVm(
+  vm: VmClient,
+  activeBranchHelpers: ReadonlyMap<string, ActiveKeepHelper>,
+  personalHelpers: Iterable<PersonalHelperSource>,
+): Promise<{ quarantined: QuarantinedHelper[] }> {
+  const { scripts, quarantined } = buildTrackAInstallScripts(activeBranchHelpers, personalHelpers);
+  for (const item of scripts) {
+    try {
+      await vm.evalInternal(item.script);
+    } catch (err) {
+      quarantined.push({ track: item.track, name: item.name, error: err instanceof Error ? err.message : String(err) });
+    }
   }
-  for (const helper of personalHelpers) await install(helper, "personal");
-  for (const helper of activeBranchHelpers.values()) await install(helper, "branch");
   return { quarantined };
 }
 

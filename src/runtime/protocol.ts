@@ -111,6 +111,17 @@ export interface VmInitInfo {
   memoryStats: VmMemoryStats;
 }
 
+export interface CompactVmResult {
+  compacted: boolean;
+  reason?: string;
+  blockers?: string[];
+  beforeLinearBytes: number;
+  afterLinearBytes: number;
+  memoryStats: VmMemoryStats;
+  vars: VarSummary[];
+  meta?: Record<string, BindingKind>;
+}
+
 // ---- Messages: Host -> Worker ----
 export type WorkerCommand =
   | { type: "init"; reqId: string; memoryLimitBytes?: number }
@@ -136,6 +147,7 @@ export type WorkerCommand =
   | { type: "export_snapshot"; reqId: string; metadataHashHex?: string; reuseLastStats?: boolean }
   | { type: "export_portable_data"; reqId: string; maxBytes?: number }
   | { type: "import_portable_data"; reqId: string; payloadJson: string }
+  | { type: "compact_vm"; reqId: string; maxBytes?: number; trackAScripts?: string[]; memoryLimitBytes?: number }
   | { type: "restore_snapshot"; reqId: string; snapshotBase64: string; memoryLimitBytes?: number }
   | { type: "cancel_wakeup" }
   | { type: "dispose"; reqId: string };
@@ -145,7 +157,7 @@ export type WorkerEvent =
   | { type: "response"; reqId: string; ok: boolean; payload?: unknown; error?: string }
   | { type: "host_call"; callId: string; op: string; argsJson: string; hostReqId?: number }
   | { type: "output"; event: CellOutputEvent }
-  | { type: "forget_notice"; name: string };
+  | { type: "forget_notice"; name: string; all?: boolean; includeKept?: boolean };
 
 // ---- Messages: Parent (VmClient) <-> Child (vm-host.ts) ----
 export type ParentToHostMessage =

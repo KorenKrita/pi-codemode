@@ -127,6 +127,11 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       }
     });
 
+    pi.on("context_with_system", (event, ctx) => {
+      const projected = controller.projectEphemeralContext(event.messages as readonly unknown[], ctx);
+      return projected ? { messages: projected.messages as typeof event.messages } : undefined;
+    });
+
     pi.on("turn_end", async (event, ctx) => {
       await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx, event.messageEntryId);
     });

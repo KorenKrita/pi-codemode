@@ -1,0 +1,1056 @@
+import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  HOST_GLOBAL_NAME_SET,
+  SessionController,
+  VmClient,
+  buildCodemodeLoadout,
+  createPiCodemodeExtension,
+  help,
+  resolveCodemodeConfig,
+} from "../src/index.ts";
+import { buildTrackAInstallScripts, installTrackAIntoVm } from "../src/continuity/branch-helpers.ts";
+import { PersonalLibraryStore } from "../src/continuity/library.ts";
+import { validateKeepHelper } from "../src/continuity/keep-ast.ts";
+
+function makeMemKeyStore() {
+  const memKey = randomBytes(32);
+  return {
+    available: true,
+    backendName: "memory-test",
+    async getOrCreateKey() {
+      return memKey;
+    },
+    async readKey() {
+      return memKey;
+    },
+    async deleteKey() {},
+  };
+}
+
+function makeUnavailableKeyStore() {
+  return {
+    available: false,
+    backendName: "unavailable-test",
+    async getOrCreateKey(): Promise<Buffer> {
+      const { KeyStoreUnavailableError } = await import("../src/crypto/index.ts");
+      throw new KeyStoreUnavailableError("keychain locked", process.platform);
+    },
+    async readKey(): Promise<Buffer> {
+      const { KeyStoreUnavailableError } = await import("../src/crypto/index.ts");
+      throw new KeyStoreUnavailableError("keychain locked", process.platform);
+    },
+    async deleteKey() {},
+  };
+}
+
+function createHarness(cwd: string, settings: Record<string, unknown>, extraTools: Array<{ name: string; description?: string; parameters?: unknown; execute: (args: unknown) => unknown }> = []) {
+  let branch: any[] = [];
+  let seq = 1;
+  const listeners = new Map<string, Array<(...args: any[]) => any>>();
+  const pi = {
+    registerTool() {},
+    on(event: string, fn: (...args: any[]) => any) {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+    appendEntry(customType: string, data: unknown) {
+      branch.push({ id: `e${seq++}`, type: "custom", customType, data });
+    },
+    sendMessage() {},
+    getAllTools() {
+      return extraTools.map((t) => ({ name: t.name, description: t.description ?? "", parameters: t.parameters ?? {} }));
+    },
+    getActiveTools() {
+      return ["codemode", ...extraTools.map((t) => t.name)];
+    },
+  } as any;
+
+  const sessionManager = {
+    getSessionId: () => "sess-compact-test",
+    getLeafId: () => branch.at(-1)?.id ?? "root",
+    getBranch: () => branch,
+    getEntries: () => branch,
+  };
+
+  const makeCtx = () =>
+    ({
+      cwd,
+      sessionManager,
+      tools: extraTools.map((t) => ({
+        name: t.name,
+        description: t.description ?? "",
+        parameters: t.parameters ?? { type: "object", properties: {} },
+      })),
+      async executeTool(name: string, args: unknown) {
+        const tool = extraTools.find((t) => t.name === name);
+        if (!tool) return { isError: true, result: { content: [{ type: "text", text: `unknown tool ${name}` }] } };
+        const res = await tool.execute(args);
+        return { isError: false, durationMs: 1, result: res };
+      },
+      ui: {
+        notify() {},
+        async confirm() {
+          return true;
+        },
+      },
+    }) as any;
+
+  return {
+    pi,
+    listeners,
+    setBranch(next: any[]) {
+      branch = next;
+    },
+    pushBranch(entry: any) {
+      branch.push(entry);
+    },
+    getBranch: () => branch,
+    makeCtx,
+    config: resolveCodemodeConfig(settings),
+  };
+}
+
+describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compaction, and ephemeral <codemode_vm>", () => {
+  test("recycle() is completely removed from guest globals, reserved names, help(), and loadout", async () => {
+    expect(HOST_GLOBAL_NAME_SET.has("recycle" as any)).toBe(false);
+    const loadout = buildCodemodeLoadout({
+      declared: [],
+      callable: [],
+      registered: [],
+      getExposure: () => undefined,
+      getNamespace: () => undefined,
+      getPromptGuidelines: () => [],
+    });
+    expect(loadout.description).not.toContain("recycle");
+    const emptyCatalog = { callable: [], keptHelpers: [], personalHelpers: [] };
+    const helpAll = help(undefined, emptyCatalog);
+    const helpState = help("state", emptyCatalog);
+    expect(helpAll).not.toContain("recycle");
+    expect(helpState).not.toContain("recycle");
+    expect(helpState).toContain("forget.all(opts?: { includeKept?: boolean })");
+
+    const vm = new VmClient();
+    try {
+      const res = await vm.runCell({ source: "return { recycleType: typeof recycle };" });
+      expect(res.ok, res.error).toBe(true);
+      expect(res.value).toEqual({ recycleType: "undefined" });
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("graph-preserving in-worker compaction preserves shared refs, cycles, Date/RegExp, shared ArrayBuffers, Errors, _, custom globalThis, and Track A helpers while shrinking linear memory", async () => {
+    const vm = new VmClient();
+    try {
+      await vm.ensureStarted();
+      const keptSpec = validateKeepHelper("doubleVal", "(n) => n * 2", new Set());
+      expect(keptSpec.ok).toBe(true);
+      if (!keptSpec.ok) throw new Error(keptSpec.error);
+      const activeKeep = new Map([
+        ["doubleVal", { name: "doubleVal", source: keptSpec.canonicalSource, sha256: keptSpec.sha256, revision: 1 }],
+      ]);
+      const persSpec = validateKeepHelper("tripleVal", "(n) => n * 3", new Set());
+      if (!persSpec.ok) throw new Error(persSpec.error);
+      const personalHelpers = [{ name: "tripleVal", source: persSpec.canonicalSource, sha256: persSpec.sha256 }];
+
+      const inst = await installTrackAIntoVm(vm, activeKeep, personalHelpers);
+      expect(inst.quarantined).toEqual([]);
+
+      // Build rich cyclic + shared-ref + binary + Error + custom globalThis state, plus a 40 MiB transient allocation
+      const setup = await vm.runCell({
+        source: `
+          {
+            // Transient bloat to push linear memory > 40 MiB
+            const junk = new Uint8Array(40 * 1024 * 1024);
+            junk[0] = 7;
+          }
+          const shared = { label: "core", count: 42 };
+          const alias = shared;
+          const cyclicObj = { name: "root" };
+          cyclicObj.self = cyclicObj;
+          cyclicObj.shared = shared;
+
+          const cyclicArr = [1, 2];
+          cyclicArr.push(cyclicArr);
+
+          const cyclicMap = new Map();
+          cyclicMap.set("self", cyclicMap);
+          cyclicMap.set(cyclicObj, shared);
+
+          const cyclicSet = new Set([shared]);
+          cyclicSet.add(cyclicSet);
+
+          const frozen = Object.freeze({ tag: "immutable", n: 9 });
+          const nullProto = Object.assign(Object.create(null), { k: "v" });
+
+          const dt = new Date("2026-12-09T12:34:56.789Z");
+          const re = /foo\\d+/gi;
+          re.lastIndex = 5;
+
+          const ab = new ArrayBuffer(16);
+          const u8 = new Uint8Array(ab, 0, 8);
+          u8.set([10, 20, 30, 40, 50, 60, 70, 80]);
+          const i32 = new Int32Array(ab, 8, 2);
+          i32[0] = 0x12345678;
+          i32[1] = -99;
+          const dv = new DataView(ab, 4, 8);
+
+          const rootErr = new TypeError("root failure");
+          rootErr.code = "E_ROOT";
+          const outerErr = new RangeError("outer failure", { cause: rootErr });
+          outerErr.exitCode = 42;
+          const aggErr = new AggregateError([rootErr, outerErr], "combined");
+
+          const specials = [undefined, null, NaN, Infinity, -Infinity, -0, 123456789012345678901234567890n];
+
+          globalThis.myCustomGlobal = shared;
+          Object.defineProperty(globalThis, "roGlobal", { value: "locked", writable: false, enumerable: true, configurable: true });
+
+          return shared;
+        `,
+      });
+      expect(setup.ok, setup.error).toBe(true);
+      expect(setup.memoryStats.linearMemoryBytes).toBeGreaterThan(32 * 1024 * 1024);
+
+      const built = buildTrackAInstallScripts(activeKeep, personalHelpers);
+      const compactRes = await vm.compactVm({
+        maxBytes: 48 * 1024 * 1024,
+        trackAScripts: built.scripts.map((s) => s.script),
+      });
+
+      expect(compactRes.compacted).toBe(true);
+      expect(compactRes.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+      expect(compactRes.memoryStats.bloatDetected).toBe(false);
+      expect(compactRes.memoryStats.peakAllocatedBytes).toBeLessThan(8 * 1024 * 1024);
+
+      const verify = await vm.runCell({
+        source: `
+          const roDesc = Object.getOwnPropertyDescriptor(globalThis, "roGlobal");
+          return {
+            sharedIdentity: shared === alias && alias === _ && globalThis.myCustomGlobal === shared && cyclicObj.shared === shared,
+            cyclicObjOk: cyclicObj.self === cyclicObj && cyclicObj.name === "root",
+            cyclicArrOk: cyclicArr[0] === 1 && cyclicArr[2] === cyclicArr,
+            cyclicMapOk: cyclicMap.get("self") === cyclicMap && cyclicMap.get(cyclicObj) === shared,
+            cyclicSetOk: cyclicSet.has(shared) && cyclicSet.has(cyclicSet),
+            frozenOk: Object.isFrozen(frozen) && frozen.tag === "immutable",
+            nullProtoOk: Object.getPrototypeOf(nullProto) === null && nullProto.k === "v",
+            dateOk: dt instanceof Date && dt.toISOString() === "2026-12-09T12:34:56.789Z",
+            reOk: re instanceof RegExp && re.source === "foo\\\\d+" && re.flags === "gi" && re.lastIndex === 5,
+            sharedAbOk: u8.buffer === ab && i32.buffer === ab && dv.buffer === ab && u8[0] === 10 && i32[0] === 0x12345678 && i32[1] === -99 && dv.getUint8(0) === 50,
+            errOk:
+              rootErr instanceof TypeError &&
+              rootErr.message === "root failure" &&
+              rootErr.code === "E_ROOT" &&
+              outerErr instanceof RangeError &&
+              outerErr.cause === rootErr &&
+              outerErr.exitCode === 42 &&
+              aggErr instanceof AggregateError &&
+              aggErr.errors.length === 2 &&
+              aggErr.errors[0] === rootErr &&
+              aggErr.errors[1] === outerErr,
+            specialsOk:
+              specials[0] === undefined &&
+              specials[1] === null &&
+              Number.isNaN(specials[2]) &&
+              specials[3] === Infinity &&
+              specials[4] === -Infinity &&
+              Object.is(specials[5], -0) &&
+              specials[6] === 123456789012345678901234567890n,
+            roGlobalOk: roDesc?.value === "locked" && roDesc?.writable === false,
+            keptOk: doubleVal(21) === 42 && personal.tripleVal(7) === 21 && vars().find((v) => v.name === "doubleVal")?.kept === true,
+          };
+        `,
+      });
+      expect(verify.ok, verify.error).toBe(true);
+      expect(verify.value).toEqual({
+        sharedIdentity: true,
+        cyclicObjOk: true,
+        cyclicArrOk: true,
+        cyclicMapOk: true,
+        cyclicSetOk: true,
+        frozenOk: true,
+        nullProtoOk: true,
+        dateOk: true,
+        reOk: true,
+        sharedAbOk: true,
+        errOk: true,
+        specialsOk: true,
+        roGlobalOk: true,
+        keptOk: true,
+      });
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("compaction safety refusals: closures, getters (never invoked), non-enumerable/Symbol keys, and mutated built-in prototypes keep live VM completely intact", async () => {
+    // 1. Closure, getter, non-enumerable, Symbol own keys -> refuses with blockers & keeps live VM untouched
+    const vm1 = new VmClient();
+    try {
+      const r1 = await vm1.runCell({
+        source: `
+          { const junk = new Uint8Array(36 * 1024 * 1024); junk[0] = 1; }
+          let getterCalls = 0;
+          const closureFn = (() => { let n = 10; return () => ++n; })();
+          const getterObj = Object.defineProperty({}, "x", {
+            enumerable: true,
+            get() { getterCalls++; return 99; },
+          });
+          const hiddenObj = Object.defineProperty({ a: 1 }, "secret", { value: 2, enumerable: false });
+          const symObj = { [Symbol("k")]: 3 };
+          return "ready";
+        `,
+      });
+      expect(r1.ok, r1.error).toBe(true);
+      const c1 = await vm1.compactVm();
+      expect(c1.compacted).toBe(false);
+      expect(c1.reason).toBe("unportable");
+      expect(c1.blockers).toContain("closureFn");
+      expect(c1.blockers).toContain("getterObj");
+      expect(c1.blockers).toContain("hiddenObj");
+      expect(c1.blockers).toContain("symObj");
+
+      // Verify live VM state is completely intact and getter was NEVER invoked!
+      const check1 = await vm1.runCell({
+        source: `return { getterCalls, next: closureFn(), secret: hiddenObj.secret };`,
+      });
+      expect(check1.ok, check1.error).toBe(true);
+      expect(check1.value).toEqual({ getterCalls: 0, next: 11, secret: 2 });
+    } finally {
+      await vm1.dispose();
+    }
+
+    // 2. Mutated built-in prototype (including Array.prototype.toJSON) -> refuses with prototype_mutated
+    const vm2 = new VmClient();
+    try {
+      const r2 = await vm2.runCell({
+        source: `
+          { const junk = new Uint8Array(36 * 1024 * 1024); junk[0] = 1; }
+          Array.prototype.toJSON = () => "tampered";
+          const arr = [1, 2, 3];
+          return arr.length;
+        `,
+      });
+      expect(r2.ok, r2.error).toBe(true);
+      const c2 = await vm2.compactVm();
+      expect(c2.compacted).toBe(false);
+      expect(c2.reason).toBe("prototype_mutated");
+
+      // Sidecar exportPortableData must ALSO be immune to Array.prototype.toJSON tampering!
+      const port = await vm2.exportPortableData();
+      expect(port.payloadJson).not.toContain("tampered");
+      const parsed = JSON.parse(port.payloadJson) as { entries: Array<{ name: string }> };
+      expect(parsed.entries.map((e) => e.name)).toContain("arr");
+    } finally {
+      await vm2.dispose();
+    }
+  });
+
+  test("forget(name) and transient >32 MiB bloat automatically compact post-cell and stage clean snapshots", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-autocompact-"));
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const h = createHarness(dir, settings);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      // 1. Allocate 24 MiB binding, then forget("big") -> triggers post-cell compaction (> 16 MiB + forgetUsed)
+      h.pushBranch({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `const keepMe = { ok: true }; const big = new Uint8Array(24 * 1024 * 1024); big[0] = 9; return big.byteLength;`,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.cellExec!.memoryStats.linearMemoryBytes).toBeGreaterThan(20 * 1024 * 1024);
+      h.pushBranch({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } });
+      await ctrl.handleTurnEnd(["tr1"], ctx, "a1");
+
+      h.pushBranch({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      const r2 = await ctrl.executeCodemodeCall("c2", `return forget("big");`, undefined, ctx);
+      expect(r2.ok, r2.text).toBe(true);
+      // Post-cell auto-compaction shrunk linear memory dramatically!
+      expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+      h.pushBranch({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } });
+      await ctrl.handleTurnEnd(["tr2"], ctx, "a2");
+
+      // 2. Transient 40 MiB allocation inside block scope -> auto-compacts (> 32 MiB && postGc < linear/2)
+      h.pushBranch({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } });
+      const r3 = await ctrl.executeCodemodeCall(
+        "c3",
+        `{ const tmp = new Uint8Array(40 * 1024 * 1024); tmp[1] = 3; } return keepMe;`,
+        undefined,
+        ctx,
+      );
+      expect(r3.ok, r3.text).toBe(true);
+      expect(JSON.parse(r3.text)).toEqual({ ok: true });
+      expect(r3.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+      expect(r3.cellExec!.memoryStats.bloatDetected).toBe(false);
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("forget.all(opts?) validates options, clears synchronously, preserves keep() by default, rebuilds even on later throw, and respects barrier ordering", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-forgetall-"));
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier" },
+        ],
+      },
+    };
+    const h = createHarness(dir, settings, [
+      {
+        name: "acm_graft",
+        description: "barrier test tool",
+        parameters: { type: "object", properties: { preserveVm: { type: "boolean" } } },
+        execute(args: any) {
+          return {
+            content: [{ type: "text", text: "graft staged" }],
+            details: { preserveVm: Boolean(args?.preserveVm) },
+          };
+        },
+      },
+    ]);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      // Invalid option check
+      const bad1 = await ctrl.executeCodemodeCall("f-bad1", `forget.all("nope");`, undefined, ctx);
+      expect(bad1.ok).toBe(false);
+      expect(bad1.cellExec?.errorCode).toBe("INVALID_OPTION");
+
+      const bad2 = await ctrl.executeCodemodeCall("f-bad2", `forget.all({ includeKept: "yes" });`, undefined, ctx);
+      expect(bad2.ok).toBe(false);
+      expect(bad2.cellExec?.errorCode).toBe("INVALID_OPTION");
+
+      // Create var, globalThis prop, _, keep() helper, and 40 MiB bloat
+      const s1 = await ctrl.executeCodemodeCall(
+        "f1",
+        `
+          await keep("inc", (x) => x + 1);
+          const x = 10;
+          const big = new Uint8Array(40 * 1024 * 1024);
+          globalThis.extraProp = "hello";
+          return { seed: inc(x), len: big.byteLength };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(s1.ok, s1.text).toBe(true);
+
+      // Default forget.all(): synchronously clears vars, _, extraProp; preserves inc(); then throws -> STILL rebuilds clean VM!
+      const s2 = await ctrl.executeCodemodeCall(
+        "f2",
+        `
+          const cleared = forget.all();
+          if (typeof globalThis.extraProp !== "undefined") throw new Error("extraProp not cleared sync");
+          if (typeof _ !== "undefined") throw new Error("_ not cleared sync");
+          if (typeof inc !== "function") throw new Error("kept helper cleared unexpectedly");
+          if (!cleared.includes("x") || cleared.includes("inc")) throw new Error("bad cleared list: " + JSON.stringify(cleared));
+          throw new Error("boom after forget.all");
+        `,
+        undefined,
+        ctx,
+      );
+      expect(s2.ok).toBe(false);
+      expect(s2.text).toContain("boom after forget.all");
+
+      // Next cell sees fresh clean VM (< 12 MiB linear memory), inc() preserved, x / extraProp / _ gone!
+      const s3 = await ctrl.executeCodemodeCall(
+        "f3",
+        `return { incVal: inc(4), xType: typeof x, extraType: typeof globalThis.extraProp, prevType: typeof _ };`,
+        undefined,
+        ctx,
+      );
+      expect(s3.ok, s3.text).toBe(true);
+      expect(JSON.parse(s3.text)).toEqual({ incVal: 5, xType: "undefined", extraType: "undefined", prevType: "undefined" });
+      expect(s3.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+
+      // forget.all({ includeKept: true }) removes kept helper too
+      const s4 = await ctrl.executeCodemodeCall("f4", `return forget.all({ includeKept: true });`, undefined, ctx);
+      expect(s4.ok, s4.text).toBe(true);
+      expect(JSON.parse(s4.text)).toContain("inc");
+
+      const s5 = await ctrl.executeCodemodeCall("f5", `return { incType: typeof inc, vars: vars() };`, undefined, ctx);
+      expect(s5.ok, s5.text).toBe(true);
+      expect(JSON.parse(s5.text)).toEqual({ incType: "undefined", vars: [] });
+
+      // Barrier interaction: forget.all() BEFORE acm.graft() -> barrier governs new branch, post-barrier const persists!
+      const s6 = await ctrl.executeCodemodeCall(
+        "f6",
+        `
+          forget.all();
+          await acm.graft({ preserveVm: false });
+          const postVar = 777;
+          return postVar;
+        `,
+        undefined,
+        ctx,
+      );
+      expect(s6.ok, s6.text).toBe(true);
+      expect(s6.forgetAllRequested).toBe(false);
+      const s7 = await ctrl.executeCodemodeCall("f7", `return postVar;`, undefined, ctx);
+      expect(s7.ok, s7.text).toBe(true);
+      expect(s7.text).toBe("777");
+
+      // Barrier interaction: forget.all() AFTER acm.graft() -> rebuilds post-cell and keeps barrierHasPostState = false
+      const s8 = await ctrl.executeCodemodeCall(
+        "f8",
+        `
+          await acm.graft({ preserveVm: false });
+          const ephemeralPost = 1;
+          forget.all();
+          return "done";
+        `,
+        undefined,
+        ctx,
+      );
+      expect(s8.ok, s8.text).toBe(true);
+      expect(s8.forgetAllRequested).toBe(true);
+      expect((ctrl as any).barrierHasPostState).toBe(false);
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ephemeral <codemode_vm>: blocker reporting, persistent checkpoint errors, one-shot loss lifecycle, idempotency, ACM coexistence, and message targeting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-ephemeral-"));
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const h = createHarness(dir, settings);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      // 1. Closure + 68 MiB bloat -> auto-compaction blocked by closure -> <codemode_vm> names exact blocker!
+      h.pushBranch({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `
+          { const junk = new Uint8Array(68 * 1024 * 1024); junk[0] = 1; }
+          const blockerFn = (() => { let n = 0; return () => ++n; })();
+          return blockerFn();
+        `,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.text).toBe("1"); // zero persisted banner!
+
+      const priorUser = { role: "user", content: "hello" };
+      const toolMsg = { role: "toolResult", content: [{ type: "text", text: r1.text }], __acmViewInjected: true };
+      const sysUpdate = { role: "system", toolsAdded: [{ name: "foo" }] };
+      const customMsg = { role: "custom", content: "ui-only" };
+      const msgs = [priorUser, toolMsg, sysUpdate, customMsg];
+
+      // Targets toolResult behind trailing system tool-update + custom messages, coexists with __acmViewInjected
+      const p1 = ctrl.projectEphemeralContext(msgs);
+      expect(p1).toBeDefined();
+      expect(p1!.messages[0]).toBe(priorUser); // prior messages untouched
+      expect(p1!.messages[1]).not.toBe(toolMsg); // cloned
+      expect((toolMsg.content as any[]).length).toBe(1); // original unmutated
+      const injectedMsg = p1!.messages[1] as any;
+      expect(injectedMsg.__cmVmViewInjected).toBe(true);
+      expect(injectedMsg.__acmViewInjected).toBe(true);
+      const injectedText = injectedMsg.content[1].text as string;
+      expect(injectedText).toContain("<codemode_vm>");
+      expect(injectedText).toContain("blockerFn");
+      expect(injectedText).toContain("forget(name)");
+
+      // Idempotent on re-entry
+      expect(ctrl.projectEphemeralContext(p1!.messages)).toBeUndefined();
+
+      // Forgetting the blocker automatically compacts VM and clears <codemode_vm>!
+      const r2 = await ctrl.executeCodemodeCall("c2", `return forget("blockerFn");`, undefined, ctx);
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+
+      // 2. One-shot loss notice survives turn #1 turn_end (before shown), shows in context_with_system, and clears on turn #2 turn_end!
+      (ctrl as any).oneShotVmNotice = { text: "VM restarted (test_loss); lost bindings: foo.", shownInContext: false };
+      await ctrl.handleTurnEnd([], ctx); // turn #1 end before LLM sees it -> MUST survive!
+      const pLoss1 = ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }]);
+      expect(pLoss1).toBeDefined();
+      expect((pLoss1!.messages[0] as { content: string }).content).toContain("lost bindings: foo");
+
+      // Re-calling on fresh un-projected array BEFORE turn #2 end (e.g. LLM retry) still shows it!
+      const pLossRetry = ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }]);
+      expect(pLossRetry).toBeDefined();
+
+      // Turn #2 end AFTER shownInContext=true -> clears!
+      await ctrl.handleTurnEnd([], ctx);
+      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }])).toBeUndefined();
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // 3. Persistent key_store_unavailable surfaces in <codemode_vm>, wired via pi.on("context_with_system")
+    const dir2 = await mkdtemp(join(tmpdir(), "pi-cm-keystore-err-"));
+    const settings2 = { codemode: { snapshots: "on", baseDir: join(dir2, "cm"), jobRunDir: join(dir2, "run") } };
+    const h2 = createHarness(dir2, settings2);
+    const ctrl2 = new SessionController(h2.pi, h2.config, { keyStore: makeUnavailableKeyStore() });
+    const ctx2 = h2.makeCtx();
+    try {
+      const r = await ctrl2.executeCodemodeCall("k1", `const a = 1; return a;`, undefined, ctx2);
+      expect(r.ok, r.text).toBe(true);
+      expect(r.text).toBe("1");
+      const p = ctrl2.projectEphemeralContext([{ role: "toolResult", content: r.text }]);
+      expect(p).toBeDefined();
+      expect((p!.messages[0] as { content: string }).content).toContain("key_store_unavailable");
+    } finally {
+      await ctrl2.shutdown();
+      await rm(dir2, { recursive: true, force: true });
+    }
+
+    // 4. Verify createPiCodemodeExtension registers context_with_system hook
+    const dir3 = await mkdtemp(join(tmpdir(), "pi-cm-ext-hook-"));
+    const h3 = createHarness(dir3, { codemode: { snapshots: "off", baseDir: join(dir3, "cm"), jobRunDir: join(dir3, "run") } });
+    const ext = createPiCodemodeExtension({ settings: { codemode: { snapshots: "off", baseDir: join(dir3, "cm"), jobRunDir: join(dir3, "run") } } });
+    const { controller: extCtrl } = ext(h3.pi);
+    try {
+      const hookList = h3.listeners.get("context_with_system") ?? [];
+      expect(hookList.length).toBe(1);
+      expect(hookList[0]!({ messages: [{ role: "user", content: "hi" }] })).toBeUndefined();
+      (extCtrl as any).oneShotVmNotice = { text: "VM restarted (test); lost bindings: z.", shownInContext: false };
+      const hooked = hookList[0]!({ messages: [{ role: "user", content: "hi" }] });
+      expect(hooked).toBeDefined();
+      expect(hooked.messages[0].content).toContain("<codemode_vm>");
+      expect(hooked.messages[0].content).toContain("lost bindings: z");
+    } finally {
+      await extCtrl.shutdown();
+      await rm(dir3, { recursive: true, force: true });
+    }
+  });
+
+  test("review regressions (A3, A5): forget('*') does not clear all state, and globalThis-promoted keep() survives default forget.all()", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-rev-a3a5-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const h = createHarness(dir, settings);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `const tmp = 21;
+         globalThis.note = "still";
+         globalThis.double = (n) => n * 2;
+         await keep("double", globalThis.double);
+         return { star: forget("*"), vars: vars().map((v) => v.name) };`,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(JSON.parse(r1.text)).toEqual({ star: false, vars: ["double"] });
+
+      // After forget("*"), tmp and globalThis.note must STILL survive into the next cell!
+      const r2 = await ctrl.executeCodemodeCall(
+        "c2",
+        `const rows = [1, 2];
+         return { tmp, note: globalThis.note, dbl: double(3), rowsLen: rows.length };`,
+        undefined,
+        ctx,
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(JSON.parse(r2.text)).toEqual({ tmp: 21, note: "still", dbl: 6, rowsLen: 2 });
+
+      // Default forget.all() must preserve double (promoted from globalThis) synchronously & return only non-kept names
+      const r3 = await ctrl.executeCodemodeCall(
+        "c3",
+        `const cleared = forget.all();
+         return { cleared, varsAfter: vars().map((v) => ({ name: v.name, kept: v.kept })), dblNow: double(4), noteNow: typeof globalThis.note };`,
+        undefined,
+        ctx,
+      );
+      expect(r3.ok, r3.text).toBe(true);
+      expect(JSON.parse(r3.text)).toEqual({
+        cleared: ["rows", "tmp"],
+        varsAfter: [{ name: "double", kept: true }],
+        dblNow: 8,
+        noteNow: "undefined",
+      });
+
+      const r4 = await ctrl.executeCodemodeCall("c4", `return double(5);`, undefined, ctx);
+      expect(r4.ok, r4.text).toBe(true);
+      expect(JSON.parse(r4.text)).toBe(10);
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("review regressions (A14, A15, A17, A28, A30): in-place blocker fix, large TypedArray metadata, Track A guard, getter/toJSON silence, and strict UTF-8 portable cap", async () => {
+    // A14: Replacing a closure in-place on an existing object without changing var summary still triggers compaction
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-rev-a14-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const h = createHarness(dir, settings);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      const r1 = await ctrl.executeCodemodeCall(
+        "b1",
+        `let tmp = new Uint8Array(40 * 1024 * 1024); tmp[0] = 1; tmp = null;
+         const box = { payload: () => 9 };
+         return 1;`,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.cellExec!.memoryStats.linearMemoryBytes).toBeGreaterThan(36 * 1024 * 1024);
+
+      const r2 = await ctrl.executeCodemodeCall("b2", `box.payload = 9; return box.payload;`, undefined, ctx);
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // A15 + A17 + A28 + A30 on VmClient
+    const vm = new VmClient();
+    try {
+      await vm.ensureStarted();
+      // A15: large TypedArray (65536) with own metadata must refuse compaction rather than dropping metadata
+      await vm.runCell({
+        source: `
+          let tmp = new Uint8Array(40 * 1024 * 1024); tmp[0] = 1; tmp = null;
+          const frame = new Uint8Array(65536);
+          frame[5] = 173;
+          frame.width = 128;
+          frame.height = 128;
+          return frame.length;
+        `,
+      });
+      const c15 = await vm.compactVm();
+      expect(c15.compacted).toBe(false);
+      expect(c15.reason).toBe("unportable");
+      const check15 = await vm.runCell({ source: `return [frame.width, frame.height, frame[5]];` });
+      expect(check15.value).toEqual([128, 128, 173]);
+
+      // Remove metadata -> plain large view still compacts cleanly!
+      await vm.runCell({ source: `delete frame.width; delete frame.height; return frame[5];` });
+      const c15Ok = await vm.compactVm();
+      expect(c15Ok.compacted).toBe(true);
+      expect(c15Ok.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+      const check15After = await vm.runCell({ source: `return [frame.length, frame[5]];` });
+      expect(check15After.value).toEqual([65536, 173]);
+    } finally {
+      await vm.dispose();
+    }
+
+    // A17: compactVm() without trackAScripts refuses when Track A helpers are installed
+    const vm17 = new VmClient();
+    try {
+      await vm17.ensureStarted();
+      const v17 = validateKeepHelper("doubleIt", "(n) => n * 2", new Set());
+      if (!v17.ok) throw new Error(v17.error);
+      const keptMap = new Map([
+        ["doubleIt", { name: "doubleIt", source: v17.canonicalSource, sha256: v17.sha256, revision: 1 }],
+      ]);
+      await installTrackAIntoVm(vm17, keptMap, []);
+      await vm17.runCell({
+        source: `let tmp = new Uint8Array(40 * 1024 * 1024); tmp[0] = 2; tmp = null; return doubleIt(4);`,
+      });
+      const c17 = await vm17.compactVm();
+      expect(c17.compacted).toBe(false);
+      expect(c17.reason).toBe("missing_track_a");
+      const after17 = await vm17.runCell({ source: `return doubleIt(6);` });
+      expect(after17.value).toBe(12);
+    } finally {
+      await vm17.dispose();
+    }
+
+    // A28: compactVm and exportPortableData must not invoke constructor getter or prototype toJSON
+    const vm28 = new VmClient();
+    try {
+      await vm28.ensureStarted();
+      await vm28.runCell({
+        source: `
+          globalThis.__hookHits = 0;
+          const ctorTrap = {};
+          Object.defineProperty(ctorTrap, "constructor", {
+            get() { globalThis.__hookHits++; return { name: "Trap" }; },
+            enumerable: false,
+            configurable: true,
+          });
+          Array.prototype.toJSON = function () { globalThis.__hookHits++; return "hijacked"; };
+          Object.prototype.toJSON = function () { globalThis.__hookHits++; return "hijacked"; };
+          const samples = [17, 29];
+          return globalThis.__hookHits;
+        `,
+      });
+      await vm28.compactVm();
+      const exported = await vm28.exportPortableData();
+      const hitsRes = await vm28.runCell({ source: `return globalThis.__hookHits;` });
+      expect(hitsRes.value).toBe(0);
+      expect(JSON.parse(exported.payloadJson).v).toBe(2);
+    } finally {
+      await vm28.dispose();
+    }
+
+    // A30: exportPortableData(maxBytes) strictly obeys UTF-8 maxBytes even when JSON escaping expands strings
+    const vm30 = new VmClient();
+    try {
+      await vm30.ensureStarted();
+      await vm30.runCell({
+        source: `
+          const aSmall = { n: 42 };
+          aSmall.self = aSmall;
+          const bAlias = aSmall;
+          const csvData = '"a","b"\\n'.repeat(12000);
+          return csvData.length;
+        `,
+      });
+      const budget = 100 * 1024;
+      const exp30 = await vm30.exportPortableData(budget);
+      expect(Buffer.byteLength(exp30.payloadJson, "utf8")).toBeLessThanOrEqual(budget);
+      const parsed30 = JSON.parse(exp30.payloadJson);
+      expect(parsed30.entries.map((e: any) => e.name).sort()).toEqual(["aSmall", "bAlias"]);
+      expect(parsed30.dropped).toContain("csvData");
+    } finally {
+      await vm30.dispose();
+    }
+  });
+
+  test("review regressions (A33, A35, A38, A39): forget.all checkpoint avoids false loss, personal_library_integrity_failed persists, unshown notice clears on graft, and host sections system update is skipped", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-rev-a33-"));
+    const keyStore = makeMemKeyStore();
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+
+    // A33: forget.all() with snapshots on commits a clean empty checkpoint -> reopening stays silent
+    const h1 = createHarness(dir, settings);
+    const ctrl1 = new SessionController(h1.pi, h1.config, { keyStore });
+    const ctx1 = h1.makeCtx();
+    const sharedBranch: any[] = [];
+    try {
+      sharedBranch.push({
+        id: "a1",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] },
+      });
+      h1.setBranch([...sharedBranch]);
+      const r1 = await ctrl1.executeCodemodeCall("c1", `const picked = "keep-then-clear"; return picked;`, undefined, ctx1);
+      expect(r1.ok, r1.text).toBe(true);
+      sharedBranch.push({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } });
+      h1.setBranch([...sharedBranch]);
+      await ctrl1.handleTurnEnd(["tr1"], ctx1, "a1");
+
+      sharedBranch.push({
+        id: "a2",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] },
+      });
+      h1.setBranch([...sharedBranch]);
+      const r2 = await ctrl1.executeCodemodeCall("c2", `return forget.all();`, undefined, ctx1);
+      expect(r2.ok, r2.text).toBe(true);
+      sharedBranch.push({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } });
+      h1.setBranch([...sharedBranch]);
+      await ctrl1.handleTurnEnd(["tr2"], ctx1, "a2");
+    } finally {
+      await ctrl1.shutdown();
+    }
+
+    // Reopen session -> must restore clean empty VM with ZERO false loss notice
+    const hReopen = createHarness(dir, settings);
+    hReopen.setBranch([...sharedBranch]);
+    const ctrlReopen = new SessionController(hReopen.pi, hReopen.config, { keyStore });
+    const ctxReopen = hReopen.makeCtx();
+    try {
+      const r3 = await ctrlReopen.executeCodemodeCall("c3", `return { vars: vars(), t: typeof picked };`, undefined, ctxReopen);
+      expect(r3.ok, r3.text).toBe(true);
+      expect(JSON.parse(r3.text)).toEqual({ vars: [], t: "undefined" });
+      expect(ctrlReopen.projectEphemeralContext([{ role: "toolResult", content: r3.text }], ctxReopen)).toBeUndefined();
+    } finally {
+      await ctrlReopen.shutdown();
+    }
+
+    // A35: Partial personal library mismatch keeps personal_library_integrity_failed persistent across subsequent cells
+    const libDir = join(dir, "cm", "library");
+    const lib = new PersonalLibraryStore(libDir);
+    await lib.save("twice", "(n) => n * 2");
+    // Corrupt source on disk while keeping manifest pointing to old hash
+    await writeFile(join(libDir, "twice.js"), "(n) => n * 3", "utf8");
+
+    const h35 = createHarness(dir, settings);
+    const ctrl35 = new SessionController(h35.pi, h35.config, { keyStore });
+    const ctx35 = h35.makeCtx();
+    try {
+      const a = await ctrl35.executeCodemodeCall("p1", `const v = 10; return v;`, undefined, ctx35);
+      expect(a.ok, a.text).toBe(true);
+      await ctrl35.handleTurnEnd([], ctx35);
+      const b = await ctrl35.executeCodemodeCall("p2", `return v + 3;`, undefined, ctx35);
+      expect(b.ok, b.text).toBe(true);
+      const pAfterB = ctrl35.projectEphemeralContext([{ role: "toolResult", content: b.text }], ctx35);
+      expect(pAfterB).toBeDefined();
+      expect((pAfterB!.messages[0] as any).content).toContain("personal_library_integrity_failed");
+
+      // A39: Trailing host system message with only `sections` is skipped to target preceding toolResult,
+      // while never crossing an assistant message.
+      const msgsWithSections = [
+        { role: "user", content: "go" },
+        { role: "assistant", content: "running" },
+        { role: "toolResult", content: "13" },
+        { role: "system", content: "", sections: { preamble: "p", cwd: dir } },
+      ];
+      const pSec = ctrl35.projectEphemeralContext(msgsWithSections, ctx35);
+      expect(pSec).toBeDefined();
+      expect((pSec!.messages[2] as any).content).toContain("<codemode_vm>");
+      expect((pSec!.messages[3] as any).content).toBe("");
+
+      const msgsAfterAssistant = [
+        { role: "user", content: "go" },
+        { role: "assistant", content: "done" },
+        { role: "system", content: "", sections: { cwd: dir } },
+      ];
+      expect(ctrl35.projectEphemeralContext(msgsAfterAssistant, ctx35)).toBeUndefined();
+
+    } finally {
+      await ctrl35.shutdown();
+    }
+
+    // A38: Unshown one-shot loss notice produced by real recovery clears after a branch_summary switch (e.g. ACM graft)
+    const dir38 = await mkdtemp(join(tmpdir(), "pi-cm-rev-a38-"));
+    const settings38 = { codemode: { snapshots: "on", baseDir: join(dir38, "cm"), jobRunDir: join(dir38, "run") } };
+    const branch38: any[] = [];
+    const h38a = createHarness(dir38, settings38);
+    const ctrl38a = new SessionController(h38a.pi, h38a.config, { keyStore });
+    const ctx38a = h38a.makeCtx();
+    try {
+      branch38.push({
+        id: "ga1",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "gc1", name: "codemode" }] },
+      });
+      h38a.setBranch([...branch38]);
+      const rg1 = await ctrl38a.executeCodemodeCall(
+        "gc1",
+        `const departOnlyFn = () => 7; const capBuf = new Uint8Array(68 * 1024 * 1024); capBuf[0] = 1; return capBuf.byteLength;`,
+        undefined,
+        ctx38a,
+      );
+      expect(rg1.ok, rg1.text).toBe(true);
+      branch38.push({ id: "gtr1", type: "message", message: { role: "toolResult", toolCallId: "gc1", toolName: "codemode" } });
+      h38a.setBranch([...branch38]);
+      await ctrl38a.handleTurnEnd(["gtr1"], ctx38a, "ga1");
+    } finally {
+      await ctrl38a.shutdown();
+    }
+
+    // Reopen session -> cold start creates unshown one-shot loss notice for departOnlyFn on old branch;
+    // then graft switches branch BEFORE context_with_system ever shows it.
+    const h38b = createHarness(dir38, settings38);
+    h38b.setBranch([...branch38]);
+    const ctrl38b = new SessionController(h38b.pi, h38b.config, { keyStore });
+    const ctx38b = h38b.makeCtx();
+    try {
+      branch38.push({
+        id: "ga2",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "gc2", name: "codemode" }] },
+      });
+      h38b.setBranch([...branch38]);
+      const rg2 = await ctrl38b.executeCodemodeCall("gc2", `return "grafting";`, undefined, ctx38b);
+      expect(rg2.ok, rg2.text).toBe(true);
+      // Do NOT call projectEphemeralContext on old branch (notice remains unshown).
+      // Commit graft branch_summary onto root as ACM does at turn_end.
+      h38b.setBranch([{ id: "bs-graft", type: "branch_summary", fromId: "ga2", summary: "grafted to root" }]);
+      await ctrl38b.handleTurnEnd([], ctx38b, "ga2");
+      expect(ctrl38b.projectEphemeralContext([{ role: "user", content: "new branch question" }], ctx38b)).toBeUndefined();
+    } finally {
+      await ctrl38b.shutdown();
+      await rm(dir38, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("round-2 review regressions (A10, A13): 1080p RGBA TypedArray compacts without key materialization, and kept helper coexists with same-named user globalThis across compaction", async () => {
+    // A10: Plain 1920x1080 RGBA Uint8ClampedArray (8.3M elements) with overlapping views compacts cleanly
+    const vm10 = new VmClient();
+    try {
+      await vm10.ensureStarted();
+      const setup = await vm10.runCell({
+        source: `
+          {
+            const scratch = new Uint8Array(76 * 1024 * 1024);
+            scratch[0] = 1;
+          }
+          const buf = new ArrayBuffer(1920 * 1080 * 4);
+          const full = new Uint8ClampedArray(buf);
+          const shifted = new Uint8ClampedArray(buf, 4, 16);
+          full[4] = 99;
+          return shifted[0];
+        `,
+      });
+      expect(setup.ok, setup.error).toBe(true);
+      expect(setup.value).toBe(99);
+      const comp = await vm10.compactVm();
+      expect(comp.compacted).toBe(true);
+      expect(comp.afterLinearBytes).toBeLessThan(48 * 1024 * 1024);
+      const after = await vm10.runCell({
+        source: `shifted[0] = 132; return [full.buffer === shifted.buffer, full[4], shifted.byteOffset];`,
+      });
+      expect(after.ok, after.error).toBe(true);
+      expect(after.value).toEqual([true, 132, 4]);
+    } finally {
+      await vm10.dispose();
+    }
+
+    // A13: Existing user globalThis.f survives alongside kept binding f across automatic post-cell compaction
+    const dir13 = await mkdtemp(join(tmpdir(), "pi-cm-rev-a13-"));
+    const settings13 = { codemode: { snapshots: "off", baseDir: join(dir13, "cm"), jobRunDir: join(dir13, "run") } };
+    const h13 = createHarness(dir13, settings13);
+    const ctrl13 = new SessionController(h13.pi, h13.config, { keyStore: makeMemKeyStore() });
+    const ctx13 = h13.makeCtx();
+    try {
+      const s1 = await ctrl13.executeCodemodeCall(
+        "k1",
+        `globalThis.f = 17; await keep("f", (n) => n * 2); return "setup";`,
+        undefined,
+        ctx13,
+      );
+      expect(s1.ok, s1.text).toBe(true);
+
+      const s1b = await ctrl13.executeCodemodeCall(
+        "k1b",
+        `return [f(3), typeof globalThis.f, globalThis.f];`,
+        undefined,
+        ctx13,
+      );
+      expect(s1b.ok, s1b.text).toBe(true);
+      expect(JSON.parse(s1b.text)).toEqual([6, "number", 17]);
+
+      const s2 = await ctrl13.executeCodemodeCall(
+        "k2",
+        `{ const tmp = new Uint8Array(40 * 1024 * 1024); tmp[0] = 1; } return [f(3), typeof globalThis.f, globalThis.f];`,
+        undefined,
+        ctx13,
+      );
+      expect(s2.ok, s2.text).toBe(true);
+      expect(s2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+
+      const s3 = await ctrl13.executeCodemodeCall(
+        "k3",
+        `return [f(3), typeof globalThis.f, globalThis.f];`,
+        undefined,
+        ctx13,
+      );
+      expect(s3.ok, s3.text).toBe(true);
+      expect(JSON.parse(s3.text)).toEqual([6, "number", 17]);
+    } finally {
+      await ctrl13.shutdown();
+      await rm(dir13, { recursive: true, force: true });
+    }
+  });
+});

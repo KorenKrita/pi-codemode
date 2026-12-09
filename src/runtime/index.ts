@@ -8,6 +8,7 @@ export {
   INTERRUPT_NONE,
   type CellExecResult,
   type CellOutputEvent,
+  type CompactVmResult,
   type HostBridgeCall,
   type HostBridgeHandler,
   type RunCellOptions,

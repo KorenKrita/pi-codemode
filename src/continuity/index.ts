@@ -3,8 +3,8 @@ export { BranchKvStore, KV_BRANCH_ENTRY_TYPE, projectBranchKv, type KvBranchEntr
 export { PageStore, collectHandedOffPageIds, type PageMeta, type PageReadOpts, type PageReadResult } from "./page-store.ts";
 export { PersonalLibraryStore, type PersonalLibraryEntry } from "./library.ts";
 export {
-  collectHiddenEntryIds, computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
-  type ActiveKeepHelper, type BranchPreservationMeta, type KeepBranchEntry, type KeepBranchReader, type KeepBranchWriter,
+  buildTrackAInstallScripts, collectHiddenEntryIds, computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
+  type ActiveKeepHelper, type BranchPreservationMeta, type CompiledTrackAScript, type KeepBranchEntry, type KeepBranchReader, type KeepBranchWriter,
   type PersonalHelperSource, type QuarantinedHelper,
 } from "./branch-helpers.ts";
 export {

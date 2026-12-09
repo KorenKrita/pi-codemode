@@ -209,7 +209,9 @@ export interface RunCodemodeCellResult {
   barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean };
   postBarrier?: BarrierPostResult;
   jobPending?: { jobIds: string[] };
-  recycleRequested: boolean;
+  forgetUsed: boolean;
+  forgetAllRequested: boolean;
+  forgetAllIncludeKept: boolean;
   argRepairNotices?: ArgRepairNotice[];
   facts?: CodemodeCellFacts;
   touchedPaths?: ReadonlySet<string>;
@@ -307,7 +309,9 @@ export class CellRunner {
           images: [],
           ledger: [],
           outputs: [],
-          recycleRequested: false,
+          forgetUsed: false,
+          forgetAllRequested: false,
+          forgetAllIncludeKept: false,
         };
       }
     }
@@ -367,7 +371,9 @@ export class CellRunner {
     ledger.recordNotStarted = (inp) => recordNotStartedInSeg(inp, currentSegment());
     let jobPendingSeal = false;
     let sealedWaitForMs = defaultWaitForMs;
-    let recycleRequested = false;
+    let forgetUsed = false;
+    let forgetAllRequested = false;
+    let forgetAllIncludeKept = false;
 
     const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
     const factFiles: Array<{ value: string; seg: BarrierSegment }> = [];
@@ -1349,6 +1355,10 @@ export class CellRunner {
           this.deps.batchLatch.latch(assistantEntryId, callKey, toolCallId);
         }
         const mark = await this.deps.vm.markBarrierCross({ clearVm: !preserveVm, barrierHostReqId: callMeta?.hostReqId });
+        // Barrier governs the new branch: clear any pre-barrier forget.all() rebuild request
+        // (keep forgetUsed intact so post-cell auto-compaction can still shrink linear memory).
+        forgetAllRequested = false;
+        forgetAllIncludeKept = false;
         const resultValue = unwrapToolOutcome(outcome);
         barrierState = {
           tool: adapter.tool,
@@ -2776,12 +2786,6 @@ export class CellRunner {
           return { kept: name, revision: nextRev, sha256: validation.sha256 };
         }
 
-        case "recycle": {
-          checkAdmission("recycle", "recycle");
-          recycleRequested = true;
-          return { scheduled: true, note: "VM will be recycled after this cell completes." };
-        }
-
         // ---- Unified Discovery & Help ----
         case "help": {
           const topic = args[0] == null ? undefined : String(args[0]);
@@ -2860,21 +2864,26 @@ export class CellRunner {
       ...(t.namespace ? { namespace: t.namespace } : {}),
     }));
 
-    this.deps.vm.setForgetListener((name) => {
-      if (name === "*") {
-        const remaining = [...this.deps.getActiveKeepHelpers().values()];
-        for (const existing of remaining) {
-          const eff = ledger.start({ toolName: "forget", op: "forget" });
-          const nextRev = this.deps.getNextKeepRevision
-            ? this.deps.getNextKeepRevision(existing.name)
-            : existing.revision + 1;
-          this.deps.appendKeepEntry({
-            type: "keep_delete",
-            name: existing.name,
-            revision: nextRev,
-            createdAt: new Date().toISOString(),
-          });
-          ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${existing.name}` });
+    this.deps.vm.setForgetListener((name, includeKept, all) => {
+      forgetUsed = true;
+      if (all === true) {
+        forgetAllRequested = true;
+        forgetAllIncludeKept = Boolean(includeKept);
+        if (includeKept) {
+          const remaining = [...this.deps.getActiveKeepHelpers().values()];
+          for (const existing of remaining) {
+            const eff = ledger.start({ toolName: "forget", op: "forget" });
+            const nextRev = this.deps.getNextKeepRevision
+              ? this.deps.getNextKeepRevision(existing.name)
+              : existing.revision + 1;
+            this.deps.appendKeepEntry({
+              type: "keep_delete",
+              name: existing.name,
+              revision: nextRev,
+              createdAt: new Date().toISOString(),
+            });
+            ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${existing.name}` });
+          }
         }
         return;
       }
@@ -3272,7 +3281,9 @@ export class CellRunner {
         barrierCrossed: { tool: b.tool, callKey: b.callKey, preserveVm: b.preserveVm },
         postBarrier,
         ...(jobPendingSeal ? { jobPending: { jobIds: launchedJobIds } } : {}),
-        recycleRequested,
+        forgetUsed,
+        forgetAllRequested,
+        forgetAllIncludeKept,
         ...(preArgRepairs.length > 0 ? { argRepairNotices: preArgRepairs } : {}),
         ...(barrierFacts ? { facts: barrierFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
@@ -3348,7 +3359,9 @@ export class CellRunner {
         ledger: ledgerEntries,
         outputs: cellExec.outputs,
         terminalControl: { kind, outcome: termOutcome },
-        recycleRequested,
+        forgetUsed,
+        forgetAllRequested,
+        forgetAllIncludeKept,
         ...(plainArgRepairs.length > 0 ? { argRepairNotices: plainArgRepairs } : {}),
         ...(termFacts ? { facts: termFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
@@ -3388,7 +3401,9 @@ export class CellRunner {
         ledger: ledgerEntries,
         outputs: cellExec.outputs,
         jobPending: { jobIds: launchedJobIds },
-        recycleRequested,
+        forgetUsed,
+        forgetAllRequested,
+        forgetAllIncludeKept,
         ...(plainArgRepairs.length > 0 ? { argRepairNotices: plainArgRepairs } : {}),
         ...(jobFacts ? { facts: jobFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
@@ -3478,7 +3493,9 @@ export class CellRunner {
       images: plainFinalImages,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
-      recycleRequested,
+      forgetUsed,
+      forgetAllRequested,
+      forgetAllIncludeKept,
       ...(plainFinalRepairs.length > 0 ? { argRepairNotices: plainFinalRepairs } : {}),
       ...(cellFacts ? { facts: cellFacts } : {}),
       ...(touchedPaths.size > 0 ? { touchedPaths } : {}),

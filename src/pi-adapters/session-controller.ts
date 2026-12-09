@@ -23,8 +23,10 @@ import {
   BranchKvStore,
   ContinuityCoordinator,
   PageStore,
+  buildTrackAInstallScripts,
   collectHandedOffPageIds,
   collectHiddenEntryIds,
+  formatBannerVarList,
   PersonalLibraryStore,
   SnapshotStore,
   installTrackAIntoVm,
@@ -33,6 +35,7 @@ import {
   type ActiveKeepHelper,
   type BranchMessageRef,
   type BranchPreservationMeta,
+  type ContinuityInitResult,
   type KeepBranchEntry,
   type PreparedCheckpoint,
   type ReusableCheckpoint,
@@ -53,13 +56,23 @@ import {
 } from "../execution/index.ts";
 import { ABSENT_PREIMAGE, FileMutationQueue, StaleFileTracker, UndoStore, formatStaleFilesNotice } from "../files/index.ts";
 import { JobManager, parseColdWakeEnvelope } from "../jobs/index.ts";
-import { VmClient, type VarSummary } from "../runtime/index.ts";
+import { VmClient, type VarSummary, type VmMemoryStats } from "../runtime/index.ts";
 import { PRELUDE_HASH } from "../runtime/bootstrap-code.ts";
 import { CELL_WRAPPER_HASH } from "../source/index.ts";
 import type { CodemodeConfig } from "./config.ts";
 import { checkOwnFileOverrideActive } from "./tool-overrides.ts";
 
 export const KEEP_BRANCH_ENTRY_TYPE = "pi-codemode:keep";
+const CM_VM_VIEW_INJECTED = "__cmVmViewInjected";
+const COMPACT_AFTER_FORGET_LINEAR_BYTES = 16 * 1024 * 1024;
+const COMPACT_AUTO_LINEAR_BYTES = 32 * 1024 * 1024;
+const COMPACT_MAX_LIVE_BYTES = 48 * 1024 * 1024;
+const COMPACT_EXPORT_MAX_BYTES = 48 * 1024 * 1024;
+const PERSISTENT_CHECKPOINT_GAP_REASONS = new Set([
+  "key_store_unavailable",
+  "snapshot_store_unavailable",
+  "personal_library_integrity_failed",
+]);
 const REWRITER_HASH = createHash("sha256")
   .update("pi-codemode-rewriter-v2")
   .update(PRELUDE_HASH)
@@ -171,7 +184,13 @@ export class SessionController {
   private currentActiveKeepMap: Map<string, ActiveKeepHelper> | null = null;
   private cachedVarsInventoryLine: string | null = null;
   private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
-  private initBannerPending: string | null = null;
+  private oneShotVmNotice: { text: string; shownInContext: boolean; branchLeafId: string | null } | null = null;
+  private persistentVmDegradation: { kind: "memory" | "checkpoint"; text: string } | null = null;
+  private lastCompactionFailure: {
+    linearMemoryBytes: number;
+    reason?: string;
+    blockers?: string[];
+  } | null = null;
 
   private pendingWakeups: PendingWakeupNotice[] = [];
   // T3 25-minute idle keepalive while background jobs are running (SPEC §6.4)
@@ -876,6 +895,7 @@ export class SessionController {
     opts: {
       skipSnapshotRestore?: boolean;
       inFlightCall?: { assistantEntryId: string; toolCallId: string };
+      onInitMemoryStats?: (stats: VmMemoryStats) => void;
     } = {},
   ): Promise<VmClient> {
     this.syncSessionMeta(ctx);
@@ -923,6 +943,9 @@ export class SessionController {
       this.lastCheckpoint = undefined;
       this.cachedVarsInventoryLine = null;
       this.lastMemoryNoticeLevel = "none";
+      this.oneShotVmNotice = null;
+      this.persistentVmDegradation = null;
+      this.lastCompactionFailure = null;
       this.sessionKvStore.resetOverlay();
     }
 
@@ -953,6 +976,7 @@ export class SessionController {
     });
 
     this.vm = init.vm;
+    opts.onInitMemoryStats?.(init.info.memoryStats);
     const keepHashChanged =
       crossedBranch &&
       computeBranchHelpersHash(projectActiveKeepHelpers(snapshotKeepEntries!)) !== init.context.branchHelpersHash;
@@ -968,11 +992,20 @@ export class SessionController {
     );
     if (init.kind === "restored") {
       this.lastCheckpoint = keepHashChanged ? undefined : init.checkpoint;
-      this.initBannerPending = init.banner;
     } else {
       this.lastCheckpoint = undefined;
-      if (init.lostVarNames.length > 0 || (init.migratedVarNames?.length ?? 0) > 0 || init.quarantined.length > 0) {
-        this.initBannerPending = init.banner;
+      if (init.lostVarNames.length > 0 || init.unknownLoss || init.quarantined.length > 0) {
+        this.oneShotVmNotice = {
+          text: formatFreshLossNotice(init),
+          shownInContext: false,
+          branchLeafId: this.latestBranchEntries.at(-1)?.id ?? null,
+        };
+      }
+      if (PERSISTENT_CHECKPOINT_GAP_REASONS.has(init.reason)) {
+        this.persistentVmDegradation = {
+          kind: "checkpoint",
+          text: formatCheckpointUnavailableNotice(init.reason),
+        };
       }
     }
     this.vmBranchLeafId = this.latestBranchEntries.at(-1)?.id ?? null;
@@ -1000,17 +1033,20 @@ export class SessionController {
         images: [],
         ledger: [],
         outputs: [],
-        recycleRequested: false,
+        forgetUsed: false,
+        forgetAllRequested: false,
+        forgetAllIncludeKept: false,
       };
     }
 
+    if (this.oneShotVmNotice?.shownInContext) {
+      this.oneShotVmNotice = null;
+    }
     const vm = await this.ensureVmInitialized(
       ctx,
       assistantEntryId ? { inFlightCall: { assistantEntryId, toolCallId } } : undefined,
     );
     this.barrierHasPostState = false;
-    const bannerPrefix = this.initBannerPending;
-    this.initBannerPending = null;
 
     const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
     const activeKeepMap: Map<string, ActiveKeepHelper> = projectActiveKeepHelpers(keepEntries);
@@ -1226,110 +1262,189 @@ export class SessionController {
     ) {
       this.vmBranchLeafId = liveAfterCell.at(-1)!.id;
     }
-    if (result.cellExec && this.activeContextHash.context && !result.recycleRequested && vm.isRunning) {
+    let postVm: VmClient | null = vm;
+    if (result.forgetAllRequested) {
+      const cleanStats = await this.recycleVm(ctx);
+      this.latestCellCallId = toolCallId;
+      postVm = this.vm;
+      if (result.cellExec) {
+        if (cleanStats) result.cellExec.memoryStats = cleanStats;
+        result.cellExec.vars = undefined;
+      }
+    }
+
+    if (result.cellExec && this.activeContextHash.context && postVm && postVm.isRunning) {
       let vars: VarSummary[] | null = result.cellExec.vars ?? null;
       if (vars === null) {
         try {
-          vars = await vm.getVars();
+          vars = await postVm.getVars();
         } catch {
           vars = null;
         }
       }
-      if (vars !== null && vm.isRunning) {
+
+      // Post-cell safe in-worker compaction (never mid-cell, mid-barrier, or after forget.all rebuild).
+      if (
+        !result.forgetAllRequested &&
+        vars !== null &&
+        postVm.isRunning &&
+        result.cellExec.ok &&
+        !result.jobPending &&
+        !result.terminalControl
+      ) {
+        const preStats = result.cellExec.memoryStats;
+        const shouldCompact =
+          preStats.postGcAllocatedBytes <= COMPACT_MAX_LIVE_BYTES &&
+          ((result.forgetUsed && preStats.linearMemoryBytes > COMPACT_AFTER_FORGET_LINEAR_BYTES) ||
+            (preStats.linearMemoryBytes > COMPACT_AUTO_LINEAR_BYTES &&
+              preStats.postGcAllocatedBytes < preStats.linearMemoryBytes / 2));
+        if (shouldCompact) {
+          const compactT0 = performance.now();
+          try {
+            const personal = await this.personalLibrary.loadForVm();
+            const liveKeepEntries = this.extractKeepEntries(this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries);
+            const liveKeepMap = projectActiveKeepHelpers(liveKeepEntries);
+            if (
+              personal.quarantined.length === 0 &&
+              personal.hash !== undefined &&
+              personal.hash === this.activeContextHash.context.personalLibHash
+            ) {
+              const builtTrackA = buildTrackAInstallScripts(liveKeepMap, personal.helpers);
+              if (builtTrackA.quarantined.length === 0) {
+                const compactRes = await postVm.compactVm({
+                  maxBytes: COMPACT_EXPORT_MAX_BYTES,
+                  trackAScripts: builtTrackA.scripts.map((s) => s.script),
+                });
+                if (compactRes.compacted) {
+                  result.cellExec.memoryStats = compactRes.memoryStats;
+                  result.cellExec.vars = compactRes.vars;
+                  vars = compactRes.vars;
+                  this.lastCompactionFailure = null;
+                  const beforeMb = +(compactRes.beforeLinearBytes / (1024 * 1024)).toFixed(1);
+                  const afterMb = +(compactRes.afterLinearBytes / (1024 * 1024)).toFixed(1);
+                  this.telemetry.record(
+                    {
+                      event: "runtime_lifecycle",
+                      kind: "vm_compact",
+                      elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
+                      detail: `${beforeMb}MiB->${afterMb}MiB`,
+                    },
+                    { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
+                  );
+                } else {
+                  this.lastCompactionFailure = {
+                    linearMemoryBytes: preStats.linearMemoryBytes,
+                    reason: compactRes.reason,
+                    blockers: compactRes.blockers,
+                  };
+                }
+              }
+            }
+          } catch {
+            // Best-effort compaction must never break a completed cell.
+          }
+        }
+      }
+
+      if (vars !== null && postVm.isRunning) {
         this.cachedVarsInventoryLine = formatVarsInventoryLine(vars);
         const prep = await this.coordinator.prepareCheckpoint({
-        vm,
-        sessionId: this.sessionId,
-        cellCallId: toolCallId,
-        invocationNonce: randomUUID(),
-        context: this.activeContextHash.context,
-        memoryStats: result.cellExec.memoryStats,
-        vars,
-        bridgeSealed: true,
-        guestQuiescent: !result.jobPending && result.cellExec.ok,
-        nonQuiescentReason: result.jobPending ? "job_pending" : !result.cellExec.ok ? "cell_error" : undefined,
-        heapUnchanged: false,
-        previousCheckpoint: this.lastCheckpoint,
-      });
-      const isBarrierCrossed = Boolean(result.barrierCrossed);
-      if (prep.kind === "staged" || prep.kind === "reuse") {
-        this.pendingStagedByCallId.set(toolCallId, {
-          prepared: prep,
-          vmGeneration: this.vmGeneration,
-          ...(isBarrierCrossed ? { isBarrierCrossed: true } : {}),
+          vm: postVm,
+          sessionId: this.sessionId,
+          cellCallId: toolCallId,
+          invocationNonce: randomUUID(),
+          context: this.activeContextHash.context,
+          memoryStats: result.cellExec.memoryStats,
+          vars,
+          bridgeSealed: true,
+          guestQuiescent: !result.jobPending && result.cellExec.ok,
+          nonQuiescentReason: result.jobPending ? "job_pending" : !result.cellExec.ok ? "cell_error" : undefined,
+          heapUnchanged: false,
+          previousCheckpoint: result.forgetAllRequested ? undefined : this.lastCheckpoint,
         });
-      } else if (prep.kind === "gap") {
-        this.lastCheckpoint = undefined;
-        if (prep.fallbackPrepared) {
+        const isBarrierCrossed = Boolean(result.barrierCrossed);
+        if (prep.kind === "staged" || prep.kind === "reuse") {
           this.pendingStagedByCallId.set(toolCallId, {
-            prepared: prep.fallbackPrepared,
+            prepared: prep,
             vmGeneration: this.vmGeneration,
             ...(isBarrierCrossed ? { isBarrierCrossed: true } : {}),
           });
+        } else if (prep.kind === "gap") {
+          this.lastCheckpoint = undefined;
+          if (prep.fallbackPrepared) {
+            this.pendingStagedByCallId.set(toolCallId, {
+              prepared: prep.fallbackPrepared,
+              vmGeneration: this.vmGeneration,
+              ...(isBarrierCrossed ? { isBarrierCrossed: true } : {}),
+            });
+          }
         }
-        result.text = `${result.text}\n\n[${prep.banner}]`;
-      }
 
-      const memStats = result.cellExec.memoryStats;
-      const memLevel: "none" | "bloat" | "hard_cap" = memStats.exceedsHardCap
-        ? "hard_cap"
-        : memStats.bloatDetected
-          ? "bloat"
-          : "none";
-      if (memLevel === "none") {
-        this.lastMemoryNoticeLevel = "none";
-      } else if (prep.kind === "gap" && (prep.reason === "memory_hard_cap" || prep.reason === "memory_bloat")) {
-        this.lastMemoryNoticeLevel = memLevel;
-      } else if (
-        memLevel !== this.lastMemoryNoticeLevel &&
-        !(memLevel === "bloat" && this.lastMemoryNoticeLevel === "hard_cap")
-      ) {
-        this.lastMemoryNoticeLevel = memLevel;
-        const mb = Math.round(memStats.linearMemoryBytes / (1024 * 1024));
-        const detail =
-          memLevel === "hard_cap"
-            ? `VM linear memory reached ${mb} MiB (above 64 MiB cap)`
-            : `VM linear memory bloat detected (${mb} MiB linear, live objects small)`;
-        result.text = `${result.text}\n\n[${detail}; call recycle() to reclaim memory.]`;
-        this.telemetry.record(
-          {
-            event: "runtime_lifecycle",
-            kind: memLevel === "hard_cap" ? "vm_hard_cap" : "vm_memory_bloat",
-            detail: `${mb}MiB`,
-          },
-          { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
-        );
-      }
+        const memStats = result.cellExec.memoryStats;
+        const memLevel: "none" | "bloat" | "hard_cap" = memStats.exceedsHardCap
+          ? "hard_cap"
+          : memStats.bloatDetected
+            ? "bloat"
+            : "none";
+        if (memLevel !== "none") {
+          if (
+            memLevel !== this.lastMemoryNoticeLevel &&
+            !(memLevel === "bloat" && this.lastMemoryNoticeLevel === "hard_cap")
+          ) {
+            this.lastMemoryNoticeLevel = memLevel;
+            const mb = Math.round(memStats.linearMemoryBytes / (1024 * 1024));
+            this.telemetry.record(
+              {
+                event: "runtime_lifecycle",
+                kind: memLevel === "hard_cap" ? "vm_hard_cap" : "vm_memory_bloat",
+                detail: `${mb}MiB`,
+              },
+              { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
+            );
+          }
+          const activeFailure =
+            this.lastCompactionFailure &&
+            this.lastCompactionFailure.linearMemoryBytes === memStats.linearMemoryBytes
+              ? this.lastCompactionFailure
+              : null;
+          this.persistentVmDegradation = {
+            kind: "memory",
+            text: buildMemoryDegradationLine(
+              memStats,
+              vars,
+              activeFailure,
+              this.coordinator.snapshotMode === "on",
+            ),
+          };
+        } else {
+          this.lastMemoryNoticeLevel = "none";
+          if (prep.kind === "gap" && PERSISTENT_CHECKPOINT_GAP_REASONS.has(prep.reason)) {
+            this.persistentVmDegradation = {
+              kind: "checkpoint",
+              text: formatCheckpointUnavailableNotice(prep.reason),
+            };
+          } else if (
+            prep.kind === "staged" ||
+            prep.kind === "reuse" ||
+            prep.kind === "off" ||
+            this.persistentVmDegradation?.kind === "memory"
+          ) {
+            this.persistentVmDegradation = null;
+          }
+        }
       }
     }
 
     if (
       result.barrierCrossed &&
       !result.barrierCrossed.preserveVm &&
-      !result.recycleRequested &&
+      !result.forgetAllRequested &&
       result.cellExec?.ok &&
       (result.cellExec.publishedBindings.length > 0 ||
         (result.cellExec.vars?.length ?? 0) > 0 ||
         result.cellExec.hasPostBarrierState === true)
     ) {
       this.barrierHasPostState = true;
-    }
-
-    if (result.recycleRequested) {
-      await this.recycleVm(ctx);
-      const recycleNote = "[VM recycled; branch-kept helpers preserved.]";
-      if (result.postBarrier) {
-        result.postBarrier.text = result.postBarrier.text
-          ? `${result.postBarrier.text}\n\n${recycleNote}`
-          : recycleNote;
-        result.postBarrier.hasContent = true;
-      } else {
-        result.text = `${result.text}\n\n${recycleNote}`;
-      }
-    }
-
-    if (bannerPrefix) {
-      result.text = `[${bannerPrefix}]\n\n${result.text}`;
     }
 
     if (!result.terminalControl && !result.skippedByLatch && this.staleTracker.size > 0) {
@@ -1446,7 +1561,7 @@ export class SessionController {
       }
       const liveNote = liveSynced
         ? `Available as personal.${helperName}.`
-        : "Saved on disk, but live VM personal namespace could not be synchronized; call recycle() to reload.";
+        : "Saved on disk, but live VM personal namespace could not be synchronized; call forget.all() to reload.";
       return {
         text: `Saved helper "${helperName}" to personal library (sha256=${saved.sha256.slice(0, 12)}). ${liveNote}`,
         isError: false,
@@ -1624,6 +1739,12 @@ export class SessionController {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {
+        if (PERSISTENT_CHECKPOINT_GAP_REASONS.has(committed.reason)) {
+          this.persistentVmDegradation = {
+            kind: "checkpoint",
+            text: formatCheckpointUnavailableNotice(committed.reason),
+          };
+        }
         ctx.ui?.notify?.(
           `pi-codemode checkpoint commit skipped (${committed.reason}): ${committed.banner}`,
           "warning",
@@ -1632,6 +1753,12 @@ export class SessionController {
     }
 
     await this.flushPendingBarrierCheckpoints(false, ctx);
+    if (this.oneShotVmNotice) {
+      const liveAfterTurn = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+      if (this.oneShotVmNotice.shownInContext || !this.isNoticeStillOnCurrentBranch(liveAfterTurn)) {
+        this.oneShotVmNotice = null;
+      }
+    }
   }
 
   /**
@@ -1824,7 +1951,60 @@ export class SessionController {
     return line;
   }
 
-  async recycleVm(ctx: ExtensionContext): Promise<void> {
+  private isNoticeStillOnCurrentBranch(entries: readonly RawBranchEntry[]): boolean {
+    const notice = this.oneShotVmNotice;
+    if (!notice) return false;
+    if (!notice.branchLeafId) {
+      return !entries.some((e) => e.type === "branch_summary");
+    }
+    return this.isSameBranchUninterrupted(entries, notice.branchLeafId);
+  }
+
+  projectEphemeralContext(
+    messages: readonly unknown[],
+    ctx?: ExtensionContext,
+  ): { messages: unknown[] } | undefined {
+    if (this.oneShotVmNotice) {
+      const liveBranch = (ctx?.sessionManager?.getBranch?.() as readonly RawBranchEntry[] | undefined) ?? this.sessionManagerRef?.getBranch?.();
+      if (Array.isArray(liveBranch) && !this.isNoticeStillOnCurrentBranch(liveBranch)) {
+        this.oneShotVmNotice = null;
+      }
+    }
+    const lines: string[] = [];
+    if (this.oneShotVmNotice?.text) lines.push(this.oneShotVmNotice.text);
+    if (this.persistentVmDegradation?.text) lines.push(this.persistentVmDegradation.text);
+    if (lines.length === 0) return undefined;
+
+    const targetIdx = findTrailingVmTargetIndex(messages);
+    if (targetIdx < 0) return undefined;
+    const target = messages[targetIdx];
+    if (!target || typeof target !== "object") return undefined;
+    if ((target as Record<string, unknown>)[CM_VM_VIEW_INJECTED] === true) return undefined;
+
+    const viewText = `<codemode_vm>\n${lines.join("\n")}\n</codemode_vm>`;
+    const rec = target as { content?: unknown };
+    let updated: unknown;
+    if (typeof rec.content === "string") {
+      updated = { ...rec, content: `${rec.content}\n\n${viewText}`, [CM_VM_VIEW_INJECTED]: true };
+    } else if (Array.isArray(rec.content)) {
+      updated = {
+        ...rec,
+        content: [...rec.content, { type: "text" as const, text: `\n\n${viewText}` }],
+        [CM_VM_VIEW_INJECTED]: true,
+      };
+    } else {
+      return undefined;
+    }
+
+    if (this.oneShotVmNotice) {
+      this.oneShotVmNotice.shownInContext = true;
+    }
+    const projected = messages.slice();
+    projected[targetIdx] = updated;
+    return { messages: projected };
+  }
+
+  async recycleVm(ctx: ExtensionContext): Promise<VmMemoryStats | undefined> {
     this.vmGeneration++;
     this.latestCellCallId = null;
     if (this.vm) {
@@ -1834,13 +2014,22 @@ export class SessionController {
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
-    this.initBannerPending = null;
+    this.oneShotVmNotice = null;
+    this.persistentVmDegradation = null;
+    this.lastCompactionFailure = null;
     this.barrierHasPostState = false;
     this.telemetry.record(
       { event: "runtime_lifecycle", kind: "vm_recycle" },
       { sessionId: this.sessionId, branchId: this.branchId },
     );
-    await this.ensureVmInitialized(ctx, { skipSnapshotRestore: true });
+    let initStats: VmMemoryStats | undefined;
+    await this.ensureVmInitialized(ctx, {
+      skipSnapshotRestore: true,
+      onInitMemoryStats: (stats) => {
+        initStats = stats;
+      },
+    });
+    return initStats;
   }
 
   async resetForBranchOrSession(ctx: ExtensionContext): Promise<void> {
@@ -1853,6 +2042,9 @@ export class SessionController {
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
+    this.oneShotVmNotice = null;
+    this.persistentVmDegradation = null;
+    this.lastCompactionFailure = null;
     this.pendingStagedByCallId.clear();
     this.pendingBarrierCheckpoints.clear();
     this.vmBranchLeafId = null;
@@ -1892,6 +2084,115 @@ export class SessionController {
     await this.jobManager.disposeAllAttached();
     await this.telemetry.flush();
   }
+}
+
+function isHostSystemUpdateMessage(message: unknown): boolean {
+  if (!message || typeof message !== "object") return false;
+  const m = message as {
+    role?: unknown;
+    toolsAdded?: unknown;
+    toolsRemoved?: unknown;
+    sections?: unknown;
+  };
+  if (m.role !== "system") return false;
+  const hasAdded = Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0;
+  const hasRemoved = Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0;
+  const hasSections =
+    m.sections !== null &&
+    typeof m.sections === "object" &&
+    !Array.isArray(m.sections) &&
+    Object.keys(m.sections as Record<string, unknown>).length > 0;
+  return hasAdded || hasRemoved || hasSections;
+}
+
+function findTrailingVmTargetIndex(messages: readonly unknown[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    const role = msg && typeof msg === "object" ? (msg as { role?: unknown }).role : undefined;
+    if (role === "custom" || isHostSystemUpdateMessage(msg)) continue;
+    return role === "user" || role === "toolResult" ? i : -1;
+  }
+  return -1;
+}
+
+function parseApproximateVarWeight(sizeSummary: string): number {
+  const m = /^(\d+)\s+(B|chars|items|entries|keys)$/.exec(sizeSummary.trim());
+  if (!m) return 0;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  switch (m[2]) {
+    case "B":
+      return n;
+    case "chars":
+      return n * 2;
+    case "items":
+      return n * 16;
+    case "entries":
+    case "keys":
+      return n * 32;
+    default:
+      return 0;
+  }
+}
+
+function summarizeLargestVars(vars: readonly VarSummary[], maxItems = 3): string {
+  const ranked = vars
+    .filter((v) => !v.kept)
+    .map((v) => ({ v, weight: parseApproximateVarWeight(v.sizeSummary) }))
+    .filter((item) => item.weight > 0)
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, maxItems);
+  if (ranked.length === 0) return "";
+  return ranked.map(({ v }) => `${v.name} (${v.typeSummary}, ${v.sizeSummary})`).join(", ");
+}
+
+function buildMemoryDegradationLine(
+  stats: VmMemoryStats,
+  vars: readonly VarSummary[],
+  compactFailure: { reason?: string; blockers?: string[] } | null,
+  snapshotsOn: boolean,
+): string {
+  const linearMb = Math.round(stats.linearMemoryBytes / (1024 * 1024));
+  const liveMb = +(stats.postGcAllocatedBytes / (1024 * 1024)).toFixed(1);
+  const head = stats.exceedsHardCap
+    ? `VM memory: ${linearMb} MiB linear (live ~${liveMb} MiB, >64 MiB cap)${snapshotsOn ? "; checkpoints paused" : ""}.`
+    : `VM memory bloat: ${linearMb} MiB linear (live ~${liveMb} MiB)${snapshotsOn ? "; checkpoints paused" : ""}.`;
+  if (compactFailure?.reason === "unportable" && compactFailure.blockers && compactFailure.blockers.length > 0) {
+    return `${head} Auto-compaction blocked by non-portable bindings: ${compactFailure.blockers.join(", ")}. Call forget(name) or forget.all() to reclaim.`;
+  }
+  if (compactFailure?.reason === "prototype_mutated") {
+    return `${head} Auto-compaction skipped (built-in prototype mutated). Call forget.all() to reclaim.`;
+  }
+  const largest = summarizeLargestVars(vars, 3);
+  if (largest) {
+    return `${head} Largest bindings (approx): ${largest}. Call forget(name) or forget.all() to reclaim.`;
+  }
+  return `${head} Call forget(name) or forget.all() to reclaim.`;
+}
+
+function formatCheckpointUnavailableNotice(reason: string): string {
+  return `VM checkpoints unavailable (${reason}); live bindings will not survive restart.`;
+}
+
+function formatFreshLossNotice(init: Extract<ContinuityInitResult, { kind: "fresh" }>): string {
+  const parts: string[] = [`VM restarted (${init.reason})`];
+  if (init.unknownLoss) {
+    parts.push("lost bindings: unknown");
+  } else if (init.lostVarNames.length > 0) {
+    parts.push(`lost bindings: ${formatBannerVarList(init.lostVarNames)}`);
+  }
+  if (init.migratedVarNames && init.migratedVarNames.length > 0) {
+    parts.push(`migrated: ${formatBannerVarList(init.migratedVarNames, { live: true })}`);
+  }
+  if (init.quarantined.length > 0) {
+    const skipped = init.quarantined.map((item) =>
+      "scope" in item
+        ? "personal library index"
+        : `${item.track} helper ${JSON.stringify(item.name)}`,
+    );
+    parts.push(`quarantined: ${skipped.join(", ")}`);
+  }
+  return `${parts.join("; ")}.`;
 }
 
 const MAX_VARS_INVENTORY_ITEMS = 25;

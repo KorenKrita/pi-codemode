@@ -37,6 +37,8 @@ const HARD_LINEAR_CAP_BYTES = 64 * 1024 * 1024;
 const BLOAT_LINEAR_THRESHOLD_BYTES = 48 * 1024 * 1024;
 const BLOAT_LIVE_THRESHOLD_BYTES = 2 * 1024 * 1024;
 const BLOAT_MIN_DROP_BYTES = 32 * 1024 * 1024;
+const COMPACT_MAX_LIVE_BYTES = 48 * 1024 * 1024;
+const COMPACT_DEFAULT_EXPORT_MAX_BYTES = 48 * 1024 * 1024;
 const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 const MICROTASK_BATCH_LIMIT = 256;
 
@@ -82,6 +84,9 @@ let vm: QuickJSType | null = null;
 let fingerprints: VmArtifactFingerprints | null = null;
 let peakAllocatedBytes = 0;
 let cachedAllToolsJson = "[]";
+let cachedBaseSnap: Uint8Array | null = null;
+let currentMemoryLimitBytes = DEFAULT_MEMORY_LIMIT_BYTES;
+let lastAdapterGlobalsSpecJson: string | null = null;
 let lastSampledMemoryStats: VmMemoryStats | null = null;
 let lastSampledVars: VarSummary[] | null = null;
 let guestDirtySinceLastSample = true;
@@ -263,25 +268,69 @@ function invokeCellPublish(
   }
 }
 
-function sampleMemoryStats(targetVm: QuickJSType): VmMemoryStats {
+function measureMemoryStatsRaw(
+  targetVm: QuickJSType,
+  currentPeak: number,
+): { stats: VmMemoryStats; nextPeak: number } {
   const preGc = targetVm.getAllocatedSize();
-  if (preGc > peakAllocatedBytes) peakAllocatedBytes = preGc;
+  const nextPeak = preGc > currentPeak ? preGc : currentPeak;
   targetVm.runGC();
   const postGc = targetVm.getAllocatedSize();
   const linearMemoryBytes = targetVm._getMemory().buffer.byteLength;
   const exceedsHardCap = linearMemoryBytes > HARD_LINEAR_CAP_BYTES;
   const bloatDetected =
     linearMemoryBytes > BLOAT_LINEAR_THRESHOLD_BYTES &&
-    peakAllocatedBytes - postGc >= BLOAT_MIN_DROP_BYTES &&
+    nextPeak - postGc >= BLOAT_MIN_DROP_BYTES &&
     postGc < BLOAT_LIVE_THRESHOLD_BYTES;
   return {
-    allocatedBytes: preGc,
-    linearMemoryBytes,
-    peakAllocatedBytes,
-    postGcAllocatedBytes: postGc,
-    bloatDetected,
-    exceedsHardCap,
+    nextPeak,
+    stats: {
+      allocatedBytes: preGc,
+      linearMemoryBytes,
+      peakAllocatedBytes: nextPeak,
+      postGcAllocatedBytes: postGc,
+      bloatDetected,
+      exceedsHardCap,
+    },
   };
+}
+
+function sampleMemoryStats(targetVm: QuickJSType): VmMemoryStats {
+  const { stats, nextPeak } = measureMemoryStatsRaw(targetVm, peakAllocatedBytes);
+  peakAllocatedBytes = nextPeak;
+  return stats;
+}
+
+async function ensureBasePreludeSnapshot(memoryLimitBytes: number): Promise<Uint8Array> {
+  if (cachedBaseSnap) return cachedBaseSnap;
+  const cachePath = getPreludeCachePath();
+  const fromDisk = cachePath ? tryReadVerifiedPreludeCache(cachePath) : null;
+  if (fromDisk) {
+    cachedBaseSnap = fromDisk;
+    return fromDisk;
+  }
+  const tmpVm = await QuickJS.create({
+    wasm: WASM_BYTES,
+    extensions: LOADED_EXTENSIONS,
+    memoryLimit: memoryLimitBytes,
+    interruptHandler: createInterruptHandler(),
+  });
+  try {
+    registerHostCallbacks(tmpVm, false);
+    tmpVm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
+    const snapBytes = QuickJS.serializeSnapshot(tmpVm.snapshot());
+    cachedBaseSnap = snapBytes;
+    if (cachePath) {
+      try {
+        tryWriteVerifiedPreludeCache(cachePath, snapBytes);
+      } catch {
+        // Non-fatal cache write failure.
+      }
+    }
+    return snapBytes;
+  } finally {
+    tmpVm.dispose();
+  }
 }
 
 function readVars(targetVm: QuickJSType): VarSummary[] {
@@ -335,9 +384,20 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     }
     if (kind === "forget") {
       try {
-        const parsed = JSON.parse(payloadJson) as { name?: string };
-        if (typeof parsed.name === "string" && parsed.name) {
-          post({ type: "forget_notice", name: parsed.name });
+        const parsed = JSON.parse(payloadJson) as { name?: string; all?: boolean; includeKept?: boolean };
+        if (parsed.all === true) {
+          post({
+            type: "forget_notice",
+            name: "*",
+            all: true,
+            ...(typeof parsed.includeKept === "boolean" ? { includeKept: parsed.includeKept } : {}),
+          });
+        } else if (typeof parsed.name === "string" && parsed.name) {
+          post({
+            type: "forget_notice",
+            name: parsed.name,
+            all: false,
+          });
         }
       } catch {
         // Ignore malformed forget payload.
@@ -355,29 +415,76 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     return targetVm.evalCode(`(${fnSource})`, `kept:${safeName}.js`, EvalFlags.TYPE_GLOBAL);
   };
 
+  const taHasExtraKeysHandler = (valHandle?: JSValueHandle, lenHandle?: JSValueHandle) => {
+    if (!valHandle || !lenHandle) return targetVm.true;
+    const expectedLen = targetVm.dump(lenHandle);
+    if (typeof expectedLen !== "number" || !Number.isInteger(expectedLen) || expectedLen < 0) {
+      return targetVm.true;
+    }
+    const exp = targetVm._getExports() as unknown as Record<string, unknown>;
+    const getOwnPropNames = exp.JS_GetOwnPropertyNames as
+      | ((ctx: number, ptabPtr: number, plenPtr: number, val: bigint, flags: number) => number)
+      | undefined;
+    const freePropEnum = exp.JS_FreePropertyEnum as
+      | ((ctx: number, ptab: number, plen: number) => void)
+      | undefined;
+    const getCtxPtr = exp.qjs_get_context_ptr as (() => number) | undefined;
+    const wasmMalloc = exp.wasm_malloc as ((bytes: number) => number) | undefined;
+    const wasmFree = exp.wasm_free as ((ptr: number) => void) | undefined;
+    if (!getOwnPropNames || !freePropEnum || !getCtxPtr || !wasmMalloc || !wasmFree) {
+      return targetVm.true;
+    }
+    const valPtr = (valHandle as unknown as { ptr?: number }).ptr;
+    if (typeof valPtr !== "number") return targetVm.true;
+    const outBuf = wasmMalloc(8);
+    if (!outBuf) return targetVm.true;
+    try {
+      const dv = new DataView(targetVm._getMemory().buffer);
+      const val64 = dv.getBigUint64(valPtr, true);
+      const cPtr = getCtxPtr();
+      // JS_GPN_STRING_MASK (1) | JS_GPN_SYMBOL_MASK (2) — counts own keys in C without materializing JS strings.
+      const rc = getOwnPropNames(cPtr, outBuf, outBuf + 4, val64, 3);
+      if (rc !== 0) return targetVm.true;
+      const dvAfter = new DataView(targetVm._getMemory().buffer);
+      const ptab = dvAfter.getUint32(outBuf, true);
+      const plen = dvAfter.getUint32(outBuf + 4, true);
+      if (ptab !== 0) freePropEnum(cPtr, ptab, plen);
+      return plen !== expectedLen ? targetVm.true : targetVm.false;
+    } catch {
+      return targetVm.true;
+    } finally {
+      wasmFree(outBuf);
+    }
+  };
+
   if (isRestore) {
     targetVm.registerHostCallback("__cm_host_call", hostCallHandler);
     targetVm.registerHostCallback("__cm_host_sync", hostSyncHandler);
     targetVm.registerHostCallback("__cm_compile_kept", compileKeptHandler);
+    targetVm.registerHostCallback("__cm_ta_has_extra_keys", taHasExtraKeysHandler);
   } else {
     const hAsync = targetVm.newFunction("__cm_host_call", hostCallHandler);
     const hSync = targetVm.newFunction("__cm_host_sync", hostSyncHandler);
     const hKeep = targetVm.newFunction("__cm_compile_kept", compileKeptHandler);
+    const hTaKeys = targetVm.newFunction("__cm_ta_has_extra_keys", taHasExtraKeysHandler);
     try {
       targetVm.setProp(targetVm.global, "__cm_host_call", hAsync);
       targetVm.setProp(targetVm.global, "__cm_host_sync", hSync);
       targetVm.setProp(targetVm.global, "__cm_compile_kept", hKeep);
+      targetVm.setProp(targetVm.global, "__cm_ta_has_extra_keys", hTaKeys);
       targetVm
         .evalCode(`
           Object.defineProperty(globalThis, "__cm_host_call", { writable: false, configurable: false, enumerable: false });
           Object.defineProperty(globalThis, "__cm_host_sync", { writable: false, configurable: false, enumerable: false });
           Object.defineProperty(globalThis, "__cm_compile_kept", { writable: false, configurable: false, enumerable: false });
+          Object.defineProperty(globalThis, "__cm_ta_has_extra_keys", { writable: false, configurable: false, enumerable: false });
         `)
         .dispose();
     } finally {
       hAsync.dispose();
       hSync.dispose();
       hKeep.dispose();
+      hTaKeys.dispose();
     }
   }
 }
@@ -913,42 +1020,48 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vm = null;
         }
         peakAllocatedBytes = 0;
+        currentMemoryLimitBytes = cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
+        lastAdapterGlobalsSpecJson = null;
         Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
 
         const cachePath = getPreludeCachePath();
-        const cachedSnapBytes = cachePath ? tryReadVerifiedPreludeCache(cachePath) : null;
+        const cachedSnapBytes = cachedBaseSnap ?? (cachePath ? tryReadVerifiedPreludeCache(cachePath) : null);
         let restoredFromCache = false;
         if (cachedSnapBytes) {
           try {
             vm = await QuickJS.restore(QuickJS.deserializeSnapshot(cachedSnapBytes), {
               wasm: WASM_BYTES,
               extensions: LOADED_EXTENSIONS,
-              memoryLimit: cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES,
+              memoryLimit: currentMemoryLimitBytes,
               interruptHandler: createInterruptHandler(),
             });
             registerHostCallbacks(vm, true);
+            cachedBaseSnap = cachedSnapBytes;
             restoredFromCache = true;
           } catch {
             vm = null;
+            cachedBaseSnap = null;
           }
         }
         if (!restoredFromCache || !vm) {
           vm = await QuickJS.create({
             wasm: WASM_BYTES,
             extensions: LOADED_EXTENSIONS,
-            memoryLimit: cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES,
+            memoryLimit: currentMemoryLimitBytes,
             interruptHandler: createInterruptHandler(),
           });
           registerHostCallbacks(vm, false);
           vm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
-          if (cachePath) {
-            try {
-              tryWriteVerifiedPreludeCache(cachePath, QuickJS.serializeSnapshot(vm.snapshot()));
-            } catch {
-              // Non-fatal: cache is purely an optimization.
+          try {
+            const baseSnap = QuickJS.serializeSnapshot(vm.snapshot());
+            cachedBaseSnap = baseSnap;
+            if (cachePath) {
+              tryWriteVerifiedPreludeCache(cachePath, baseSnap);
             }
+          } catch {
+            // Non-fatal: cache is purely an optimization.
           }
         }
 
@@ -1262,7 +1375,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
       }
       case "set_adapter_globals": {
         if (!vm) throw new Error("VM not initialized");
-        vm.evalCode(`globalThis.__cm_sync_adapter_globals(${JSON.stringify(cmd.namesJson || "[]")})`).dispose();
+        lastAdapterGlobalsSpecJson = cmd.namesJson || "[]";
+        vm.evalCode(`globalThis.__cm_sync_adapter_globals(${JSON.stringify(lastAdapterGlobalsSpecJson)})`).dispose();
         respond(cmd.reqId, true, { ok: true });
         return;
       }
@@ -1333,6 +1447,188 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         return;
       }
 
+      case "compact_vm": {
+        if (!vm) throw new Error("VM not initialized");
+        if (activeCell) throw new Error("Refusing compaction: VM is not quiescent (cell active)");
+        if (vm._getExports().qjs_is_job_pending()) {
+          throw new Error("Refusing compaction: VM is not quiescent (pending microtasks)");
+        }
+        const beforeStats = sampleMemoryStatsTracked(vm);
+        const beforeVars = readVarsSafe(vm) ?? [];
+        const beforeLinearBytes = beforeStats.linearMemoryBytes;
+        const rejectCompact = (reason: string, blockers?: string[]) => {
+          respond(cmd.reqId, true, {
+            compacted: false,
+            reason,
+            ...(blockers && blockers.length > 0 ? { blockers } : {}),
+            beforeLinearBytes,
+            afterLinearBytes: beforeLinearBytes,
+            memoryStats: beforeStats,
+            vars: beforeVars,
+          });
+        };
+
+        if (beforeStats.postGcAllocatedBytes > COMPACT_MAX_LIVE_BYTES) {
+          rejectCompact("live_heap_too_large");
+          return;
+        }
+
+        const maxBytes = Math.max(1024, Math.trunc(cmd.maxBytes ?? COMPACT_DEFAULT_EXPORT_MAX_BYTES));
+        let exportJson: string;
+        try {
+          exportJson = vm
+            .evalCode(`globalThis.__cm_export_compact_json(${maxBytes})`)
+            .consume((h) => h.toString());
+        } catch {
+          rejectCompact("export_failed");
+          return;
+        }
+
+        let exportHeader: { ok?: boolean; reason?: string; blockers?: string[] };
+        try {
+          exportHeader = JSON.parse(exportJson) as { ok?: boolean; reason?: string; blockers?: string[] };
+        } catch {
+          rejectCompact("export_invalid");
+          return;
+        }
+        if (!exportHeader || exportHeader.ok !== true) {
+          rejectCompact(
+            typeof exportHeader?.reason === "string" ? exportHeader.reason : "unportable",
+            Array.isArray(exportHeader?.blockers) ? exportHeader.blockers : undefined,
+          );
+          return;
+        }
+
+        const readTrackAInventory = (targetVm: QuickJSType): { kept: string[]; personal: string[] } => {
+          const raw = targetVm
+            .evalCode("globalThis.__cm_track_a_inventory_json()")
+            .consume((h) => h.toString());
+          const parsed = JSON.parse(raw) as { kept?: unknown; personal?: unknown };
+          return {
+            kept: Array.isArray(parsed.kept) ? parsed.kept.filter((x): x is string => typeof x === "string") : [],
+            personal: Array.isArray(parsed.personal)
+              ? parsed.personal.filter((x): x is string => typeof x === "string")
+              : [],
+          };
+        };
+        let oldTrackA: { kept: string[]; personal: string[] };
+        try {
+          oldTrackA = readTrackAInventory(vm);
+        } catch {
+          rejectCompact("export_failed");
+          return;
+        }
+        const hasActiveTrackA = oldTrackA.kept.length > 0 || oldTrackA.personal.length > 0;
+        if (hasActiveTrackA && (!Array.isArray(cmd.trackAScripts) || cmd.trackAScripts.length === 0)) {
+          rejectCompact("missing_track_a");
+          return;
+        }
+
+        const memLimit = cmd.memoryLimitBytes ?? currentMemoryLimitBytes;
+        let nextVm: QuickJSType | null = null;
+        try {
+          const baseSnap = await ensureBasePreludeSnapshot(memLimit);
+          nextVm = await QuickJS.restore(QuickJS.deserializeSnapshot(baseSnap), {
+            wasm: WASM_BYTES,
+            extensions: LOADED_EXTENSIONS,
+            memoryLimit: memLimit,
+            interruptHandler: createInterruptHandler(),
+          });
+          registerHostCallbacks(nextVm, true);
+          if (lastAdapterGlobalsSpecJson) {
+            nextVm
+              .evalCode(`globalThis.__cm_sync_adapter_globals(${JSON.stringify(lastAdapterGlobalsSpecJson)})`)
+              .dispose();
+          }
+          if (Array.isArray(cmd.trackAScripts)) {
+            for (const script of cmd.trackAScripts) {
+              nextVm.evalCode(script, "internal.js", EvalFlags.TYPE_GLOBAL).dispose();
+            }
+          }
+          if (hasActiveTrackA) {
+            const nextTrackA = readTrackAInventory(nextVm);
+            const nextKept = new Set(nextTrackA.kept);
+            const nextPersonal = new Set(nextTrackA.personal);
+            const allReinstalled =
+              oldTrackA.kept.every((k) => nextKept.has(k)) &&
+              oldTrackA.personal.every((p) => nextPersonal.has(p));
+            if (!allReinstalled) {
+              nextVm.dispose();
+              nextVm = null;
+              rejectCompact("missing_track_a");
+              return;
+            }
+          }
+          const payloadHandle = nextVm.newString(exportJson);
+          try {
+            nextVm.setProp(nextVm.global, "__cm_tmp_compact", payloadHandle);
+          } finally {
+            payloadHandle.dispose();
+          }
+          try {
+            nextVm
+              .evalCode("(() => { const s = globalThis.__cm_tmp_compact; delete globalThis.__cm_tmp_compact; return globalThis.__cm_import_portable_json(s); })()")
+              .dispose();
+          } finally {
+            try {
+              nextVm.evalCode("delete globalThis.__cm_tmp_compact;").dispose();
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+
+          const { stats: measured } = measureMemoryStatsRaw(nextVm, 0);
+          if (measured.linearMemoryBytes >= beforeLinearBytes) {
+            nextVm.dispose();
+            nextVm = null;
+            rejectCompact("no_reduction");
+            return;
+          }
+          const nextVars = readVars(nextVm);
+          const nextMeta = readMetaSafe(nextVm);
+
+          // Atomic swap: only dispose old VM after new VM is fully built and verified.
+          const oldVm = vm;
+          vm = nextVm;
+          nextVm = null;
+          peakAllocatedBytes = measured.postGcAllocatedBytes;
+          const finalStats: VmMemoryStats = {
+            ...measured,
+            peakAllocatedBytes,
+            bloatDetected: false,
+          };
+          lastSampledMemoryStats = finalStats;
+          lastSampledVars = nextVars;
+          guestDirtySinceLastSample = false;
+          prevCellHadRawBlocks = false;
+          oldVm.dispose();
+          if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+            Bun.gc(false);
+          }
+
+          respond(cmd.reqId, true, {
+            compacted: true,
+            beforeLinearBytes,
+            afterLinearBytes: finalStats.linearMemoryBytes,
+            memoryStats: finalStats,
+            vars: nextVars,
+            meta: nextMeta,
+          });
+          return;
+        } catch {
+          if (nextVm) {
+            try {
+              nextVm.dispose();
+            } catch {
+              // ignore
+            }
+            nextVm = null;
+          }
+          rejectCompact("compact_failed");
+          return;
+        }
+      }
+
       case "restore_snapshot": {
         if (activeCell) throw new Error("Cannot restore snapshot while cell is active");
         if (vm) {
@@ -1340,6 +1636,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vm = null;
         }
         peakAllocatedBytes = 0;
+        currentMemoryLimitBytes = cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
+        lastAdapterGlobalsSpecJson = null;
         Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);

@@ -41,7 +41,7 @@ export interface InitializeContinuityOptions {
   rewriterHash: string;
   trustContext: unknown;
   createVm?: () => VmClient;
-  /** Skip snapshot restoration (used by explicit recycle() to start a clean heap with Track A helpers). */
+  /** Skip snapshot restoration (used by forget.all() VM rebuilds to start a clean heap with Track A helpers). */
   skipSnapshotRestore?: boolean;
 }
 
@@ -59,7 +59,7 @@ interface InitializedVm {
 
 export type ContinuityInitResult = InitializedVm & (
   | { kind: "restored"; branchEntryId: string; checkpoint: ReusableCheckpoint }
-  | { kind: "fresh"; reason: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[]; migratedVarNames?: string[] }
+  | { kind: "fresh"; reason: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[]; unknownLoss?: boolean; migratedVarNames?: string[] }
 );
 
 export interface PrepareCheckpointOptions extends CellQuiescence {
@@ -134,8 +134,8 @@ export class ContinuityCoordinator {
       let info = await vm.ensureStarted();
       const context: SnapshotContext = { fingerprints: info.fingerprints, rewriterHash, trustContext,
         branchHelpersHash: computeBranchHelpersHash(branch),
-        // An unknown index must never look like a verified empty library.
-        personalLibHash: personal.hash ?? personalLibraryIntegrityFailed };
+        // An unknown index or any quarantined personal helper must never look like a verified library.
+        personalLibHash: personal.quarantined.length > 0 || personal.hash === undefined ? personalLibraryIntegrityFailed : personal.hash };
       let reason = options.skipSnapshotRestore ? "recycled" : "snapshots_off";
       let lostVarNames: string[] = [];
       let unknownLoss = false;
@@ -217,6 +217,7 @@ export class ContinuityCoordinator {
         context,
         reason,
         lostVarNames,
+        ...(unknownLoss ? { unknownLoss: true } : {}),
         ...(migratedVarNames.length > 0 ? { migratedVarNames } : {}),
         quarantined,
         banner: `fresh VM (${reason});${migratedSegment} lost variables: ${unknownLoss ? "unknown" : formatBannerVarList(lostVarNames)}.` +
@@ -260,8 +261,8 @@ export class ContinuityCoordinator {
         vars,
         oversized,
         fallbackPrepared
-          ? " Portable data fallback staged for idle restart; use recycle() to reclaim memory (clears ephemeral vars, kept helpers & store() survive)."
-          : " Use recycle() to reclaim memory.",
+          ? " Portable data fallback staged for idle restart; use forget.all() to reclaim memory (clears ephemeral vars, kept helpers & store() survive)."
+          : " Use forget.all() to reclaim memory.",
       );
       return fallbackPrepared ? { ...g, fallbackPrepared } : g;
     }
@@ -282,8 +283,8 @@ export class ContinuityCoordinator {
           exported.vars,
           reason,
           fallbackPrepared
-            ? " Portable data fallback staged for idle restart; use recycle() to reclaim memory (clears ephemeral vars, kept helpers & store() survive)."
-            : " Use recycle() to reclaim memory.",
+            ? " Portable data fallback staged for idle restart; use forget.all() to reclaim memory (clears ephemeral vars, kept helpers & store() survive)."
+            : " Use forget.all() to reclaim memory.",
         );
         return fallbackPrepared ? { ...g, fallbackPrepared } : g;
       }

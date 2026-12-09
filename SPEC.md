@@ -42,7 +42,7 @@
   10. `vars`
   11. `ask`
   12. `keep`
-  - 末尾附加一行**固定不变的 `help()` 路标**：`help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output" | "options") for details.`（不在顶层卡片里逐一枚举 `undo`/`raw`/`ffind`/`table`/`diff`/`recycle`/`models` 等内置扩展助手）。
+  - 末尾附加一行**固定不变的 `help()` 路标**：`help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output" | "options") for details.`（不在顶层卡片里逐一枚举 `undo`/`raw`/`ffind`/`table`/`diff`/`models` 等内置扩展助手）。
 - **通过 `prepareLoadout` 自动索引被隐藏的外部插件工具与强制规则（替代 `codemode-only.ts`）**：
   - Pi 会在**所有 `before_agent_start` 执行完毕后**调用 `prepareLoadout(loadout)`（`core/agent-session.js:594-610, 1244-1291, 1394-1400, 1561-1599`），并在活跃工具集变化时重算。`pi-codemode` 的 `prepareLoadout` 同时返回 `hiddenDeclarations` 与 `descriptions.codemode`，**彻底消除 `codemode-only.ts` “必须放在 `settings.json` 最后加载”的脆弱顺序依赖，也不再注入冗余的 `<codemode_only_tools>` 系统提示段**。
   - **双起点派生（严格区分隐藏与宣传，零手写白名单）**：
@@ -158,7 +158,7 @@
    - 失败的 `await`、抛错、`finally` 异常或返回 rejected promise 均跳过发布，**绝不毒化下一轮**，上一轮已提交绑定保持完整不变。
    - 明确**发布语义而非回滚语义**：cell 失败时保留上一次已提交绑定并明确报告；不宣称回滚对已有对象的就地修改或外部副作用。
 3. **宿主保留字护栏与不可变宿主全局**：
-   - 保留名集合**由宿主全局表自动生成**，外加所有 `__` 开头的标识符（完整覆盖 `text`、`image`、`tools`、`mcp`、`$`、`read`、`edit`、`write`、`modify`、`grep`、`find`、`ffind`、`preview`、`table`、`diff`、`_`、`vars`、`forget`、`recycle`、`ask`、`advisor`、`new_context`、`keep`、`jobs`、`job`、`undo`、`store`、`load`、`models`、`help`、`raw`、`console`、`sleep`、`exit`、`searchTools`、`describeTool`、`describeNamespace`、`ALL_TOOLS`、`personal` 等）。`acorn` 在编译期拒绝任何同名顶层声明。
+   - 保留名集合**由宿主全局表自动生成**，外加所有 `__` 开头的标识符（完整覆盖 `text`、`image`、`tools`、`mcp`、`$`、`read`、`edit`、`write`、`modify`、`grep`、`find`、`ffind`、`preview`、`table`、`diff`、`_`、`vars`、`forget`、`ask`、`advisor`、`new_context`、`keep`、`jobs`、`job`、`undo`、`store`、`load`、`models`、`help`、`raw`、`console`、`sleep`、`exit`、`searchTools`、`describeTool`、`describeNamespace`、`ALL_TOOLS`、`personal` 等）。`acorn` 在编译期拒绝任何同名顶层声明。
    - 所有宿主全局在 VM 引导阶段统一按 `writable: false, configurable: false` 定义（与 `Math.random` 一致），彻底阻断运行期 `delete` + `defineProperty` 篡改。
 4. **私有元数据与行号映射**：
    - `vars()` 仅读取求值器维护的私有元数据（`__nsMeta` + 类型/尺寸摘要），**绝不遍历或触发 guest 对象的 getter**。
@@ -174,7 +174,7 @@
 ## 3. 双轨连续性（Dual-Track Continuity）
 
 两轨职责正交，**全部保留**：
-- **Track A（常开，全平台）**：保存显式命名的纯助手代码，跨 macOS / Windows / Linux、跨 `snapshots: "off"`、跨 `recycle()` 与跨会话均可工作。
+- **Track A（常开，全平台）**：保存显式命名的纯助手代码，跨 macOS / Windows / Linux、跨 `snapshots: "off"`、跨 `forget.all()`（默认保留 `keep()`；显式 `{ includeKept: true }` 才清除）与跨会话均可工作。
 - **Track B（可选，macOS Keychain 加密）**：在用户主动启用后，让整个工作会话的活数据跨越 T3 30 分钟空闲回收。
 
 ### 3.1 唯一初始化路径契约（避免两轨冲突）
@@ -211,8 +211,8 @@
    - 实测 `quickjs-wasi@3.7.0` 删除 50 MiB 大对象并 `runGC()` 后，QuickJS 堆分配量回落至初始 `161.6 KiB`，但 Wasm 线性内存滞留在 `51.56 MiB`；同时实测确认 `url.so`（`ada` C++ 扩展）分配的大数据走 Wasm 内部 C malloc，不计入 `vm.getAllocatedSize()`。
    - **零拷贝且类型安全的指标分工（已在 `3.7.0` 与仓库 `strict` TS 下实测确认）**：使用 O(1) 常数时间的 **`vm.getAllocatedSize()`** 跟踪 QuickJS 堆分配量，使用带完整 TypeScript 类型声明的 **`vm._getMemory().buffer.byteLength`** 零拷贝读取 Wasm 线性内存字节数（不访问 `private` 的 `vm.exports`，无需 `any` 或 `@ts-ignore`）。
    - **零误杀阈值规则**：
-     - **硬上限**：当 `vm._getMemory().buffer.byteLength > 64 MiB` 时，无论活数据来自 QuickJS 还是 C++ 扩展，一律**跳过快照**，输出 `checkpoint skipped` + 当前变量清单，并提示 `recycle()`；
-     - **确认释放滞留优化（48–64 MiB 区间）**：宿主在每个 cell 结束时先采样 `preGcAllocated = vm.getAllocatedSize()` 更新本 VM 历史峰值 `peakAllocatedSize`，再执行 `runGC()` 采样 `postGcAllocated`。仅当 `vm._getMemory().buffer.byteLength > 48 MiB`、**本 VM 确曾观测到显著 QuickJS 堆释放回落（`peakAllocatedSize - postGcAllocated >= 32 MiB`）**、且当前 `postGcAllocated < 2 MiB` 时，确凿判定为释放后滞留空壳并跳过快照、提示 `recycle()`（重建新 VM，保留 Track A 助手并按界限拷贝可序列化纯数据）。若在 48–64 MiB 区间内未观测到显著 QuickJS 堆回落（例如大量强可达的 `URL` 对象），则**绝不误杀跳过**，照常完成加密快照。
+     - **硬上限**：当 `vm._getMemory().buffer.byteLength > 64 MiB` 且格后自动紧缩无法回落时，无论活数据来自 QuickJS 还是 C++ 扩展，一律**跳过快照**，通过非持久 `<codemode_vm>` 提示当前主要占用，并建议按名 `forget(name)` 或 `forget.all()`（默认清临时绑定并保留 `keep()` 与 `store()`；传 `{ includeKept: true }` 时一并清 `keep()`）；
+     - **确认释放滞留优化（48–64 MiB 区间）**：宿主在每个 cell 结束时先采样 `preGcAllocated = vm.getAllocatedSize()` 更新本 VM 历史峰值 `peakAllocatedSize`，再执行 `runGC()` 采样 `postGcAllocated`。格后优先尝试安全图保真紧缩；若仍满足 `vm._getMemory().buffer.byteLength > 48 MiB`、**本 VM 确曾观测到显著 QuickJS 堆释放回落（`peakAllocatedSize - postGcAllocated >= 32 MiB`）**、且当前 `postGcAllocated < 2 MiB`，则判定为释放后滞留空壳并跳过快照，通过非持久 `<codemode_vm>` 提示阻塞项并建议 `forget(name)` 或 `forget.all()`（重建干净 VM，默认保留 `keep()` 助手与 `store()`）。若在 48–64 MiB 区间内未观测到显著 QuickJS 堆回落（例如大量强可达的 `URL` 对象），则**绝不误杀跳过**，照常完成加密快照。
 5. **保留与清理策略**：每个分支叶节点仅保留最新一份快照；每会话最多保留 3 份；7 天 TTL；全局总上限 1 GiB；支持通过 `SnapshotStore.purgeAll()` 或直接清理 `<baseDir>/snap/` 清除。
 
 ---
@@ -236,7 +236,7 @@
 除 §1.1 声明卡片中的 12 个核心全局外，沙箱同时提供以下能力（全部可通过 `help()` 索引与 `help("name")` 查阅）：
 - **Shell 与作业**：`$` 链式调用（`.text()`、`.json()`、`.lines()`、`.nothrow()`、`.quiet()`、`.timeout(ms)`、`.waitFor(ms)`、`.cwd(dir)`、`$.raw`）、`jobs()`、`job(id)`。
 - **文件与数据处理**：`read.json(path)`、`read.lines(path, ...)`、`read.hex(path, opts?)`、`write.json(path, val, opts?)`、`write.bytes(path, data, opts?)`、`write.base64(path, b64, opts?)`、`trash(path, opts?)`、`table(rows, opts?)`、`preview(val, opts?)`、`diff(oldText, newText, opts?)`（`patch: true` 模式硬上限 4000 行 / 128000 字符，超限抛 `DIFF_TOO_LARGE`）、`_`（上一表达式返回值）、`raw`（后置原始块冻结对象 / `raw("NAME")`）。
-- **状态与内存治理**：`vars()`、`forget(name)` / `forget.all()`、`recycle()`、`store(key, val)` / `store.delete(key)` / `store.keys()` / `store.clear()`、`load(key)`、`keep` / `keep.save`、`undo(path, n?)` / `undo.list(path?)`。
+- **状态与内存治理**：`vars()`、`forget(name)` / `forget.all(opts?: { includeKept?: boolean })`、`store(key, val)` / `store.delete(key)` / `store.keys()` / `store.clear()`、`load(key)`、`keep` / `keep.save`、`undo(path, n?)` / `undo.list(path?)`。
 - **搜索与多模态**：
   - `find`：精确 glob / `fd` 路径检索；
   - `ffind`：封装 `opensec-pi-fff` 模糊 frecency 检索；
@@ -296,7 +296,7 @@
 ### 5.4 隐私对齐的多步撤销（`undo(path, n)` / `undo.list()`）
 - **解决隐私倒挂**：绝不在 `snapshots: "off"` 时把编辑前的完整文件内容明文落盘。
 - **两种显式模式**：
-  - `codemode.undoStorage: "memory"`（默认模式，当 `snapshots: "off"` 时强制默认）：撤销栈保存在 **Pi 扩展主进程内存**中（**绝不放在可被 `SIGKILL`、`recycle()` 或重置销毁的 JIT 子进程里**），会话退出即消散，零明文落盘。
+  - `codemode.undoStorage: "memory"`（默认模式，当 `snapshots: "off"` 时强制默认）：撤销栈保存在 **Pi 扩展主进程内存**中（**绝不放在可被 `SIGKILL`、`forget.all()` 重建或重置销毁的 JIT 子进程里**），会话退出即消散，零明文落盘。
   - `codemode.undoStorage: "encrypted-disk"`（显式 opt-in，需用户明确同意将编辑前文件原文加密落盘）：共享 Track B 的 macOS Keychain + AES-256-GCM 加密边界，存放在 `~/.pi/agent/codemode/undo/<session>/`（目录 `0700`，文件 `0600`），在无已验证密钥库时显式拒绝而不降级明文。
 - **配额、归属与全链校验**：
   - 最多 100 条目 / 50 MiB 总容量，执行**事前体积检查**（写入前计算是否超限并按 FIFO 淘汰或拒绝超大单文件），带独立分支归属标记并支持通过 `UndoStore.purge()` 清理。

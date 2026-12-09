@@ -89,6 +89,7 @@ export type TelemetryEvent =
       kind:
         | "vm_cold_start"
         | "vm_recycle"
+        | "vm_compact"
         | "vm_memory_bloat"
         | "vm_hard_cap"
         | "t3_keepalive_sent"

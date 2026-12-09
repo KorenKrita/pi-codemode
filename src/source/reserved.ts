@@ -24,7 +24,6 @@ export const HOST_GLOBAL_NAMES = [
   "_",
   "vars",
   "forget",
-  "recycle",
   "ask",
   "advisor",
   "keep",

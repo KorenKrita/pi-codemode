@@ -475,7 +475,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(cachedLine).not.toContain("v25 (");
       expect(cachedLine).toContain("… (+5 more; call vars() or forget.all())");
 
-      // 2. With snapshots: "off", allocating > 64 MiB linear memory emits a single recycle() hint (anti-spam on next cell)
+      // 2. With snapshots: "off", allocating > 64 MiB live memory keeps result text clean and surfaces ephemeral <codemode_vm>
       const rBig = await controller.executeCodemodeCall(
         "m9-2",
         `const bigBuf = new Uint8Array(68 * 1024 * 1024); return bigBuf.byteLength;`,
@@ -483,15 +483,20 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rBig.ok, rBig.text).toBe(true);
-      expect(rBig.text).toContain("call recycle() to reclaim memory");
+      expect(rBig.text).not.toContain("recycle()");
+      const projBig = controller.projectEphemeralContext([{ role: "toolResult", content: rBig.text }]);
+      expect(projBig).toBeDefined();
+      const bigView = (projBig!.messages[0] as { content: string }).content;
+      expect(bigView).toContain("<codemode_vm>");
+      expect(bigView).toContain("bigBuf");
+      expect(bigView).toContain("forget.all()");
 
-      const rNext = await controller.executeCodemodeCall("m9-3", `return 1 + 1;`, undefined, ctx);
-      expect(rNext.ok, rNext.text).toBe(true);
-      expect(rNext.text).not.toContain("call recycle() to reclaim memory");
-
-      // 3. After recycle(), notice state resets cleanly
-      const rRec = await controller.executeCodemodeCall("m9-4", `await recycle(); return "ok";`, undefined, ctx);
+      // 3. After forget.all(), VM rebuilds cleanly and ephemeral <codemode_vm> clears
+      const rRec = await controller.executeCodemodeCall("m9-4", `forget.all(); return "ok";`, undefined, ctx);
       expect(rRec.ok, rRec.text).toBe(true);
+      expect(rRec.text).not.toContain("[VM recycled");
+      expect(controller.projectEphemeralContext([{ role: "toolResult", content: rRec.text }])).toBeUndefined();
+
       const rBig2 = await controller.executeCodemodeCall(
         "m9-5",
         `const bigBuf2 = new Uint8Array(68 * 1024 * 1024); return bigBuf2.byteLength;`,
@@ -499,14 +504,15 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rBig2.ok, rBig2.text).toBe(true);
-      expect(rBig2.text).toContain("call recycle() to reclaim memory");
+      const projBig2 = controller.projectEphemeralContext([{ role: "toolResult", content: rBig2.text }]);
+      expect((projBig2!.messages[0] as { content: string }).content).toContain("bigBuf2");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  test("recycle() with snapshots on does not trigger unpaired_codemode_call or misreport kept helpers as lost, and cell errors report cell_error gap", async () => {
+  test("forget.all() with snapshots on preserves kept helpers without false loss notices, and transient cell errors stay quiet", async () => {
     const { SessionController } = await import("../src/pi-adapters/session-controller.ts");
     const { resolveCodemodeConfig } = await import("../src/pi-adapters/config.ts");
     const { randomBytes } = await import("node:crypto");
@@ -544,14 +550,15 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       ]);
       await controller.handleTurnEnd(["tr1"], ctx);
 
-      // Cell 2: call recycle() while c2 is still in-flight (not yet paired with a toolResult)
+      // Cell 2: call forget.all() while c2 is still in-flight (not yet paired with a toolResult)
       mock.setBranch([
         ...ctx.sessionManager.getBranch(),
         { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } },
       ]);
-      const r2 = await controller.executeCodemodeCall("c2", `await recycle(); return "recycled";`, undefined, ctx);
+      const r2 = await controller.executeCodemodeCall("c2", `return { cleared: forget.all() };`, undefined, ctx);
       expect(r2.ok, r2.text).toBe(true);
-      expect(r2.text).toContain("[VM recycled; branch-kept helpers preserved.]");
+      expect(r2.text).not.toContain("[VM recycled");
+      expect(JSON.parse(r2.text)).toEqual({ cleared: ["scratch"] });
       mock.setBranch([
         ...ctx.sessionManager.getBranch(),
         { id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } },
@@ -574,11 +581,12 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(r3.text).not.toContain("lost variables");
       expect(JSON.parse(r3.text)).toEqual({ t: 30, scratchType: "undefined" });
 
-      // Cell 4: runtime error reports checkpoint skipped (cell_error), not opaque not_quiescent
+      // Cell 4: transient runtime error stays quiet (no persisted banner and no <codemode_vm> spam)
       const r4 = await controller.executeCodemodeCall("c4", `throw new Error("boom");`, undefined, ctx);
       expect(r4.ok).toBe(false);
-      expect(r4.text).toContain("checkpoint skipped (cell_error)");
+      expect(r4.text).not.toContain("checkpoint skipped");
       expect(r4.text).not.toContain("not_quiescent");
+      expect(controller.projectEphemeralContext([{ role: "toolResult", content: r4.text }])).toBeUndefined();
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
@@ -1342,7 +1350,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           forget("rk");
           await keep("rk", (x) => x + 100);
           const before = rk(5);
-          await recycle();
+          forget.all();
           return { before };
         `,
         undefined,
@@ -2796,8 +2804,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       try {
         const r2 = await ctrl2.executeCodemodeCall("c2", `return { keptVar, viaPersonal: personal.addOne(5) };`, undefined, mock2.makeCtx() as any);
         expect(r2.ok, r2.text).toBe(true);
-        expect(r2.text).toContain("checkpoint restored");
+        expect(r2.text).not.toContain("checkpoint restored");
         expect(r2.text).not.toContain("personalLibHash_mismatch");
+        expect(ctrl2.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
         expect(r2.text).toContain('"keptVar": 99');
         expect(r2.text).toContain('"viaPersonal": 6');
       } finally {
@@ -2809,7 +2818,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
-  test("state-machine: handleTurnEnd does not restore stale pre-recycle lastCheckpoint after same-turn recycle()", async () => {
+  test("state-machine: handleTurnEnd does not restore stale pre-reset lastCheckpoint after same-turn forget.all()", async () => {
     const { randomBytes } = await import("node:crypto");
     const { resolveCodemodeConfig, SessionController } = await import("../src/index.ts");
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-recycle-turn-"));
@@ -2843,7 +2852,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       ]);
       const r1 = await ctrl.executeCodemodeCall("c1", `const stale = 123; return stale;`, undefined, ctx);
       expect(r1.ok, r1.text).toBe(true);
-      const r2 = await ctrl.executeCodemodeCall("c2", `await recycle(); return "ok";`, undefined, ctx);
+      const r2 = await ctrl.executeCodemodeCall("c2", `forget.all(); return "ok";`, undefined, ctx);
       expect(r2.ok, r2.text).toBe(true);
       mock.setBranch([
         ...ctx.sessionManager.getBranch(),
@@ -2851,8 +2860,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         { id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } },
       ]);
       await ctrl.handleTurnEnd(["tr1", "tr2"], ctx, "a1");
-      // lastCheckpoint must remain undefined because the live VM was recycled after c1
-      expect((ctrl as any).lastCheckpoint).toBeUndefined();
+      // lastCheckpoint must reflect c2's clean post-forget.all() state (empty vars), never c1's stale pre-reset snapshot
+      expect((ctrl as any).lastCheckpoint?.vars).toEqual([]);
     } finally {
       await ctrl.shutdown();
       await rm(dir, { recursive: true, force: true });
@@ -2930,8 +2939,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           mockA2.makeCtx() as any,
         );
         expect(ra3.ok, ra3.text).toBe(true);
-        expect(ra3.text).toContain("checkpoint restored");
+        expect(ra3.text).not.toContain("checkpoint restored");
         expect(ra3.text).toContain('"proof": 179');
+        expect(ctrlA2.projectEphemeralContext([{ role: "toolResult", content: ra3.text }])).toBeUndefined();
         expect(ra3.text).toContain('"inc": "function"');
         expect(ra3.text).toContain('"twice": "function"');
       } finally {
@@ -2949,8 +2959,12 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       try {
         const rb7 = await ctrlB7.executeCodemodeCall("c-replay", `return typeof proof;`, undefined, mockB7.makeCtx() as any);
         expect(rb7.ok, rb7.text).toBe(true);
-        expect(rb7.text).toContain("fresh VM (unpaired_codemode_call)");
+        expect(rb7.text).not.toContain("fresh VM");
         expect(rb7.text).toContain("undefined");
+        const projB7 = ctrlB7.projectEphemeralContext([{ role: "toolResult", content: rb7.text }]);
+        expect(projB7).toBeDefined();
+        expect((projB7!.messages[0] as { content: string }).content).toContain("VM restarted (unpaired_codemode_call)");
+        expect((projB7!.messages[0] as { content: string }).content).toContain("lost bindings: proof");
       } finally {
         await ctrlB7.shutdown();
       }
@@ -3021,8 +3035,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
             mockC2.makeCtx() as any,
           );
           expect(rf3.ok, rf3.text).toBe(true);
-          expect(rf3.text).toContain("checkpoint restored");
+          expect(rf3.text).not.toContain("checkpoint restored");
           expect(rf3.text).toContain('"marker": 55');
+          expect(ctrlC2.projectEphemeralContext([{ role: "toolResult", content: rf3.text }])).toBeUndefined();
           expect(rf3.text).toContain('"inc": "undefined"');
           expect(rf3.text).toContain('"fresh": "function"');
         } finally {
