@@ -44,7 +44,7 @@ const TOPICS = {
   jobs: [
     "Shell execution & unified jobs ($(cmd) or $`...` in configured bash shell from settings.json shellPath, falling back to bash/sh):",
     "- Lazy execution: nothing runs until awaited, and each await on the same builder launches a new job (save the resolved handle to re-observe).",
-    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; arrays join with ','); wrap raw shell syntax in $.raw(val). Use $(String.raw`...`) or raw('NAME') / raw.NAME for backslashes.",
+    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; arrays expand each element into a space-separated quoted arg, supporting nested arrays and $.raw() elements); wrap raw shell syntax in $.raw(val). Use $(String.raw`...`) or raw('NAME') / raw.NAME for backslashes.",
     "- Modifiers (chain before await):",
     "  - .cwd(dir): working directory (expands ~, relative to host cwd).",
     "  - .timeout(ms): kill deadline 1..14400000 (finite number truncated to ms; when used without .waitFor()/.background(), also raises the sync wait window up to min(timeout + 5s, 30 min) and extends the default cell wall timeout unless // @options sets timeout_ms; cell timeout does not kill running jobs).",

@@ -4026,4 +4026,65 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("tagged $ template expands arrays into individually escaped space-separated args (with nested arrays, $.raw, empty arrays, NUL/cycle guards)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-arr-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    const codemodeTool = mock.tools.get("codemode");
+    expect(codemodeTool).toBeDefined();
+
+    try {
+      const res = await codemodeTool!.execute(
+        "arr-shell-1",
+        {
+          code: `
+            const files = ["a.ts", "b c.ts", "d'e.ts", ""];
+            const basic = await $\`printf '<%s>' \${files}\`.text();
+
+            const empty = [];
+            const withEmpty = await $\`printf '<%s>' pre \${empty} post\`.text();
+
+            const shared = ["x y"];
+            const nested = [["p", "q r"], [], shared, shared];
+            const nestedOut = await $\`printf '<%s>' \${nested}\`.text();
+
+            const mixedRaw = [$.raw("-n"), "hello world"];
+            const rawOut = await $\`echo \${mixedRaw}\`.text();
+
+            let nulErr = null;
+            try { await $\`echo \${["ok", "bad\\0val"]}\`; } catch (e) { nulErr = { code: e.code, toolName: e.toolName }; }
+
+            let cycErr = null;
+            {
+              const cyc = ["a"];
+              cyc.push(cyc);
+              try { await $\`echo \${cyc}\`; } catch (e) { cycErr = { code: e.code, toolName: e.toolName }; }
+            }
+
+            let emptyOnlyErr = null;
+            try { await $\`\${[]}\`; } catch (e) { emptyOnlyErr = { code: e.code, toolName: e.toolName }; }
+
+            return { basic, withEmpty, nestedOut, rawOut, nulErr, cycErr, emptyOnlyErr };
+          `,
+        },
+        undefined,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect((res.details as any)?.ok).toBe(true);
+      const parsed = JSON.parse((res.content[0] as any).text);
+      expect(parsed.basic).toBe("<a.ts><b c.ts><d'e.ts><>");
+      expect(parsed.withEmpty).toBe("<pre><post>");
+      expect(parsed.nestedOut).toBe("<p><q r><x y><x y>");
+      expect(parsed.rawOut).toBe("hello world");
+      expect(parsed.nulErr).toEqual({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsed.cycErr).toEqual({ code: "INVALID_OPTION", toolName: "bash" });
+      expect(parsed.emptyOnlyErr).toEqual({ code: "INVALID_OPTION", toolName: "bash" });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

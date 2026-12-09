@@ -923,6 +923,33 @@ export const PRELUDE_SOURCE = `
     return cmd;
   };
   const rawShellTokens = new WeakMap();
+  const renderShellArg = (arg, seen) => {
+    if (arg && typeof arg === "object" && rawShellTokens.has(arg)) {
+      return rawShellTokens.get(arg);
+    }
+    if (Array.isArray(arg)) {
+      const visited = seen || new Set();
+      if (visited.has(arg)) {
+        const e = new TypeError("Interpolated array in tagged $ template contains a circular reference");
+        e.code = "INVALID_OPTION"; e.toolName = "bash";
+        throw e;
+      }
+      visited.add(arg);
+      const parts = [];
+      for (let j = 0; j < arg.length; j++) {
+        const item = arg[j];
+        if (Array.isArray(item)) {
+          const nested = renderShellArg(item, visited);
+          if (nested !== "") parts.push(nested);
+        } else {
+          parts.push(renderShellArg(item, visited));
+        }
+      }
+      visited.delete(arg);
+      return parts.join(" ");
+    }
+    return shellEscapeArg(arg);
+  };
   const dollarFn = (first, ...rest) => {
     if (Array.isArray(first) && Object.hasOwn(first, "raw")) {
       if (first.some((part) => part === undefined)) {
@@ -932,11 +959,7 @@ export const PRELUDE_SOURCE = `
       }
       let cmd = first[0] ?? "";
       for (let i = 0; i < rest.length; i++) {
-        const arg = rest[i];
-        const rendered =
-          arg && typeof arg === "object" && rawShellTokens.has(arg)
-            ? rawShellTokens.get(arg)
-            : shellEscapeArg(arg);
+        const rendered = renderShellArg(rest[i], null);
         if (rendered.indexOf("\\0") !== -1) {
           const e = new TypeError("Interpolated value in tagged $ template contains a NUL (\\\\0) byte; pass binary data via files or base64");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
