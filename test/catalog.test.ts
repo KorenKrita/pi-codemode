@@ -1363,4 +1363,69 @@ describe("formatCompactToolSignature & tiered pinnedTools", () => {
     expect(res.description).toContain('$call("toJSON", { id })');
     expect(res.description).toContain('$call("read_file", { id })');
   });
+
+  test("direct-exposure MCP tools matching pinnedTools group under Pinned MCP tools instead of flat External tools", () => {
+    const tools = [
+      { name: "codemode", description: "Run JS." },
+      {
+        name: "mcp__context7__resolve_library_id",
+        description: "Resolve library ID.",
+        parameters: { type: "object", properties: { query: { type: "string" }, libraryName: { type: "string" } }, required: ["query", "libraryName"] },
+      },
+      {
+        name: "mcp__context7__query_docs",
+        description: "Query docs.",
+        parameters: { type: "object", properties: { libraryId: { type: "string" }, query: { type: "string" } }, required: ["libraryId", "query"] },
+      },
+      {
+        name: "mcp__other__direct_op",
+        description: "Unpinned direct MCP op.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      {
+        name: "mcp__cua__click",
+        description: "Click screen.",
+        parameters: { type: "object", properties: { x: { type: "number" } }, required: ["x"] },
+      },
+    ];
+    const exposures: Record<string, string> = {
+      codemode: "direct",
+      mcp__context7__resolve_library_id: "direct",
+      mcp__context7__query_docs: "direct",
+      mcp__other__direct_op: "direct",
+      mcp__cua__click: "codemode",
+    };
+    const namespaces: Record<string, { name: string; aliases: string[] }> = {
+      mcp__context7__resolve_library_id: { name: "mcp__context7", aliases: ["context7"] },
+      mcp__context7__query_docs: { name: "mcp__context7", aliases: ["context7"] },
+      mcp__other__direct_op: { name: "mcp__other", aliases: ["other"] },
+      mcp__cua__click: { name: "mcp__cua", aliases: ["cua"] },
+    };
+
+    const res = buildCodemodeLoadout(
+      {
+        declared: tools.filter((t) => exposures[t.name] === "direct"),
+        callable: tools,
+        registered: tools,
+        getExposure: (name) => exposures[name],
+        getNamespace: (name) => namespaces[name],
+        getPromptGuidelines: () => [],
+      },
+      { pinnedTools: ["context7.*"] },
+    );
+
+    // Top-level declarations still hide every MCP tool including direct ones
+    expect(res.hiddenDeclarations).toContain("mcp__context7__resolve_library_id");
+    expect(res.hiddenDeclarations).toContain("mcp__context7__query_docs");
+    // Pinned direct MCP tools go under Pinned MCP tools (grouped as mcp("context7")), NOT flat External tools
+    expect(res.indexedExternalTools.map((t) => t.name)).toEqual(["mcp__other__direct_op"]);
+    expect(res.pinnedTools.map((t) => t.name)).toEqual([
+      "mcp__context7__query_docs",
+      "mcp__context7__resolve_library_id",
+    ]);
+    expect(res.description).toContain('mcp("context7"):');
+    expect(res.description).not.toContain("tools.mcp__context7__query_docs");
+    expect(res.description).toContain("tools.mcp__other__direct_op({ id })");
+    expect(res.description).not.toContain("cua");
+  });
 });

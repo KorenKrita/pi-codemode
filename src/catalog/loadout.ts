@@ -279,7 +279,14 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     }
     if (terminalNames.has(scriptToolName(name))) continue;
 
-    const namespace = namespaceName(loadout.getNamespace(name));
+    const nsInfo = loadout.getNamespace(name);
+    const namespace = namespaceName(nsInfo);
+    const mcpInfo = !boundAdapter ? extractMcpInfo(name, nsInfo) : undefined;
+    if (
+      mcpInfo &&
+      opts.pinnedTools?.length &&
+      opts.pinnedTools.some((pattern) => matchesPinnedPattern(pattern, name, mcpInfo, liveNames))
+    ) continue;
     if (
       opts.hasMcpServersSection !== false &&
       exposure !== "direct" &&
@@ -382,6 +389,31 @@ function extractMcpInfo(
   return undefined;
 }
 
+function matchesPinnedPattern(
+  rawPattern: string,
+  toolName: string,
+  mcp: { shortNs: string; method: string; aliases: string[] } | undefined,
+  registeredNames: ReadonlySet<string>,
+): boolean {
+  const pattern = rawPattern.trim();
+  if (!pattern) return false;
+  const dot = pattern.indexOf(".");
+  if (dot > 0) {
+    if (!mcp) return false;
+    const nsQuery = normToken(pattern.slice(0, dot).replace(/^mcp__/, ""));
+    const methodQuery = pattern.slice(dot + 1).trim();
+    const nsMatch =
+      normToken(mcp.shortNs) === nsQuery ||
+      mcp.aliases.some((a) => normToken(a.replace(/^mcp__/, "")) === nsQuery);
+    if (!nsMatch) return false;
+    return methodQuery === "*" || mcp.method === methodQuery || normToken(mcp.method) === normToken(methodQuery);
+  }
+  if (registeredNames.has(pattern)) {
+    return toolName === pattern;
+  }
+  return normToken(toolName) === normToken(pattern);
+}
+
 function resolvePinnedTools(
   patterns: readonly string[],
   callable: ReadonlyMap<string, LoadoutToolInfo>,
@@ -436,37 +468,14 @@ function resolvePinnedTools(
     const dot = pattern.indexOf(".");
     const matched: typeof candidates = [];
 
-    if (dot > 0) {
-      const nsQuery = normToken(pattern.slice(0, dot).replace(/^mcp__/, ""));
-      const methodQuery = pattern.slice(dot + 1).trim();
-      const isWildcard = methodQuery === "*";
-      const normMethodQuery = normToken(methodQuery);
-      for (const c of candidates) {
-        if (!c.mcp || picked.has(c.tool.name)) continue;
-        const nsMatch =
-          normToken(c.mcp.shortNs) === nsQuery ||
-          c.mcp.aliases.some((a) => normToken(a.replace(/^mcp__/, "")) === nsQuery);
-        if (!nsMatch) continue;
-        if (isWildcard || c.mcp.method === methodQuery || normToken(c.mcp.method) === normMethodQuery) {
-          matched.push(c);
-        }
+    const isWildcard = dot > 0 && pattern.slice(dot + 1).trim() === "*";
+    for (const c of candidates) {
+      if (!picked.has(c.tool.name) && matchesPinnedPattern(pattern, c.tool.name, c.mcp, registeredNames)) {
+        matched.push(c);
       }
-      if (isWildcard) {
-        matched.sort((a, b) => (a.mcp!.method < b.mcp!.method ? -1 : a.mcp!.method > b.mcp!.method ? 1 : 0));
-      }
-    } else if (registeredNames.has(pattern)) {
-      for (const c of candidates) {
-        if (!picked.has(c.tool.name) && c.tool.name === pattern) {
-          matched.push(c);
-        }
-      }
-    } else {
-      const normExact = normToken(pattern);
-      for (const c of candidates) {
-        if (!picked.has(c.tool.name) && normToken(c.tool.name) === normExact) {
-          matched.push(c);
-        }
-      }
+    }
+    if (isWildcard) {
+      matched.sort((a, b) => (a.mcp!.method < b.mcp!.method ? -1 : a.mcp!.method > b.mcp!.method ? 1 : 0));
     }
 
     for (const c of matched) {
