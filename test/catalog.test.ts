@@ -943,4 +943,34 @@ declare const tools: {
     const fallbackHelp = help("acm.fallback", snap);
     expect(fallbackHelp).toContain("Preserves exact wording including Terminal control mentions.");
   });
+
+  test("default global adapters (ask / advisor) apply configured helpDescription in single-topic help()", () => {
+    const adapters = parseToolAdapters([
+      { tool: "ask_user_question", helpDescription: "Ask for one decision, then stop." },
+      { tool: "advisor", helpDescription: "Request a second opinion on the current work." },
+    ]);
+    const snap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "ask_user_question",
+          description: "Backing ask prompt description.",
+          parameters: { type: "object", properties: { questions: { type: "array" } }, required: ["questions"] },
+        },
+        {
+          name: "advisor",
+          description: "Backing advisor tool description.",
+          parameters: { type: "object", properties: { focus: { type: "string" } } },
+        },
+      ],
+      toolAdapters: adapters,
+    };
+
+    const askHelp = help("ask", snap);
+    expect(askHelp).toContain("Ask for one decision, then stop.");
+    expect(askHelp).not.toContain("Backing ask prompt description.");
+
+    const advisorHelp = help("advisor", snap);
+    expect(advisorHelp).toContain("Request a second opinion on the current work.");
+    expect(advisorHelp).not.toContain("Backing advisor tool description.");
+  });
 });

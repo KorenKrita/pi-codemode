@@ -1269,17 +1269,25 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       defaultOwner.kind === adapterForTopic.kind;
     const global = sameDefaultOwner ? globalDocs.get(topic) : undefined;
     const backingTool = toolByName(adapterForTopic.tool, snapshot);
-    if (global && backingTool && backingTool.parameters !== undefined) {
-      if (adapterForTopic.kind === "direct") return toolDoc(backingTool, snapshot);
-      return `${global.join("\n")}\n\n${toolDoc(backingTool, snapshot)}`;
+    const docTool = backingTool
+      ? (() => {
+          const desc = resolveAdapterDesc(adapterForTopic, backingTool.description);
+          return desc && desc !== (backingTool.description ?? "")
+            ? { ...backingTool, description: desc }
+            : backingTool;
+        })()
+      : undefined;
+    if (global && docTool && docTool.parameters !== undefined) {
+      if (adapterForTopic.kind === "direct") return toolDoc(docTool, snapshot);
+      return `${global.join("\n")}\n\n${toolDoc(docTool, snapshot)}`;
     }
-    if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
-    if (backingTool) {
-      const desc = resolveAdapterDesc(adapterForTopic, backingTool.description);
-      const docTool =
-        desc && desc !== (backingTool.description ?? "")
-          ? { ...backingTool, description: desc }
-          : backingTool;
+    if (global) {
+      const globalText = adapterForTopic.helpDescription
+        ? `${global[0]}\n${adapterForTopic.helpDescription}`
+        : global.join("\n");
+      return withGuidelines(globalText, snapshot.getPromptGuidelines?.(adapterForTopic.tool));
+    }
+    if (docTool) {
       if (adapterForTopic.kind === "terminal") return `Terminal control (seals this cell).\n\n${toolDoc(docTool, snapshot)}`;
       if (adapterForTopic.kind === "barrier") return `Barrier control (mid-cell crossing; post-barrier code continues in this cell and its output/errors land on the new branch).\n\n${toolDoc(docTool, snapshot)}`;
       return toolDoc(docTool, snapshot);
