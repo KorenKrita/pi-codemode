@@ -28,6 +28,8 @@ export interface ToolAdapterSpec {
   readonly readOnly?: ToolReadOnlyRule;
   /** One-line description shown under help("state") terminal/barrier controls when active. */
   readonly stateDoc?: string;
+  /** Optional concise description override for help("<namespace>") and help("<adapter>"). */
+  readonly helpDescription?: string;
 }
 
 export interface AdapterBindingsPayload {
@@ -235,6 +237,11 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
       kind === "terminal" || kind === "barrier"
         ? (explicitStateDoc ?? (keyRenamed ? undefined : prev?.stateDoc))
         : undefined;
+    const explicitHelpDesc =
+      typeof rec.helpDescription === "string" && rec.helpDescription.trim()
+        ? rec.helpDescription.trim()
+        : undefined;
+    const helpDescription = explicitHelpDesc ?? (keyRenamed ? undefined : prev?.helpDescription);
 
     byTool.set(tool, {
       tool,
@@ -248,6 +255,7 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
       ...(fallbackKey ? { fallbackKey } : {}),
       ...(readOnly !== undefined ? { readOnly } : {}),
       ...(stateDoc ? { stateDoc } : {}),
+      ...(helpDescription ? { helpDescription } : {}),
     });
   }
   return [...byTool.values()];

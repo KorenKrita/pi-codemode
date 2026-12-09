@@ -1214,17 +1214,8 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       `Kept helpers: ${kept.join(", ") || "none"}`,
     ].join("\n");
   }
-  const sanitizeAdapterDesc = (raw: string | undefined, kind: ToolAdapterSpec["kind"]): string => {
-    const compact = raw?.trim().replace(/\s+/g, " ") ?? "";
-    if (!compact) return "";
-    if (kind === "terminal") {
-      return compact.replace(/\s*Mid-cell barrier:.*$/i, "").trim();
-    }
-    if (kind === "barrier") {
-      return compact.replace(/\s*(?:Terminal control[^.]*\.?|Seals this cell[^.]*\.?)/gi, "").trim();
-    }
-    return compact;
-  };
+  const resolveAdapterDesc = (adapter: ToolAdapterSpec, raw: string | undefined): string =>
+    (adapter.helpDescription ?? raw ?? "").trim().replace(/\s+/g, " ");
   const nsAdapters = adapters.filter((a) => a.namespace === topic && a.method && isAdapterPresent(a, liveNames));
   const nsSection =
     nsAdapters.length > 0
@@ -1233,7 +1224,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
           ...nsAdapters.map((a) => {
             const t = toolByName(a.tool, snapshot);
             const paramHint = formatAdapterParamHint(a, t);
-            const desc = sanitizeAdapterDesc(t?.description, a.kind);
+            const desc = resolveAdapterDesc(a, t?.description);
             return `- ${a.namespace}.${a.method}(${paramHint})${a.kind === "terminal" ? " [terminal]" : a.kind === "barrier" ? " [barrier]" : ""}${desc ? `: ${desc}` : ""}`;
           }),
         ].join("\n")
@@ -1284,13 +1275,14 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
     }
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(adapterForTopic.tool));
     if (backingTool) {
-      const cleanedBacking = {
-        ...backingTool,
-        description: sanitizeAdapterDesc(backingTool.description, adapterForTopic.kind),
-      };
-      if (adapterForTopic.kind === "terminal") return `Terminal control (seals this cell).\n\n${toolDoc(cleanedBacking, snapshot)}`;
-      if (adapterForTopic.kind === "barrier") return `Barrier control (mid-cell crossing; post-barrier code continues in this cell and its output/errors land on the new branch).\n\n${toolDoc(cleanedBacking, snapshot)}`;
-      return toolDoc(cleanedBacking, snapshot);
+      const desc = resolveAdapterDesc(adapterForTopic, backingTool.description);
+      const docTool =
+        desc && desc !== (backingTool.description ?? "")
+          ? { ...backingTool, description: desc }
+          : backingTool;
+      if (adapterForTopic.kind === "terminal") return `Terminal control (seals this cell).\n\n${toolDoc(docTool, snapshot)}`;
+      if (adapterForTopic.kind === "barrier") return `Barrier control (mid-cell crossing; post-barrier code continues in this cell and its output/errors land on the new branch).\n\n${toolDoc(docTool, snapshot)}`;
+      return toolDoc(docTool, snapshot);
     }
   } else if (!defaultAdapterGlobalNames.has(topic)) {
     if (topic === "models.classify" || topic === "models.generateImages") {

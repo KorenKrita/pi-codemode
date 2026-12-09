@@ -895,4 +895,52 @@ declare const tools: {
     expect(desc).toContain("Terminal controls (ask / acm.graft / tools.term_bare / keep.save) seal immediately.");
     expect(desc).toContain("both return unwrapped values; ping(...) is also a direct global; ext.run; acm.tree)");
     expect(desc).not.toContain("acm.tree / acm.graft)");
-  });});
+  });
+
+  test("adapter helpDescription overrides backing tool description in help(<ns>) and help(<adapter>) without regex stripping", () => {
+    const adapters = parseToolAdapters([
+      {
+        tool: "acm_graft",
+        namespace: "acm",
+        method: "graft",
+        kind: "barrier",
+        positionalArgs: ["to", "payload"],
+        helpDescription: "Cross timeline mid-cell and continue post-barrier code on the new branch.",
+      },
+      {
+        tool: "custom_barrier",
+        namespace: "acm",
+        method: "fallback",
+        kind: "barrier",
+      },
+    ]);
+    const snap: CatalogSnapshot = {
+      callable: [
+        {
+          name: "acm_graft",
+          description: "Raw tool description with prose that should be replaced by helpDescription.",
+          parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" } } },
+        },
+        {
+          name: "custom_barrier",
+          description: "Preserves exact wording including Terminal control mentions.",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+      toolAdapters: adapters,
+    };
+
+    const nsHelp = help("acm", snap);
+    expect(nsHelp).toContain("- acm.graft(to, payload) [barrier]: Cross timeline mid-cell and continue post-barrier code on the new branch.");
+    expect(nsHelp).not.toContain("Raw tool description");
+    expect(nsHelp).toContain("- acm.fallback() [barrier]: Preserves exact wording including Terminal control mentions.");
+
+    const graftHelp = help("acm.graft", snap);
+    expect(graftHelp).toContain("Barrier control");
+    expect(graftHelp).toContain("Cross timeline mid-cell and continue post-barrier code on the new branch.");
+    expect(graftHelp).not.toContain("Raw tool description");
+
+    const fallbackHelp = help("acm.fallback", snap);
+    expect(fallbackHelp).toContain("Preserves exact wording including Terminal control mentions.");
+  });
+});
