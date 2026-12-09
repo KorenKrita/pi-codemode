@@ -182,9 +182,35 @@ const PRIORITY_RETURN_KEYS = new Set([
   "items",
   "projects",
   "threads",
+  "thread",
+  "threadId",
   "results",
   "message",
   "error",
+  "next",
+  "nodes",
+  "turns",
+  "matches",
+  "branches",
+  "activeLeaf",
+  "nextOffset",
+  "truncated",
+  "tasks",
+  "htmlRender",
+  "link",
+  "childThreadId",
+  "taskId",
+  "ok",
+  "seq",
+  "count",
+  "hasMore",
+  "nextCursor",
+  "nextPosition",
+  "earlierPosition",
+  "scheduledTaskId",
+  "providers",
+  "output",
+  "summary",
 ]);
 
 function summarizeLargeReturnObject(schema: unknown): string | null {
@@ -332,4 +358,317 @@ export function formatJsonSchemaAsTs(
     }
   }
   return `${doc ? `/** ${doc} */\n` : ""}declare const tools: {\n  ${propertyName(toolName)}(args: ${render(parametersSchema, 1, argCommentMode)}): Promise<${ret}>;\n};`;
+}
+
+export interface CompactToolSignatureInput {
+  toolName: string;
+  callExpr: string;
+  /** When set, formats invocation as `${callExpr}(${JSON.stringify(exactCallMethod)}, ...)` (for MCP `$call`). */
+  exactCallMethod?: string;
+  parameters?: unknown;
+  outputSchema?: unknown;
+  adapter?: {
+    kind: "direct" | "terminal" | "barrier";
+    positionalArgKey?: string;
+    positionalArgs?: readonly string[];
+  };
+  summary?: string;
+  maxObjectKeys?: number;
+  maxReturnKeys?: number;
+}
+
+function isPlainPrimitiveSchema(schema: unknown): boolean {
+  const rec = record(schema);
+  if (!rec) return false;
+  if (Object.hasOwn(rec, "const") || Array.isArray(rec.enum)) return false;
+  if (Array.isArray(rec.anyOf) || Array.isArray(rec.oneOf) || Array.isArray(rec.allOf)) return false;
+  return rec.type === "string" || rec.type === "number" || rec.type === "integer" || rec.type === "boolean";
+}
+
+function extractLiteralUnion(alternatives: unknown[]): unknown[] | null {
+  const values: unknown[] = [];
+  for (const alt of alternatives) {
+    const rec = record(alt);
+    if (!rec) return null;
+    if (Object.hasOwn(rec, "const")) {
+      values.push(rec.const);
+      continue;
+    }
+    if (Array.isArray(rec.enum) && rec.enum.length > 0) {
+      values.push(...rec.enum);
+      continue;
+    }
+    return null;
+  }
+  return values.length > 0 ? values : null;
+}
+
+function renderCompactEnum(values: unknown[]): string {
+  const unique = [...new Set(values.map(literal))];
+  const joined = unique.join(" | ");
+  if (unique.length <= 4 && joined.length <= 44) return joined;
+  return `${unique.slice(0, 3).join(" | ")} | ...`;
+}
+
+function hasRequiredAlternativeConstraint(schema: Record<string, unknown>): boolean {
+  const alts = schema.anyOf ?? schema.oneOf;
+  if (!Array.isArray(alts) || alts.length === 0) return false;
+  return alts.every((alt) => {
+    const rec = record(alt);
+    return Boolean(rec && Array.isArray(rec.required) && rec.required.some((k) => typeof k === "string" && k.length > 0));
+  });
+}
+
+function renderCompactObjectInline(
+  schema: Record<string, unknown>,
+  depth: number,
+  maxKeys: number,
+  skipKeys?: ReadonlySet<string>,
+): { text: string; keyCount: number; hasRequired: boolean } {
+  const properties = record(schema.properties) ?? {};
+  const required = new Set(
+    Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : [],
+  );
+  const allKeys = [
+    ...new Set([
+      ...Object.keys(properties),
+      ...[...required],
+    ]),
+  ].filter((k) => !skipKeys?.has(k));
+
+  if (allKeys.length === 0) {
+    return { text: "{}", keyCount: 0, hasRequired: false };
+  }
+
+  // Required keys first (preserving schema declaration order), then optional keys
+  const reqKeys = allKeys.filter((k) => required.has(k));
+  const optKeys = allKeys.filter((k) => !required.has(k));
+  const ordered = [...reqKeys, ...optKeys];
+  const limit = Math.max(reqKeys.length, maxKeys);
+  const shown = ordered.slice(0, limit);
+  const overflow = ordered.length - shown.length;
+
+  const parts = shown.map((key) => {
+    const isReq = required.has(key);
+    const propSchema = properties[key];
+    const namePart = `${propertyName(key)}${isReq ? "" : "?"}`;
+    if (!propSchema || isPlainPrimitiveSchema(propSchema)) {
+      return namePart;
+    }
+    const typeText = renderCompactType(propSchema, depth + 1);
+    if (!typeText || typeText === "unknown") return namePart;
+    return `${namePart}: ${typeText}`;
+  });
+
+  if (overflow > 0) parts.push(`... +${overflow}`);
+  return {
+    text: `{ ${parts.join(", ")} }`,
+    keyCount: allKeys.length,
+    hasRequired: reqKeys.length > 0,
+  };
+}
+
+function renderCompactType(value: unknown, depth: number): string {
+  if (value === false) return "never";
+  const schema = record(value);
+  if (!schema) return "unknown";
+  if (Object.hasOwn(schema, "const")) return literal(schema.const);
+  if (Array.isArray(schema.enum)) return renderCompactEnum(schema.enum);
+
+  const alternatives = schema.anyOf ?? schema.oneOf;
+  if (Array.isArray(alternatives) && alternatives.length > 0) {
+    const lits = extractLiteralUnion(alternatives);
+    if (lits) return renderCompactEnum(lits);
+    const parentProps = record(schema.properties);
+    if (parentProps && Object.keys(parentProps).length > 0 && alternatives.every(isConstraintOnlyBranch)) {
+      if (depth >= 2) return "object";
+      return renderCompactObjectInline(schema, depth, 5).text;
+    }
+    const rendered = [...new Set(alternatives.map((opt) => renderCompactType(opt, depth)))].filter((t) => t !== "never");
+    if (rendered.length === 0) return "unknown";
+    const joined = rendered.join(" | ");
+    if (rendered.length <= 3 && joined.length <= 56) return joined;
+    return `${rendered.slice(0, 2).join(" | ")} | ...`;
+  }
+
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    const parts = schema.allOf.map((p) => renderCompactType(p, depth)).filter((t) => t !== "unknown");
+    return parts.length > 0 ? parts.join(" & ") : "unknown";
+  }
+
+  if (Array.isArray(schema.type)) {
+    const types = schema.type.map((t) => (t === "integer" ? "number" : String(t)));
+    return [...new Set(types)].join(" | ");
+  }
+
+  const type =
+    schema.type ??
+    (schema.properties || schema.additionalProperties !== undefined
+      ? "object"
+      : schema.items || schema.prefixItems
+        ? "array"
+        : undefined);
+
+  switch (type) {
+    case "array": {
+      const tuple = Array.isArray(schema.prefixItems)
+        ? schema.prefixItems
+        : Array.isArray(schema.items)
+          ? schema.items
+          : undefined;
+      if (tuple) {
+        return `[${tuple.map((item) => renderCompactType(item, depth + 1)).join(", ")}]`;
+      }
+      const itemSchema = record(schema.items);
+      if (!itemSchema) return "unknown[]";
+      if (
+        !Object.hasOwn(itemSchema, "const") &&
+        !Array.isArray(itemSchema.enum) &&
+        !Array.isArray(itemSchema.anyOf) &&
+        !Array.isArray(itemSchema.oneOf)
+      ) {
+        if (itemSchema.type === "string") return "string[]";
+        if (itemSchema.type === "number" || itemSchema.type === "integer") return "number[]";
+        if (itemSchema.type === "boolean") return "boolean[]";
+      }
+      if (depth >= 2 && (itemSchema.type === "object" || itemSchema.properties)) return "Array<object>";
+      const itemText = renderCompactType(itemSchema, depth);
+      return itemText.includes("|") || itemText.includes("{") ? `Array<${itemText}>` : `${itemText}[]`;
+    }
+    case "object": {
+      const props = record(schema.properties);
+      if (props && Object.keys(props).length > 0) {
+        if (depth >= 2) return "object";
+        return renderCompactObjectInline(schema, depth, 5).text;
+      }
+      if (record(schema.additionalProperties)) {
+        return `Record<string, ${renderCompactType(schema.additionalProperties, depth + 1)}>`;
+      }
+      return "object";
+    }
+    case "integer":
+      return "number";
+    case "string":
+    case "number":
+    case "boolean":
+    case "null":
+      return String(type);
+    default:
+      return "unknown";
+  }
+}
+
+function summarizeReturnObjectKeys(rec: Record<string, unknown>, maxKeys: number): string | null {
+  const props = record(rec.properties);
+  if (!props) return null;
+  const keys = Object.keys(props);
+  if (keys.length === 0) return null;
+  const indexByKey = new Map(keys.map((k, i) => [k, i]));
+  const sorted = [...keys].sort((a, b) => {
+    const ap = PRIORITY_RETURN_KEYS.has(a) ? 0 : 1;
+    const bp = PRIORITY_RETURN_KEYS.has(b) ? 0 : 1;
+    return ap !== bp ? ap - bp : (indexByKey.get(a) ?? 0) - (indexByKey.get(b) ?? 0);
+  });
+  const shown = sorted.slice(0, maxKeys);
+  const more = sorted.length > maxKeys ? ", ..." : "";
+  return `{ ${shown.join(", ")}${more} }`;
+}
+
+function renderCompactReturn(toolName: string, outputSchema: unknown, maxReturnKeys: number): string | null {
+  const unwrapped = unwrapMcpOutputSchema(toolName, outputSchema);
+  if (unwrapped.kind === "unwrapped_envelope") return null;
+  const rec = record(unwrapped.value);
+  if (!rec) return null;
+
+  const objSummary = summarizeReturnObjectKeys(rec, maxReturnKeys);
+  if (objSummary) return objSummary;
+
+  const alts = rec.anyOf ?? rec.oneOf;
+  if (Array.isArray(alts) && alts.length > 0 && alts.length <= 3) {
+    const branches = alts
+      .map((alt) => {
+        const altRec = record(alt);
+        return altRec ? summarizeReturnObjectKeys(altRec, Math.min(4, maxReturnKeys)) : null;
+      })
+      .filter((s): s is string => Boolean(s));
+    if (branches.length === alts.length) {
+      const joined = [...new Set(branches)].join(" | ");
+      if (joined.length <= 96) return joined;
+    }
+  }
+
+  const compact = renderCompactType(rec, 1);
+  if (!compact || compact === "unknown" || compact === "object") return null;
+  return compact.length <= 64 ? compact : null;
+}
+
+export function formatCompactToolSignature(input: CompactToolSignatureInput): string {
+  const maxObjectKeys = input.maxObjectKeys ?? 10;
+  const maxReturnKeys = input.maxReturnKeys ?? 6;
+  const paramsRec = record(input.parameters);
+  const formatInvoke = (argList: string | null): string => {
+    if (input.exactCallMethod !== undefined) {
+      const first = JSON.stringify(input.exactCallMethod);
+      if (argList === null) return `${input.callExpr}(${first}, args?)`;
+      return argList ? `${input.callExpr}(${first}, ${argList})` : `${input.callExpr}(${first})`;
+    }
+    return argList === null ? input.callExpr : `${input.callExpr}(${argList})`;
+  };
+  let callPart = formatInvoke(null);
+
+  if (paramsRec) {
+    const props = record(paramsRec.properties) ?? {};
+    const required = new Set(
+      Array.isArray(paramsRec.required) ? paramsRec.required.filter((k): k is string => typeof k === "string") : [],
+    );
+
+    if (input.adapter?.positionalArgKey) {
+      const key = input.adapter.positionalArgKey;
+      const propSchema = props[key];
+      const isReq = required.has(key);
+      const namePart = `${propertyName(key)}${isReq ? "" : "?"}`;
+      const typePart = propSchema && !isPlainPrimitiveSchema(propSchema) ? renderCompactType(propSchema, 0) : "";
+      const arg = typePart && typePart !== "unknown" ? `${namePart}: ${typePart}` : namePart;
+      callPart = formatInvoke(arg);
+    } else if (input.adapter?.positionalArgs && input.adapter.positionalArgs.length > 0) {
+      const posKeys = input.adapter.positionalArgs;
+      const posSet = new Set(posKeys);
+      const args: string[] = posKeys.map((key) => {
+        const propSchema = props[key];
+        const isReq = required.has(key);
+        const namePart = `${propertyName(key)}${isReq ? "" : "?"}`;
+        if (!propSchema || isPlainPrimitiveSchema(propSchema)) return namePart;
+        const typePart = renderCompactType(propSchema, 0);
+        return typePart && typePart !== "unknown" && typePart.length <= 40 ? `${namePart}: ${typePart}` : namePart;
+      });
+      const rest = renderCompactObjectInline(paramsRec, 0, maxObjectKeys, posSet);
+      if (rest.keyCount > 0) {
+        args.push(`${rest.text}${rest.hasRequired ? "" : "?"}`);
+      }
+      callPart = formatInvoke(args.join(", "));
+    } else {
+      const rendered = renderCompactObjectInline(paramsRec, 0, maxObjectKeys);
+      if (rendered.keyCount === 0 && !hasRequiredAlternativeConstraint(paramsRec)) {
+        callPart = formatInvoke("");
+      } else {
+        const optionalObj = !rendered.hasRequired && !hasRequiredAlternativeConstraint(paramsRec);
+        callPart = formatInvoke(`${rendered.text}${optionalObj ? "?" : ""}`);
+      }
+    }
+  }
+
+  const summaryHasReturn = Boolean(input.summary && /(?:^|\s)->\s/.test(input.summary));
+  const retText =
+    input.outputSchema !== undefined && !summaryHasReturn
+      ? renderCompactReturn(input.toolName, input.outputSchema, maxReturnKeys)
+      : null;
+
+  const badge =
+    input.adapter?.kind === "terminal"
+      ? " [terminal — seals cell]"
+      : input.adapter?.kind === "barrier"
+        ? " [barrier — crosses mid-cell, continues]"
+        : "";
+
+  return `${callPart}${retText ? ` -> ${retText}` : ""}${badge}`;
 }

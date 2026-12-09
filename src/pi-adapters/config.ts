@@ -16,6 +16,7 @@ export interface CodemodeConfig {
   undoStorage: UndoStorageMode;
   fallback: FallbackConfig;
   toolAdapters: ToolAdapterSpec[];
+  pinnedTools: string[];
   allowUnsafeLinuxSurvive: boolean;
   baseDir: string;
   jobRunDir: string;
@@ -48,6 +49,7 @@ export interface RawSettingsLike {
     topLevelAsk?: unknown;
     topLevelAdvisor?: unknown;
     toolAdapters?: unknown;
+    pinnedTools?: unknown;
     allowUnsafeLinuxSurvive?: unknown;
     baseDir?: unknown;
     jobRunDir?: unknown;
@@ -230,6 +232,9 @@ export function resolveCodemodeConfig(
       topLevelAdvisor: boolVal(env.PI_CODEMODE_TOP_LEVEL_ADVISOR, cm.topLevelAdvisor),
     },
     toolAdapters: parseToolAdapters(cm.toolAdapters),
+    pinnedTools: Array.isArray(cm.pinnedTools)
+      ? [...new Set(cm.pinnedTools.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))]
+      : [],
     allowUnsafeLinuxSurvive: boolVal(env.PI_CODEMODE_ALLOW_UNSAFE_LINUX_SURVIVE, cm.allowUnsafeLinuxSurvive),
     baseDir,
     jobRunDir,

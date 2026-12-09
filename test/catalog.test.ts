@@ -11,6 +11,7 @@ import {
   describeNamespace,
   describeTool,
   describeToolSchema,
+  formatCompactToolSignature,
   formatJsonSchemaAsTs,
   help,
   resolveMcpServerTools,
@@ -1011,5 +1012,233 @@ declare const tools: {
     const advisorHelp = help("advisor", snap);
     expect(advisorHelp).toContain("Request a second opinion on the current work.");
     expect(advisorHelp).not.toContain("Backing advisor tool description.");
+  });
+});
+
+describe("formatCompactToolSignature & tiered pinnedTools", () => {
+  test("formats positional, nested array-of-objects, anyOf non-optional, control badges, and unwrapped returns cleanly", () => {
+    // 1. Nested array-of-objects with positionalArgKey (ask) + terminal badge
+    const askSig = formatCompactToolSignature({
+      toolName: "ask_user_question",
+      callExpr: "ask",
+      adapter: { kind: "terminal", positionalArgKey: "questions" },
+      parameters: {
+        type: "object",
+        required: ["questions"],
+        properties: {
+          questions: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["question", "header", "options"],
+              properties: {
+                question: { type: "string" },
+                header: { type: "string" },
+                options: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    required: ["label", "description"],
+                    properties: {
+                      label: { type: "string" },
+                      description: { type: "string" },
+                      preview: { type: "string" },
+                    },
+                  },
+                },
+                multiSelect: { type: "boolean" },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(askSig).toBe(
+      "ask(questions: Array<{ question, header, options: Array<{ label, description, preview? }>, multiSelect? }>) [terminal — seals cell]",
+    );
+
+    // 2. Optional-only object gets trailing ? (advisor)
+    const advisorSig = formatCompactToolSignature({
+      toolName: "advisor",
+      callExpr: "advisor",
+      adapter: { kind: "terminal" },
+      parameters: { type: "object", properties: { focus: { type: "string" } } },
+    });
+    expect(advisorSig).toBe("advisor({ focus? }?) [terminal — seals cell]");
+
+    // 3. anyOf required-alternative constraint omits trailing ? (codex-research / session_read)
+    const codexSig = formatCompactToolSignature({
+      toolName: "codex-research",
+      callExpr: "tools.codex_research",
+      parameters: {
+        type: "object",
+        properties: {
+          search_query: {
+            type: "array",
+            items: { type: "object", required: ["q"], properties: { q: { type: "string" }, recency: { type: "number" } } },
+          },
+          open: {
+            type: "array",
+            items: { type: "object", required: ["ref_id"], properties: { ref_id: { type: "string" } } },
+          },
+        },
+        anyOf: [{ required: ["search_query"] }, { required: ["open"] }],
+      },
+    });
+    expect(codexSig).toBe(
+      "tools.codex_research({ search_query?: Array<{ q, recency? }>, open?: Array<{ ref_id }> })",
+    );
+
+    // 4. Barrier adapter with positionalArgs + trailing optional opts
+    const graftSig = formatCompactToolSignature({
+      toolName: "acm_graft",
+      callExpr: "acm.graft",
+      adapter: { kind: "barrier", positionalArgs: ["to", "headline", "payload"] },
+      parameters: {
+        type: "object",
+        required: ["to", "headline", "payload"],
+        properties: {
+          to: { type: "string" },
+          headline: { type: "string" },
+          payload: { type: "string" },
+          preserveVm: { type: "boolean" },
+        },
+      },
+    });
+    expect(graftSig).toBe(
+      "acm.graft(to, headline, payload, { preserveVm? }?) [barrier — crosses mid-cell, continues]",
+    );
+
+    // 5. Return unwrapping: pure MCP envelope omitted; structuredContent unwrapped; no duplicate -> when summary has ->
+    const envOnly = formatCompactToolSignature({
+      toolName: "mcp__t3-code__html_preview",
+      callExpr: "html_preview",
+      parameters: { type: "object", properties: { path: { type: "string" } } },
+      outputSchema: {
+        type: "object",
+        properties: { content: { type: "array", items: { type: "object" } }, isError: { type: "boolean" }, _meta: { type: "object" } },
+      },
+    });
+    expect(envOnly).toBe("html_preview({ path? }?)");
+
+    const withReturn = formatCompactToolSignature({
+      toolName: "day_note",
+      callExpr: "tools.day_note",
+      parameters: { type: "object", required: ["text"], properties: { text: { type: "string" }, action: { type: "string", enum: ["add", "remove"] } } },
+      outputSchema: {
+        type: "object",
+        required: ["ok"],
+        properties: { ok: { type: "boolean" }, seq: { type: "integer" }, count: { type: "integer" }, error: { type: "string" } },
+      },
+    });
+    expect(withReturn).toBe('tools.day_note({ text, action?: "add" | "remove" }) -> { ok, seq, count, error }');
+
+    const dedupReturn = formatCompactToolSignature({
+      toolName: "acm_tree",
+      callExpr: "acm.tree",
+      parameters: { type: "object", properties: {} },
+      outputSchema: { type: "object", properties: { activeLeaf: { type: "string" }, branches: { type: "array" } } },
+      summary: "Map branches -> { activeLeaf, branches }.",
+    });
+    expect(dedupReturn).toBe("acm.tree()");
+
+    // 6. Undefined parameters does not fabricate ()
+    const unknownParams = formatCompactToolSignature({
+      toolName: "bare_tool",
+      callExpr: "tools.bare_tool",
+    });
+    expect(unknownParams).toBe("tools.bare_tool");
+  });
+
+  test("buildCodemodeLoadout pins deferred/codemode MCP tools by exact, ns.method, and ns.* without changing hiddenDeclarations", async () => {
+    const { resolveCodemodeConfig } = await import("../src/pi-adapters/config.ts");
+    const cfg = resolveCodemodeConfig({
+      codemode: {
+        pinnedTools: [" context7.* ", "t3_code.t3_thread_read", "context7.*", "", 123 as unknown as string],
+      },
+    });
+    expect(cfg.pinnedTools).toEqual(["context7.*", "t3_code.t3_thread_read"]);
+    expect(resolveCodemodeConfig({}).pinnedTools).toEqual([]);
+
+    const tools = [
+      { name: "codemode" },
+      { name: "ask_user_question", description: "Ask user.", parameters: { type: "object", required: ["questions"], properties: { questions: { type: "array", items: { type: "string" } } } } },
+      { name: "advisor", description: "Second opinion.", parameters: { type: "object", properties: { focus: { type: "string" } } } },
+      { name: "mcp__context7__resolve_library_id", description: "Resolve library ID.", parameters: { type: "object", required: ["query", "libraryName"], properties: { query: { type: "string" }, libraryName: { type: "string" } } } },
+      { name: "mcp__context7__query_docs", description: "Query docs.", parameters: { type: "object", required: ["libraryId", "query"], properties: { libraryId: { type: "string" }, query: { type: "string" } } } },
+      { name: "mcp__t3-code__t3_thread_read", description: "Read any thread by id.", parameters: { type: "object", required: ["threadId"], properties: { threadId: { type: "string" }, limit: { type: "integer" } } }, outputSchema: { type: "object", properties: { thread: { type: "object" }, items: { type: "array" } } } },
+      { name: "mcp__t3-code__t3_project_delete", description: "Delete project.", parameters: { type: "object", required: ["projectId"], properties: { projectId: { type: "string" } } } },
+      { name: "mcp__cua__screenshot", description: "Take screenshot.", parameters: { type: "object", properties: {} } },
+      { name: "mcp__secret__hidden_op", description: "Hidden op.", parameters: { type: "object", properties: {} } },
+      { name: "mcp__secret__model_only_op", description: "Model only.", parameters: { type: "object", properties: {} } },
+      { name: "mcp__collide__foo-bar", description: "Dash op.", parameters: { type: "object", required: ["id"], properties: { id: { type: "string" } } } },
+      { name: "mcp__collide__foo_bar", description: "Underscore op.", parameters: { type: "object", properties: {} } },
+    ];
+    const exposureMap: Record<string, string> = {
+      codemode: "direct",
+      ask_user_question: "codemode",
+      advisor: "codemode",
+      mcp__context7__resolve_library_id: "codemode",
+      mcp__context7__query_docs: "codemode",
+      "mcp__t3-code__t3_thread_read": "deferred",
+      "mcp__t3-code__t3_project_delete": "deferred",
+      mcp__cua__screenshot: "codemode",
+      mcp__secret__hidden_op: "hidden",
+      mcp__secret__model_only_op: "model-only",
+      "mcp__collide__foo-bar": "codemode",
+      mcp__collide__foo_bar: "codemode",
+    };
+    const nsMap: Record<string, string> = {
+      mcp__context7__resolve_library_id: "mcp__context7",
+      mcp__context7__query_docs: "mcp__context7",
+      "mcp__t3-code__t3_thread_read": "mcp__t3-code",
+      "mcp__t3-code__t3_project_delete": "mcp__t3-code",
+      mcp__cua__screenshot: "mcp__cua",
+      mcp__secret__hidden_op: "mcp__secret",
+      mcp__secret__model_only_op: "mcp__secret",
+      "mcp__collide__foo-bar": "mcp__collide",
+      mcp__collide__foo_bar: "mcp__collide",
+    };
+
+    const pinnedPatterns = ["context7.*", "t3_code.t3_thread_read", "secret.*", "collide.*"];
+    const baseInput = {
+      declared: [{ name: "codemode" }],
+      callable: tools,
+      registered: tools,
+      getExposure: (name: string) => exposureMap[name],
+      getNamespace: (name: string) => nsMap[name],
+      getPromptGuidelines: () => [],
+    };
+    const unpinned = buildCodemodeLoadout(baseInput, { pinnedTools: [] });
+    const pinned = buildCodemodeLoadout(baseInput, { pinnedTools: pinnedPatterns });
+    const reversed = buildCodemodeLoadout(
+      { ...baseInput, callable: [...tools].reverse(), registered: [...tools].reverse() },
+      { pinnedTools: pinnedPatterns },
+    );
+
+    // hiddenDeclarations MUST NOT change when pinning deferred tools
+    expect(pinned.hiddenDeclarations).toEqual(unpinned.hiddenDeclarations);
+    // Byte-stable under reordering
+    expect(JSON.stringify(reversed)).toBe(JSON.stringify(pinned));
+
+    // Matched pinned tools: context7 (2), t3_thread_read (1), collide (2); NOT cua, NOT t3_project_delete, NOT hidden/model-only
+    expect(pinned.pinnedTools.map((p) => p.name)).toEqual([
+      "mcp__context7__query_docs",
+      "mcp__context7__resolve_library_id",
+      "mcp__t3-code__t3_thread_read",
+      "mcp__collide__foo-bar",
+      "mcp__collide__foo_bar",
+    ]);
+    expect(pinned.description).toContain("Controls:");
+    expect(pinned.description).toContain("advisor({ focus? }?) [terminal — seals cell]");
+    expect(pinned.description).toContain('mcp("context7"):');
+    expect(pinned.description).toContain('mcp("t3_code"):');
+    expect(pinned.description).toContain("t3_thread_read({ threadId, limit? }) -> { thread, items }");
+    expect(pinned.description).toContain('$call("foo-bar", { id })');
+    expect(pinned.description).toContain('$call("foo_bar")');
+    expect(pinned.description).not.toContain("t3_project_delete");
+    expect(pinned.description).not.toContain("screenshot");
+    expect(pinned.description).not.toContain("hidden_op");
+    expect(pinned.description).not.toContain("model_only_op");
   });
 });

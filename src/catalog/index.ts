@@ -29,6 +29,7 @@ export {
   type LoadoutBuildOptions,
   type LoadoutInput,
   type LoadoutToolInfo,
+  type PinnedToolEntry,
   type PrepareLoadoutInput,
 } from "./loadout.ts";
 export {
@@ -37,7 +38,7 @@ export {
   resolveMcpServerTools,
   type McpServerResolution,
 } from "./mcp-resolver.ts";
-export { formatJsonSchemaAsTs } from "./schema-ts.ts";
+export { formatCompactToolSignature, formatJsonSchemaAsTs, type CompactToolSignatureInput } from "./schema-ts.ts";
 export { normalizeArgsAgainstSchema } from "./schema-normalize.ts";
 export {
   describeNamespace,

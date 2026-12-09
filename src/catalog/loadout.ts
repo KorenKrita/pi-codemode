@@ -1,4 +1,5 @@
 import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
+import { formatCompactToolSignature } from "./schema-ts.ts";
 
 export interface LoadoutToolInfo {
   name: string;
@@ -49,6 +50,7 @@ export interface LoadoutBuildOptions {
   hasMcpServersSection?: boolean;
   t3IndexPrefixes?: string[];
   toolAdapters?: readonly ToolAdapterSpec[];
+  pinnedTools?: readonly string[];
 }
 
 export interface IndexedExternalTool {
@@ -57,10 +59,20 @@ export interface IndexedExternalTool {
   summary: string;
 }
 
+export interface PinnedToolEntry {
+  name: string;
+  namespace?: string;
+  method?: string;
+  callExpr: string;
+  signature: string;
+  summary: string;
+}
+
 export interface CodemodeLoadout {
   hiddenDeclarations: string[];
   description: string;
   indexedExternalTools: IndexedExternalTool[];
+  pinnedTools: PinnedToolEntry[];
   preservedGuidelines: Array<{ toolName: string; guidelines: string[] }>;
 }
 
@@ -231,6 +243,9 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
   const callableLiveNames = new Set<string>();
   const t3Prefixes = opts.t3IndexPrefixes ?? ["mcp__t3-code__"];
   const indexedExternalTools: IndexedExternalTool[] = [];
+  const externalRenderLines: string[] = [];
+  const controlRenderLines: string[] = [];
+  const shownToolNames = new Set<string>();
   const preservedGuidelines: CodemodeLoadout["preservedGuidelines"] = [];
   for (const name of [...callable.keys()].sort()) {
     const exposure = loadout.getExposure(name);
@@ -241,7 +256,28 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     const guidelines = [...new Set(loadout.getPromptGuidelines(name))];
     if (guidelines.length) preservedGuidelines.push({ toolName: name, guidelines });
 
-    if ((declared.has(name) && !hidden.has(name)) || WRAPPED_TOOLS.has(name) || terminalNames.has(scriptToolName(name))) continue;
+    if ((declared.has(name) && !hidden.has(name)) || WRAPPED_TOOLS.has(name)) continue;
+    const tool = callable.get(name)!;
+    const boundAdapter = findAdapterByTool(name, adapters);
+
+    if (terminalNames.has(scriptToolName(name))) {
+      const ctrlCall = boundAdapter?.namespace && boundAdapter.method
+        ? adapterCallKey(boundAdapter)
+        : boundAdapter?.global ?? `tools.${scriptToolName(name)}`;
+      const summary = compactFirstSentence(tool.description, 250);
+      const sig = formatCompactToolSignature({
+        toolName: name,
+        callExpr: ctrlCall,
+        parameters: tool.parameters,
+        outputSchema: tool.outputSchema,
+        adapter: boundAdapter,
+        summary,
+      });
+      controlRenderLines.push(summary ? `- ${sig}: ${summary}` : `- ${sig}`);
+      shownToolNames.add(name);
+      continue;
+    }
+
     const namespace = namespaceName(loadout.getNamespace(name));
     if (
       opts.hasMcpServersSection !== false &&
@@ -250,22 +286,48 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
       (name.startsWith("mcp__") || namespace.startsWith("mcp__"))
     ) continue;
     if (t3Prefixes.some((prefix) => name.startsWith(prefix))) continue;
-    const boundAdapter = findAdapterByTool(name, adapters);
-    const displayCall = boundAdapter?.namespace && boundAdapter.method ? adapterCallKey(boundAdapter) : scriptToolName(name);
+    const displayCall = boundAdapter?.namespace && boundAdapter.method
+      ? adapterCallKey(boundAdapter)
+      : boundAdapter?.global ?? scriptToolName(name);
+    const sigCallExpr = boundAdapter?.namespace && boundAdapter.method
+      ? adapterCallKey(boundAdapter)
+      : boundAdapter?.global ?? `tools.${scriptToolName(name)}`;
+    const summary = compactFirstSentence(tool.description, 250);
     indexedExternalTools.push({
       name,
       scriptName: displayCall,
-      summary: compactFirstSentence(callable.get(name)?.description, 250),
+      summary,
     });
+    const sig = formatCompactToolSignature({
+      toolName: name,
+      callExpr: sigCallExpr,
+      parameters: tool.parameters,
+      outputSchema: tool.outputSchema,
+      adapter: boundAdapter,
+      summary,
+    });
+    externalRenderLines.push(summary ? `- ${sig}: ${summary}` : `- ${sig}`);
+    shownToolNames.add(name);
   }
 
+  const pinnedTools = resolvePinnedTools(
+    opts.pinnedTools ?? [],
+    callable,
+    declared,
+    hidden,
+    shownToolNames,
+    loadout,
+  );
+
   const sections = [buildCoreCodemodeDescription(callableLiveNames, adapters)];
-  if (indexedExternalTools.length) {
-    sections.push([
-      "External tools (tools):",
-      ...indexedExternalTools.map(({ scriptName, summary }) =>
-        summary ? `- ${scriptName}: ${summary}` : `- ${scriptName}`),
-    ].join("\n"));
+  if (controlRenderLines.length) {
+    sections.push(["Controls:", ...controlRenderLines].join("\n"));
+  }
+  if (externalRenderLines.length) {
+    sections.push(["External tools:", ...externalRenderLines].join("\n"));
+  }
+  if (pinnedTools.length) {
+    sections.push(formatPinnedToolsSection(pinnedTools));
   }
   if (preservedGuidelines.length) {
     sections.push([
@@ -273,5 +335,213 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
       ...preservedGuidelines.flatMap(({ toolName, guidelines }) => [`${toolName}:`, ...guidelines]),
     ].join("\n"));
   }
-  return { hiddenDeclarations: [...hidden].sort(), description: sections.join("\n\n"), indexedExternalTools, preservedGuidelines };
+  return {
+    hiddenDeclarations: [...hidden].sort(),
+    description: sections.join("\n\n"),
+    indexedExternalTools,
+    pinnedTools,
+    preservedGuidelines,
+  };
+}
+
+const PINNED_RESERVED_MCP_METHODS = new Set([
+  "$tools", "$help", "$schema", "$call", "then", "catch", "finally",
+]);
+const PINNED_VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function normToken(s: string): string {
+  return s.trim().toLowerCase().replace(/-/g, "_");
+}
+
+function extractMcpInfo(
+  toolName: string,
+  nsInfo: CatalogNamespace | undefined,
+): { shortNs: string; method: string; aliases: string[] } | undefined {
+  const rawNs = namespaceName(nsInfo);
+  if (rawNs) {
+    const server = rawNs.replace(/^mcp__/, "");
+    const prefix = `mcp__${server}__`;
+    const candidate = toolName.slice(0, prefix.length);
+    const method =
+      scriptToolName(candidate) === scriptToolName(prefix)
+        ? toolName.slice(prefix.length)
+        : toolName;
+    const aliases = typeof nsInfo === "object" && Array.isArray(nsInfo.aliases) ? [...nsInfo.aliases] : [];
+    return { shortNs: scriptToolName(server), method, aliases: [rawNs, server, ...aliases] };
+  }
+  if (toolName.startsWith("mcp__")) {
+    const sep = toolName.indexOf("__", 5);
+    if (sep > 5 && sep + 2 < toolName.length) {
+      const server = toolName.slice(5, sep);
+      const method = toolName.slice(sep + 2);
+      return { shortNs: scriptToolName(server), method, aliases: [`mcp__${server}`, server] };
+    }
+  }
+  return undefined;
+}
+
+function resolvePinnedTools(
+  patterns: readonly string[],
+  callable: ReadonlyMap<string, LoadoutToolInfo>,
+  declared: ReadonlySet<string>,
+  hidden: ReadonlySet<string>,
+  alreadyShown: ReadonlySet<string>,
+  loadout: PrepareLoadoutInput,
+): PinnedToolEntry[] {
+  if (patterns.length === 0) return [];
+
+  // Collect discoverable candidates (includes "deferred" like T3 tools; never "hidden" or "model-only")
+  const candidates: Array<{
+    tool: LoadoutToolInfo;
+    mcp?: { shortNs: string; method: string; aliases: string[] };
+  }> = [];
+  const methodsByNs = new Map<string, Set<string>>();
+
+  for (const name of [...callable.keys()].sort()) {
+    if (name === "codemode" || WRAPPED_TOOLS.has(name) || alreadyShown.has(name)) continue;
+    if (declared.has(name) && !hidden.has(name)) continue;
+    const exposure = loadout.getExposure(name);
+    if (!isDiscoverableExposure(exposure)) continue;
+    if (exposure === "direct" && !declared.has(name)) continue;
+    const tool = callable.get(name)!;
+    const mcp = extractMcpInfo(name, loadout.getNamespace(name));
+    candidates.push({ tool, mcp });
+    if (mcp) {
+      let set = methodsByNs.get(mcp.shortNs);
+      if (!set) {
+        set = new Set();
+        methodsByNs.set(mcp.shortNs, set);
+      }
+      set.add(mcp.method);
+    }
+  }
+
+  const picked = new Set<string>();
+  const entries: PinnedToolEntry[] = [];
+
+  for (const rawPattern of patterns) {
+    const pattern = rawPattern.trim();
+    if (!pattern) continue;
+    const dot = pattern.indexOf(".");
+    const matched: typeof candidates = [];
+
+    if (dot > 0) {
+      const nsQuery = normToken(pattern.slice(0, dot).replace(/^mcp__/, ""));
+      const methodQuery = pattern.slice(dot + 1).trim();
+      const isWildcard = methodQuery === "*";
+      const normMethodQuery = normToken(methodQuery);
+      for (const c of candidates) {
+        if (!c.mcp || picked.has(c.tool.name)) continue;
+        const nsMatch =
+          normToken(c.mcp.shortNs) === nsQuery ||
+          c.mcp.aliases.some((a) => normToken(a.replace(/^mcp__/, "")) === nsQuery);
+        if (!nsMatch) continue;
+        if (isWildcard || c.mcp.method === methodQuery || normToken(c.mcp.method) === normMethodQuery) {
+          matched.push(c);
+        }
+      }
+      if (isWildcard) {
+        matched.sort((a, b) => (a.mcp!.method < b.mcp!.method ? -1 : a.mcp!.method > b.mcp!.method ? 1 : 0));
+      }
+    } else {
+      const normExact = normToken(pattern);
+      for (const c of candidates) {
+        if (picked.has(c.tool.name)) continue;
+        if (c.tool.name === pattern || normToken(c.tool.name) === normExact) {
+          matched.push(c);
+        }
+      }
+    }
+
+    for (const c of matched) {
+      if (picked.has(c.tool.name)) continue;
+      picked.add(c.tool.name);
+      const summary = compactFirstSentence(c.tool.description, 200);
+      if (c.mcp) {
+        const alias = scriptToolName(c.mcp.method);
+        const nsMethods = methodsByNs.get(c.mcp.shortNs);
+        let conflictCount = 0;
+        if (nsMethods) {
+          for (const m of nsMethods) {
+            if (scriptToolName(m) === alias) conflictCount++;
+          }
+        }
+        const safeDirect =
+          conflictCount <= 1 &&
+          PINNED_VALID_IDENT_RE.test(alias) &&
+          !PINNED_RESERVED_MCP_METHODS.has(alias);
+        const callExpr = safeDirect
+          ? `mcp(${JSON.stringify(c.mcp.shortNs)}).${alias}`
+          : `mcp(${JSON.stringify(c.mcp.shortNs)}).$call(${JSON.stringify(c.mcp.method)})`;
+        const signature = formatCompactToolSignature({
+          toolName: c.tool.name,
+          callExpr: safeDirect ? alias : "$call",
+          ...(safeDirect ? {} : { exactCallMethod: c.mcp.method }),
+          parameters: c.tool.parameters,
+          outputSchema: c.tool.outputSchema,
+          summary,
+        });
+        entries.push({
+          name: c.tool.name,
+          namespace: c.mcp.shortNs,
+          method: c.mcp.method,
+          callExpr,
+          signature,
+          summary,
+        });
+      } else {
+        const callExpr = `tools.${scriptToolName(c.tool.name)}`;
+        const signature = formatCompactToolSignature({
+          toolName: c.tool.name,
+          callExpr,
+          parameters: c.tool.parameters,
+          outputSchema: c.tool.outputSchema,
+          summary,
+        });
+        entries.push({
+          name: c.tool.name,
+          callExpr,
+          signature,
+          summary,
+        });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function formatPinnedToolsSection(entries: readonly PinnedToolEntry[]): string {
+  const mcpGroups = new Map<string, PinnedToolEntry[]>();
+  const nonMcp: PinnedToolEntry[] = [];
+  for (const e of entries) {
+    if (e.namespace) {
+      let list = mcpGroups.get(e.namespace);
+      if (!list) {
+        list = [];
+        mcpGroups.set(e.namespace, list);
+      }
+      list.push(e);
+    } else {
+      nonMcp.push(e);
+    }
+  }
+  const lines: string[] = [];
+  if (mcpGroups.size > 0) {
+    lines.push('Pinned MCP tools (call via mcp("<ns>").<method>(args)):');
+    for (const [ns, group] of mcpGroups) {
+      lines.push(`mcp(${JSON.stringify(ns)}):`);
+      for (const item of group) {
+        lines.push(item.summary ? `- ${item.signature}: ${item.summary}` : `- ${item.signature}`);
+      }
+    }
+  }
+  if (nonMcp.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push("Pinned tools:");
+    for (const item of nonMcp) {
+      lines.push(item.summary ? `- ${item.signature}: ${item.summary}` : `- ${item.signature}`);
+    }
+  }
+  return lines.join("\n");
 }

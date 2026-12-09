@@ -887,6 +887,7 @@ export class SessionController {
       hasMcpServersSection: true,
       t3IndexPrefixes,
       toolAdapters: this.config.toolAdapters,
+      pinnedTools: this.config.pinnedTools,
     });
   }
 
