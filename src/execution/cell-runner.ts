@@ -2702,7 +2702,7 @@ export class CellRunner {
           const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
           return this.deps.pageStore.read(
             String(args[0] ?? ""),
-            (args[1] as PageReadOpts | undefined) ?? {},
+            args[1] as PageReadOpts | undefined,
             vis.visibleEntryIds,
             vis.hiddenIds,
             vis.handedOffPageIds,

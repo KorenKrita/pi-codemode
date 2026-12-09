@@ -11,7 +11,8 @@ import {
   mapAdapterArgs,
   parseToolAdapters,
 } from "../src/catalog/index.ts";
-import { PageStore, collectHandedOffPageIds } from "../src/continuity/page-store.ts";
+import { PageStore,
+  type PageReadOpts, collectHandedOffPageIds } from "../src/continuity/page-store.ts";
 import { collectHiddenEntryIds } from "../src/continuity/branch-helpers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-cm-compat-"));
@@ -489,6 +490,108 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       expect(rk3.cellExec?.value).toBe(1);
     } finally {
       await c5b.shutdown();
+    }
+  });
+
+  test("A10: page() rejects non-object opts (including explicit null) and non-boolean flag values with INVALID_OPTION", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-a10-"));
+    try {
+    const store = new PageStore(join(dir, "pages"));
+    const meta = store.put('{"ok":true}\nsecond line\nthird line', { label: "sample" });
+
+    for (const badOpts of [null, 2, "offset", [], true, new Date()]) {
+      let caught: { code?: string; toolName?: string } | null = null;
+      try {
+        store.read(meta.id, badOpts as unknown as PageReadOpts);
+      } catch (err) {
+        caught = err as { code?: string; toolName?: string };
+      }
+      expect(caught?.code).toBe("INVALID_OPTION");
+      expect(caught?.toolName).toBe("page");
+    }
+
+    const badBooleanCases: Array<Record<string, unknown>> = [
+      { json: "true" },
+      { lineNumbers: 1 },
+      { grep: "second", regex: "yes" },
+      { grep: "second", literal: 0 },
+      { grep: "second", ignoreCase: "false" },
+      { grep: "second", caseSensitive: 1 },
+    ];
+    for (const badFlags of badBooleanCases) {
+      let caught: { code?: string; toolName?: string } | null = null;
+      try {
+        store.read(meta.id, badFlags as unknown as PageReadOpts);
+      } catch (err) {
+        caught = err as { code?: string; toolName?: string };
+      }
+      expect(caught?.code).toBe("INVALID_OPTION");
+      expect(caught?.toolName).toBe("page");
+    }
+
+    // Unknown extra keys remain compatible
+    const okExtra = store.read(meta.id, { offset: 1, limit: 2, customExtra: "ignored" } as unknown as PageReadOpts);
+    expect(okExtra.returnedLines).toBe(2);
+
+    // End-to-end QuickJS cell check ensuring cell-runner does not swallow explicit null via ?? {}
+    const { SessionController } = await import("../src/pi-adapters/session-controller.ts");
+    const { resolveCodemodeConfig } = await import("../src/pi-adapters/config.ts");
+    const config = resolveCodemodeConfig({ codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } });
+    const ctrl = new SessionController(
+      {
+        registerTool: () => {},
+        on: () => {},
+        appendEntry: () => {},
+        sendMessage: () => {},
+        getActiveTools: () => [],
+        setActiveTools: () => {},
+      } as any,
+      config,
+    );
+    const ctx: any = {
+      cwd: dir,
+      tools: [],
+      sessionManager: {
+        getSessionId: () => "sess-a10",
+        getLeafId: () => "root",
+        getEntries: () => [],
+        getBranch: () => [],
+      },
+    };
+    try {
+      const res = await ctrl.executeCodemodeCall(
+        "call-a10",
+        `
+        const p = await page.put("alpha\\nbeta", "doc");
+        const checkErr = async (fn) => {
+          try { await fn(); return "NO_ERROR"; } catch (e) { return e.code; }
+        };
+        return {
+          nullErr: await checkErr(() => page(p.id, null)),
+          numErr: await checkErr(() => page(p.id, 2)),
+          arrErr: await checkErr(() => page(p.id, [])),
+          boolErr: await checkErr(() => page(p.id, { lineNumbers: "yes" })),
+          undefOk: (await page(p.id)).returnedLines,
+          undefExplicitOk: (await page(p.id, undefined)).returnedLines,
+        };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(res.ok, res.text).toBe(true);
+      expect(res.cellExec?.value).toEqual({
+        nullErr: "INVALID_OPTION",
+        numErr: "INVALID_OPTION",
+        arrErr: "INVALID_OPTION",
+        boolErr: "INVALID_OPTION",
+        undefOk: 2,
+        undefExplicitOk: 2,
+      });
+    } finally {
+      await ctrl.shutdown();
+    }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

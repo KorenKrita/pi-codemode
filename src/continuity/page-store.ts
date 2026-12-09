@@ -349,12 +349,26 @@ export class PageStore {
 
   read(
     idOrRef: string,
-    opts: PageReadOpts = {},
+    rawOpts?: PageReadOpts,
     visibleEntryIds: ReadonlySet<string> | null = null,
     hiddenIds: ReadonlySet<string> = new Set(),
     handedOffPageIds?: ReadonlySet<string>,
     activeCallId?: string | null,
   ): PageReadResult {
+    if (rawOpts !== undefined) {
+      const proto = rawOpts !== null && typeof rawOpts === "object" ? Object.getPrototypeOf(rawOpts) : undefined;
+      if (rawOpts === null || typeof rawOpts !== "object" || Array.isArray(rawOpts) || (proto !== Object.prototype && proto !== null)) {
+        const got = rawOpts === null ? "null" : Array.isArray(rawOpts) ? "array" : typeof rawOpts;
+        throw invalidPageOption(`options must be a plain object (got ${got})`);
+      }
+      const recOpts = rawOpts as Record<string, unknown>;
+      for (const flag of ["json", "lineNumbers", "regex", "literal", "ignoreCase", "caseSensitive"] as const) {
+        if (recOpts[flag] !== undefined && typeof recOpts[flag] !== "boolean") {
+          throw invalidPageOption(`${flag} must be a boolean (got ${JSON.stringify(recOpts[flag])})`);
+        }
+      }
+    }
+    const opts: PageReadOpts = rawOpts ?? {};
     const id = normalizePageId(idOrRef);
     const rec = this.loadRecord(id);
     if (!rec || !this.isVisible(rec, visibleEntryIds, hiddenIds, handedOffPageIds, activeCallId)) {
