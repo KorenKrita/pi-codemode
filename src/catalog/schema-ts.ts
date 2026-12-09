@@ -55,10 +55,66 @@ function compactComment(value: string, maxLen = 100): string {
   return `${cut.replace(/[,:;(\s-]+$/, "")}…`;
 }
 
+function isConstraintOnlyBranch(option: unknown): boolean {
+  const rec = record(option);
+  if (!rec) return false;
+  return (
+    rec.type === undefined &&
+    rec.properties === undefined &&
+    rec.additionalProperties === undefined &&
+    rec.patternProperties === undefined &&
+    rec.enum === undefined &&
+    !Object.hasOwn(rec, "const") &&
+    rec.items === undefined &&
+    rec.prefixItems === undefined &&
+    rec.anyOf === undefined &&
+    rec.oneOf === undefined &&
+    rec.allOf === undefined
+  );
+}
+
+function summarizeRequiredAlternatives(alternatives: unknown[], kind: "anyOf" | "oneOf"): string | null {
+  const groups: string[] = [];
+  for (const alt of alternatives) {
+    const rec = record(alt);
+    if (!rec || !Array.isArray(rec.required)) return null;
+    const reqs = rec.required.filter((k): k is string => typeof k === "string" && k.length > 0);
+    if (reqs.length === 0) return null;
+    groups.push(reqs.length === 1 ? reqs[0]! : `(${reqs.join(" & ")})`);
+  }
+  if (groups.length === 0) return null;
+  const prefix = kind === "oneOf" ? "Requires exactly one of" : "Requires at least one of";
+  return `${prefix}: ${groups.join(" | ")}`;
+}
+
+function mergeParentObjectIntoBranch(
+  parent: Record<string, unknown>,
+  option: unknown,
+): unknown {
+  const opt = record(option);
+  if (!opt) return option;
+  if (opt.type !== undefined && opt.type !== "object") return option;
+  const parentProps = record(parent.properties) ?? {};
+  const branchProps = record(opt.properties) ?? {};
+  const parentReq = Array.isArray(parent.required) ? parent.required.filter((k): k is string => typeof k === "string") : [];
+  const branchReq = Array.isArray(opt.required) ? opt.required.filter((k): k is string => typeof k === "string") : [];
+  const mergedReq = [...new Set([...parentReq, ...branchReq])];
+  return {
+    ...opt,
+    type: opt.type ?? parent.type ?? "object",
+    properties: { ...parentProps, ...branchProps },
+    ...(mergedReq.length > 0 ? { required: mergedReq } : {}),
+    ...(opt.additionalProperties === undefined && parent.additionalProperties !== undefined
+      ? { additionalProperties: parent.additionalProperties }
+      : {}),
+  };
+}
+
 function renderObject(
   schema: Record<string, unknown>,
   depth: number,
   commentMode: "all" | "compact" | "opaque" | "none",
+  constraintNote?: string | null,
 ): string {
   const properties = record(schema.properties) ?? {};
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
@@ -76,7 +132,11 @@ function renderObject(
     return `Record<string, ${extra === false ? "never" : render(extra, depth, commentMode)}>`;
   }
   const indent = "  ".repeat(depth + 1);
-  const lines = keys.flatMap((key) => {
+  const lines: string[] = [];
+  if (constraintNote && commentMode !== "none") {
+    lines.push(`${indent}/* ${comment(constraintNote)} */`);
+  }
+  lines.push(...keys.flatMap((key) => {
     const field = properties[key];
     const description = record(field)?.description;
     const showComment =
@@ -89,7 +149,7 @@ function renderObject(
         : []),
       `${indent}${propertyName(key)}${required.has(key) ? "" : "?"}: ${render(field, depth + 1, commentMode)};`,
     ];
-  });
+  }));
   if (extra === true) {
     lines.push(`${indent}[key: string]: unknown;`);
   } else if (record(extra)) {
@@ -150,7 +210,22 @@ function render(value: unknown, depth: number, commentMode: "all" | "compact" | 
   if (Object.hasOwn(schema, "const")) return literal(schema.const);
   if (Array.isArray(schema.enum)) return renderEnum(schema.enum);
   const alternatives = schema.anyOf ?? schema.oneOf;
-  if (Array.isArray(alternatives)) return union(alternatives.map((option) => render(option, depth, commentMode)));
+  if (Array.isArray(alternatives)) {
+    const parentProps = record(schema.properties);
+    const hasParentProps = Boolean(parentProps && Object.keys(parentProps).length > 0);
+    if (hasParentProps && alternatives.length > 0) {
+      if (alternatives.every(isConstraintOnlyBranch)) {
+        const kind = Array.isArray(schema.anyOf) ? "anyOf" : "oneOf";
+        return renderObject(schema, depth, commentMode, summarizeRequiredAlternatives(alternatives, kind));
+      }
+      return union(
+        alternatives.map((option) =>
+          render(mergeParentObjectIntoBranch(schema, option), depth, commentMode),
+        ),
+      );
+    }
+    return union(alternatives.map((option) => render(option, depth, commentMode)));
+  }
   if (Array.isArray(schema.allOf)) {
     const types = schema.allOf.map((part) => render(part, depth, commentMode));
     if (types.includes("never")) return "never";

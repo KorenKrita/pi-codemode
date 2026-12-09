@@ -259,6 +259,45 @@ declare const tools: {
     expect(formatJsonSchemaAsTs("arr", "", { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } })).toContain("Array<string | null>");
     expect(formatJsonSchemaAsTs("empty", "", false)).toContain("args: never");
     expect(formatJsonSchemaAsTs("unknownTool", "", undefined)).toContain("args: unknown");
+
+    // Object schema with constraint-only anyOf (e.g. codex_research) must render properties instead of collapsing to unknown
+    const anyOfReqTs = formatJsonSchemaAsTs("codex_research", "Live web research", {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        search_query: {
+          type: "array",
+          description: "Search queries to execute",
+          items: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+        },
+        open: {
+          type: "array",
+          items: { type: "object", properties: { ref_id: { type: "string" } }, required: ["ref_id"] },
+        },
+        structured: { type: "boolean" },
+      },
+      anyOf: [{ required: ["search_query"] }, { required: ["open"] }],
+    });
+    expect(anyOfReqTs).not.toContain("args: unknown");
+    expect(anyOfReqTs).toContain("search_query?: Array<{");
+    expect(anyOfReqTs).toContain("open?: Array<{");
+    expect(anyOfReqTs).toContain("structured?: boolean;");
+    expect(anyOfReqTs).toContain("search_query");
+
+    // Object schema with shared parent properties + branch-specific properties merges parent properties into each branch
+    const mixedAnyOfTs = formatJsonSchemaAsTs("mixed_action", "", {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+      anyOf: [
+        { properties: { mode: { const: "a" }, count: { type: "number" } }, required: ["mode", "count"] },
+        { properties: { mode: { const: "b" } }, required: ["mode"] },
+      ],
+    });
+    expect(mixedAnyOfTs).toContain("id: string;");
+    expect(mixedAnyOfTs).toContain('mode: "a";');
+    expect(mixedAnyOfTs).toContain("count: number;");
+    expect(mixedAnyOfTs).toContain('mode: "b";');
   });
 
   test("lists and documents topics, globals, tools, namespaces, and kept helpers", () => {
