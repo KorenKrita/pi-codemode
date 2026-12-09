@@ -266,7 +266,7 @@ function buildStateTopic(snapshot: CatalogSnapshot): string {
     "- await sleep(ms) (0..2147483647); await recycle() (resets VM globals, bindings & _ after this cell and appends a recycle notice to cell output; branch-kept helpers & store survive).",
     ...(barrierLines.length > 0
       ? [
-          "Barrier controls (run mid-cell, latch sibling tool calls, optionally clear prior VM state, and isolate post-barrier output/errors onto the new branch):",
+          "Barrier controls (run mid-cell, clear or preserve prior VM bindings per adapter, and isolate post-barrier output/errors onto the new branch):",
           ...barrierLines,
         ]
       : []),
