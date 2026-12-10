@@ -138,7 +138,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
   const readParams = tagParams(READ_PARAMS);
   const writeParams = tagParams(WRITE_PARAMS);
   const editParams = tagParams(EDIT_PARAMS);
-  // 1. Raw `read` override with outputSchema + readOnlyHint (fail-closed in CellRunner)
+  // 1. Raw `read` override with structuredContent + readOnlyHint (fail-closed in CellRunner)
   pi.registerTool({
     name: "read",
     label: "Read",
