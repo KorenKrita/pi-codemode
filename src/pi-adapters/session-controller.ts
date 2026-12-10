@@ -1249,10 +1249,27 @@ export class SessionController {
 
     // Check batch latch BEFORE even lazily booting the VM!
     if (assistantEntryId && this.batchLatch.checkSibling(assistantEntryId, toolCallId)) {
+      const skippedText = "skipped: control request pending";
+      this.telemetry.record(
+        {
+          event: "cell_summary",
+          ok: true,
+          skippedByLatch: true,
+          elapsedMs: 0,
+          nestedCallCount: 0,
+          outputChars: skippedText.length,
+          truncated: false,
+          lintWarningCount: 0,
+          discardedBindingsCount: 0,
+          argRepairCount: 0,
+          jobPending: false,
+        },
+        this.buildTelemetryContext(ctx, toolCallId),
+      );
       return {
         ok: true,
         skippedByLatch: true,
-        text: "skipped: control request pending",
+        text: skippedText,
         images: [],
         ledger: [],
         outputs: [],

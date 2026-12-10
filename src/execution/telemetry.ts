@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
-import { redactLedgerDetail } from "./ledger.ts";
+import { redactLedgerDetail, redactStructuredValue } from "./ledger.ts";
 
 export interface TelemetryConfig {
   enabled: boolean;
@@ -144,23 +144,25 @@ function sanitizeString(value: string, maxChars: number): string {
 
 export function sanitizeTelemetryJson(value: unknown, maxChars: number): string {
   try {
-    return redactLedgerDetail(JSON.stringify(value), maxChars);
+    const clean = redactStructuredValue(value);
+    return redactLedgerDetail(JSON.stringify(clean), maxChars);
   } catch {
     return redactLedgerDetail(String(value), maxChars);
   }
 }
 
 function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
+  const cap = (limit: number) => Math.min(limit, maxChars);
   switch (ev.event) {
     case "arg_repair":
       return {
         ...ev,
-        validationError: sanitizeString(ev.validationError, Math.min(400, maxChars)),
+        validationError: sanitizeString(ev.validationError, cap(400)),
         rawArgs: sanitizeString(ev.rawArgs, maxChars),
-        ...(ev.rejectReason !== undefined ? { rejectReason: sanitizeString(ev.rejectReason, 300) } : {}),
+        ...(ev.rejectReason !== undefined ? { rejectReason: sanitizeString(ev.rejectReason, cap(300)) } : {}),
         ...(ev.repairedArgs !== undefined ? { repairedArgs: sanitizeString(ev.repairedArgs, maxChars) } : {}),
-        ...(ev.changes !== undefined ? { changes: ev.changes.map((c) => sanitizeString(c, 200)) } : {}),
-        ...(ev.replayErrorHead !== undefined ? { replayErrorHead: sanitizeString(ev.replayErrorHead, 300) } : {}),
+        ...(ev.changes !== undefined ? { changes: ev.changes.map((c) => sanitizeString(c, cap(200))) } : {}),
+        ...(ev.replayErrorHead !== undefined ? { replayErrorHead: sanitizeString(ev.replayErrorHead, cap(300)) } : {}),
       };
     case "schema_normalize":
       return {
@@ -171,29 +173,29 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
     case "cell_summary":
       return {
         ...ev,
-        ...(ev.errorHead !== undefined ? { errorHead: sanitizeString(ev.errorHead, 240) } : {}),
-        ...(ev.lintWarnings ? { lintWarnings: ev.lintWarnings.slice(0, 10).map((w) => sanitizeString(w, 160)) } : {}),
+        ...(ev.errorHead !== undefined ? { errorHead: sanitizeString(ev.errorHead, cap(240)) } : {}),
+        ...(ev.lintWarnings ? { lintWarnings: ev.lintWarnings.slice(0, 10).map((w) => sanitizeString(w, cap(160))) } : {}),
       };
     case "tool_failure":
       return {
         ...ev,
-        errorHead: sanitizeString(ev.errorHead, 300),
+        errorHead: sanitizeString(ev.errorHead, cap(300)),
       };
     case "discovery_lookup":
       return {
         ...ev,
-        ...(ev.target !== undefined ? { target: sanitizeString(ev.target, 200) } : {}),
+        ...(ev.target !== undefined ? { target: sanitizeString(ev.target, cap(200)) } : {}),
       };
     case "runtime_lifecycle":
       return {
         ...ev,
-        ...(ev.detail !== undefined ? { detail: sanitizeString(ev.detail, 300) } : {}),
-        ...(ev.reason !== undefined ? { reason: sanitizeString(ev.reason, 200) } : {}),
+        ...(ev.detail !== undefined ? { detail: sanitizeString(ev.detail, cap(300)) } : {}),
+        ...(ev.reason !== undefined ? { reason: sanitizeString(ev.reason, cap(200)) } : {}),
       };
     case "ephemeral_vm_view":
       return {
         ...ev,
-        viewText: sanitizeString(ev.viewText, Math.max(maxChars, 2_000)),
+        viewText: sanitizeString(ev.viewText, cap(2_000)),
       };
   }
 }

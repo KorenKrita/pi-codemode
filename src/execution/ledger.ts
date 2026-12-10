@@ -39,18 +39,25 @@ export interface EffectLedgerEntry {
 
 const MAX_DETAIL_CHARS = 300;
 const SECRET_KEY_GROUP =
-  "\\b(?:[A-Za-z0-9_-]{0,32}(?:api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|secret|password|passwd|credential|authorization)|(?:auth[_-]?|access[_-]?|refresh[_-]?|id[_-]?)?token)\\b";
+  "\\b(?:[A-Za-z0-9_-]{0,32}(?:api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|secret|password|passwd|passphrase|private[_-]?key|credential|authorization)|(?:auth[_-]?|access[_-]?|refresh[_-]?|id[_-]?)?token|pwd)\\b";
+const SECRET_KEY_NAME_RE = new RegExp(`^${SECRET_KEY_GROUP}$`, "i");
 const SECRET_PATTERNS = [
   /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
   /(basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   /(sk-[A-Za-z0-9_-]{12,})/g,
   /(ghp_[A-Za-z0-9]{16,})/g,
+  // JSON-escaped quoted values inside serialized diagnostic strings (e.g. \"password\": \"j7Q\").
+  new RegExp(`((?:\\\\")?${SECRET_KEY_GROUP}(?:\\\\")?[ \\t]*[:=][ \\t]*\\\\")((?:(?!\\\\")[^\\r\\n]){1,})`, "gi"),
   // Quoted values (e.g. JSON "password": "abc" or "blue \"green\"") redact the entire quoted string including short passwords.
   new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)[ \\t]*[:=][ \\t]*")((?:[^"\\\\\\r\\n]|\\\\.){1,})`, "gi"),
   new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)[ \\t]*[:=][ \\t]*')((?:[^'\\\\\\r\\n]|\\\\.){1,})`, "gi"),
   // Unquoted values stop at whitespace or delimiters and never cross line boundaries.
   new RegExp(`(${SECRET_KEY_GROUP}[ \\t]*[:=][ \\t]*)([^\\s"',}]{1,})`, "gi"),
 ];
+
+export function isSensitiveKeyName(key: string): boolean {
+  return SECRET_KEY_NAME_RE.test(key.trim());
+}
 
 /** Keep UTF-16 column offsets without returning half of a surrogate pair. */
 export function sliceCodePointsAtOffsets(text: string, start: number, end: number): string {
@@ -72,6 +79,103 @@ export function redactLedgerDetail(raw: string, maxChars = MAX_DETAIL_CHARS): st
     return `${sliceCodePointsAtOffsets(out, 0, Math.max(0, maxChars - 3))}...`;
   }
   return out;
+}
+
+export function redactTextWithSecrets(raw: string, secretValues: ReadonlySet<string>, maxChars = MAX_DETAIL_CHARS): string {
+  let out = redactLedgerDetail(raw, Number.MAX_SAFE_INTEGER);
+  if (secretValues.size > 0) {
+    const sorted = Array.from(secretValues).filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
+    for (const secret of sorted) {
+      if (out.includes(secret)) out = out.replaceAll(secret, "[REDACTED]");
+      const jsonEsc = JSON.stringify(secret).slice(1, -1);
+      if (jsonEsc !== secret && out.includes(jsonEsc)) out = out.replaceAll(jsonEsc, "[REDACTED]");
+    }
+  }
+  if (out.length > maxChars) {
+    return `${sliceCodePointsAtOffsets(out, 0, Math.max(0, maxChars - 3))}...`;
+  }
+  return out;
+}
+
+function collectNonSensitiveKeys(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 10 || !value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectNonSensitiveKeys(item, out, depth + 1);
+    return;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!isSensitiveKeyName(k)) out.add(k);
+    collectNonSensitiveKeys(v, out, depth + 1);
+  }
+}
+
+export function redactStructuredValue(
+  value: unknown,
+  opts?: {
+    secretValuesOut?: Set<string>;
+    extraSecretValues?: ReadonlySet<string>;
+    nonSensitiveKeepKeys?: ReadonlySet<string>;
+  },
+  depth = 0,
+): unknown {
+  if (depth > 12 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return redactLedgerDetail(value, Number.MAX_SAFE_INTEGER);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactStructuredValue(item, opts, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const sensitiveByKey = isSensitiveKeyName(k);
+      const sensitiveByAlias =
+        !sensitiveByKey &&
+        typeof v === "string" &&
+        v.length > 0 &&
+        Boolean(opts?.extraSecretValues?.has(v)) &&
+        !opts?.nonSensitiveKeepKeys?.has(k);
+      if (sensitiveByKey || sensitiveByAlias) {
+        if (typeof v === "string" && v.length > 0) opts?.secretValuesOut?.add(v);
+        out[k] = typeof v === "object" && v !== null ? redactStructuredValue(v, opts, depth + 1) : "[REDACTED]";
+      } else {
+        out[k] = redactStructuredValue(v, opts, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function redactArgRepairPair(
+  rawArgs: unknown,
+  repairedArgs: unknown,
+  maxChars = 400,
+): { rawSummary: string; repairedSummary?: string; secretValues: Set<string> } {
+  const secretValues = new Set<string>();
+  const nonSensitiveRepairedKeys = new Set<string>();
+  let repairedSummary: string | undefined;
+  if (repairedArgs !== undefined) {
+    collectNonSensitiveKeys(repairedArgs, nonSensitiveRepairedKeys);
+    const cleanRepaired = redactStructuredValue(repairedArgs, { secretValuesOut: secretValues });
+    try {
+      repairedSummary = redactTextWithSecrets(JSON.stringify(cleanRepaired), secretValues, maxChars);
+    } catch {
+      repairedSummary = redactTextWithSecrets(String(repairedArgs), secretValues, maxChars);
+    }
+  }
+  const cleanRaw = redactStructuredValue(rawArgs, {
+    secretValuesOut: secretValues,
+    extraSecretValues: secretValues,
+    nonSensitiveKeepKeys: nonSensitiveRepairedKeys,
+  });
+  let rawSummary: string;
+  try {
+    rawSummary = redactTextWithSecrets(JSON.stringify(cleanRaw), secretValues, maxChars);
+  } catch {
+    rawSummary = redactTextWithSecrets(String(rawArgs), secretValues, maxChars);
+  }
+  return { rawSummary, ...(repairedSummary !== undefined ? { repairedSummary } : {}), secretValues };
 }
 
 export interface StartEffectInput {

@@ -1,7 +1,9 @@
 export {
   EffectLedger,
   classifyImmediateToolError,
+  redactArgRepairPair,
   redactLedgerDetail,
+  redactTextWithSecrets,
   formatLedgerEntries,
   formatVerifiedEffectsBlock,
   type EffectLedgerEntry,

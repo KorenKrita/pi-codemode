@@ -286,9 +286,11 @@ function extractLeaves(
       }
       return;
     }
+    const arrayBase = arrayGroup || (parentPath ? `${parentPath}.${key}` : key || "$");
     for (let idx = 0; idx < value.length; idx++) {
       const item = value[idx];
-      const nextGroup = fromArray ? `${arrayGroup}[${idx}]` : arrayGroup;
+      const isGroupedContainer = Array.isArray(item) || (item !== null && typeof item === "object" && value.length > 1);
+      const nextGroup = isGroupedContainer ? `${arrayBase}[${idx}]` : arrayGroup;
       extractLeaves(item, key, parentPath, true, nextGroup, out, expandJsonStrings, depth + 1);
     }
     return;
@@ -303,7 +305,7 @@ function extractLeaves(
     }
     const nextParent = depth === 0 ? "" : parentPath ? `${parentPath}.${key}` : key;
     for (const [k, v] of entries) {
-      extractLeaves(v, k, nextParent, false, "", out, expandJsonStrings, depth + 1);
+      extractLeaves(v, k, nextParent, false, arrayGroup, out, expandJsonStrings, depth + 1);
     }
   }
 }
@@ -466,17 +468,22 @@ function nonBooleanLeavesMatch(
     return a === EMPTY_OBJECT_SENTINEL && b === EMPTY_OBJECT_SENTINEL;
   }
 
-  // 1. Exact value preservation or lossless string <-> number coercion
-  if (isSameNormalizedValue(a, b)) return true;
-
-  // 2. Explicit lossless time-unit conversion (only when BOTH keys declare explicit time units)
-  if (typeof a === "number" && typeof b === "number") {
-    const inUnit = detectTimeUnitMs(inLeaf.key);
-    const outUnit = detectTimeUnitMs(outLeaf.key);
-    if (inUnit !== null && outUnit !== null && inUnit !== outUnit) {
-      if (a * inUnit === b * outUnit) return true;
+  // 1. Explicit lossless time-unit conversion BEFORE numeric equality:
+  // when source and target keys declare different known time units (e.g. windowMs -> windowSeconds),
+  // an unscaled identical number (15000 -> 15000) changes the duration and must be rejected.
+  const inUnit = detectTimeUnitMs(inLeaf.key);
+  const outUnit = detectTimeUnitMs(outLeaf.key);
+  if (inUnit !== null && outUnit !== null && inUnit !== outUnit) {
+    const na = typeof a === "number" ? a : typeof a === "string" && /^-?\d+(?:\.\d+)?$/.test(a.trim()) ? Number(a.trim()) : NaN;
+    const nb = typeof b === "number" ? b : typeof b === "string" && /^-?\d+(?:\.\d+)?$/.test(b.trim()) ? Number(b.trim()) : NaN;
+    if (Number.isFinite(na) && Number.isFinite(nb)) {
+      return na * inUnit === nb * outUnit;
     }
+    return false;
   }
+
+  // 2. Exact value preservation or lossless string <-> number coercion
+  if (isSameNormalizedValue(a, b)) return true;
 
   // 3. Unambiguous enum abbreviation expansion (e.g. "asc" -> "ascending", case-insensitive prefix match)
   if (typeof a === "string" && typeof b === "string") {
@@ -581,10 +588,23 @@ function runConservationCheck(
       for (const preferSameKey of [true, false]) {
         for (let i = 0; i < inLeaves.length; i++) {
           if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
-          if (preferSameKey && inLeaves[i]!.key !== outLeaf.key) continue;
-          if (booleanLeavesMatch(inLeaves[i]!, outLeaf, inBoolKeys, outBoolKeys)) {
+          const inLeaf = inLeaves[i]!;
+          if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
+          if (inLeaf.arrayGroup || outLeaf.arrayGroup) {
+            if (!inLeaf.arrayGroup || !outLeaf.arrayGroup) continue;
+            const prevOut = inGroupToOutGroup.get(inLeaf.arrayGroup);
+            const prevIn = outGroupToInGroup.get(outLeaf.arrayGroup);
+            if ((prevOut !== undefined && prevOut !== outLeaf.arrayGroup) || (prevIn !== undefined && prevIn !== inLeaf.arrayGroup)) {
+              continue;
+            }
+          }
+          if (booleanLeavesMatch(inLeaf, outLeaf, inBoolKeys, outBoolKeys)) {
             matchedIdx = i;
             inConsumed[i] = true;
+            if (inLeaf.arrayGroup && outLeaf.arrayGroup) {
+              inGroupToOutGroup.set(inLeaf.arrayGroup, outLeaf.arrayGroup);
+              outGroupToInGroup.set(outLeaf.arrayGroup, inLeaf.arrayGroup);
+            }
             break;
           }
         }
@@ -1005,16 +1025,24 @@ function isPathErrored(fieldPath: string, erroredPaths: ReadonlySet<string>): bo
   return false;
 }
 
+interface FoldedPlaceholderMeta {
+  value: string;
+  path: string;
+  key: string;
+}
+
+const FOLDED_PLACEHOLDER_PREFIX = "__CM_FOLDED_STRING_";
+
 function foldLongStringsForRepair(
   rawArgs: unknown,
   untrimmedError: string,
   rawArgsStr: string,
-): { foldedArgs: unknown; placeholders: Map<string, string> } {
+): { foldedArgs: unknown; placeholders: Map<string, FoldedPlaceholderMeta> } {
   const erroredPaths = extractErroredPaths(untrimmedError);
-  const placeholders = new Map<string, string>();
+  const placeholders = new Map<string, FoldedPlaceholderMeta>();
   let nextIdx = 0;
 
-  const walk = (value: unknown, path: string, depth: number): unknown => {
+  const walk = (value: unknown, path: string, key: string, depth: number): unknown => {
     if (depth > 12 || value === null || value === undefined) return value;
     if (typeof value === "string") {
       if (
@@ -1022,49 +1050,118 @@ function foldLongStringsForRepair(
         !isPathErrored(path, erroredPaths) &&
         tryParseJsonContainer(value) === undefined
       ) {
-        let token = `__CM_FOLDED_STRING_${nextIdx++}__`;
-        while (rawArgsStr.includes(token)) token = `__CM_FOLDED_STRING_${nextIdx++}__`;
-        placeholders.set(token, value);
+        let token = `${FOLDED_PLACEHOLDER_PREFIX}${nextIdx++}__`;
+        while (rawArgsStr.includes(token)) token = `${FOLDED_PLACEHOLDER_PREFIX}${nextIdx++}__`;
+        placeholders.set(token, { value, path, key });
         return token;
       }
       return value;
     }
     if (Array.isArray(value)) {
-      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), depth + 1));
+      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), key, depth + 1));
     }
     if (typeof value === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = walk(v, path ? `${path}.${k}` : k, depth + 1);
+        out[k] = walk(v, path ? `${path}.${k}` : k, k, depth + 1);
       }
       return out;
     }
     return value;
   };
 
-  return { foldedArgs: walk(rawArgs, "", 0), placeholders };
+  return { foldedArgs: walk(rawArgs, "", "", 0), placeholders };
+}
+
+function collectExistingValuePaths(value: unknown, path = "", out = new Set<string>(), depth = 0): Set<string> {
+  if (depth > 12 || value === null || value === undefined) return out;
+  if (path) out.add(path);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      collectExistingValuePaths(value[i], path ? `${path}.${i}` : String(i), out, depth + 1);
+    }
+  } else if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      collectExistingValuePaths(v, path ? `${path}.${k}` : k, out, depth + 1);
+    }
+  }
+  return out;
 }
 
 function restoreFoldedStrings(
-  value: unknown,
-  placeholders: ReadonlyMap<string, string>,
-  depth = 0,
-): unknown {
-  if (depth > 12 || value === null || value === undefined) return value;
-  if (typeof value === "string") {
-    return placeholders.get(value) ?? value;
+  rootValue: unknown,
+  placeholders: ReadonlyMap<string, FoldedPlaceholderMeta>,
+  rawArgs: unknown,
+): { ok: true; value: unknown } | { ok: false; reason: string } {
+  const foldedPaths = new Set<string>();
+  for (const meta of placeholders.values()) {
+    foldedPaths.add(meta.path);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => restoreFoldedStrings(item, placeholders, depth + 1));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[placeholders.get(k) ?? k] = restoreFoldedStrings(v, placeholders, depth + 1);
+  const rawPaths = collectExistingValuePaths(rawArgs);
+  const candidatePaths = collectExistingValuePaths(rootValue);
+  const usedTokens = new Set<string>();
+  let failureReason: string | null = null;
+
+  const walk = (value: unknown, path: string, key: string, depth: number): unknown => {
+    if (failureReason || depth > 12 || value === null || value === undefined) return value;
+    if (typeof value === "string") {
+      const meta = placeholders.get(value);
+      if (meta) {
+        if (usedTokens.has(value)) {
+          failureReason = `folded placeholder ${value} reused multiple times`;
+          return value;
+        }
+        if (path !== meta.path) {
+          if (foldedPaths.has(path)) {
+            failureReason = `folded placeholder swapped into another folded field "${path}" (expected "${meta.path}")`;
+            return value;
+          }
+          if (candidatePaths.has(meta.path)) {
+            failureReason = `folded placeholder moved away from existing field "${meta.path}" to "${path}"`;
+            return value;
+          }
+          if (rawPaths.has(path)) {
+            failureReason = `folded placeholder moved into pre-existing field "${path}" (expected "${meta.path}")`;
+            return value;
+          }
+        }
+        usedTokens.add(value);
+        return meta.value;
+      }
+      for (const token of placeholders.keys()) {
+        if (value.includes(token)) {
+          failureReason = `corrupted or embedded folded placeholder at "${path || "<root>"}"`;
+          return value;
+        }
+      }
+      return value;
     }
-    return out;
+    if (Array.isArray(value)) {
+      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), key, depth + 1));
+    }
+    if (typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        for (const token of placeholders.keys()) {
+          if (k === token || k.includes(token)) {
+            failureReason = `folded placeholder moved into object key "${k}"`;
+            return out;
+          }
+        }
+        out[k] = walk(v, path ? `${path}.${k}` : k, k, depth + 1);
+        if (failureReason) return out;
+      }
+      return out;
+    }
+    return value;
+  };
+
+  const restored = walk(rootValue, "", "", 0);
+  if (failureReason) return { ok: false, reason: failureReason };
+  if (usedTokens.size !== placeholders.size) {
+    return { ok: false, reason: "one or more folded placeholders were dropped during repair" };
   }
-  return value;
+  return { ok: true, value: restored };
 }
 function makeBoundedSignal(parent: AbortSignal | undefined, timeoutMs: number): {
   signal: AbortSignal;
@@ -1255,24 +1352,25 @@ export class ArgRepairEngine {
     }
   }
 
-  private async requestRepair(
+  private prepareRepairPayload(
     meta: ArgRepairToolMeta,
     rawArgs: unknown,
     validationError: string,
-    parentSignal?: AbortSignal,
-  ): Promise<{ args: unknown; changes: string[] } | { rejectReason: string; decision: "skipped" | "rejected_by_model" | "rejected_by_conservation" | "error" }> {
+  ):
+    | { ok: true; payload: string; placeholders: Map<string, FoldedPlaceholderMeta>; rawArgs: unknown }
+    | { ok: false; rejectReason: string } {
     const schemaStr = JSON.stringify(meta.parameters ?? {});
     if (schemaStr.length > MAX_REPAIR_SCHEMA_CHARS) {
-      return { decision: "skipped", rejectReason: "tool schema too large for argument repair" };
+      return { ok: false, rejectReason: "tool schema too large for argument repair" };
     }
     let rawArgsStr: string;
     try {
       rawArgsStr = JSON.stringify(rawArgs);
     } catch {
-      return { decision: "skipped", rejectReason: "raw arguments are not JSON-serializable" };
+      return { ok: false, rejectReason: "raw arguments are not JSON-serializable" };
     }
     if (!rawArgsStr || rawArgsStr.length > MAX_RAW_ARGS_BEFORE_FOLD_CHARS) {
-      return { decision: "skipped", rejectReason: "raw arguments too large for argument repair" };
+      return { ok: false, rejectReason: "raw arguments too large for argument repair" };
     }
 
     const untrimmedError = stripValidationErrorEcho(validationError);
@@ -1282,10 +1380,10 @@ export class ArgRepairEngine {
     try {
       foldedArgsStr = JSON.stringify(foldedArgs);
     } catch {
-      return { decision: "skipped", rejectReason: "raw arguments are not JSON-serializable" };
+      return { ok: false, rejectReason: "raw arguments are not JSON-serializable" };
     }
     if (!foldedArgsStr || foldedArgsStr.length > MAX_REPAIR_ARGS_CHARS) {
-      return { decision: "skipped", rejectReason: "raw arguments too large for argument repair" };
+      return { ok: false, rejectReason: "raw arguments too large for argument repair" };
     }
 
     const payload = JSON.stringify({
@@ -1295,6 +1393,14 @@ export class ArgRepairEngine {
       rawArgs: foldedArgs,
       validationError: trimmedValidationError,
     });
+    return { ok: true, payload, placeholders, rawArgs };
+  }
+
+  private async requestRepair(
+    prepared: { payload: string; placeholders: Map<string, FoldedPlaceholderMeta>; rawArgs: unknown },
+    parentSignal?: AbortSignal,
+  ): Promise<{ args: unknown; changes: string[] } | { rejectReason: string; decision: "skipped" | "rejected_by_model" | "rejected_by_conservation" | "error" }> {
+    const { payload, placeholders } = prepared;
     const bounded = makeBoundedSignal(parentSignal, this.config.timeoutMs);
     try {
       const raw = await this.llmCaller({
@@ -1318,7 +1424,14 @@ export class ArgRepairEngine {
               : "model declined to repair",
         };
       }
-      const restoredArgs = placeholders.size > 0 ? restoreFoldedStrings(parsed.args, placeholders) : parsed.args;
+      let restoredArgs: unknown = parsed.args;
+      if (placeholders.size > 0) {
+        const restored = restoreFoldedStrings(parsed.args, placeholders, prepared.rawArgs);
+        if (!restored.ok) {
+          return { decision: "rejected_by_conservation", rejectReason: restored.reason };
+        }
+        restoredArgs = restored.value;
+      }
       const changes = Array.isArray(parsed.changes)
         ? parsed.changes
             .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
@@ -1360,11 +1473,17 @@ export class ArgRepairEngine {
       return { action: "none", decision: "skipped", ...baseMeta, elapsedMs: 0, reason: "nothing in rawArgs to repair" };
     }
 
+    // Check schema/raw/folded size bounds BEFORE launching cold LLM risk classification.
+    const preparedPayload = this.prepareRepairPayload(input.meta, input.rawArgs, input.validationError);
+    if (!preparedPayload.ok) {
+      return { action: "none", decision: "skipped", ...baseMeta, elapsedMs: 0, reason: preparedPayload.rejectReason };
+    }
+
     const staticRisk = this.resolveStaticRisk(input.meta, input.adapters);
 
     // Run repair and (if needed) tool-level risk classification in parallel so cold classification adds ~0ms wall time.
     const [repairOutcome, riskOutcome] = await Promise.all([
-      this.requestRepair(input.meta, input.rawArgs, input.validationError, input.signal),
+      this.requestRepair(preparedPayload, input.signal),
       staticRisk ? Promise.resolve(staticRisk) : this.classifyWithLlm(input.meta, input.signal),
     ]);
 

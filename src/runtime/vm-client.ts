@@ -489,7 +489,7 @@ export class VmClient {
 
   async abortCurrentCell(
     error: string,
-    opts?: { errorCode?: string; errorKind?: CellExecResult["errorKind"]; callId?: string },
+    opts?: { errorCode?: string; errorToolName?: string; errorKind?: CellExecResult["errorKind"]; callId?: string },
   ): Promise<{ aborted: boolean }> {
     if (!this.child) return { aborted: false };
     this.cachedMeta = null;
@@ -497,6 +497,7 @@ export class VmClient {
       type: "abort_cell",
       error,
       ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
+      ...(opts?.errorToolName ? { errorToolName: opts.errorToolName } : {}),
       ...(opts?.errorKind ? { errorKind: opts.errorKind } : {}),
       ...(opts?.callId ? { callId: opts.callId } : {}),
     })) as { aborted: boolean };

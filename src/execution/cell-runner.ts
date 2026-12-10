@@ -86,7 +86,9 @@ import {
   EffectLedger,
   classifyImmediateToolError,
   formatLedgerEntries,
+  redactArgRepairPair,
   redactLedgerDetail,
+  redactTextWithSecrets,
   sliceCodePointsAtOffsets,
   type EffectLedgerEntry,
   type ToolValidationHooks,
@@ -870,13 +872,15 @@ export class CellRunner {
               signal: effectiveSignal ? AbortSignal.any([effectiveSignal, cellAbort.signal]) : cellAbort.signal,
             });
             const telMax = this.deps.telemetry?.config.maxPayloadChars ?? 1_200;
-            const telRawArgs = sanitizeTelemetryJson(validationArgsSnapshot, telMax);
-            const telAfterArgs =
-              repair.repairedArgs !== undefined
-                ? sanitizeTelemetryJson(repair.repairedArgs, telMax)
-                : repair.candidateArgs !== undefined
-                  ? sanitizeTelemetryJson(repair.candidateArgs, telMax)
-                  : undefined;
+            const afterArgs = repair.repairedArgs !== undefined ? repair.repairedArgs : repair.candidateArgs;
+            const telPair = redactArgRepairPair(validationArgsSnapshot, afterArgs, telMax);
+            const telRawArgs = telPair.rawSummary;
+            const telAfterArgs = telPair.repairedSummary;
+            const safeValidationErr = redactTextWithSecrets(cls.reason ?? outcome.text, telPair.secretValues, telMax);
+            const safeTelChanges =
+              repair.changes && repair.changes.length > 0
+                ? repair.changes.map((c) => redactTextWithSecrets(c, telPair.secretValues, Math.min(200, telMax)))
+                : undefined;
             const recordRepairTel = (
               replayOutcome: "ok" | "error" | "aborted" | "not_replayed",
               replayErrorHead?: string,
@@ -884,19 +888,19 @@ export class CellRunner {
               emitTel({
                 event: "arg_repair",
                 toolName,
-                validationError: cls.reason ?? outcome.text,
+                validationError: safeValidationErr,
                 rawArgs: telRawArgs,
                 decision: repair.decision,
-                ...(repair.reason ? { rejectReason: repair.reason } : {}),
+                ...(repair.reason ? { rejectReason: redactTextWithSecrets(repair.reason, telPair.secretValues, Math.min(300, telMax)) } : {}),
                 ...(telAfterArgs !== undefined ? { repairedArgs: telAfterArgs } : {}),
-                ...(repair.changes && repair.changes.length > 0 ? { changes: repair.changes } : {}),
+                ...(safeTelChanges ? { changes: safeTelChanges } : {}),
                 ...(repair.risk ? { risk: repair.risk } : {}),
                 ...(repair.classificationSource ? { classificationSource: repair.classificationSource } : {}),
                 model: repair.model,
                 effort: repair.effort,
                 elapsedMs: repair.elapsedMs,
                 replayOutcome,
-                ...(replayErrorHead ? { replayErrorHead } : {}),
+                ...(replayErrorHead ? { replayErrorHead: redactTextWithSecrets(replayErrorHead, telPair.secretValues, Math.min(300, telMax)) } : {}),
               });
             };
             if (repair.action === "replay" && repair.repairedArgs !== undefined) {
@@ -915,9 +919,10 @@ export class CellRunner {
                 recordRepairTel("aborted", reason);
                 throw new Error(reason);
               }
-              const sentSummary = summarizeArgsRedacted(validationArgsSnapshot);
-              const usedSummary = summarizeArgsRedacted(repair.repairedArgs);
-              const safeChanges = (repair.changes ?? []).map((c) => redactLedgerDetail(c, 200));
+              const noticePair = redactArgRepairPair(validationArgsSnapshot, repair.repairedArgs, 400);
+              const sentSummary = noticePair.rawSummary;
+              const usedSummary = noticePair.repairedSummary ?? summarizeArgsRedacted(repair.repairedArgs);
+              const safeChanges = (repair.changes ?? []).map((c) => redactTextWithSecrets(c, noticePair.secretValues, 200));
               ledger.finish(effectId, {
                 status: "failed",
                 retryAdvice: "safe_retry",
@@ -940,19 +945,35 @@ export class CellRunner {
                 replayOutcome = await this.deps.nestedTools.executeTool(toolName, repair.repairedArgs, effectiveSignal);
               } catch (replayErr) {
                 const msg = replayErr instanceof Error ? replayErr.message : String(replayErr);
-                ledger.finish(replayEffectId, {
-                  status: effectiveSignal?.aborted ? "killed" : "failed",
-                  retryAdvice: effectiveSignal?.aborted ? undefined : "safe_retry",
+                const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
+                const replayEntry = ledger.finish(replayEffectId, {
+                  status: replayStatus,
+                  retryAdvice: replayStatus === "failed" ? "safe_retry" : undefined,
                   detail: msg,
                 });
-                recordRepairTel(effectiveSignal?.aborted ? "aborted" : "error", msg.split(/\r?\n/, 1)[0]);
+                const replayErrCode =
+                  replayErr && typeof replayErr === "object" && typeof (replayErr as { code?: unknown }).code === "string"
+                    ? (replayErr as { code: string }).code
+                    : classifyFileToolErrorCode(msg);
+                const replayErrHead = msg.split(/\r?\n/, 1)[0] ?? "";
+                recordRepairTel(effectiveSignal?.aborted ? "aborted" : "error", replayErrHead);
+                emitTel({
+                  event: "tool_failure",
+                  toolName,
+                  op: `${op}:repaired`,
+                  immediate: false,
+                  status: replayStatus,
+                  ...(replayErrCode ? { errorCode: replayErrCode } : {}),
+                  errorHead: replayErrHead,
+                  elapsedMs: replayEntry?.elapsedMs ?? 0,
+                });
                 const annotatedMsg = `${msg}\n\n[arg-repair attempted with: ${usedSummary}]`;
                 if (replayErr instanceof Error) {
                   const wrapped = new Error(annotatedMsg);
-                  Object.assign(wrapped, replayErr);
+                  Object.assign(wrapped, replayErr, { toolName: (replayErr as { toolName?: string }).toolName ?? toolName });
                   throw wrapped;
                 }
-                throw new Error(annotatedMsg);
+                throw Object.assign(new Error(annotatedMsg), { toolName });
               }
               if (replayOutcome.images?.length && !runOpts?.suppressImageAttach) {
                 for (const img of replayOutcome.images) images.push({ ...img, seg: initiatedSeg });
@@ -973,17 +994,33 @@ export class CellRunner {
                 return replayOutcome;
               }
               const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
-              ledger.finish(replayEffectId, {
+              const replayFailEntry = ledger.finish(replayEffectId, {
                 status: replayStatus,
                 retryAdvice: replayStatus === "failed" ? "safe_retry" : undefined,
                 detail: replayOutcome.text,
               });
-              recordRepairTel(replayStatus === "killed" ? "aborted" : "error", replayOutcome.text.split(/\r?\n/, 1)[0]);
-              throw makeStructuredOutcomeError(
+              const replayErrObj = makeStructuredOutcomeError(
                 toolName,
                 replayOutcome,
                 `${replayOutcome.text}\n\n[arg-repair attempted with: ${usedSummary}]`,
               );
+              const replayErrCode =
+                typeof (replayErrObj as unknown as { code?: unknown }).code === "string"
+                  ? (replayErrObj as unknown as { code: string }).code
+                  : undefined;
+              const replayErrHead = replayOutcome.text.split(/\r?\n/, 1)[0] ?? "";
+              recordRepairTel(replayStatus === "killed" ? "aborted" : "error", replayErrHead);
+              emitTel({
+                event: "tool_failure",
+                toolName,
+                op: `${op}:repaired`,
+                immediate: false,
+                status: replayStatus,
+                ...(replayErrCode ? { errorCode: replayErrCode } : {}),
+                errorHead: replayErrHead,
+                elapsedMs: replayFailEntry?.elapsedMs ?? 0,
+              });
+              throw replayErrObj;
             }
             recordRepairTel("not_replayed");
             if (repair.action === "suggest" && repair.repairedArgs !== undefined) {
@@ -3026,7 +3063,8 @@ export class CellRunner {
             liveCatalog(),
             args[1] != null && typeof args[1] === "object" ? (args[1] as { signatureOnly?: boolean; argsOnly?: boolean }) : undefined,
           );
-          const hitCount = typeof res === "string" && /^Tool ".+" not found/i.test(res) ? 0 : 1;
+          const hitCount =
+            typeof res === "string" && /^(?:No callable tool named|Tool ".+" not found)/i.test(res) ? 0 : 1;
           emitTel({ event: "discovery_lookup", helper: "describeTool", target: name, hitCount });
           return res;
         }
@@ -3045,7 +3083,25 @@ export class CellRunner {
               ? (args[1] as { full?: boolean; filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; structured?: boolean })
               : undefined,
           );
-          const hitCount = typeof res === "string" && /^Namespace ".+" not found|^No live MCP/i.test(res) ? 0 : undefined;
+          let hitCount: number | undefined;
+          if (res && typeof res === "object") {
+            const rec = res as { found?: unknown; matched?: unknown; tools?: unknown; namespaces?: unknown };
+            if (typeof rec.found === "boolean") {
+              hitCount = rec.found
+                ? typeof rec.matched === "number"
+                  ? rec.matched
+                  : Array.isArray(rec.tools)
+                    ? rec.tools.length
+                    : 1
+                : 0;
+            } else if (Array.isArray(rec.namespaces)) {
+              hitCount = rec.namespaces.length;
+            }
+          } else if (typeof res === "string") {
+            hitCount = /^(?:No callable MCP namespace named|Namespace ".+" not found|No live MCP|No tools matching)/i.test(res)
+              ? 0
+              : 1;
+          }
           emitTel({ event: "discovery_lookup", helper: "describeNamespace", target: ns ?? "(all)", ...(hitCount !== undefined ? { hitCount } : {}) });
           return res;
         }
@@ -3199,31 +3255,32 @@ export class CellRunner {
         protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
       });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
+      let finalErr: unknown = err;
+      if (err instanceof CellWrapError) {
+        const snippet = formatSourceSnippet(err.line, err.column, true);
+        const hintSuffix = err.hint ? `\n${err.hint}` : "";
+        if ((snippet || hintSuffix) && !err.message.includes("\n")) {
+          finalErr = new CellWrapError(`${err.message}${snippet}${hintSuffix}`, err.line, err.column, err.hint);
+        }
+      }
+      const deliveredMsg = finalErr instanceof Error ? finalErr.message : String(finalErr);
       const isWrapPhaseErr =
-        err instanceof CellWrapError || err instanceof RawBlockError || err instanceof CellOptionsError;
+        finalErr instanceof CellWrapError || finalErr instanceof RawBlockError || finalErr instanceof CellOptionsError;
       emitTel({
         event: "cell_summary",
         ok: false,
         errorKind: isWrapPhaseErr ? "wrap" : "runtime",
-        errorHead: rawMsg.split(/\r?\n/, 1)[0] ?? "",
+        errorHead: deliveredMsg.split(/\r?\n/, 1)[0] ?? "",
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledger.snapshot().length,
-        outputChars: rawMsg.length,
+        outputChars: deliveredMsg.length,
         truncated: false,
         lintWarningCount: 0,
         discardedBindingsCount: 0,
         argRepairCount: argRepairAttempts,
         jobPending: false,
       });
-      if (err instanceof CellWrapError) {
-        const snippet = formatSourceSnippet(err.line, err.column, true);
-        const hintSuffix = err.hint ? `\n${err.hint}` : "";
-        if ((snippet || hintSuffix) && !err.message.includes("\n")) {
-          throw new CellWrapError(`${err.message}${snippet}${hintSuffix}`, err.line, err.column, err.hint);
-        }
-      }
-      throw err;
+      throw finalErr;
     } finally {
       this.deps.vm.setForgetListener(undefined);
       cellAbort.abort(new Error("cell ended"));
@@ -3256,7 +3313,8 @@ export class CellRunner {
       const head = !opts.ok
         ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
         : "";
-      const effectiveErrorCode = !opts.ok ? (lastFailedErrorCode ?? cellExec.errorCode) : undefined;
+      const effectiveErrorCode = !opts.ok ? cellExec.errorCode : undefined;
+      const effectiveFailedToolName = !opts.ok ? cellExec.errorToolName : undefined;
       const bm = opts.boundMeta;
       const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
       const truncationDetail =
@@ -3268,7 +3326,7 @@ export class CellRunner {
         ok: opts.ok,
         ...(!opts.ok && cellExec.errorKind ? { errorKind: cellExec.errorKind } : {}),
         ...(!opts.ok && effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
-        ...(!opts.ok && lastFailedToolName ? { failedToolName: lastFailedToolName } : {}),
+        ...(!opts.ok && effectiveFailedToolName ? { failedToolName: effectiveFailedToolName } : {}),
         ...(head ? { errorHead: head } : {}),
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledgerEntries.length,
@@ -3297,8 +3355,9 @@ export class CellRunner {
       label: string,
       sourceCallId: string,
       seg: BarrierSegment = "pre",
+      force = false,
     ): { pageId?: string; pageHint?: string } => {
-      if (text.length <= charBudget || !this.deps.pageStore) return {};
+      if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
       const upstreamClipped =
         upstreamTruncatedSeg.has(seg) ||
         /bytes omitted|output truncated|some lines truncated|… \(truncated\)/i.test(text);
@@ -3474,37 +3533,38 @@ export class CellRunner {
             typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
           );
         }
-        if (postArgRepairs.length > 0) {
-          postSections.push(
-            `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
-          );
-        }
-        if (postSections.length === 0 && (postLedgerEntries.length > 0 || postVe !== undefined)) {
+        const postRepairBlock =
+          postArgRepairs.length > 0
+            ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`
+            : undefined;
+        if (postSections.length === 0 && !postRepairBlock && (postLedgerEntries.length > 0 || postVe !== undefined)) {
           const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
           if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         }
-        if (postSections.length > 0 || postImages.length > 0 || postPageIdSet.size > 0) {
+        if (postSections.length > 0 || postRepairBlock || postImages.length > 0 || postPageIdSet.size > 0) {
           postHasContent = true;
           if (postSections.length > 0) {
             const postDelivered = deliverBoundedSections({
               sections: postSections,
               jsonSectionIndex: postReturnSectionIndex >= 0 ? postReturnSectionIndex : postSections.length === 1 ? 0 : -1,
               singleTextPrefix: postOutText ? extractSingleTextPrefix(postOutputs, 0) : undefined,
+              preservedSuffix: postRepairBlock,
               maxOutputTokens: cellExec.maxOutputTokens,
               keepTailOnFallback: true,
-              autoPage: (fullText) =>
+              autoPage: (fullText, force) =>
                 autoPageIfNeeded(
                   fullText,
                   input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
                   `${toolCallId}:post`,
                   "post",
+                  force,
                 ),
             });
             postBoundMeta = postDelivered;
             if (postDelivered.pageId) postPageIdSet.add(postDelivered.pageId);
             postDeliveredText = postDelivered.text;
           } else {
-            postDeliveredText = "";
+            postDeliveredText = postRepairBlock ?? "";
           }
         }
       } else {
@@ -3736,12 +3796,6 @@ export class CellRunner {
           typeof cellExec.value === "string" ? cellExec.value : safeJsonStringify(cellExec.value),
         );
       }
-      const plainOkRepairs = argRepairNotices.map((n) => n.notice);
-      if (plainOkRepairs.length > 0) {
-        sections.push(
-          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainOkRepairs.map(formatArgRepairNotice).join("\n")}`,
-        );
-      }
       if (cellExec.shadowedHostGlobals && cellExec.shadowedHostGlobals.length > 0) {
         sections.push(
           `Note: cell-local variables shadowing built-in globals were not persisted: ${cellExec.shadowedHostGlobals.join(", ")}`,
@@ -3789,8 +3843,13 @@ export class CellRunner {
       if (ledgerSummary) sections.push(`Effect ledger:\n${ledgerSummary}`);
     }
 
+    const plainOkRepairs = cellExec.ok ? argRepairNotices.map((n) => n.notice) : [];
+    const plainOkRepairBlock =
+      plainOkRepairs.length > 0
+        ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainOkRepairs.map(formatArgRepairNotice).join("\n")}`
+        : undefined;
     const rawJoined = sections.join("\n\n");
-    const finalText = rawJoined || "(no output)";
+    const finalText = rawJoined || plainOkRepairBlock || "(no output)";
     let autoPageId: string | undefined;
     let deliveredText: string;
     let wasTruncated: boolean;
@@ -3800,10 +3859,11 @@ export class CellRunner {
         sections,
         jsonSectionIndex: returnSectionIndex >= 0 ? returnSectionIndex : sections.length === 1 ? 0 : -1,
         singleTextPrefix: outText ? extractSingleTextPrefix(cellExec.outputs, 0) : undefined,
+        preservedSuffix: plainOkRepairBlock,
         maxOutputTokens: cellExec.maxOutputTokens,
         keepTailOnFallback: true,
-        autoPage: (fullText) =>
-          autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId),
+        autoPage: (fullText, force) =>
+          autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId, "pre", force),
       });
       autoPageId = delivered.pageId;
       deliveredText = delivered.text;
@@ -4008,36 +4068,43 @@ function deliverBoundedSections(opts: {
   readonly sections: readonly string[];
   readonly jsonSectionIndex: number;
   readonly singleTextPrefix?: { readonly sectionIndex: number; readonly text: string };
+  readonly preservedSuffix?: string;
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
-  readonly autoPage: (fullText: string) => { pageId?: string; pageHint?: string };
+  readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string };
 }): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
-  const { sections, jsonSectionIndex, singleTextPrefix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
-  const charBudget = computeCharBudget(maxOutputTokens);
-  const fullText = sections.join("\n\n");
-  if (fullText.length <= charBudget) {
-    return { text: fullText, truncated: false, rawOutputChars: fullText.length };
+  const { sections, jsonSectionIndex, singleTextPrefix, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
+  const totalBudget = computeCharBudget(maxOutputTokens);
+  const fullBody = sections.join("\n\n");
+  const fullWithSuffix = preservedSuffix ? `${fullBody}\n\n${preservedSuffix}` : fullBody;
+  if (fullWithSuffix.length <= totalBudget) {
+    return { text: fullWithSuffix, truncated: false, rawOutputChars: fullWithSuffix.length };
   }
+
+  const suffixOverhead = preservedSuffix ? preservedSuffix.length + 2 : 0;
+  const bodyBudget = preservedSuffix ? Math.max(0, totalBudget - suffixOverhead) : totalBudget;
+  const attachSuffix = (bodyText: string): string =>
+    preservedSuffix ? `${bodyText}\n\n${preservedSuffix}` : bodyText;
 
   const candidateJson =
     jsonSectionIndex >= 0 && jsonSectionIndex < sections.length
       ? sections[jsonSectionIndex]!
       : undefined;
-  const otherChars = candidateJson !== undefined ? fullText.length - candidateJson.length : 0;
-  const remBudget = candidateJson !== undefined ? charBudget - otherChars : 0;
+  const otherChars = candidateJson !== undefined ? fullBody.length - candidateJson.length : 0;
+  const remBudget = candidateJson !== undefined ? bodyBudget - otherChars : 0;
 
   // Phase 0: lossless whitespace compaction when pretty-printing alone pushed JSON over budget.
   if (candidateJson !== undefined && remBudget >= 2 && looksLikeJsonContainer(candidateJson)) {
     const compacted = tryCompactJsonContainerLosslessly(candidateJson, remBudget);
     if (compacted !== null) {
       if (sections.length === 1) {
-        return { text: compacted, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
+        return { text: attachSuffix(compacted), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
       }
       const next = sections.slice();
       next[jsonSectionIndex] = compacted;
       const joined = next.join("\n\n");
-      if (joined.length <= charBudget) {
-        return { text: joined, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
+      if (joined.length <= bodyBudget) {
+        return { text: attachSuffix(joined), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
       }
     }
   }
@@ -4052,8 +4119,8 @@ function deliverBoundedSections(opts: {
       singleTextPrefix.sectionIndex === jsonSectionIndex &&
       sections[singleTextPrefix.sectionIndex] === singleTextPrefix.text;
     if (!isSameAsCandidate) {
-      const textOtherChars = fullText.length - singleTextPrefix.text.length;
-      const textRemBudget = charBudget - textOtherChars;
+      const textOtherChars = fullBody.length - singleTextPrefix.text.length;
+      const textRemBudget = bodyBudget - textOtherChars;
       if (textRemBudget >= 2) {
         const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, textRemBudget);
         if (compactedText !== null) {
@@ -4061,8 +4128,8 @@ function deliverBoundedSections(opts: {
           next[singleTextPrefix.sectionIndex] =
             compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
           const joined = next.join("\n\n");
-          if (joined.length <= charBudget) {
-            return { text: joined, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
+          if (joined.length <= bodyBudget) {
+            return { text: attachSuffix(joined), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
           }
         }
       }
@@ -4071,10 +4138,10 @@ function deliverBoundedSections(opts: {
         jsonSectionIndex !== singleTextPrefix.sectionIndex &&
         looksLikeJsonContainer(candidateJson)
       ) {
-        const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, charBudget - 2);
+        const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, Math.max(0, bodyBudget - 2));
         if (compactedText !== null) {
           const remaining =
-            charBudget - (fullText.length - singleTextPrefix.text.length - candidateJson.length + compactedText.length);
+            bodyBudget - (fullBody.length - singleTextPrefix.text.length - candidateJson.length + compactedText.length);
           if (remaining >= 2) {
             const compactedRet = tryCompactJsonContainerLosslessly(candidateJson, remaining);
             if (compactedRet !== null) {
@@ -4083,8 +4150,8 @@ function deliverBoundedSections(opts: {
                 compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
               next[jsonSectionIndex] = compactedRet;
               const joined = next.join("\n\n");
-              if (joined.length <= charBudget) {
-                return { text: joined, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
+              if (joined.length <= bodyBudget) {
+                return { text: attachSuffix(joined), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
               }
             }
           }
@@ -4093,15 +4160,15 @@ function deliverBoundedSections(opts: {
     }
   }
 
-  // Real truncation needed: page full output first so @pN holds the lossless text.
-  const paged = autoPage(fullText);
+  // Real truncation needed: page full body first so @pN holds the lossless text.
+  const paged = autoPage(fullBody, true);
   let fallbackReason: string | undefined;
 
   if (candidateJson !== undefined && looksLikeJsonContainer(candidateJson)) {
     if (remBudget < 64) {
       fallbackReason = "budget_too_small";
     } else {
-      const noticeBase = makeTruncNoticeBase(fullText.length, maxOutputTokens);
+      const noticeBase = makeTruncNoticeBase(fullBody.length, maxOutputTokens);
       const structured = tryBoundStructuredJson({
         jsonText: candidateJson,
         sectionBudget: remBudget,
@@ -4119,10 +4186,10 @@ function deliverBoundedSections(opts: {
                 return `${next.join("\n\n")}\n${structured.notice}`;
               })();
         return {
-          text: outText,
+          text: attachSuffix(outText),
           truncated: true,
           pageId: paged.pageId,
-          rawOutputChars: fullText.length,
+          rawOutputChars: fullWithSuffix.length,
           truncationMode: "structured",
           truncationDetail: structured.phase,
           autoPaged: Boolean(paged.pageId),
@@ -4132,13 +4199,23 @@ function deliverBoundedSections(opts: {
     }
   }
 
-  // Phase 5 fallback: existing character truncation (head/tail + pageHint).
-  const delivered = boundGuestText(fullText, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+  // Phase 5 fallback: character truncation (head/tail + pageHint), preserving critical suffix (e.g. Arg repair notices).
+  const deliveredBody = preservedSuffix
+    ? (() => {
+        const noticeBase = makeTruncNoticeBase(fullBody.length, maxOutputTokens);
+        const noticeCore = paged.pageHint ? `${noticeBase} ${paged.pageHint}` : noticeBase;
+        if (bodyBudget < noticeCore.length + 16) {
+          return noticeCore;
+        }
+        return boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+      })()
+    : boundGuestText(fullBody, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+  const delivered = attachSuffix(deliveredBody);
   return {
     text: delivered,
-    truncated: delivered !== fullText || delivered.includes("[output truncated"),
+    truncated: deliveredBody !== fullBody || delivered.includes("[output truncated"),
     pageId: paged.pageId,
-    rawOutputChars: fullText.length,
+    rawOutputChars: fullWithSuffix.length,
     truncationMode: "fallback",
     truncationDetail: fallbackReason ?? "plain_text",
     autoPaged: Boolean(paged.pageId),
@@ -4146,7 +4223,16 @@ function deliverBoundedSections(opts: {
 }
 
 function boundGuestText(text: string, maxOutputTokens?: number, keepTail = false, pageHint?: string): string {
-  const charBudget = computeCharBudget(maxOutputTokens);
+  return boundGuestTextWithBudget(text, computeCharBudget(maxOutputTokens), maxOutputTokens, keepTail, pageHint);
+}
+
+function boundGuestTextWithBudget(
+  text: string,
+  charBudget: number,
+  maxOutputTokens?: number,
+  keepTail = false,
+  pageHint?: string,
+): string {
   if (text.length <= charBudget) return text;
   const noticeBase = makeTruncNoticeBase(text.length, maxOutputTokens);
   const noticeCore = pageHint ? `${noticeBase} ${pageHint}` : noticeBase;
