@@ -59,6 +59,9 @@ function createMockPi(cwd: string, settings: Record<string, unknown> = {}) {
         name: t.name,
         description: t.description,
         parameters: t.parameters,
+        ...((t as { outputSchema?: unknown }).outputSchema !== undefined
+          ? { outputSchema: (t as { outputSchema?: unknown }).outputSchema }
+          : {}),
         exposure: "direct" as const,
         sourceInfo: { path: "/test/pi-codemode", source: "extension" as const },
       }));
@@ -4097,6 +4100,101 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsed.nulErr).toEqual({ code: "INVALID_OPTION", toolName: "bash" });
       expect(parsed.cycErr).toEqual({ code: "INVALID_OPTION", toolName: "bash" });
       expect(parsed.emptyOnlyErr).toEqual({ code: "INVALID_OPTION", toolName: "bash" });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("falls back to pi.getAllTools() outputSchema without exposing non-callable tools", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-os-fallback-"));
+    const mock = createMockPi(dir);
+    const { controller } = createPiCodemodeExtension({ settings: { codemode: { snapshots: "off" } } })(mock.pi);
+    const codemodeTool = mock.tools.get("codemode")!;
+
+    const expectedOutputSchema = {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        total: { type: "number" },
+      },
+      required: ["ok", "total"],
+    };
+
+    const origGetAllTools = mock.pi.getAllTools;
+    mock.pi.getAllTools = () =>
+      [
+        ...origGetAllTools(),
+        {
+          name: "ext_probe",
+          description: "Probe external status",
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+          outputSchema: expectedOutputSchema,
+          exposure: "direct" as const,
+          sourceInfo: { path: "/test/ext-probe", source: "extension" as const, scope: "user" as const, origin: "top-level" as const },
+        },
+        {
+          name: "hidden_only_tool",
+          description: "Hidden tool must stay invisible",
+          parameters: { type: "object", properties: {} },
+          outputSchema: { type: "object", properties: { secret: { type: "string" } } },
+          exposure: "hidden" as const,
+          sourceInfo: { path: "/test/hidden", source: "extension" as const, scope: "user" as const, origin: "top-level" as const },
+        },
+      ] as ReturnType<ExtensionAPI["getAllTools"]>;
+
+    const baseCtx = mock.makeCtx();
+    const ctx = {
+      ...baseCtx,
+      tools: [
+        ...baseCtx.tools,
+        {
+          name: "ext_probe",
+          description: "Probe external status",
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+      ],
+      async executeTool(name: string, args: unknown, opts?: { signal?: AbortSignal }) {
+        if (name === "ext_probe") {
+          return {
+            isError: true,
+            result: { content: [{ type: "text", text: 'Validation failed for tool "ext_probe":\n  - id: must be string' }] },
+          };
+        }
+        return baseCtx.executeTool(name, args, opts);
+      },
+    };
+
+    try {
+      const res = await codemodeTool.execute(
+        "os-fallback-1",
+        {
+          code: `
+            const schema = await describeTool.schema("ext_probe");
+            const desc = await describeTool("ext_probe");
+            const hasHidden = ALL_TOOLS.some((t) => t.name === "hidden_only_tool");
+            let errText = "";
+            try {
+              await tools.ext_probe({});
+            } catch (e) {
+              errText = String(e?.message ?? e);
+            }
+            return { schemaOutput: schema?.outputSchema, desc, hasHidden, errText };
+          `,
+        },
+        undefined,
+        undefined,
+        ctx as any,
+      );
+      expect((res.details as any)?.ok).toBe(true);
+      const parsed = JSON.parse((res.content[0] as any).text);
+      expect(parsed.schemaOutput).toEqual(expectedOutputSchema);
+      expect(parsed.desc).toContain("ok: boolean");
+      expect(parsed.desc).toContain("total: number");
+      expect(parsed.hasHidden).toBe(false);
+      expect(parsed.errText).toContain("Expected signature:");
+      expect(parsed.errText).toContain("ok: boolean");
+      expect(parsed.errText).toContain("total: number");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

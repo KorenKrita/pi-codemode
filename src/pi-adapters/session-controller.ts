@@ -1064,7 +1064,7 @@ export class SessionController {
           ctx.tools.find((tool) => tool.name === name) ??
           this.lastLoadout?.callable.find((tool) => tool.name === name);
         // Pi's runtime wrapper (wrapToolDefinition) omits provenance AND annotations;
-        // recover both from the registered tool inventory (`pi.getAllTools()`).
+        // recover them (and fall back for outputSchema via Pi 1.9+'s pi.getAllTools()) from the registered tool inventory.
         const registered = this.pi.getAllTools?.().find((tool) => tool.name === name);
         const isBuiltin = Boolean(registered && registered.sourceInfo?.source === "builtin");
         const isBuiltinFind = Boolean(name === "find" && isBuiltin && (!t || registered?.parameters === t.parameters));
@@ -1072,11 +1072,14 @@ export class SessionController {
         const annotations =
           (t as { annotations?: ToolAnn } | undefined)?.annotations ??
           (registered as { annotations?: ToolAnn } | undefined)?.annotations;
+        const outputSchema =
+          (t as { outputSchema?: unknown } | undefined)?.outputSchema ??
+          (registered as { outputSchema?: unknown } | undefined)?.outputSchema;
         return t
           ? {
               description: t.description ?? "",
               parameters: t.parameters,
-              outputSchema: (t as { outputSchema?: unknown }).outputSchema,
+              outputSchema,
               isBuiltinFind,
               isBuiltin,
               ...(annotations ? { annotations } : {}),
@@ -1138,6 +1141,16 @@ export class SessionController {
     };
 
     const getCatalogSnapshot = (): CatalogSnapshot => {
+      const registeredOutputSchemaByName = new Map<string, unknown>();
+      for (const rt of this.pi.getAllTools?.() ?? []) {
+        const os = (rt as { outputSchema?: unknown }).outputSchema;
+        if (os !== undefined) registeredOutputSchemaByName.set(rt.name, os);
+      }
+      const withFallbackOutputSchema = <T extends { name: string; outputSchema?: unknown }>(tool: T): T => {
+        if (tool.outputSchema !== undefined) return tool;
+        const os = registeredOutputSchemaByName.get(tool.name);
+        return os !== undefined ? { ...tool, outputSchema: os } : tool;
+      };
       if (this.lastLoadout) {
         const merged = new Map<string, { name: string; description?: string; parameters?: unknown; outputSchema?: unknown }>();
         for (const t of this.lastLoadout.callable) merged.set(t.name, t);
@@ -1150,14 +1163,17 @@ export class SessionController {
           }
         }
         return {
-          callable: [...merged.values()],
+          callable: [...merged.values()].map(withFallbackOutputSchema),
           getExposure: (n) => this.lastLoadout!.getExposure(n),
           getNamespace: (n) => this.lastLoadout!.getNamespace(n),
           getPromptGuidelines: (n) => this.lastLoadout!.getPromptGuidelines(n),
           toolAdapters: this.config.toolAdapters,
         };
       }
-      return { callable: ctx.tools, toolAdapters: this.config.toolAdapters };
+      return {
+        callable: ctx.tools.map(withFallbackOutputSchema),
+        toolAdapters: this.config.toolAdapters,
+      };
     };
 
     const runner = new CellRunner({
