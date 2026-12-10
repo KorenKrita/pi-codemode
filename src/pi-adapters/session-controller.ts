@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type {
@@ -172,6 +173,15 @@ export class SessionController {
   private pendingBarrierKeepEntries = new Map<string, { callId: string; entries: KeepBranchEntry[] }>();
   private pendingBarrierKvByCallId = new Map<string, KvBranchEntry[]>();
   private pendingBarrierKvEntries = new Map<string, { callId: string; entries: KvBranchEntry[] }>();
+  private pendingBarrierVmState: {
+    callId: string;
+    entryId: string | null;
+    vmGeneration: number;
+    recycledAfterBarrier: boolean;
+    previousCheckpoint: ReusableCheckpoint | undefined;
+    previousVarsInventoryLine: string | null;
+    previousBranchHelpersHash: string | undefined;
+  } | null = null;
   private extraKeepEntriesOverride: KeepBranchEntry[] | null = null;
   private sessionKvStore!: BranchKvStore;
   private pageStore!: PageStore;
@@ -869,7 +879,10 @@ export class SessionController {
     let summary: RawBranchEntry | null = null;
     for (let i = allEntries.length - 1; i >= 0; i--) {
       const e = allEntries[i]!;
-      if (e.type === "branch_summary" && this.findBarrierSourceEntry(e.fromId, allById)?.id === oldToolResultEntryId) {
+      if (
+        e.type === "branch_summary" &&
+        (e.fromId === oldToolResultEntryId || this.findBarrierSourceEntry(e.fromId, allById)?.id === oldToolResultEntryId)
+      ) {
         summary = e;
         break;
       }
@@ -884,15 +897,61 @@ export class SessionController {
     return summary.id;
   }
 
-  private async flushPendingBarrierCheckpoints(dropIfMissing: boolean, ctx?: ExtensionContext): Promise<void> {
+  private async flushPendingBarrierCheckpoints(
+    dropIfMissing: boolean,
+    ctx?: ExtensionContext,
+    opts: { rollbackUnbound?: boolean } = {},
+  ): Promise<void> {
     if (
       this.pendingBarrierCheckpoints.size === 0 &&
       this.pendingBarrierKeepEntries.size === 0 &&
-      this.pendingBarrierKvEntries.size === 0
+      this.pendingBarrierKvEntries.size === 0 &&
+      this.pendingBarrierVmState === null
     ) return;
     const allEntries = this.sessionManagerRef?.getEntries?.() ?? this.latestBranchEntries;
     const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
     const liveIds = new Set(liveBranch.map((e) => e.id));
+
+    if (this.pendingBarrierVmState) {
+      const pendingVm = this.pendingBarrierVmState;
+      const anchorId = pendingVm.entryId
+        ? this.findPostCrossingCheckpointAnchor(allEntries, pendingVm.entryId)
+        : null;
+      if (anchorId) {
+        this.pendingBarrierVmState = null;
+        if (this.vm && this.vm.isRunning && this.vmGeneration === pendingVm.vmGeneration) {
+          await this.vm.commitBarrierBackup().catch(() => {});
+        }
+      } else if (dropIfMissing && (pendingVm.entryId !== null || opts.rollbackUnbound)) {
+        this.pendingBarrierVmState = null;
+        this.barrierHasPostState = false;
+        this.pendingBarrierKeepByCallId.delete(pendingVm.callId);
+        this.pendingBarrierKvByCallId.delete(pendingVm.callId);
+        if (this.vm && this.vm.isRunning && this.vmGeneration === pendingVm.vmGeneration) {
+          const rolled = pendingVm.recycledAfterBarrier
+            ? { restored: false, vars: [] as VarSummary[] }
+            : await this.vm.rollbackBarrierBackup().catch(() => ({ restored: false, vars: [] as VarSummary[] }));
+          if (rolled.restored) {
+            this.lastCheckpoint = pendingVm.previousCheckpoint;
+            this.cachedVarsInventoryLine =
+              formatVarsInventoryLine(rolled.vars) ?? pendingVm.previousVarsInventoryLine;
+            if (this.activeContextHash.context && pendingVm.previousBranchHelpersHash !== undefined) {
+              this.activeContextHash.context = {
+                ...this.activeContextHash.context,
+                branchHelpersHash: pendingVm.previousBranchHelpersHash,
+              };
+            }
+          } else {
+            this.vmGeneration++;
+            this.latestCellCallId = null;
+            await this.vm.dispose().catch(() => {});
+            this.vm = null;
+            this.lastCheckpoint = undefined;
+            this.cachedVarsInventoryLine = null;
+          }
+        }
+      }
+    }
 
     for (const [oldEntryId, pendingKeep] of Array.from(this.pendingBarrierKeepEntries.entries())) {
       const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
@@ -1518,6 +1577,9 @@ export class SessionController {
 
     const prevOuter = this.activeCodemodeCallId;
     const prevKeepMap = this.currentActiveKeepMap;
+    const preCellCheckpoint = this.lastCheckpoint;
+    const preCellVarsInventoryLine = this.cachedVarsInventoryLine;
+    const preCellBranchHelpersHash = this.activeContextHash.context?.branchHelpersHash;
     this.activeCodemodeCallId = toolCallId;
     this.touchActivity();
     this.currentActiveKeepMap = activeKeepMap;
@@ -1581,6 +1643,7 @@ export class SessionController {
       // Post-cell safe in-worker compaction (never mid-cell, mid-barrier, or after forget.all rebuild).
       if (
         !result.forgetAllRequested &&
+        !result.barrierCrossed &&
         vars !== null &&
         postVm.isRunning &&
         result.cellExec.ok &&
@@ -1789,6 +1852,18 @@ export class SessionController {
       }
     }
 
+    if (result.barrierCrossed) {
+      this.pendingBarrierVmState = {
+        callId: toolCallId,
+        entryId: null,
+        vmGeneration: this.vmGeneration,
+        recycledAfterBarrier: Boolean(result.forgetAllRequested),
+        previousCheckpoint: preCellCheckpoint,
+        previousVarsInventoryLine: preCellVarsInventoryLine,
+        previousBranchHelpersHash: preCellBranchHelpersHash,
+      };
+    }
+
     if (
       result.barrierCrossed &&
       !result.barrierCrossed.preserveVm &&
@@ -1840,9 +1915,18 @@ export class SessionController {
           isError: true,
         };
       }
+      const home = homedir();
+      const libDir = this.personalLibrary.baseDir;
+      const displayLibDir =
+        libDir === home
+          ? "~"
+          : libDir.startsWith(`${home}/`)
+            ? `~/${libDir.slice(home.length + 1)}`
+            : libDir;
       const approved = await ctx.ui.confirm(
-        `Save helper "${helperName}" to personal library (~/.pi/agent/codemode/library/)?`,
+        `Save helper "${helperName}" to personal library (${displayLibDir})?`,
         helper.source,
+        signal ? { signal } : undefined,
       );
       if (signal?.aborted) {
         return { text: `keep.save("${helperName}") interrupted.`, isError: false };
@@ -1968,10 +2052,14 @@ export class SessionController {
           .map((c) => c.text)
           .join("\n");
         const isErr = Boolean((outcome as { isError?: boolean }).isError);
+        const rawStatus = resultObj?.details?.status as string | undefined;
         const status = signal?.aborted
           ? "interrupted"
-          : (resultObj?.details?.status as string | undefined) ??
-            (isErr ? "not_displayed" : "answered");
+          : rawStatus === "cancelled" ||
+              rawStatus === "canceled" ||
+              (rawStatus === undefined && !isErr && resultObj?.details?.cancelled === true)
+            ? "dismissed"
+            : rawStatus ?? (isErr ? "not_displayed" : "answered");
         const answers =
           !isErr &&
           status === "answered" &&
@@ -2045,7 +2133,7 @@ export class SessionController {
     toolResultEntryIds: readonly string[],
     ctx: ExtensionContext,
     messageEntryId?: string,
-    turnInfo?: { outcome?: string; stopReason?: string },
+    turnInfo?: { outcome?: string; stopReason?: string; anyToolError?: boolean },
   ): Promise<void> {
     this.touchActivity();
     this.syncSessionMeta(ctx);
@@ -2072,6 +2160,9 @@ export class SessionController {
       const callId = entry.message.toolCallId;
       if (!callId) continue;
       this.pageStore.bindSourceEntry(callId, entryId);
+      if (this.pendingBarrierVmState && this.pendingBarrierVmState.callId === callId) {
+        this.pendingBarrierVmState.entryId = entryId;
+      }
       const pendingKeepForCall = this.pendingBarrierKeepByCallId.get(callId);
       if (pendingKeepForCall) {
         this.pendingBarrierKeepByCallId.delete(callId);
@@ -2133,7 +2224,10 @@ export class SessionController {
       }
     }
 
-    await this.flushPendingBarrierCheckpoints(false, ctx);
+    const barrierCannotCommit = Boolean(
+      turnInfo?.anyToolError || (turnInfo?.outcome && turnInfo.outcome !== "completed"),
+    );
+    await this.flushPendingBarrierCheckpoints(barrierCannotCommit, ctx);
     if (this.oneShotVmNotice) {
       const liveAfterTurn = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
       const turnFailed =
@@ -2179,7 +2273,7 @@ export class SessionController {
   async handleAgentSettled(): Promise<void> {
     // An interrupted run may settle without emitting turn_end for every batch.
     this.batchLatch.pruneExcept();
-    await this.flushPendingBarrierCheckpoints(true);
+    await this.flushPendingBarrierCheckpoints(true, undefined, { rollbackUnbound: true });
     this.touchActivity();
     this.flushJobWakeups();
   }
@@ -2333,6 +2427,7 @@ export class SessionController {
   }
 
   async getVarsInventoryLine(): Promise<string | null> {
+    await this.flushPendingBarrierCheckpoints(true);
     if (!this.vm || !this.vm.isRunning) {
       this.cachedVarsInventoryLine = null;
       return null;
@@ -2468,6 +2563,7 @@ export class SessionController {
     this.pendingBarrierKeepEntries.clear();
     this.pendingBarrierKvByCallId.clear();
     this.pendingBarrierKvEntries.clear();
+    this.pendingBarrierVmState = null;
     this.vmBranchLeafId = null;
     this.barrierHasPostState = false;
     this.sessionKvStore.resetOverlay();

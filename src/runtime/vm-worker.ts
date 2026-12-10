@@ -1564,6 +1564,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         }
         const outputIndex = activeCell.outputs.length;
         activeCell.barrierOutputIndex = outputIndex;
+        vm.evalCode("globalThis.__cm_barrier_save_backup();").dispose();
         vm.evalCode(`globalThis.__cm_mark_barrier_crossed(${typeof cmd.barrierHostReqId === "number" ? cmd.barrierHostReqId : 0});`).dispose();
         if (cmd.clearVm) {
           activeCell.barrierCleared = true;
@@ -1571,6 +1572,35 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vm.evalCode("globalThis.__cm_barrier_clear();").dispose();
         }
         respond(cmd.reqId, true, { marked: true, outputIndex });
+        return;
+      }
+
+      case "barrier_commit_backup": {
+        if (!vm || activeCell) {
+          respond(cmd.reqId, true, { ok: false });
+          return;
+        }
+        vm.evalCode("globalThis.__cm_barrier_commit_backup();").dispose();
+        respond(cmd.reqId, true, { ok: true });
+        return;
+      }
+
+      case "barrier_rollback_backup": {
+        if (!vm || activeCell) {
+          respond(cmd.reqId, true, { restored: false, vars: [] });
+          return;
+        }
+        const restored = vm.evalCode("globalThis.__cm_barrier_rollback();").consume((h) => h.toBoolean());
+        if (restored) {
+          guestDirtySinceLastSample = true;
+          lastSampledVars = null;
+          lastSampledMemoryStats = null;
+        }
+        respond(cmd.reqId, true, {
+          restored,
+          meta: readMetaSafe(vm),
+          vars: readVarsSafe(vm) ?? [],
+        });
         return;
       }
 

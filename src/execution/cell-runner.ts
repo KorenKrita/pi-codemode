@@ -2638,6 +2638,7 @@ export class CellRunner {
           const outcome = await runNestedToolAtCall("grep", "grep", raw);
           if (
             outcome.details?.linesTruncated === true ||
+            outcome.details?.matchLimitReached !== undefined ||
             (outcome.details?.truncation &&
               typeof outcome.details.truncation === "object" &&
               (outcome.details.truncation as { truncated?: unknown }).truncated === true)
@@ -3360,7 +3361,9 @@ export class CellRunner {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
       const upstreamClipped =
         upstreamTruncatedSeg.has(seg) ||
-        /bytes omitted|output truncated|some lines truncated|… \(truncated\)/i.test(text);
+        /bytes omitted|output truncated|some lines truncated|… \(truncated\)|\[\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\s+limit reached(?:\.|\]|\b)|\[\d+\s+(?:matches|results|entries)\s+limit reached(?:\.|\]|\b)/i.test(
+          text,
+        );
       try {
         const meta = this.deps.pageStore.put(text, {
           label,
@@ -3419,7 +3422,7 @@ export class CellRunner {
         const preDelivered = deliverBoundedSections({
           sections: [preOutText],
           jsonSectionIndex: 0,
-          singleTextPrefix: extractSingleTextPrefix(preOutputs, 0),
+          outputJsonSpans: extractTextJsonSpans(preOutputs, 0),
           maxOutputTokens: cellExec.maxOutputTokens,
           keepTailOnFallback: false,
           autoPage: (fullText) =>
@@ -3474,12 +3477,16 @@ export class CellRunner {
         const postSections: string[] = [];
         if (postOutText) {
           if (termOutcome.isError) {
-            postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+            const boundedPostOut = boundGuestText(postOutText, cellExec.maxOutputTokens);
+            if (boundedPostOut !== postOutText) {
+              postBoundMeta = { truncated: true, rawOutputChars: postOutText.length };
+            }
+            postSections.push(boundedPostOut);
           } else {
             const postTermDelivered = deliverBoundedSections({
               sections: [postOutText],
               jsonSectionIndex: 0,
-              singleTextPrefix: extractSingleTextPrefix(postOutputs, 0),
+              outputJsonSpans: extractTextJsonSpans(postOutputs, 0),
               maxOutputTokens: cellExec.maxOutputTokens,
               keepTailOnFallback: false,
               autoPage: (fullText) =>
@@ -3508,7 +3515,13 @@ export class CellRunner {
         postOk = true;
         postHasContent = true;
         const postSections: string[] = [];
-        if (postOutText) postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+        if (postOutText) {
+          const boundedPostOut = boundGuestText(postOutText, cellExec.maxOutputTokens);
+          if (boundedPostOut !== postOutText) {
+            postBoundMeta = { truncated: true, rawOutputChars: postOutText.length };
+          }
+          postSections.push(boundedPostOut);
+        }
         postSections.push(
           `job_pending: implicit observation budget (${sealedWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`,
         );
@@ -3547,7 +3560,7 @@ export class CellRunner {
             const postDelivered = deliverBoundedSections({
               sections: postSections,
               jsonSectionIndex: postReturnSectionIndex >= 0 ? postReturnSectionIndex : postSections.length === 1 ? 0 : -1,
-              singleTextPrefix: postOutText ? extractSingleTextPrefix(postOutputs, 0) : undefined,
+              outputJsonSpans: postOutText ? extractTextJsonSpans(postOutputs, 0) : undefined,
               preservedSuffix: postRepairBlock,
               maxOutputTokens: cellExec.maxOutputTokens,
               keepTailOnFallback: true,
@@ -3573,7 +3586,13 @@ export class CellRunner {
         postErrorKind = cellExec.errorKind;
         postErrorCode = cellExec.errorCode;
         const postSections: string[] = [];
-        if (postOutText) postSections.push(boundGuestText(postOutText, cellExec.maxOutputTokens));
+        if (postOutText) {
+          const boundedPostOut = boundGuestText(postOutText, cellExec.maxOutputTokens);
+          if (boundedPostOut !== postOutText) {
+            postBoundMeta = { truncated: true, rawOutputChars: postOutText.length };
+          }
+          postSections.push(boundedPostOut);
+        }
         const rawErrMsg = cellExec.error ?? "unknown error";
         const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(rawErrMsg);
         const sourceSnippet = lineMatch
@@ -3585,6 +3604,9 @@ export class CellRunner {
             )
           : "";
         const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens, true);
+        if (errMsg !== rawErrMsg && !postBoundMeta?.truncated) {
+          postBoundMeta = { truncated: true, rawOutputChars: rawErrMsg.length };
+        }
         const failedJobHeaderMatch = /^(?:Error:\s*)?Command failed \(job=([^,\n)]+)/.exec(rawErrMsg);
         const failedJobId = failedJobHeaderMatch?.[1];
         const logRec = failedJobId ? failedBashLogs.get(failedJobId) : undefined;
@@ -3682,7 +3704,7 @@ export class CellRunner {
           const termDelivered = deliverBoundedSections({
             sections: [outText],
             jsonSectionIndex: 0,
-            singleTextPrefix: extractSingleTextPrefix(cellExec.outputs, 0),
+            outputJsonSpans: extractTextJsonSpans(cellExec.outputs, 0),
             maxOutputTokens: cellExec.maxOutputTokens,
             keepTailOnFallback: false,
             autoPage: (fullText) => autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId),
@@ -3858,7 +3880,7 @@ export class CellRunner {
       const delivered = deliverBoundedSections({
         sections,
         jsonSectionIndex: returnSectionIndex >= 0 ? returnSectionIndex : sections.length === 1 ? 0 : -1,
-        singleTextPrefix: outText ? extractSingleTextPrefix(cellExec.outputs, 0) : undefined,
+        outputJsonSpans: outText ? extractTextJsonSpans(cellExec.outputs, 0) : undefined,
         preservedSuffix: plainOkRepairBlock,
         maxOutputTokens: cellExec.maxOutputTokens,
         keepTailOnFallback: true,
@@ -4054,26 +4076,74 @@ function tryBoundStructuredJson(opts: {
   return { ok: true, json: shortened.text, notice, phase: shortened.report.phase ?? "strings" };
 }
 
-function extractSingleTextPrefix(
+interface TextJsonSpan {
+  readonly sectionIndex: number;
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
+
+function extractTextJsonSpans(
   outputs: readonly CellOutputEvent[],
   sectionIndex: number,
-): { readonly sectionIndex: number; readonly text: string } | undefined {
-  const texts = outputs.filter((o) => o.kind === "text");
-  return texts.length === 1 && texts[0]!.text.length > 0
-    ? { sectionIndex, text: texts[0]!.text }
-    : undefined;
+): TextJsonSpan[] {
+  const texts = outputs.filter((o) => o.kind === "text").map((o) => o.text);
+  if (texts.length === 0) return [];
+  if (texts.length === 1) {
+    const t = texts[0]!;
+    return t.length > 0 && looksLikeJsonContainer(t)
+      ? [{ sectionIndex, start: 0, end: t.length, text: t }]
+      : [];
+  }
+  const spans: TextJsonSpan[] = [];
+  let cursor = 0;
+  for (let i = 0; i < texts.length; i++) {
+    if (i > 0) cursor += 1;
+    const header = `==> text ${i + 1}/${texts.length} <==\n`;
+    cursor += header.length;
+    const t = texts[i]!;
+    const start = cursor;
+    const end = start + t.length;
+    if (t.length > 0 && looksLikeJsonContainer(t)) {
+      spans.push({ sectionIndex, start, end, text: t });
+    }
+    cursor = end;
+  }
+  return spans;
+}
+
+function applySpanReplacements(
+  sections: readonly string[],
+  replacements: ReadonlyArray<{ readonly span: TextJsonSpan; readonly replacement: string }>,
+): string[] {
+  const bySection = new Map<number, Array<{ readonly span: TextJsonSpan; readonly replacement: string }>>();
+  for (const item of replacements) {
+    const list = bySection.get(item.span.sectionIndex);
+    if (list) list.push(item);
+    else bySection.set(item.span.sectionIndex, [item]);
+  }
+  const next = sections.slice();
+  for (const [secIdx, items] of bySection) {
+    items.sort((a, b) => b.span.start - a.span.start);
+    let sec = next[secIdx]!;
+    for (const { span, replacement } of items) {
+      sec = sec.slice(0, span.start) + replacement + sec.slice(span.end);
+    }
+    next[secIdx] = sec;
+  }
+  return next;
 }
 
 function deliverBoundedSections(opts: {
   readonly sections: readonly string[];
   readonly jsonSectionIndex: number;
-  readonly singleTextPrefix?: { readonly sectionIndex: number; readonly text: string };
+  readonly outputJsonSpans?: readonly TextJsonSpan[];
   readonly preservedSuffix?: string;
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
   readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string };
 }): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
-  const { sections, jsonSectionIndex, singleTextPrefix, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
+  const { sections, jsonSectionIndex, outputJsonSpans, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
   const totalBudget = computeCharBudget(maxOutputTokens);
   const fullBody = sections.join("\n\n");
   const fullWithSuffix = preservedSuffix ? `${fullBody}\n\n${preservedSuffix}` : fullBody;
@@ -4090,70 +4160,58 @@ function deliverBoundedSections(opts: {
     jsonSectionIndex >= 0 && jsonSectionIndex < sections.length
       ? sections[jsonSectionIndex]!
       : undefined;
-  const otherChars = candidateJson !== undefined ? fullBody.length - candidateJson.length : 0;
-  const remBudget = candidateJson !== undefined ? bodyBudget - otherChars : 0;
+  const candidateSpan: TextJsonSpan | undefined =
+    candidateJson !== undefined && looksLikeJsonContainer(candidateJson)
+      ? { sectionIndex: jsonSectionIndex, start: 0, end: candidateJson.length, text: candidateJson }
+      : undefined;
+
+  const allJsonSpans: TextJsonSpan[] = [];
+  if (candidateSpan) allJsonSpans.push(candidateSpan);
+  if (outputJsonSpans) {
+    for (const span of outputJsonSpans) {
+      if (span.sectionIndex < 0 || span.sectionIndex >= sections.length) continue;
+      if (sections[span.sectionIndex]!.slice(span.start, span.end) !== span.text) continue;
+      if (
+        candidateSpan &&
+        span.sectionIndex === candidateSpan.sectionIndex &&
+        span.start === candidateSpan.start &&
+        span.end === candidateSpan.end
+      ) {
+        continue;
+      }
+      allJsonSpans.push(span);
+    }
+  }
 
   // Phase 0: lossless whitespace compaction when pretty-printing alone pushed JSON over budget.
-  if (candidateJson !== undefined && remBudget >= 2 && looksLikeJsonContainer(candidateJson)) {
-    const compacted = tryCompactJsonContainerLosslessly(candidateJson, remBudget);
+  for (const span of allJsonSpans) {
+    const spanRemBudget = bodyBudget - (fullBody.length - span.text.length);
+    if (spanRemBudget < 2) continue;
+    const compacted = tryCompactJsonContainerLosslessly(span.text, spanRemBudget);
     if (compacted !== null) {
-      if (sections.length === 1) {
-        return { text: attachSuffix(compacted), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
-      }
-      const next = sections.slice();
-      next[jsonSectionIndex] = compacted;
+      const next = applySpanReplacements(sections, [{ span, replacement: compacted }]);
       const joined = next.join("\n\n");
       if (joined.length <= bodyBudget) {
         return { text: attachSuffix(joined), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
       }
     }
   }
-  if (
-    singleTextPrefix &&
-    singleTextPrefix.sectionIndex >= 0 &&
-    singleTextPrefix.sectionIndex < sections.length &&
-    sections[singleTextPrefix.sectionIndex]!.startsWith(singleTextPrefix.text) &&
-    looksLikeJsonContainer(singleTextPrefix.text)
-  ) {
-    const isSameAsCandidate =
-      singleTextPrefix.sectionIndex === jsonSectionIndex &&
-      sections[singleTextPrefix.sectionIndex] === singleTextPrefix.text;
-    if (!isSameAsCandidate) {
-      const textOtherChars = fullBody.length - singleTextPrefix.text.length;
-      const textRemBudget = bodyBudget - textOtherChars;
-      if (textRemBudget >= 2) {
-        const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, textRemBudget);
-        if (compactedText !== null) {
-          const next = sections.slice();
-          next[singleTextPrefix.sectionIndex] =
-            compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
-          const joined = next.join("\n\n");
+
+  const compactedBySpan = new Map<TextJsonSpan, string>();
+  if (allJsonSpans.length >= 2) {
+    let savedChars = 0;
+    for (const span of allJsonSpans) {
+      const cap = Math.min(span.text.length - 1, bodyBudget);
+      if (cap < 2) continue;
+      const compacted = tryCompactJsonContainerLosslessly(span.text, cap);
+      if (compacted !== null && compacted.length < span.text.length) {
+        compactedBySpan.set(span, compacted);
+        savedChars += span.text.length - compacted.length;
+        if (fullBody.length - savedChars <= bodyBudget) {
+          const reps = Array.from(compactedBySpan.entries()).map(([s, replacement]) => ({ span: s, replacement }));
+          const joined = applySpanReplacements(sections, reps).join("\n\n");
           if (joined.length <= bodyBudget) {
             return { text: attachSuffix(joined), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
-          }
-        }
-      }
-      if (
-        candidateJson !== undefined &&
-        jsonSectionIndex !== singleTextPrefix.sectionIndex &&
-        looksLikeJsonContainer(candidateJson)
-      ) {
-        const compactedText = tryCompactJsonContainerLosslessly(singleTextPrefix.text, Math.max(0, bodyBudget - 2));
-        if (compactedText !== null) {
-          const remaining =
-            bodyBudget - (fullBody.length - singleTextPrefix.text.length - candidateJson.length + compactedText.length);
-          if (remaining >= 2) {
-            const compactedRet = tryCompactJsonContainerLosslessly(candidateJson, remaining);
-            if (compactedRet !== null) {
-              const next = sections.slice();
-              next[singleTextPrefix.sectionIndex] =
-                compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
-              next[jsonSectionIndex] = compactedRet;
-              const joined = next.join("\n\n");
-              if (joined.length <= bodyBudget) {
-                return { text: attachSuffix(joined), truncated: false, rawOutputChars: fullWithSuffix.length, truncationMode: "compacted" };
-              }
-            }
           }
         }
       }
@@ -4164,27 +4222,40 @@ function deliverBoundedSections(opts: {
   const paged = autoPage(fullBody, true);
   let fallbackReason: string | undefined;
 
-  if (candidateJson !== undefined && looksLikeJsonContainer(candidateJson)) {
+  const structuredTarget: TextJsonSpan | undefined =
+    candidateSpan ??
+    allJsonSpans.reduce<TextJsonSpan | undefined>(
+      (best, cur) => (!best || cur.text.length > best.text.length ? cur : best),
+      undefined,
+    );
+
+  if (structuredTarget !== undefined) {
+    const otherReps: Array<{ readonly span: TextJsonSpan; readonly replacement: string }> = [];
+    for (const [span, replacement] of compactedBySpan) {
+      if (span !== structuredTarget) otherReps.push({ span, replacement });
+    }
+    const baseSections = otherReps.length > 0 ? applySpanReplacements(sections, otherReps) : sections;
+    const baseBodyLen = baseSections.join("\n\n").length;
+    const remBudget = bodyBudget - (baseBodyLen - structuredTarget.text.length);
     if (remBudget < 64) {
       fallbackReason = "budget_too_small";
     } else {
       const noticeBase = makeTruncNoticeBase(fullBody.length, maxOutputTokens);
+      const isWholeSingleSection =
+        sections.length === 1 &&
+        structuredTarget.start === 0 &&
+        structuredTarget.end === sections[0]!.length;
       const structured = tryBoundStructuredJson({
-        jsonText: candidateJson,
+        jsonText: structuredTarget.text,
         sectionBudget: remBudget,
         noticeBase,
         pageHint: paged.pageHint,
-        label: sections.length === 1 ? "structured JSON" : "structured return JSON",
+        label: isWholeSingleSection ? "structured JSON" : "structured return JSON",
       });
       if (structured.ok) {
-        const outText =
-          sections.length === 1
-            ? `${structured.json}\n${structured.notice}`
-            : (() => {
-                const next = sections.slice();
-                next[jsonSectionIndex] = structured.json;
-                return `${next.join("\n\n")}\n${structured.notice}`;
-              })();
+        const allReps = [...otherReps, { span: structuredTarget, replacement: structured.json }];
+        const next = applySpanReplacements(sections, allReps);
+        const outText = `${next.join("\n\n")}\n${structured.notice}`;
         return {
           text: attachSuffix(outText),
           truncated: true,

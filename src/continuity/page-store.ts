@@ -388,7 +388,13 @@ export class PageStore {
         toolName: "page",
       });
     }
-    const allLines = rec.text.split(/\r?\n/);
+    const splitParts = rec.text.split(/(\r?\n)/);
+    const allLines: string[] = [];
+    const lineSeps: string[] = [];
+    for (let i = 0; i < splitParts.length; i += 2) {
+      allLines.push(splitParts[i]!);
+      lineSeps.push(splitParts[i + 1] ?? "");
+    }
     const totalLines = allLines.length;
 
     if (opts.json) {
@@ -488,7 +494,13 @@ export class PageStore {
     const formattedLines = opts.lineNumbers
       ? sliced.map((l, i) => `${offset + i}: ${l}`)
       : sliced;
-    const lineSlicedText = formattedLines.join("\n");
+    let lineSlicedText = "";
+    for (let i = 0; i < formattedLines.length; i++) {
+      lineSlicedText += formattedLines[i]!;
+      if (i + 1 < formattedLines.length) {
+        lineSlicedText += lineSeps[startIdx + i] || "\n";
+      }
+    }
     const totalChars = lineSlicedText.length;
     const text = lineSlicedText.slice(charOffset, charOffset + effectiveMaxChars);
     const charTruncated = charOffset + text.length < totalChars;

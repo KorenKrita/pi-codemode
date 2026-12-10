@@ -138,9 +138,13 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         event.message && typeof event.message === "object" && "stopReason" in event.message && typeof (event.message as { stopReason?: unknown }).stopReason === "string"
           ? (event.message as { stopReason: string }).stopReason
           : undefined;
+      const anyToolError =
+        Array.isArray(event.toolResults) &&
+        event.toolResults.some((r) => Boolean((r as { isError?: unknown })?.isError));
       await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx, event.messageEntryId, {
         outcome: event.outcome,
         stopReason,
+        anyToolError,
       });
     });
 

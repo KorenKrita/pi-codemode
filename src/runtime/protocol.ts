@@ -149,6 +149,8 @@ export type WorkerCommand =
   | { type: "seal_cell"; reqId: string; reason: string }
   | { type: "abort_cell"; reqId: string; error: string; errorCode?: string; errorToolName?: string; errorKind?: CellExecResult["errorKind"]; callId?: string }
   | { type: "barrier_cross"; reqId: string; clearVm: boolean; barrierHostReqId?: number }
+  | { type: "barrier_commit_backup"; reqId: string }
+  | { type: "barrier_rollback_backup"; reqId: string }
   | { type: "eval_internal"; reqId: string; code: string }
   | { type: "get_meta"; reqId: string }
   | { type: "get_vars"; reqId: string }

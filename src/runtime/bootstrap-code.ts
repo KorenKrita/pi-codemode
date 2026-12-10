@@ -135,6 +135,7 @@ export const PRELUDE_SOURCE = `
   let barrierClearedThisCell = false;
   let postBarrierGlobalKeys = null;
   let implicitTailCrossed = false;
+  let pendingBarrierBackup = null;
   defineLocked(globalThis, "__cm_begin_cell", () => {
     activeCellScope = null;
     activeCellGen += 1;
@@ -3061,6 +3062,98 @@ export const PRELUDE_SOURCE = `
         return true;
       }
       return false;
+    },
+    false,
+  );
+  defineLocked(
+    globalThis,
+    "__cm_barrier_save_backup",
+    () => {
+      const nsSnap = Object.create(null);
+      const metaSnap = Object.create(null);
+      for (const k of Object.keys(meta)) {
+        nsSnap[k] = ns[k];
+        metaSnap[k] = meta[k];
+      }
+      const keptSnap = Object.create(null);
+      for (const k of Object.keys(keptBindings)) keptSnap[k] = true;
+      const keptGlobalsSnap = Object.create(null);
+      for (const k of Object.keys(keptGlobals)) keptGlobalsSnap[k] = true;
+      const extraGlobals = [];
+      if (initialGlobalKeys) {
+        for (const k of Object.getOwnPropertyNames(globalThis)) {
+          if (
+            initialGlobalKeys.has(k) ||
+            dynamicAdapterGlobals.has(k) ||
+            BARRIER_TEMP_KEYS.has(k) ||
+            Object.hasOwn(keptGlobals, k)
+          ) continue;
+          const desc = Object.getOwnPropertyDescriptor(globalThis, k);
+          if (desc) extraGlobals.push([k, desc]);
+        }
+      }
+      pendingBarrierBackup = {
+        ns: nsSnap,
+        meta: metaSnap,
+        keptBindings: keptSnap,
+        keptGlobals: keptGlobalsSnap,
+        lastResult,
+        extraGlobals,
+      };
+      return true;
+    },
+    false,
+  );
+  defineLocked(
+    globalThis,
+    "__cm_barrier_commit_backup",
+    () => {
+      pendingBarrierBackup = null;
+      return true;
+    },
+    false,
+  );
+  defineLocked(
+    globalThis,
+    "__cm_barrier_rollback",
+    () => {
+      if (!pendingBarrierBackup) return false;
+      const b = pendingBarrierBackup;
+      pendingBarrierBackup = null;
+      for (const k of Object.keys(meta)) {
+        delete ns[k];
+        delete meta[k];
+      }
+      for (const k of Object.keys(keptBindings)) delete keptBindings[k];
+      for (const k of Object.keys(keptGlobals)) {
+        try { delete globalThis[k]; } catch {}
+        delete keptGlobals[k];
+      }
+      if (initialGlobalKeys) {
+        for (const k of Object.getOwnPropertyNames(globalThis)) {
+          if (initialGlobalKeys.has(k) || dynamicAdapterGlobals.has(k) || BARRIER_TEMP_KEYS.has(k)) continue;
+          try { delete globalThis[k]; } catch {}
+        }
+      }
+      for (const k of Object.keys(b.meta)) {
+        ns[k] = b.ns[k];
+        meta[k] = b.meta[k];
+      }
+      for (const k of Object.keys(b.keptBindings)) keptBindings[k] = true;
+      for (const k of Object.keys(b.keptGlobals)) {
+        keptGlobals[k] = true;
+        Object.defineProperty(globalThis, k, {
+          get: () => ns[k],
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      for (let i = 0; i < b.extraGlobals.length; i++) {
+        const [k, desc] = b.extraGlobals[i];
+        try { Object.defineProperty(globalThis, k, desc); } catch {}
+      }
+      lastResult = b.lastResult;
+      return true;
     },
     false,
   );

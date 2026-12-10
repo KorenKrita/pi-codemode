@@ -516,6 +516,27 @@ export class VmClient {
     };
   }
 
+  async commitBarrierBackup(): Promise<void> {
+    if (this.disposed || !this.child || !this.initInfo) return;
+    await this.sendRequest({ type: "barrier_commit_backup" });
+  }
+
+  async rollbackBarrierBackup(): Promise<{ restored: boolean; vars: VarSummary[] }> {
+    if (this.disposed || !this.child || !this.initInfo) {
+      return { restored: false, vars: [] };
+    }
+    this.cachedMeta = null;
+    const res = (await this.sendRequest({ type: "barrier_rollback_backup" })) as {
+      restored: boolean;
+      meta?: Record<string, BindingKind>;
+      vars?: VarSummary[];
+    };
+    if (res.restored && res.meta) {
+      this.cachedMeta = { ...res.meta };
+    }
+    return { restored: Boolean(res.restored), vars: res.vars ?? [] };
+  }
+
   async evalInternal<T = unknown>(code: string): Promise<T> {
     await this.ensureStarted();
     this.cachedMeta = null;

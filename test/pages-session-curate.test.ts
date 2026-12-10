@@ -101,7 +101,7 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     const mCrlf = store.put("alpha\r\nbeta\r\n", { label: "crlf", sourceEntryId: "e-1" });
     const rCrlf1 = store.read(mCrlf.id, { offset: 1, limit: 2 }, new Set(["e-1"]));
     expect(rCrlf1.totalLines).toBe(3);
-    expect(rCrlf1.text).toBe("alpha\nbeta");
+    expect(rCrlf1.text).toBe("alpha\r\nbeta");
     expect(rCrlf1.next).toEqual({ offset: 3, limit: 2 });
     const rCrlf2 = store.read(mCrlf.id, rCrlf1.next!, new Set(["e-1"]));
     expect(rCrlf2.text).toBe("");
