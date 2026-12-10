@@ -12,7 +12,10 @@ import {
   T3_MCP_TOOL_WRAPPER_PREFIX,
 } from "../src/index.ts";
 
-async function createMockT3Cli(dir: string, opts: { archived?: boolean; relationshipToParent?: string | null } = {}) {
+async function createMockT3Cli(
+  dir: string,
+  opts: { archived?: boolean; relationshipToParent?: string | null; supportsNoAnswer?: boolean } = {},
+) {
   const logPath = join(dir, "t3-calls.jsonl");
   const binPath = join(dir, "mock-t3");
   const showPayload = JSON.stringify({
@@ -24,6 +27,10 @@ async function createMockT3Cli(dir: string, opts: { archived?: boolean; relation
     messages: [],
     error: null,
   });
+  const supportsNoAnswer = opts.supportsNoAnswer !== false;
+  const helpText = supportsNoAnswer
+    ? "USAGE\\n  t3 thread send [flags] <thread> <message>\\nFLAGS\\n  --no-answer   Queue without answering pending questions.\\n"
+    : "USAGE\\n  t3 thread send [flags] <thread> <message>\\nFLAGS\\n  --json        Print JSON.\\n";
   const script = `#!/usr/bin/env bash
 set -euo pipefail
 python3 - "$0" "$@" <<'PY'
@@ -33,6 +40,8 @@ with open(${JSON.stringify(logPath)}, "a", encoding="utf-8") as f:
     f.write(json.dumps({"args": args, "HOME": os.environ.get("HOME"), "T3CODE_HOME": os.environ.get("T3CODE_HOME")}) + "\\n")
 if len(args) >= 2 and args[0] == "thread" and args[1] == "show":
     print(${JSON.stringify(showPayload)})
+elif len(args) >= 3 and args[0] == "thread" and args[1] == "send" and "--help" in args:
+    print(${JSON.stringify(helpText)})
 elif len(args) >= 2 and args[0] == "thread" and args[1] == "send":
     print(json.dumps({"status": "starting", "delivery": "started"}))
 else:
@@ -212,18 +221,19 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       expect(handle.coldWake).toBe(true);
       expect(mgr.isColdWakeJob(handle.jobId)).toBe(true);
 
-      const calls = await waitForLogLines(logPath, 2, 5000);
-      expect(calls.length).toBe(2);
+      const calls = await waitForLogLines(logPath, 3, 5000);
+      expect(calls.length).toBe(3);
       expect(calls[0]!.args).toEqual([
         "thread", "show", "--base-dir", join(dir, "t3home"), "mcp:test-thread-1", "--messages", "0", "--json",
       ]);
       expect(calls[0]!.HOME).toBe(dir);
       expect(calls[0]!.T3CODE_HOME).toBe(join(dir, "t3home"));
 
-      expect(calls[1]!.args.slice(0, 5)).toEqual([
-        "thread", "send", "--base-dir", join(dir, "t3home"), "mcp:test-thread-1",
+      expect(calls[1]!.args).toEqual(["thread", "send", "--help"]);
+      expect(calls[2]!.args.slice(0, 6)).toEqual([
+        "thread", "send", "--base-dir", join(dir, "t3home"), "--no-answer", "mcp:test-thread-1",
       ]);
-      const sentPayload = calls[1]!.args[5]!;
+      const sentPayload = calls[2]!.args[6]!;
       expect(sentPayload).toContain(`[pi-codemode:job-done] job=${handle.jobId} status=exited exit_code=0`);
       expect(sentPayload).not.toContain("SECRET_STDOUT");
       expect(sentPayload).not.toContain("sleep");
@@ -359,10 +369,10 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       // Keep-alive timer must NOT start for a cold-wake job, and hot watcher must NOT deliver
       expect(controller.keepAliveTimer).toBeNull();
 
-      // Wait for mock t3 CLI to receive show + send (args.at(-2) is resilient to optional --base-dir)
-      const calls = await waitForLogLines(logPath, 2, 5000);
-      expect(calls.length).toBe(2);
-      const envelopeText = calls[1]!.args.at(-2)!;
+      // Wait for mock t3 CLI to receive show + send --help + send (args.at(-2) is resilient to optional --base-dir)
+      const calls = await waitForLogLines(logPath, 3, 5000);
+      expect(calls.length).toBe(3);
+      const envelopeText = calls[2]!.args.at(-2)!;
       expect(envelopeText).toContain(`[pi-codemode:job-done] job=${jobId}`);
       expect(harness.sentMessages.length).toBe(0);
 

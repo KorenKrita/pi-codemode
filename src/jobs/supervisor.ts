@@ -51,10 +51,30 @@ async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, w
   if (existsSync(wakeupMarkerPath)) {
     return;
   }
+  // CM-024: Only send via a public non-answering flag; current `t3 thread send` answers pending
+  // user questions with the message body, so skip delivery unless a non-answering flag is supported.
+  let nonAnsweringFlag: string | null = null;
+  try {
+    const helpRes = await execFileAsync(
+      coldWake.t3BinPath,
+      ["thread", "send", "--help"],
+      { env: cliEnv, timeout: 5_000 },
+    );
+    const helpText = `${helpRes.stdout ?? ""}\n${helpRes.stderr ?? ""}`;
+    if (/(?:^|\s)--no-answer(?:\s|,|=|$)/m.test(helpText)) {
+      nonAnsweringFlag = "--no-answer";
+    }
+  } catch {
+    nonAnsweringFlag = null;
+  }
+  if (!nonAnsweringFlag) {
+    process.stderr.write(`cold-wake delivery skipped for ${receipt.jobId}: t3 CLI lacks a non-answering thread send capability\n`);
+    return;
+  }
   const envelope = formatColdWakeEnvelope(receipt);
   await execFileAsync(
     coldWake.t3BinPath,
-    ["thread", "send", ...baseDirArgs, coldWake.threadId, envelope, "--json"],
+    ["thread", "send", ...baseDirArgs, nonAnsweringFlag, coldWake.threadId, envelope, "--json"],
     { env: cliEnv, timeout: 15_000 },
   );
 }
@@ -72,7 +92,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   }
   const socketPath = resolveControlEndpoint(runDir, jobId);
   const handoffPath = join(receiptDir, "handoff.json");
-  const metadata: JobMetadata = { jobId, commandSummary, ownerBranchId, startedAt };
+  const metadata: JobMetadata = { jobId, commandSummary, ownerBranchId, startedAt, ...(init.quiet ? { quiet: true } : {}) };
   const adoptions: Adoption[] = [];
   const expectedToken = Buffer.from(token);
   const clients = new Set<Socket>();

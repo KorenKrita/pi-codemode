@@ -2128,11 +2128,14 @@ export const PRELUDE_SOURCE = `
     }
     let content;
     try {
-      content = await callHost("read", [p, readOpts]);
+      content = await callHost("read", [p, { ...readOpts, asLines: true }]);
     } catch (err) {
       if (emptyRange && err && typeof err === "object" && err.code === "EFBIG") return [];
       if (err && typeof err === "object" && err.toolName === "read") err.toolName = "read.lines";
       throw err;
+    }
+    if (Array.isArray(content)) {
+      return emptyRange ? [] : content;
     }
     if (typeof content !== "string") {
       const e = new TypeError("Cannot read " + JSON.stringify(p) + " as text lines (file is an image or binary)");

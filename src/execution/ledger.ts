@@ -46,10 +46,10 @@ const SECRET_PATTERNS = [
   /(sk-[A-Za-z0-9_-]{12,})/g,
   /(ghp_[A-Za-z0-9]{16,})/g,
   // Quoted values (e.g. JSON "password": "abc" or "blue \"green\"") redact the entire quoted string including short passwords.
-  new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)\\s*[:=]\\s*")((?:[^"\\\\\\r\\n]|\\\\.){1,})`, "gi"),
-  new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)\\s*[:=]\\s*')((?:[^'\\\\\\r\\n]|\\\\.){1,})`, "gi"),
-  // Unquoted values stop at whitespace or delimiters (min 4 chars for generic token, min 1 for explicit password/secret/key).
-  new RegExp(`(${SECRET_KEY_GROUP}\\s*[:=]\\s*)([^\\s"',}]{1,})`, "gi"),
+  new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)[ \\t]*[:=][ \\t]*")((?:[^"\\\\\\r\\n]|\\\\.){1,})`, "gi"),
+  new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)[ \\t]*[:=][ \\t]*')((?:[^'\\\\\\r\\n]|\\\\.){1,})`, "gi"),
+  // Unquoted values stop at whitespace or delimiters and never cross line boundaries.
+  new RegExp(`(${SECRET_KEY_GROUP}[ \\t]*[:=][ \\t]*)([^\\s"',}]{1,})`, "gi"),
 ];
 
 /** Keep UTF-16 column offsets without returning half of a surrogate pair. */

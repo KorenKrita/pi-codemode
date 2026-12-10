@@ -99,6 +99,7 @@ export function classifyFileToolErrorCode(
   // the exact errno set expected by those paths so hostile filenames cannot spoof codes.
   if (strict) {
     if (/^(?:File not found: |ENOENT:\s)/.test(detail)) return "ENOENT";
+    if (/^ENOTDIR:\s/.test(detail)) return "ENOTDIR";
     if (READ_DIR_RE.test(detail) || /^EISDIR:\s/.test(detail)) return "EISDIR";
     if (
       mapCorruptImageToInvalidEncoding &&
@@ -114,8 +115,9 @@ export function classifyFileToolErrorCode(
   // General nested-tool path: check anchored errno & canonical prefixes first, then loose fallbacks.
   const errnoPrefix = ERRNO_PREFIX_RE.exec(detail);
   if (errnoPrefix) return errnoPrefix[1];
-  if (/^Working directory not found:|^File not found:/.test(detail)) return "ENOENT";
+  if (/^Working directory not found:|^File not found:|^Cannot edit "[\s\S]*": file does not exist$/.test(detail)) return "ENOENT";
   if (/^Working directory is not a directory:/.test(detail)) return "ENOTDIR";
+  if (/^write\.base64\("[\s\S]*"\) received invalid base64 data$/.test(detail)) return "EINVAL";
   if (/^Expected \S+, found \S+ for /.test(detail)) return "HASH_MISMATCH";
   if (/^(?:File already exists:|Cannot write through dangling symlink)/.test(detail)) return "ALREADY_EXISTS";
   if (READ_DIR_RE.test(detail) || /^Cannot read "[\s\S]*": path is a directory/.test(detail)) return "EISDIR";

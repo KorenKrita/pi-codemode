@@ -76,6 +76,10 @@ export class UndoTokenVault {
     return entry.target;
   }
 
+  releaseUndoToken(token: string): boolean {
+    return this.tokens.delete(token);
+  }
+
   revokeEntries(ids: ReadonlySet<string>): void {
     for (const [token, { target }] of this.tokens) {
       if (target.undoEntryIds.some((id) => ids.has(id))) this.tokens.delete(token);
@@ -356,6 +360,10 @@ export class UndoStore {
 
   consumeUndoToken(request: UndoTokenRequest): UndoTarget {
     return this.vault.consumeUndoToken(request);
+  }
+
+  releaseUndoToken(token: string): boolean {
+    return this.vault.releaseUndoToken(token);
   }
 
   // Only retire history after the caller's conditional write has succeeded.

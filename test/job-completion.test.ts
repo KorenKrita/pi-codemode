@@ -71,7 +71,7 @@ posix("silent exit zero retains an empty tail and a real exit code", async () =>
 posix("a silent self-signal has no exit code and preserves the actual signal", async () => {
   const job = await launchWithEarlyReceipt("kill -TERM $$");
   expect(job.initial).toMatchObject({
-    outcome: "finished", status: "exited", receipt: { exitCode: null, signal: "SIGTERM", killedBy: null }, tail: "",
+    outcome: "finished", status: "killed", receipt: { exitCode: null, signal: "SIGTERM", killedBy: null }, tail: "",
   });
 });
 

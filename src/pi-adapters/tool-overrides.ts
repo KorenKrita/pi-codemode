@@ -26,6 +26,7 @@ import {
   readNonUtf8Error,
   readNotFoundError,
   resolvePathSymlinkSafe,
+  sniffSupportedImageSignature,
   validateImageStructure,
   writeIfLocal,
   writeInvalidBase64Error,
@@ -192,7 +193,19 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         };
       }
 
-      const imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
+      let imageMime = await detectSupportedImageMimeTypeFromFile(absPath).catch(() => null);
+      if (!imageMime && st?.isFile() && st.size >= 3) {
+        const fh = await open(absPath, "r").catch(() => null);
+        if (fh) {
+          try {
+            const hdr = Buffer.alloc(Math.min(4100, st.size));
+            const { bytesRead } = await fh.read(hdr, 0, hdr.length, 0);
+            imageMime = sniffSupportedImageSignature(hdr.subarray(0, bytesRead));
+          } finally {
+            await fh.close().catch(() => {});
+          }
+        }
+      }
       if (imageMime) {
         if (refs.config.images?.blockImages) {
           throw readBlockedImageError(params.path);
@@ -207,18 +220,36 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         let resizedInfo: { originalWidth: number; originalHeight: number; width: number; height: number; wasResized: boolean } | null = null;
         if (refs.config.images?.autoResize !== false) {
           const resized = await resizeImage(bytes, imageMime).catch(() => null);
-          if (resized) {
-            finalData = resized.data;
-            finalMime = resized.mimeType;
-            dimNote = formatDimensionNote(resized);
-            resizedInfo = {
-              originalWidth: resized.originalWidth,
-              originalHeight: resized.originalHeight,
-              width: resized.width,
-              height: resized.height,
-              wasResized: resized.wasResized,
-            };
+          if (!resized) {
+            throw readCorruptImageError(params.path, imageMime);
           }
+          finalData = resized.data;
+          finalMime = resized.mimeType;
+          dimNote = formatDimensionNote(resized);
+          resizedInfo = {
+            originalWidth: resized.originalWidth,
+            originalHeight: resized.originalHeight,
+            width: resized.width,
+            height: resized.height,
+            wasResized: resized.wasResized,
+          };
+        } else {
+          // Verify pixel decoding succeeds even when autoResize is disabled; keep original bytes unresized.
+          const decoded = await resizeImage(bytes, imageMime, {
+            maxWidth: Number.MAX_SAFE_INTEGER,
+            maxHeight: Number.MAX_SAFE_INTEGER,
+            maxBytes: Number.MAX_SAFE_INTEGER,
+          }).catch(() => null);
+          if (!decoded) {
+            throw readCorruptImageError(params.path, imageMime);
+          }
+          resizedInfo = {
+            originalWidth: decoded.originalWidth,
+            originalHeight: decoded.originalHeight,
+            width: decoded.originalWidth,
+            height: decoded.originalHeight,
+            wasResized: false,
+          };
         }
         const encodedBytes = (resizedInfo?.wasResized || finalMime !== imageMime) ? Buffer.from(finalData, "base64").byteLength : bytes.byteLength;
         const scale = resizedInfo?.wasResized && resizedInfo.width > 0 ? Number((resizedInfo.originalWidth / resizedInfo.width).toFixed(4)) : undefined;
@@ -265,10 +296,13 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       }
       const lines = rawText.split(/\r?\n/);
       let content = rawText;
+      let selectedLineCount: number | undefined;
       if (params.offset !== undefined || params.limit !== undefined) {
         const start = Math.max(0, (params.offset ?? 1) - 1);
         const end = params.limit !== undefined ? start + params.limit : lines.length;
-        content = lines.slice(start, end).join("\n");
+        const sliced = lines.slice(start, end);
+        content = sliced.join("\n");
+        selectedLineCount = sliced.length;
       }
       const MAX_TEXT_SLICE_BYTES = 16 * 1024 * 1024;
       const contentBytes = Buffer.byteLength(content, "utf8");
@@ -276,13 +310,15 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const mb = (contentBytes / (1024 * 1024)).toFixed(1);
         throw readLimitError(params.path, mb);
       }
+      const structuredContent: Record<string, string | number> = {
+        content,
+        hash: info.hash,
+        lineCount: lines.length,
+      };
+      if (selectedLineCount !== undefined) structuredContent.selectedLineCount = selectedLineCount;
       return {
         content: [{ type: "text", text: content }],
-        structuredContent: {
-          content,
-          hash: info.hash,
-          lineCount: lines.length,
-        },
+        structuredContent,
         details: { path: params.path, hash: info.hash, lineCount: lines.length },
       };
     },
@@ -530,6 +566,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         killAfterMs,
         waitForMs,
         survive: coldWakeEligible ? true : Boolean(params.survive),
+        quiet: Boolean(params.quiet),
         ...(coldWakeEligible && refs.config.t3ThreadId && refs.config.t3BinPath
           ? {
               coldWake: {
@@ -547,6 +584,15 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       });
 
       const initial = handle.initial;
+      if (initial.outcome === "cancelled") {
+        throw makeCodedError(`Command cancelled (job=${handle.jobId})`, {
+          code: "ECANCELLED",
+          toolName: "bash",
+          jobId: handle.jobId,
+          status: initial.status,
+          state: initial.status,
+        });
+      }
       if (initial.outcome !== "finished") {
         // NEVER fabricate exit 0! Omit exit_code and report truthful launched status (SPEC §6.1).
         const text = `launched ${handle.jobId}; exit unknown`;

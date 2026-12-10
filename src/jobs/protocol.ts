@@ -21,6 +21,7 @@ export interface JobMetadata {
   commandSummary: string;
   ownerBranchId: string;
   startedAt: number;
+  quiet?: boolean;
 }
 
 export interface Adoption {

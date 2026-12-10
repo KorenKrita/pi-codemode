@@ -191,6 +191,8 @@ export class SessionController {
   private coldWakeJobs = new Set<string>();
   private deliveredColdWakeJobs = new Set<string>();
   private quietJobIds = new Set<string>();
+  private registeredWakeupJobs = new Map<string, { sessionId: string; ownerBranchId: string; ownerAncestors: Set<string>; quiet: boolean }>();
+  private trashedPaths = new Set<string>();
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
   private disposed = false;
@@ -462,9 +464,29 @@ export class SessionController {
     this.quietJobIds.add(jobId);
   }
 
-  watchJobForWakeup(jobId: string, opts?: { quiet?: boolean }): void {
-    const isQuiet = Boolean(opts?.quiet) || this.quietJobIds.has(jobId);
+  watchJobForWakeup(
+    jobId: string,
+    opts?: { quiet?: boolean; ownerBranchId?: string; ownerAncestors?: ReadonlySet<string> },
+  ): void {
+    const isQuiet = Boolean(opts?.quiet) || this.quietJobIds.has(jobId) || this.jobManager.isJobQuiet(jobId);
     if (isQuiet) this.quietJobIds.add(jobId);
+    const watchedSessionId = this.sessionId;
+    const watchedBranchId = opts?.ownerBranchId ?? this.branchId;
+    const watchedAncestors = new Set<string>(opts?.ownerAncestors ?? this.getBranchAncestorIds());
+    if (
+      !this.disposed &&
+      !this.coldWakeJobs.has(jobId) &&
+      !this.jobManager.isColdWakeJob(jobId) &&
+      !this.suppressedWakeupJobs.has(jobId) &&
+      !this.jobManager.isWakeupConsumed(jobId)
+    ) {
+      this.registeredWakeupJobs.set(jobId, {
+        sessionId: watchedSessionId,
+        ownerBranchId: watchedBranchId,
+        ownerAncestors: watchedAncestors,
+        quiet: isQuiet,
+      });
+    }
     if (
       this.disposed ||
       this.coldWakeJobs.has(jobId) ||
@@ -474,9 +496,6 @@ export class SessionController {
       this.shutdownAbort.signal.aborted
     ) return;
     this.watchedWakeupJobs.add(jobId);
-    const watchedSessionId = this.sessionId;
-    const watchedBranchId = this.branchId;
-    const watchedAncestors = new Set(this.getBranchAncestorIds());
     const watchedJobManager = this.jobManager;
     const sessionSignal = this.sessionWakeupAbort.signal;
     const combined = new AbortController();
@@ -562,6 +581,7 @@ export class SessionController {
       ac.abort();
     }
     this.watchedWakeupJobs.delete(jobId);
+    this.registeredWakeupJobs.delete(jobId);
     if (this.pendingWakeups.length > 0) {
       this.pendingWakeups = this.pendingWakeups.filter((n) => n.jobId !== jobId);
     }
@@ -594,7 +614,7 @@ export class SessionController {
     }
     this.deliveredColdWakeJobs.add(jobId);
     this.jobManager.markWakeupConsumed(jobId, "delivered", this.branchId, this.getBranchAncestorIds());
-    const isQuiet = this.quietJobIds.has(jobId);
+    const isQuiet = this.quietJobIds.has(jobId) || this.jobManager.isJobQuiet(jobId);
     const exitCode = info.receipt.exitCode;
     const rawCmd =
       !isQuiet && typeof info.receipt.commandSummary === "string"
@@ -651,10 +671,20 @@ export class SessionController {
     }
     const batch = this.pendingWakeups.splice(0, this.pendingWakeups.length);
     const ancestors = this.getBranchAncestorIds();
+    const deferred: PendingWakeupNotice[] = [];
     let delivered = 0;
     for (const notice of batch) {
       if (notice.sessionId !== undefined && notice.sessionId !== this.sessionId) continue;
-      if (notice.ownerBranchId !== undefined && !ancestors.has(notice.ownerBranchId)) continue;
+      if (this.suppressedWakeupJobs.has(notice.jobId) || this.jobManager.isWakeupConsumed(notice.jobId)) {
+        this.registeredWakeupJobs.delete(notice.jobId);
+        continue;
+      }
+      if (notice.ownerBranchId !== undefined && !ancestors.has(notice.ownerBranchId)) {
+        deferred.push(notice);
+        continue;
+      }
+      this.registeredWakeupJobs.delete(notice.jobId);
+      this.jobManager.markWakeupConsumed(notice.jobId, "delivered", this.branchId, ancestors);
       this.pi.sendMessage(
         {
           customType: "pi-codemode:job-done",
@@ -665,6 +695,9 @@ export class SessionController {
         { triggerTurn: true, deliverAs: "followUp" },
       );
       delivered++;
+    }
+    if (deferred.length > 0) {
+      this.pendingWakeups.push(...deferred);
     }
     if (delivered > 0) {
       this.telemetry.record(
@@ -752,6 +785,8 @@ export class SessionController {
       this.coldWakeJobs.clear();
       this.deliveredColdWakeJobs.clear();
       this.quietJobIds.clear();
+      this.registeredWakeupJobs.clear();
+      this.trashedPaths.clear();
       this.sessionWakeupAbort.abort();
       this.sessionWakeupAbort = new AbortController();
     }
@@ -1329,7 +1364,7 @@ export class SessionController {
       onJobRegisteredColdWake: (jobId) => this.registerColdWakeJob(jobId),
       isT3ColdWakeEligible: () => this.isT3ColdWakeEligible(),
       onJobMarkQuiet: (jobId) => this.markJobQuiet(jobId),
-      isJobQuiet: (jobId) => this.quietJobIds.has(jobId),
+      isJobQuiet: (jobId) => this.quietJobIds.has(jobId) || this.jobManager.isJobQuiet(jobId),
       onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
       registerActiveJobLaunchListener: (cb) => {
         this.activeJobLaunchListener = cb;
@@ -1388,6 +1423,8 @@ export class SessionController {
       onTerminalControl: (req, termSignal) =>
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),
       staleTracker: this.staleTracker,
+      fileQueue: this.fileQueue,
+      trashedPaths: this.trashedPaths,
     });
 
     const prevOuter = this.activeCodemodeCallId;
@@ -2317,15 +2354,24 @@ export class SessionController {
     this.barrierHasPostState = false;
     this.sessionKvStore.resetOverlay();
     this.staleTracker.clear();
-    this.pendingWakeups.length = 0;
-    this.watchedWakeupJobs.clear();
-    this.watchedWakeupAborts.clear();
-    // Silence and already-observed completion belong to the job, not the tree leaf.
-    // syncSessionMeta clears them when the session actually changes.
-    this.sessionWakeupAbort.abort();
-    this.sessionWakeupAbort = new AbortController();
     this.touchActivity();
     this.syncSessionMeta(ctx);
+    const nextAncestors = this.getBranchAncestorIds();
+    this.flushJobWakeups();
+    for (const [jobId, reg] of this.registeredWakeupJobs) {
+      if (reg.sessionId !== this.sessionId) continue;
+      if (this.suppressedWakeupJobs.has(jobId) || this.jobManager.isWakeupConsumed(jobId)) {
+        this.registeredWakeupJobs.delete(jobId);
+        continue;
+      }
+      if (nextAncestors.has(reg.ownerBranchId) && !this.watchedWakeupJobs.has(jobId)) {
+        this.watchJobForWakeup(jobId, {
+          quiet: reg.quiet,
+          ownerBranchId: reg.ownerBranchId,
+          ownerAncestors: reg.ownerAncestors,
+        });
+      }
+    }
   }
 
   async shutdown(): Promise<void> {

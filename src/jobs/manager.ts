@@ -93,6 +93,7 @@ export interface LaunchOptions {
   killAfterMs?: number;
   waitForMs?: number;
   survive?: boolean;
+  quiet?: boolean;
   coldWake?: ColdWakeConfig;
   signal?: AbortSignal;
   allowUnsafeLinuxSurvive?: boolean;
@@ -220,8 +221,8 @@ export class JobManager {
     const handoff = readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId);
     const metadata = exit ?? handoff;
     if (!metadata) return undefined;
-    const { startedAt, ownerBranchId, commandSummary } = metadata;
-    const entry: Entry = { jobId, startedAt, ownerBranchId, commandSummary, receiptDir, token: handoff?.token };
+    const { startedAt, ownerBranchId, commandSummary, quiet } = metadata;
+    const entry: Entry = { jobId, startedAt, ownerBranchId, commandSummary, ...(quiet ? { quiet: true } : {}), receiptDir, token: handoff?.token };
     if (handoff) entry.ready = { type: "ready", jobId, pid: handoff.pid, pgid: handoff.pgid, socketPath: handoff.socketPath };
     this.jobs.set(jobId, entry);
     return entry;
@@ -263,8 +264,12 @@ export class JobManager {
     };
   }
 
+  isJobQuiet(jobId: string): boolean {
+    return this.lookup(jobId)?.quiet === true;
+  }
+
   private terminal(entry: Entry, receipt: ExitReceipt, owned = false) {
-    return this.snapshot(entry, receipt.killedBy ? "killed" : "exited", false, receipt.elapsedMs, owned);
+    return this.snapshot(entry, receipt.killedBy || receipt.signal ? "killed" : "exited", false, receipt.elapsedMs, owned);
   }
 
   private finished(
@@ -367,6 +372,7 @@ export class JobManager {
     const summary = summarizeCommand(opts.command);
     const entry: Entry = {
       jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
+      ...(opts.quiet ? { quiet: true } : {}),
       ...(opts.coldWake ? { coldWake: true } : {}),
     };
     const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial, Boolean(entry.coldWake && entry.survived));
@@ -376,7 +382,7 @@ export class JobManager {
     const token = randomBytes(32).toString("hex");
     const { shell, shellArgs } = resolveJobShell(opts.shellPath ?? this.defaultShellPath);
     const init: SupervisorInit = {
-      jobId, commandSummary: entry.commandSummary, ownerBranchId: opts.branchId, startedAt: entry.startedAt,
+      jobId, commandSummary: entry.commandSummary, ownerBranchId: opts.branchId, startedAt: entry.startedAt, ...(opts.quiet ? { quiet: true } : {}),
       command: opts.command, ...(shell ? { shell, shellArgs } : {}), cwd: opts.cwd,
       env: { ...process.env, ...opts.env } as Record<string, string>, token,
       killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
@@ -478,6 +484,9 @@ export class JobManager {
     if (exit) return terminalHandle(exit);
     if (waitForMs === 0) return handle({ outcome: "pending", ...this.snapshot(entry, "running", true) });
     const observed = await this.waitFor(jobId, waitForMs, opts.signal, opts.branchId);
+    if (observed.outcome === "cancelled" && opts.signal?.aborted) {
+      return await cancel(true);
+    }
     return handle(observed);
   }
 
@@ -652,6 +661,19 @@ export class JobManager {
   ): Promise<WaitResult> {
     this.validateWait(ms);
     const entry = this.requireJob(jobId);
+    if (ms === 0) {
+      if (signal?.aborted) {
+        const snap = await this.status(jobId, branchId, branchAncestorIds);
+        return { outcome: "cancelled", ...snap };
+      }
+      const exit = this.exit(entry);
+      if (exit) return this.finished(entry, exit, branchId, branchAncestorIds);
+      const snap = await this.status(jobId, branchId, branchAncestorIds);
+      if (snap.receipt) return this.finished(entry, snap.receipt, branchId, branchAncestorIds);
+      const racedExit = this.exit(entry);
+      if (racedExit) return this.finished(entry, racedExit, branchId, branchAncestorIds);
+      return { outcome: "pending", ...snap };
+    }
     const deadline = performance.now() + ms;
     const initiallyOwned = this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds);
     let snapshot: JobSnapshot & { tail?: string } = entry.ready

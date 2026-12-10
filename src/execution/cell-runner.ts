@@ -33,6 +33,7 @@ import {
 } from "../continuity/index.ts";
 import {
   ABSENT_PREIMAGE,
+  FileMutationQueue,
   UndoStore,
   applyEdits,
   classifyFileToolErrorCode,
@@ -175,6 +176,8 @@ export interface CellRunnerDeps {
   onTerminalControl: TerminalControlHandler;
   onOutput?: (event: CellOutputEvent) => void;
   staleTracker?: StaleFileTracker;
+  fileQueue?: FileMutationQueue;
+  trashedPaths?: Set<string>;
 }
 
 export interface RunCodemodeCellInput {
@@ -280,10 +283,13 @@ interface ShellBuilderConfig {
 
 export class CellRunner {
   private readonly deps: CellRunnerDeps;
-  private readonly trashedPaths = new Set<string>();
+  private readonly trashedPaths: Set<string>;
+  private readonly fileQueue: FileMutationQueue;
 
   constructor(deps: CellRunnerDeps) {
     this.deps = deps;
+    this.trashedPaths = deps.trashedPaths ?? new Set<string>();
+    this.fileQueue = deps.fileQueue ?? new FileMutationQueue();
   }
 
   async run(input: RunCodemodeCellInput): Promise<RunCodemodeCellResult> {
@@ -1611,7 +1617,7 @@ export class CellRunner {
         case "read": {
           const filePath = String(args[0] ?? "");
           const rawOpts = (args[1] as Record<string, unknown> | undefined) ?? {};
-          const { lineNumbers, attach, includeData, offset, limit } = rawOpts;
+          const { lineNumbers, attach, includeData, offset, limit, asLines } = rawOpts;
           const nestedOpts: Record<string, unknown> = {
             ...(offset !== undefined ? { offset } : {}),
             ...(limit !== undefined ? { limit } : {}),
@@ -1680,9 +1686,33 @@ export class CellRunner {
             );
           }
           const rawText = outcome.structuredContent.content;
-          if (!lineNumbers) return rawText;
+          const selectedLineCount =
+            typeof outcome.structuredContent.selectedLineCount === "number"
+              ? outcome.structuredContent.selectedLineCount
+              : undefined;
           const startLine = typeof nestedOpts.offset === "number" && nestedOpts.offset >= 1 ? Math.trunc(nestedOpts.offset) : 1;
+          if (asLines === true) {
+            if (selectedLineCount !== undefined) {
+              if (selectedLineCount <= 0) return [];
+              const normalized = startLine === 1 && rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+              const pageLines = normalized.split(/\r?\n/);
+              return lineNumbers ? pageLines.map((line, i) => `${startLine + i}: ${line}`) : pageLines;
+            }
+            if (rawText === "") return [];
+            const normalized = lineNumbers && rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+            const body = normalized.replace(/\r?\n$/, "");
+            const allLines = body.split(/\r?\n/);
+            return lineNumbers ? allLines.map((line, i) => `${startLine + i}: ${line}`) : allLines;
+          }
+          if (!lineNumbers) return rawText;
           const normalized = startLine === 1 && rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+          if (selectedLineCount !== undefined) {
+            if (selectedLineCount <= 0) return "";
+            return normalized
+              .split(/\r?\n/)
+              .map((line, i) => `${startLine + i}: ${line}`)
+              .join("\n");
+          }
           if (normalized === "") return "";
           const hasTrailingNl = /\r?\n$/.test(normalized);
           const body = normalized.replace(/\r?\n$/, "");
@@ -2004,43 +2034,43 @@ export class CellRunner {
             });
           }
           const trashSeg = currentSegment();
-          const abs = resolvePath(filePath);
+          const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
           const eff = startLedgerInSeg({ toolName: "trash", op: "trash", ...(callLoc ? { location: callLoc } : {}) }, trashSeg);
-          const entryExists = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
-          if (!entryExists(abs)) {
-            if (opts?.ignoreMissing === true) {
-              ledger.finish(eff, { status: "ok", detail: `absent (ignored): ${filePath}` });
-              return { trashed: false, path: filePath, resolvedPath: abs, existedBefore: false };
+          return await this.fileQueue.run(abs, async () => {
+            const entryExists = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+            if (!entryExists(abs)) {
+              if (opts?.ignoreMissing === true) {
+                ledger.finish(eff, { status: "ok", detail: `absent (ignored): ${filePath}` });
+                return { trashed: false, path: filePath, resolvedPath: abs, existedBefore: false };
+              }
+              ledger.finish(eff, { status: "failed", detail: `Path not found: ${filePath}` });
+              throw Object.assign(new Error(`Path not found: ${filePath} (pass { ignoreMissing: true } to ignore missing paths)`), { code: "ENOENT", toolName: "trash" });
             }
-            ledger.finish(eff, { status: "failed", detail: `Path not found: ${filePath}` });
-            throw Object.assign(new Error(`Path not found: ${filePath} (pass { ignoreMissing: true } to ignore missing paths)`), { code: "ENOENT", toolName: "trash" });
-          }
-          try {
-            const execFileAsync = promisify(execFile);
-            await execFileAsync("trash", [abs]);
-            if (entryExists(abs)) {
-              throw Object.assign(new Error(`trash exited 0 but path still exists: ${filePath}`), { code: "ETRASH", toolName: "trash" });
+            try {
+              const execFileAsync = promisify(execFile);
+              await execFileAsync("trash", [abs]);
+              if (entryExists(abs)) {
+                throw Object.assign(new Error(`trash exited 0 but path still exists: ${filePath}`), { code: "ETRASH", toolName: "trash" });
+              }
+              this.trashedPaths.add(abs);
+              touchedPaths.add(abs);
+              const removed = await this.deps.staleTracker?.recordDeleted(abs, staleGen);
+              if (removed) for (const k of removed) touchedPaths.add(k);
+              verifiedWrites.push({ seg: trashSeg, receipt: { op: "trash", path: abs } });
+              emitVerifiedEffects();
+              ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
+              return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
+            } catch (err) {
+              const errObj = err as NodeJS.ErrnoException & { stderr?: string; toolName?: string };
+              const detail = errObj?.stderr?.trim() || errObj?.message || String(err);
+              ledger.finish(eff, { status: "failed", detail });
+              if (errObj?.toolName === "trash") throw err;
+              throw Object.assign(new Error(`trash("${filePath}") failed: ${detail}`), {
+                code: errObj?.code ?? "ETRASH",
+                toolName: "trash",
+              });
             }
-            this.trashedPaths.add(abs);
-            const canonicalTrashPath = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => abs);
-            this.trashedPaths.add(canonicalTrashPath);
-            touchedPaths.add(canonicalTrashPath);
-            const removed = await this.deps.staleTracker?.recordDeleted(canonicalTrashPath, staleGen);
-            if (removed) for (const k of removed) touchedPaths.add(k);
-            verifiedWrites.push({ seg: trashSeg, receipt: { op: "trash", path: canonicalTrashPath } });
-            emitVerifiedEffects();
-            ledger.finish(eff, { status: "ok", detail: `trashed ${filePath}` });
-            return { trashed: true, path: filePath, resolvedPath: abs, existedBefore: true };
-          } catch (err) {
-            const errObj = err as NodeJS.ErrnoException & { stderr?: string; toolName?: string };
-            const detail = errObj?.stderr?.trim() || errObj?.message || String(err);
-            ledger.finish(eff, { status: "failed", detail });
-            if (errObj?.toolName === "trash") throw err;
-            throw Object.assign(new Error(`trash("${filePath}") failed: ${detail}`), {
-              code: errObj?.code ?? "ETRASH",
-              toolName: "trash",
-            });
-          }
+          });
         }
 
         // ---- Privacy-Aligned Multi-Step Undo (undoToken zero-leak) ----
@@ -2089,11 +2119,16 @@ export class CellRunner {
             throw err;
           }
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
-          const outcome = await runNestedToolAtCall("write", "undo", {
-            path: filePath,
-            undoToken,
-            expectedHash: cur.hash,
-          });
+          let outcome: NestedToolOutcome;
+          try {
+            outcome = await runNestedToolAtCall("write", "undo", {
+              path: filePath,
+              undoToken,
+              expectedHash: cur.hash,
+            });
+          } finally {
+            this.deps.undoStore.releaseUndoToken(undoToken);
+          }
           const sc = outcome.structuredContent ?? {};
           const deleted = sc.hash === ABSENT_PREIMAGE;
           const post = deleted ? null : await readLocalFileWithHash(abs);
@@ -2242,8 +2277,8 @@ export class CellRunner {
             }
           }
           if (cfg.mode === "lines") {
-            const trimmed = stdout.replace(/\r?\n$/, "");
-            return wrapShell("value", trimmed === "" ? [] : trimmed.split(/\r?\n/));
+            if (stdout === "") return wrapShell("value", []);
+            return wrapShell("value", stdout.replace(/\r?\n$/, "").split(/\r?\n/));
           }
           if (cfg.quiet && sc && typeof sc === "object") {
             return safeSc;

@@ -31,3 +31,47 @@ export function validateImageStructure(mime: string, data: Buffer): boolean {
   }
   return false;
 }
+
+/**
+ * Recognizes supported image format signatures even when truncated or missing later chunks
+ * (such as an 8-byte PNG signature without a complete IHDR chunk) so corrupt images fail with
+ * INVALID_IMAGE rather than falling through to UTF-8 text decoding (INVALID_ENCODING).
+ */
+export function sniffSupportedImageSignature(header: Buffer): string | null {
+  if (
+    header.length >= 8 &&
+    header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
+    header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a
+  ) {
+    // Preserve APNG exclusion (acTL chunk before IDAT is unsupported animation, not corrupt static PNG).
+    let offset = 8;
+    while (offset + 8 <= header.length) {
+      const chunkLen = header.readUInt32BE(offset);
+      const type = header.subarray(offset + 4, offset + 8).toString("latin1");
+      if (type === "acTL") return null;
+      if (type === "IDAT") break;
+      const next = offset + 8 + chunkLen + 4;
+      if (next <= offset || next > header.length) break;
+      offset = next;
+    }
+    return "image/png";
+  }
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff && header[3] !== 0xf7) {
+    return "image/jpeg";
+  }
+  if (
+    header.length >= 6 &&
+    header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x38 &&
+    (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    header.length >= 12 &&
+    header.subarray(0, 4).toString("latin1") === "RIFF" &&
+    header.subarray(8, 12).toString("latin1") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}

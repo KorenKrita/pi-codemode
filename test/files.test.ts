@@ -446,7 +446,7 @@ describe("applyEdits structured error codes", () => {
 
   test("classifyFileToolErrorCode preserves strict read.hex/modify and general fallback semantics", () => {
     expect(classifyFileToolErrorCode("EPERM: operation not permitted", { strict: true })).toBe("EACCES");
-    expect(classifyFileToolErrorCode("ENOTDIR: not a directory", { strict: true })).toBeUndefined();
+    expect(classifyFileToolErrorCode("ENOTDIR: not a directory", { strict: true })).toBe("ENOTDIR");
     expect(classifyFileToolErrorCode("EMFILE: too many open files", { strict: true })).toBeUndefined();
     expect(
       classifyFileToolErrorCode('Reading image "a.png" is disabled by settings.json (images.blockImages: true)', {

@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 
 export function expandHomePath(inputPath: string): string {
   if (inputPath === "~") return homedir();
@@ -14,7 +14,32 @@ export function expandHomePath(inputPath: string): string {
 
 export async function resolvePathSymlinkSafe(inputPath: string, baseDir?: string): Promise<string> {
   const expanded = expandHomePath(inputPath);
-  return baseDir ? resolve(expandHomePath(baseDir), expanded) : resolve(expanded);
+  const sepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+  let current: string;
+  let tail: string;
+  if (isAbsolute(expanded)) {
+    const root = parse(expanded).root;
+    current = root;
+    tail = expanded.slice(root.length);
+  } else {
+    current = baseDir ? resolve(expandHomePath(baseDir)) : process.cwd();
+    tail = expanded;
+  }
+
+  const segments = tail.split(sepRe).filter((s) => s.length > 0 && s !== ".");
+  for (const seg of segments) {
+    if (seg === "..") {
+      try {
+        current = await realpath(current);
+      } catch {
+        // Missing intermediate directory: fall back to lexical parent so creation semantics work.
+      }
+      current = dirname(current);
+    } else {
+      current = join(current, seg);
+    }
+  }
+  return current;
 }
 
 export async function resolveCanonicalQueueKey(filePath: string): Promise<string> {

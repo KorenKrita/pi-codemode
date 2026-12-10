@@ -61,7 +61,10 @@ export async function readTextRange(path: string, offset: number, limit?: number
     if (index?.version !== version) index = await buildIndex(fd, size, version, path);
     const anchor = index.anchors.reduce((last, a) => a.line <= start ? a : last);
     let content = "";
+    let selectedLineCount = 0;
     if (start <= index.lineCount) {
+      const effectiveEndLine = limit === undefined ? index.lineCount : Math.min(index.lineCount, start + limit - 1);
+      selectedLineCount = Math.max(0, effectiveEndLine - start + 1);
       const end = limit === undefined ? Infinity : start + limit;
       const blocks: Buffer[] = [];
       let line = anchor.line, length = 0, pos = anchor.byte;
@@ -88,7 +91,7 @@ export async function readTextRange(path: string, offset: number, limit?: number
     recent.delete(path);
     if (recent.size >= 8) recent.delete(recent.keys().next().value!);
     recent.set(path, index);
-    return { content, hash: index.hash, lineCount: index.lineCount };
+    return { content, hash: index.hash, lineCount: index.lineCount, selectedLineCount };
   } finally {
     await fd.close();
   }
