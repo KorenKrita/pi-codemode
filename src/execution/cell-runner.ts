@@ -70,6 +70,7 @@ import {
 } from "./latch.ts";
 import {
   type CodemodeTelemetry,
+  type TelemetryContext,
   sanitizeTelemetryJson,
 } from "./telemetry.ts";
 import {
@@ -169,6 +170,7 @@ export interface CellRunnerDeps {
   toolAdapters?: readonly ToolAdapterSpec[];
   argRepair?: ArgRepairEngine;
   telemetry?: CodemodeTelemetry;
+  getTelemetryContext?: () => TelemetryContext;
   nestedTools: NestedToolExecutor;
   onTerminalControl: TerminalControlHandler;
   onOutput?: (event: CellOutputEvent) => void;
@@ -289,8 +291,13 @@ export class CellRunner {
 
     // 1. Check sibling Batch Latch BEFORE touching VM or emitting any effect (SPEC §1.2.2)
     const cellStartedAt = performance.now();
-    const telCtx = { sessionId: this.deps.sessionId, branchId: this.deps.branchId, toolCallId };
-    const emitTel = (ev: Parameters<CodemodeTelemetry["record"]>[0]) => this.deps.telemetry?.record(ev, telCtx);
+    const resolveTelCtx = (): TelemetryContext => {
+      const base = this.deps.getTelemetryContext?.();
+      return base
+        ? { ...base, toolCallId }
+        : { sessionId: this.deps.sessionId, branchId: this.deps.branchId, toolCallId };
+    };
+    const emitTel = (ev: Parameters<CodemodeTelemetry["record"]>[0]) => this.deps.telemetry?.record(ev, resolveTelCtx());
 
     if (assistantEntryId) {
       const latched = this.deps.batchLatch.checkSibling(assistantEntryId, toolCallId);
@@ -3019,6 +3026,7 @@ export class CellRunner {
       ok: boolean;
       text: string;
       truncated: boolean;
+      boundMeta?: BoundedDeliveryMeta;
       jobPending: boolean;
       terminalControl?: string;
       errorHead?: string;
@@ -3027,6 +3035,12 @@ export class CellRunner {
         ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
         : "";
       const effectiveErrorCode = !opts.ok ? (lastFailedErrorCode ?? cellExec.errorCode) : undefined;
+      const bm = opts.boundMeta;
+      const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
+      const truncationDetail =
+        bm?.truncationDetail ?? (opts.truncated && !bm?.truncationMode ? "bound_guest_text" : undefined);
+      const rawOutputChars = bm && (bm.truncationMode !== undefined || bm.truncated) ? bm.rawOutputChars : undefined;
+      const autoPaged = bm?.autoPaged ? true : undefined;
       emitTel({
         event: "cell_summary",
         ok: opts.ok,
@@ -3037,7 +3051,11 @@ export class CellRunner {
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledgerEntries.length,
         outputChars: opts.text.length,
+        ...(rawOutputChars !== undefined ? { rawOutputChars } : {}),
         truncated: opts.truncated,
+        ...(truncationMode ? { truncationMode } : {}),
+        ...(truncationDetail ? { truncationDetail } : {}),
+        ...(autoPaged ? { autoPaged } : {}),
         lintWarningCount: cellExec.lintWarnings.length,
         ...(cellExec.lintWarnings.length > 0
           ? { lintWarnings: cellExec.lintWarnings.map((w) => w.message) }
@@ -3112,6 +3130,7 @@ export class CellRunner {
 
       const preSections: string[] = [];
       let preTruncated = false;
+      let preBoundMeta: BoundedDeliveryMeta | undefined;
       if (preOutText) {
         const preDelivered = deliverBoundedSections({
           sections: [preOutText],
@@ -3127,6 +3146,7 @@ export class CellRunner {
             ),
         });
         preTruncated = preDelivered.truncated;
+        preBoundMeta = preDelivered;
         if (preDelivered.pageId) prePageIds.push(preDelivered.pageId);
         preSections.push(preDelivered.text);
       }
@@ -3143,6 +3163,7 @@ export class CellRunner {
       let postDeliveredText = "";
       let postErrorKind: CellExecResult["errorKind"] | undefined;
       let postErrorCode: string | undefined;
+      let postBoundMeta: BoundedDeliveryMeta | undefined;
       let terminalControlResult: { kind: TerminalControlKind; outcome: TerminalControlOutcome } | undefined;
 
       if (pendingTerminal) {
@@ -3184,6 +3205,7 @@ export class CellRunner {
                   `${toolCallId}:post`,
                 ),
             });
+            postBoundMeta = postTermDelivered;
             if (postTermDelivered.pageId) postPageIdSet.add(postTermDelivered.pageId);
             postSections.push(postTermDelivered.text);
           }
@@ -3251,6 +3273,7 @@ export class CellRunner {
                   `${toolCallId}:post`,
                 ),
             });
+            postBoundMeta = postDelivered;
             if (postDelivered.pageId) postPageIdSet.add(postDelivered.pageId);
             postDeliveredText = postDelivered.text;
           } else {
@@ -3307,10 +3330,12 @@ export class CellRunner {
         ...(postErrorCode ? { errorCode: postErrorCode } : {}),
       };
 
+      const barrierBoundMeta = pickDominantBoundMeta(preBoundMeta, postBoundMeta);
       recordCellSummary({
         ok: true,
         text: preText,
-        truncated: preTruncated,
+        truncated: preTruncated || Boolean(postBoundMeta?.truncated),
+        boundMeta: barrierBoundMeta,
         jobPending: jobPendingSeal,
         ...(terminalControlResult ? { terminalControl: terminalControlResult.kind } : {}),
       });
@@ -3358,6 +3383,7 @@ export class CellRunner {
       );
       let autoPageId: string | undefined;
       let termTruncated = false;
+      let termBoundMeta: BoundedDeliveryMeta | undefined;
       const sections: string[] = [];
       if (outText) {
         if (termOutcome.isError) {
@@ -3373,6 +3399,7 @@ export class CellRunner {
           });
           termTruncated = termDelivered.truncated;
           autoPageId = termDelivered.pageId;
+          termBoundMeta = termDelivered;
           sections.push(termDelivered.text);
         }
       }
@@ -3393,6 +3420,7 @@ export class CellRunner {
         ok: !termOutcome.isError,
         text: joined,
         truncated: termOutcome.isError ? joined.includes("[output truncated") : termTruncated,
+        boundMeta: termOutcome.isError ? undefined : termBoundMeta,
         jobPending: false,
         terminalControl: kind,
         ...(termOutcome.isError ? { errorHead: termOutcome.text.split(/\r?\n/, 1)[0] ?? "" } : {}),
@@ -3531,6 +3559,7 @@ export class CellRunner {
     let autoPageId: string | undefined;
     let deliveredText: string;
     let wasTruncated: boolean;
+    let finalBoundMeta: BoundedDeliveryMeta | undefined;
     if (cellExec.ok && rawJoined.length > 0) {
       const delivered = deliverBoundedSections({
         sections,
@@ -3544,6 +3573,7 @@ export class CellRunner {
       autoPageId = delivered.pageId;
       deliveredText = delivered.text;
       wasTruncated = delivered.truncated;
+      finalBoundMeta = delivered;
     } else {
       deliveredText = finalText;
       wasTruncated = deliveredText.includes("[output truncated");
@@ -3552,6 +3582,7 @@ export class CellRunner {
       ok: cellExec.ok,
       text: deliveredText,
       truncated: wasTruncated,
+      boundMeta: finalBoundMeta,
       jobPending: false,
     });
     const cellFacts = buildFacts();
@@ -3670,24 +3701,51 @@ function makeTruncNoticeBase(originalLength: number, maxOutputTokens?: number): 
     : `… [output truncated at default ${DEFAULT_MAX_OUTPUT_CHARS} chars (original ${originalLength} chars); pass // @options: {"max_output_tokens": ...} or slice/preview in JS]`;
 }
 
+interface BoundedDeliveryMeta {
+  readonly truncated: boolean;
+  readonly rawOutputChars: number;
+  readonly truncationMode?: "compacted" | "structured" | "fallback";
+  readonly truncationDetail?: string;
+  readonly autoPaged?: boolean;
+}
+
+function pickDominantBoundMeta(
+  pre?: BoundedDeliveryMeta,
+  post?: BoundedDeliveryMeta,
+): BoundedDeliveryMeta | undefined {
+  if (!pre) return post;
+  if (!post) return pre;
+  if (post.truncated && !pre.truncated) return post;
+  if (pre.truncated && !post.truncated) return pre;
+  if (post.truncationMode && !pre.truncationMode) return post;
+  if (pre.truncationMode && !post.truncationMode) return pre;
+  return post.rawOutputChars >= pre.rawOutputChars ? post : pre;
+}
+
+type StructuredBoundAttempt =
+  | { readonly ok: true; readonly json: string; readonly notice: string; readonly phase: string }
+  | { readonly ok: false; readonly fallbackReason: string };
+
 function tryBoundStructuredJson(opts: {
   readonly jsonText: string;
   readonly sectionBudget: number;
   readonly noticeBase: string;
   readonly pageHint?: string;
   readonly label: string;
-}): { readonly json: string; readonly notice: string } | null {
+}): StructuredBoundAttempt {
   const { jsonText, sectionBudget, noticeBase, pageHint, label } = opts;
-  if (!looksLikeJsonContainer(jsonText)) return null;
+  if (!looksLikeJsonContainer(jsonText)) return { ok: false, fallbackReason: "not_json_container" };
   const fixedNoticeLen = noticeBase.length + (pageHint ? 1 + pageHint.length : 0);
   const avail = sectionBudget - fixedNoticeLen - 1;
-  if (avail < 64) return null;
+  if (avail < 64) return { ok: false, fallbackReason: "budget_too_small" };
   const summaryReserve = Math.min(768, Math.floor(avail * 0.25));
   const jsonBudget = avail - summaryReserve;
   const shortened = shortenStructuredJson(jsonText, jsonBudget);
-  if (shortened.report.mode !== "structured") return null;
+  if (shortened.report.mode !== "structured") {
+    return { ok: false, fallbackReason: shortened.report.fallbackReason ?? shortened.report.mode };
+  }
   const maxNoticeChars = sectionBudget - shortened.text.length - 1;
-  if (maxNoticeChars < fixedNoticeLen) return null;
+  if (maxNoticeChars < fixedNoticeLen) return { ok: false, fallbackReason: "notice_over_budget" };
   const notice = fitStructuredNotice({
     noticeBase,
     report: shortened.report,
@@ -3695,8 +3753,10 @@ function tryBoundStructuredJson(opts: {
     maxNoticeChars,
     label,
   });
-  if (shortened.text.length + 1 + notice.length > sectionBudget) return null;
-  return { json: shortened.text, notice };
+  if (shortened.text.length + 1 + notice.length > sectionBudget) {
+    return { ok: false, fallbackReason: "notice_over_budget" };
+  }
+  return { ok: true, json: shortened.text, notice, phase: shortened.report.phase ?? "strings" };
 }
 
 function extractSingleTextPrefix(
@@ -3716,12 +3776,12 @@ function deliverBoundedSections(opts: {
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
   readonly autoPage: (fullText: string) => { pageId?: string; pageHint?: string };
-}): { readonly text: string; readonly truncated: boolean; readonly pageId?: string } {
+}): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
   const { sections, jsonSectionIndex, singleTextPrefix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
   const charBudget = computeCharBudget(maxOutputTokens);
   const fullText = sections.join("\n\n");
   if (fullText.length <= charBudget) {
-    return { text: fullText, truncated: false };
+    return { text: fullText, truncated: false, rawOutputChars: fullText.length };
   }
 
   const candidateJson =
@@ -3736,13 +3796,13 @@ function deliverBoundedSections(opts: {
     const compacted = tryCompactJsonContainerLosslessly(candidateJson, remBudget);
     if (compacted !== null) {
       if (sections.length === 1) {
-        return { text: compacted, truncated: false };
+        return { text: compacted, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
       }
       const next = sections.slice();
       next[jsonSectionIndex] = compacted;
       const joined = next.join("\n\n");
       if (joined.length <= charBudget) {
-        return { text: joined, truncated: false };
+        return { text: joined, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
       }
     }
   }
@@ -3767,7 +3827,7 @@ function deliverBoundedSections(opts: {
             compactedText + sections[singleTextPrefix.sectionIndex]!.slice(singleTextPrefix.text.length);
           const joined = next.join("\n\n");
           if (joined.length <= charBudget) {
-            return { text: joined, truncated: false };
+            return { text: joined, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
           }
         }
       }
@@ -3789,7 +3849,7 @@ function deliverBoundedSections(opts: {
               next[jsonSectionIndex] = compactedRet;
               const joined = next.join("\n\n");
               if (joined.length <= charBudget) {
-                return { text: joined, truncated: false };
+                return { text: joined, truncated: false, rawOutputChars: fullText.length, truncationMode: "compacted" };
               }
             }
           }
@@ -3800,31 +3860,40 @@ function deliverBoundedSections(opts: {
 
   // Real truncation needed: page full output first so @pN holds the lossless text.
   const paged = autoPage(fullText);
+  let fallbackReason: string | undefined;
 
-  if (candidateJson !== undefined && remBudget >= 64 && looksLikeJsonContainer(candidateJson)) {
-    const noticeBase = makeTruncNoticeBase(fullText.length, maxOutputTokens);
-    const structured = tryBoundStructuredJson({
-      jsonText: candidateJson,
-      sectionBudget: remBudget,
-      noticeBase,
-      pageHint: paged.pageHint,
-      label: sections.length === 1 ? "structured JSON" : "structured return JSON",
-    });
-    if (structured !== null) {
-      if (sections.length === 1) {
+  if (candidateJson !== undefined && looksLikeJsonContainer(candidateJson)) {
+    if (remBudget < 64) {
+      fallbackReason = "budget_too_small";
+    } else {
+      const noticeBase = makeTruncNoticeBase(fullText.length, maxOutputTokens);
+      const structured = tryBoundStructuredJson({
+        jsonText: candidateJson,
+        sectionBudget: remBudget,
+        noticeBase,
+        pageHint: paged.pageHint,
+        label: sections.length === 1 ? "structured JSON" : "structured return JSON",
+      });
+      if (structured.ok) {
+        const outText =
+          sections.length === 1
+            ? `${structured.json}\n${structured.notice}`
+            : (() => {
+                const next = sections.slice();
+                next[jsonSectionIndex] = structured.json;
+                return `${next.join("\n\n")}\n${structured.notice}`;
+              })();
         return {
-          text: `${structured.json}\n${structured.notice}`,
+          text: outText,
           truncated: true,
           pageId: paged.pageId,
+          rawOutputChars: fullText.length,
+          truncationMode: "structured",
+          truncationDetail: structured.phase,
+          autoPaged: Boolean(paged.pageId),
         };
       }
-      const next = sections.slice();
-      next[jsonSectionIndex] = structured.json;
-      return {
-        text: `${next.join("\n\n")}\n${structured.notice}`,
-        truncated: true,
-        pageId: paged.pageId,
-      };
+      fallbackReason = structured.fallbackReason;
     }
   }
 
@@ -3834,6 +3903,10 @@ function deliverBoundedSections(opts: {
     text: delivered,
     truncated: delivered !== fullText || delivered.includes("[output truncated"),
     pageId: paged.pageId,
+    rawOutputChars: fullText.length,
+    truncationMode: "fallback",
+    truncationDetail: fallbackReason ?? "plain_text",
+    autoPaged: Boolean(paged.pageId),
   };
 }
 

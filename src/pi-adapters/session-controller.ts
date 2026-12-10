@@ -51,6 +51,7 @@ import {
   type NestedToolExecutor,
   type NestedToolOutcome,
   type RunCodemodeCellResult,
+  type TelemetryContext,
   type TerminalControlOutcome,
   type TerminalControlRequest,
 } from "../execution/index.ts";
@@ -107,6 +108,14 @@ function sanitizeSessionSegment(sessionId: string): string {
   const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 32) || "default";
   const digest = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
   return `${cleaned}-${digest}`;
+}
+
+function findEntryLineNumber(entries: readonly RawBranchEntry[], entryId: string | null): number | null {
+  if (!entryId) return null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]!.id === entryId) return i + 2;
+  }
+  return null;
 }
 
 export class SessionController {
@@ -166,10 +175,13 @@ export class SessionController {
   private latestBranchEntries: RawBranchEntry[] = [];
   private sessionManagerRef: {
     getSessionId?: () => string;
+    getSessionFile?: () => string | undefined;
+    isPersisted?: () => boolean;
     getLeafId?: () => string | null;
     getBranch?: (leafId?: string) => RawBranchEntry[];
     getEntries?: () => RawBranchEntry[];
   } | null = null;
+  private lastModelMeta: { provider?: string; modelId?: string } = {};
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
   private suppressedWakeupJobs = new Set<string>();
@@ -364,7 +376,7 @@ export class SessionController {
       );
       this.telemetry.record(
         { event: "runtime_lifecycle", kind: "t3_keepalive_sent", detail: `jobs=${active.length}` },
-        { sessionId: this.sessionId, branchId: this.branchId },
+        this.buildTelemetryContext(),
       );
     } catch {
       // Ignore transient status-probe errors; next tick will retry.
@@ -605,7 +617,7 @@ export class SessionController {
     );
     this.telemetry.record(
       { event: "runtime_lifecycle", kind: "job_wakeup_delivered", detail: "cold_wake=1" },
-      { sessionId: this.sessionId, branchId: this.branchId },
+      this.buildTelemetryContext(ctx),
     );
     return { action: "handled" };
   }
@@ -654,20 +666,71 @@ export class SessionController {
     if (delivered > 0) {
       this.telemetry.record(
         { event: "runtime_lifecycle", kind: "job_wakeup_delivered", detail: `count=${delivered}` },
-        { sessionId: this.sessionId, branchId: this.branchId },
+        this.buildTelemetryContext(),
       );
     }
     return delivered;
   }
 
+  private buildTelemetryContext(ctx?: ExtensionContext, toolCallId?: string): TelemetryContext {
+    const sm =
+      (ctx?.sessionManager as typeof this.sessionManagerRef | undefined) ?? this.sessionManagerRef;
+    const entries = sm?.getEntries?.() ?? this.latestBranchEntries;
+    const rawLeafId =
+      typeof sm?.getLeafId === "function"
+        ? (sm.getLeafId() ?? null)
+        : this.branchId === "root"
+          ? null
+          : this.branchId;
+    const leafLine = findEntryLineNumber(entries, rawLeafId);
+    const sessionFile = typeof sm?.getSessionFile === "function" ? (sm.getSessionFile() ?? null) : null;
+    const isPersisted =
+      typeof sm?.isPersisted === "function"
+        ? sm.isPersisted()
+        : typeof sm?.getSessionFile === "function"
+          ? Boolean(sessionFile)
+          : undefined;
+    const model = (ctx as { model?: { provider?: string; id?: string } } | undefined)?.model;
+    const provider = model?.provider ?? this.lastModelMeta.provider;
+    const modelId = model?.id ?? this.lastModelMeta.modelId;
+    if (model?.provider || model?.id) {
+      this.lastModelMeta = {
+        ...(model.provider ? { provider: model.provider } : {}),
+        ...(model.id ? { modelId: model.id } : {}),
+      };
+    }
+    return {
+      sessionId: this.sessionId,
+      sessionFile,
+      ...(isPersisted !== undefined ? { isPersisted } : {}),
+      entriesCount: entries.length,
+      branchId: rawLeafId ?? (typeof sm?.getLeafId === "function" ? "root" : this.branchId),
+      leafId: rawLeafId,
+      leafLine,
+      ...(toolCallId ? { toolCallId } : {}),
+      inT3: this.config.inT3,
+      ...(provider ? { provider } : {}),
+      ...(modelId ? { modelId } : {}),
+    };
+  }
+
   syncSessionMeta(ctx: ExtensionContext): void {
     const sm = ctx.sessionManager as {
       getSessionId?: () => string;
+      getSessionFile?: () => string | undefined;
+      isPersisted?: () => boolean;
       getLeafId?: () => string | null;
       getBranch?: (leafId?: string) => RawBranchEntry[];
       getEntries?: () => RawBranchEntry[];
     };
     this.sessionManagerRef = sm;
+    const model = (ctx as { model?: { provider?: string; id?: string } } | undefined)?.model;
+    if (model?.provider || model?.id) {
+      this.lastModelMeta = {
+        ...(model.provider ? { provider: model.provider } : {}),
+        ...(model.id ? { modelId: model.id } : {}),
+      };
+    }
     const nextSessionId = sm.getSessionId?.() ?? this.sessionId;
     if (nextSessionId !== this.sessionId) {
       const prevJobManager = this.jobManager;
@@ -786,7 +849,18 @@ export class SessionController {
     for (const [oldEntryId, pending] of Array.from(this.pendingBarrierCheckpoints.entries())) {
       const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
       if (!anchorId) {
-        if (dropIfMissing) this.pendingBarrierCheckpoints.delete(oldEntryId);
+        if (dropIfMissing) {
+          this.pendingBarrierCheckpoints.delete(oldEntryId);
+          this.telemetry.record(
+            {
+              event: "runtime_lifecycle",
+              kind: "checkpoint_gap",
+              reason: "anchor_missing",
+              detail: "stage=barrier_drop",
+            },
+            this.buildTelemetryContext(ctx, pending.callId),
+          );
+        }
         continue;
       }
       this.pendingBarrierCheckpoints.delete(oldEntryId);
@@ -801,6 +875,15 @@ export class SessionController {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {
+        this.telemetry.record(
+          {
+            event: "runtime_lifecycle",
+            kind: "checkpoint_gap",
+            reason: committed.reason,
+            detail: "stage=barrier_commit",
+          },
+          this.buildTelemetryContext(ctx, pending.callId),
+        );
         ctx?.ui?.notify?.(
           `pi-codemode checkpoint commit skipped (${committed.reason}): ${committed.banner}`,
           "warning",
@@ -895,12 +978,14 @@ export class SessionController {
     ctx: ExtensionContext,
     opts: {
       skipSnapshotRestore?: boolean;
+      toolCallId?: string;
       inFlightCall?: { assistantEntryId: string; toolCallId: string };
       onInitMemoryStats?: (stats: VmMemoryStats) => void;
     } = {},
   ): Promise<VmClient> {
     this.syncSessionMeta(ctx);
     await this.flushPendingBarrierCheckpoints(true, ctx);
+    const callId = opts.toolCallId ?? opts.inFlightCall?.toolCallId;
     if (this.vm && this.vm.isRunning) {
       const stillOnBranch =
         !this.vmBranchLeafId ||
@@ -933,9 +1018,25 @@ export class SessionController {
             branchHelpersHash: computeBranchHelpersHash(keepMap),
           };
         }
+        this.telemetry.record(
+          {
+            event: "runtime_lifecycle",
+            kind: "vm_branch_switch",
+            detail: preserveMode,
+          },
+          this.buildTelemetryContext(ctx, callId),
+        );
         return this.vm;
       }
       // Branch switched without preserveVm opt-in: dispose the departed branch's VM to prevent leakage.
+      this.telemetry.record(
+        {
+          event: "runtime_lifecycle",
+          kind: "vm_branch_switch",
+          detail: "disposed",
+        },
+        this.buildTelemetryContext(ctx, callId),
+      );
       this.barrierHasPostState = false;
       this.vmGeneration++;
       this.latestCellCallId = null;
@@ -982,14 +1083,20 @@ export class SessionController {
       crossedBranch &&
       computeBranchHelpersHash(projectActiveKeepHelpers(snapshotKeepEntries!)) !== init.context.branchHelpersHash;
     this.activeContextHash.context = init.context;
+    const coldDetailParts = [`init=${init.kind}`];
+    if (crossedBranch) coldDetailParts.push("crossed=1");
+    if (init.kind === "fresh" && init.unknownLoss) coldDetailParts.push("unknownLoss=1");
     this.telemetry.record(
       {
         event: "runtime_lifecycle",
         kind: "vm_cold_start",
         elapsedMs: Math.max(0, Math.round(performance.now() - vmStartT0)),
-        detail: `init=${init.kind}`,
+        detail: coldDetailParts.join(" "),
+        ...(init.kind === "fresh" && init.reason ? { reason: init.reason } : {}),
+        ...(init.kind === "fresh" && init.lostVarNames.length > 0 ? { lostVarsCount: init.lostVarNames.length } : {}),
+        ...(init.kind === "fresh" && init.quarantined.length > 0 ? { quarantinedCount: init.quarantined.length } : {}),
       },
-      { sessionId: this.sessionId, branchId: this.branchId },
+      this.buildTelemetryContext(ctx, callId),
     );
     if (init.kind === "restored") {
       this.lastCheckpoint = keepHashChanged ? undefined : init.checkpoint;
@@ -1043,10 +1150,10 @@ export class SessionController {
     if (this.oneShotVmNotice?.shownInContext) {
       this.oneShotVmNotice = null;
     }
-    const vm = await this.ensureVmInitialized(
-      ctx,
-      assistantEntryId ? { inFlightCall: { assistantEntryId, toolCallId } } : undefined,
-    );
+    const vm = await this.ensureVmInitialized(ctx, {
+      toolCallId,
+      ...(assistantEntryId ? { inFlightCall: { assistantEntryId, toolCallId } } : {}),
+    });
     this.barrierHasPostState = false;
 
     const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
@@ -1239,6 +1346,7 @@ export class SessionController {
       toolAdapters: this.config.toolAdapters,
       argRepair: this.argRepair,
       telemetry: this.telemetry,
+      getTelemetryContext: () => this.buildTelemetryContext(ctx, toolCallId),
       nestedTools,
       onTerminalControl: (req, termSignal) =>
         this.handleTerminalControl(req, toolCallId, ctx, termSignal),
@@ -1281,7 +1389,7 @@ export class SessionController {
     }
     let postVm: VmClient | null = vm;
     if (result.forgetAllRequested) {
-      const cleanStats = await this.recycleVm(ctx);
+      const cleanStats = await this.recycleVm(ctx, toolCallId);
       this.latestCellCallId = toolCallId;
       postVm = this.vm;
       if (result.cellExec) {
@@ -1346,7 +1454,7 @@ export class SessionController {
                       elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
                       detail: `${beforeMb}MiB->${afterMb}MiB`,
                     },
-                    { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
+                    this.buildTelemetryContext(ctx, toolCallId),
                   );
                 } else {
                   this.lastCompactionFailure = {
@@ -1354,11 +1462,55 @@ export class SessionController {
                     reason: compactRes.reason,
                     blockers: compactRes.blockers,
                   };
+                  const mb = +(preStats.linearMemoryBytes / (1024 * 1024)).toFixed(1);
+                  const blockerText = compactRes.blockers?.length ? ` blockers=${compactRes.blockers.slice(0, 6).join(",")}` : "";
+                  this.telemetry.record(
+                    {
+                      event: "runtime_lifecycle",
+                      kind: "vm_compact_failed",
+                      elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
+                      reason: compactRes.reason ?? "unknown",
+                      detail: `${mb}MiB${blockerText}`,
+                    },
+                    this.buildTelemetryContext(ctx, toolCallId),
+                  );
                 }
+              } else {
+                this.telemetry.record(
+                  {
+                    event: "runtime_lifecycle",
+                    kind: "vm_compact_failed",
+                    elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
+                    reason: "track_a_quarantined",
+                    detail: `quarantined=${builtTrackA.quarantined.length}`,
+                  },
+                  this.buildTelemetryContext(ctx, toolCallId),
+                );
               }
+            } else {
+              this.telemetry.record(
+                {
+                  event: "runtime_lifecycle",
+                  kind: "vm_compact_failed",
+                  elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
+                  reason: personal.quarantined.length > 0 ? "personal_lib_quarantined" : "personal_lib_hash_mismatch",
+                },
+                this.buildTelemetryContext(ctx, toolCallId),
+              );
             }
-          } catch {
+          } catch (err) {
             // Best-effort compaction must never break a completed cell.
+            const msg = err instanceof Error ? err.message : String(err);
+            this.telemetry.record(
+              {
+                event: "runtime_lifecycle",
+                kind: "vm_compact_failed",
+                elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
+                reason: "exception",
+                detail: msg.split(/\r?\n/, 1)[0] ?? "",
+              },
+              this.buildTelemetryContext(ctx, toolCallId),
+            );
           }
         }
       }
@@ -1388,6 +1540,15 @@ export class SessionController {
           });
         } else if (prep.kind === "gap") {
           this.lastCheckpoint = undefined;
+          this.telemetry.record(
+            {
+              event: "runtime_lifecycle",
+              kind: "checkpoint_gap",
+              reason: prep.reason,
+              detail: `stage=prepare fallback=${prep.fallbackPrepared ? (prep.fallbackPrepared.dataOnly ? "data_only" : "staged") : "none"}`,
+            },
+            this.buildTelemetryContext(ctx, toolCallId),
+          );
           if (prep.fallbackPrepared) {
             this.pendingStagedByCallId.set(toolCallId, {
               prepared: prep.fallbackPrepared,
@@ -1416,7 +1577,7 @@ export class SessionController {
                 kind: memLevel === "hard_cap" ? "vm_hard_cap" : "vm_memory_bloat",
                 detail: `${mb}MiB`,
               },
-              { sessionId: this.sessionId, branchId: this.branchId, toolCallId },
+              this.buildTelemetryContext(ctx, toolCallId),
             );
           }
           const activeFailure =
@@ -1756,6 +1917,15 @@ export class SessionController {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {
+        this.telemetry.record(
+          {
+            event: "runtime_lifecycle",
+            kind: "checkpoint_gap",
+            reason: committed.reason,
+            detail: "stage=commit",
+          },
+          this.buildTelemetryContext(ctx, callId),
+        );
         if (PERSISTENT_CHECKPOINT_GAP_REASONS.has(committed.reason)) {
           this.persistentVmDegradation = {
             kind: "checkpoint",
@@ -2013,15 +2183,27 @@ export class SessionController {
       return undefined;
     }
 
+    const hasOneShot = Boolean(this.oneShotVmNotice?.text);
+    const degradationKind = this.persistentVmDegradation?.kind;
     if (this.oneShotVmNotice) {
       this.oneShotVmNotice.shownInContext = true;
     }
+    this.telemetry.record(
+      {
+        event: "ephemeral_vm_view",
+        hasOneShot,
+        ...(degradationKind ? { degradationKind } : {}),
+        viewChars: viewText.length,
+        viewText,
+      },
+      this.buildTelemetryContext(ctx),
+    );
     const projected = messages.slice();
     projected[targetIdx] = updated;
     return { messages: projected };
   }
 
-  async recycleVm(ctx: ExtensionContext): Promise<VmMemoryStats | undefined> {
+  async recycleVm(ctx: ExtensionContext, toolCallId?: string): Promise<VmMemoryStats | undefined> {
     this.vmGeneration++;
     this.latestCellCallId = null;
     if (this.vm) {
@@ -2037,11 +2219,12 @@ export class SessionController {
     this.barrierHasPostState = false;
     this.telemetry.record(
       { event: "runtime_lifecycle", kind: "vm_recycle" },
-      { sessionId: this.sessionId, branchId: this.branchId },
+      this.buildTelemetryContext(ctx, toolCallId),
     );
     let initStats: VmMemoryStats | undefined;
     await this.ensureVmInitialized(ctx, {
       skipSnapshotRestore: true,
+      ...(toolCallId ? { toolCallId } : {}),
       onInitMemoryStats: (stats) => {
         initStats = stats;
       },

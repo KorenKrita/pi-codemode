@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { PageStore } from "../src/continuity/index.ts";
 import {
   ArgRepairEngine,
   AssistantBatchLatch,
@@ -14,6 +16,7 @@ import {
 import { UndoStore } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
+import { SessionController } from "../src/pi-adapters/session-controller.ts";
 import { VmClient } from "../src/runtime/index.ts";
 
 const tempDirs: string[] = [];
@@ -528,5 +531,448 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
     expect(summaries[3]).toMatchObject({ ok: true });
     expect(summaries[4]).toMatchObject({ ok: false, errorKind: "runtime" });
     expect(summaries[4]!.errorCode).toBeUndefined();
+  });
+});
+
+describe("Unified session anchors, truncation telemetry, lifecycle gaps & ephemeral_vm_view", () => {
+  test("autoGuard suppresses default telemetry in test runners and for non-persisted sessions, while explicit opt-in records", async () => {
+    const dir = makeTmpDir();
+    const defaultCfg = resolveCodemodeConfig({ codemode: { baseDir: dir } }, {});
+    expect(defaultCfg.telemetry.enabled).toBe(true);
+    expect(defaultCfg.telemetry.autoGuard).toBe(true);
+
+    // Under bun test (NODE_ENV/BUN_ENV or autoGuard), default config must not write to disk.
+    const guarded = new CodemodeTelemetry(defaultCfg.telemetry);
+    expect(guarded.shouldRecord(true)).toBe(false);
+    expect(guarded.shouldRecord(false)).toBe(false);
+    guarded.record({ event: "runtime_lifecycle", kind: "vm_recycle" }, { sessionId: "s-guard", isPersisted: true });
+    await guarded.flush();
+    expect(readdirSync(dir)).not.toContain("telemetry");
+
+    // Non-persisted session guard works even outside test env logic
+    const prevBunEnv = process.env.BUN_ENV;
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      delete process.env.BUN_ENV;
+      delete process.env.NODE_ENV;
+      expect(guarded.shouldRecord(false)).toBe(false);
+      expect(guarded.shouldRecord(true)).toBe(true);
+    } finally {
+      if (prevBunEnv !== undefined) process.env.BUN_ENV = prevBunEnv;
+      if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // Explicit opt-in via env or custom dir disables autoGuard
+    const explicitEnv = resolveCodemodeConfig({ codemode: { baseDir: dir } }, { PI_CODEMODE_TELEMETRY: "1" });
+    expect(explicitEnv.telemetry.autoGuard).toBeUndefined();
+    const explicitDir = resolveCodemodeConfig({ codemode: { telemetry: { dir: join(dir, "explicit-tel") } } }, {});
+    expect(explicitDir.telemetry.autoGuard).toBeUndefined();
+    const explicitTel = new CodemodeTelemetry(explicitDir.telemetry);
+    expect(explicitTel.shouldRecord(false)).toBe(true);
+    explicitTel.record({ event: "runtime_lifecycle", kind: "vm_recycle" }, { sessionId: "s-exp", isPersisted: false });
+    await explicitTel.flush();
+    const files = readdirSync(join(dir, "explicit-tel")).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    expect(files.length).toBe(1);
+  });
+
+  test("cell_summary records truncationMode (compacted, structured, fallback), truncationDetail, rawOutputChars, and autoPaged", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "telemetry");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const pageStore = new PageStore(join(dir, "pages"));
+    const latch = new AssistantBatchLatch();
+
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: () => true,
+      getToolSchema: () => undefined,
+      getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: true }) }),
+      async executeTool() {
+        return { text: "ok", isError: false };
+      },
+    };
+
+    const runner = new CellRunner({
+      sessionId: "sess-trunc",
+      branchId: "leaf-trunc",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      pageStore,
+      batchLatch: latch,
+      sessionKvStore: new Map() as any,
+      getCatalogSnapshot: () => ({ callable: [], toolAdapters: [] }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      telemetry,
+      getTelemetryContext: () => ({
+        sessionId: "sess-trunc",
+        sessionFile: "/tmp/sessions/sess-trunc.jsonl",
+        entriesCount: 10,
+        branchId: "leaf-trunc",
+        leafId: "leaf-trunc",
+        leafLine: 11,
+        inT3: true,
+        provider: "google",
+        modelId: "gemini-4-neon",
+      }),
+      nestedTools,
+      onTerminalControl: async () => ({ text: "ok", isError: false }),
+    });
+
+    try {
+      // 1. Normal small output -> no truncationMode / rawOutputChars
+      const rSmall = await runner.run({
+        toolCallId: "tc-small",
+        assistantEntryId: "a1",
+        source: 'return { ok: true };',
+      });
+      expect(rSmall.ok).toBe(true);
+
+      // 2. Phase 0 lossless compaction: pretty-printed JSON > 512 chars (max_output_tokens: 128), compacted <= 512 chars
+      const rCompacted = await runner.run({
+        toolCallId: "tc-compact",
+        assistantEntryId: "a2",
+        source:
+          '// @options: {"max_output_tokens": 128}\n' +
+          'const items = Array.from({ length: 18 }, (_, i) => ({ k: i, v: "x" }));\n' +
+          'return items;',
+      });
+      expect(rCompacted.ok).toBe(true);
+
+      // 3. Phase 1..4 structured JSON shortening + @pN auto-paging
+      const rStructured = await runner.run({
+        toolCallId: "tc-structured",
+        assistantEntryId: "a3",
+        source:
+          '// @options: {"max_output_tokens": 200}\n' +
+          'return { alpha: "A".repeat(2000), beta: "B".repeat(2000) };',
+      });
+      expect(rStructured.ok).toBe(true);
+      expect(rStructured.pageId).toBeTruthy();
+
+      // 4. Phase 5 plain-text fallback + @pN auto-paging
+      const rFallback = await runner.run({
+        toolCallId: "tc-fallback",
+        assistantEntryId: "a4",
+        source:
+          '// @options: {"max_output_tokens": 128}\n' +
+          'return "plain line\\n".repeat(200);',
+      });
+      expect(rFallback.ok).toBe(true);
+      expect(rFallback.pageId).toBeTruthy();
+
+      await telemetry.flush();
+    } finally {
+      await vm.dispose();
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    const summaries = readFileSync(join(telDir, files[0]!), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>)
+      .filter((e) => e.event === "cell_summary");
+
+    expect(summaries.length).toBe(4);
+    for (const s of summaries) {
+      expect(s.procId).toMatch(/^\d+-[0-9a-f]{8}$/);
+      expect(s.sessionFile).toBe("/tmp/sessions/sess-trunc.jsonl");
+      expect(s.entriesCount).toBe(10);
+      expect(s.leafId).toBe("leaf-trunc");
+      expect(s.leafLine).toBe(11);
+      expect(s.inT3).toBe(true);
+      expect(s.provider).toBe("google");
+      expect(s.modelId).toBe("gemini-4-neon");
+    }
+
+    // Small: no optional truncation fields
+    expect(summaries[0]!.truncated).toBe(false);
+    expect(summaries[0]!.truncationMode).toBeUndefined();
+    expect(summaries[0]!.rawOutputChars).toBeUndefined();
+    expect(summaries[0]!.autoPaged).toBeUndefined();
+
+    // Compacted: truncated=false, truncationMode="compacted", rawOutputChars > outputChars
+    expect(summaries[1]!.truncated).toBe(false);
+    expect(summaries[1]!.truncationMode).toBe("compacted");
+    expect(summaries[1]!.rawOutputChars).toBeGreaterThan(summaries[1]!.outputChars);
+    expect(summaries[1]!.autoPaged).toBeUndefined();
+
+    // Structured: truncated=true, truncationMode="structured", phase recorded, autoPaged=true
+    expect(summaries[2]!.truncated).toBe(true);
+    expect(summaries[2]!.truncationMode).toBe("structured");
+    expect(["strings", "array_items", "object_keys", "depth"]).toContain(summaries[2]!.truncationDetail);
+    expect(summaries[2]!.rawOutputChars).toBeGreaterThan(summaries[2]!.outputChars);
+    expect(summaries[2]!.autoPaged).toBe(true);
+
+    // Fallback: truncated=true, truncationMode="fallback", detail="plain_text", autoPaged=true
+    expect(summaries[3]!.truncated).toBe(true);
+    expect(summaries[3]!.truncationMode).toBe("fallback");
+    expect(summaries[3]!.truncationDetail).toBe("plain_text");
+    expect(summaries[3]!.rawOutputChars).toBeGreaterThan(summaries[3]!.outputChars);
+    expect(summaries[3]!.autoPaged).toBe(true);
+  });
+
+  test("SessionController records unified anchors, vm_branch_switch, checkpoint_gap, vm_compact_failed, and ephemeral_vm_view", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "telemetry");
+    const sessionFile = join(dir, "sess-ctrl.jsonl");
+
+    const allEntries: any[] = [
+      { id: "e1", parentId: null, type: "message", message: { role: "user", content: "hi" } },
+      {
+        id: "e2",
+        parentId: "e1",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "codemode" }] },
+      },
+    ];
+    let branch: any[] = [...allEntries];
+    const pi = {
+      registerTool() {},
+      on() {},
+      appendEntry(customType: string, data: unknown) {
+        const entry = { id: `c${allEntries.length + 1}`, parentId: branch.at(-1)?.id ?? null, type: "custom", customType, data };
+        allEntries.push(entry);
+        branch.push(entry);
+      },
+      sendMessage() {},
+      getAllTools: () => [],
+      getActiveTools: () => ["codemode"],
+    } as any;
+
+    const sessionManager = {
+      getSessionId: () => "sess-ctrl-anchor",
+      getSessionFile: () => sessionFile,
+      isPersisted: () => true,
+      getLeafId: () => branch.at(-1)?.id ?? null,
+      getBranch: (leafId?: string) => {
+        if (!leafId) return branch;
+        const idx = allEntries.findIndex((e) => e.id === leafId);
+        return idx >= 0 ? allEntries.slice(0, idx + 1) : [];
+      },
+      getEntries: () => allEntries,
+    };
+
+    const makeCtx = () =>
+      ({
+        cwd: dir,
+        sessionManager,
+        model: { provider: "openai", id: "gpt-6" },
+        tools: [],
+        async executeTool() {
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok" }] } };
+        },
+        ui: { notify() {}, async confirm() { return true; } },
+      }) as any;
+
+    const unavailableKeyStore = {
+      available: false,
+      backendName: "unavailable-test",
+      async getOrCreateKey(): Promise<Buffer> {
+        const { KeyStoreUnavailableError } = await import("../src/crypto/index.ts");
+        throw new KeyStoreUnavailableError("keychain locked", process.platform);
+      },
+      async readKey(): Promise<Buffer> {
+        const { KeyStoreUnavailableError } = await import("../src/crypto/index.ts");
+        throw new KeyStoreUnavailableError("keychain locked", process.platform);
+      },
+      async deleteKey() {},
+    };
+
+    const cfg = resolveCodemodeConfig(
+      {
+        codemode: {
+          baseDir: join(dir, "cm"),
+          snapshots: "on",
+          telemetry: { enabled: true, dir: telDir },
+        },
+      },
+      { T3_MCP_URL: "http://127.0.0.1:9999" },
+    );
+
+    const controller = new SessionController(pi, cfg, { keyStore: unavailableKeyStore });
+    try {
+      const ctx = makeCtx();
+      // 1. Cold start + checkpoint_gap (unavailable keystore) + cell_summary
+      const r1 = await controller.executeCodemodeCall("tc-1", "const x = 42; return x;", undefined, ctx, "init cell");
+      expect(r1.ok).toBe(true);
+
+      // 2. Ephemeral <codemode_vm> injection (persistent checkpoint degradation from unavailable keystore)
+      const projected = controller.projectEphemeralContext([{ role: "user", content: "next turn" }], ctx);
+      expect(projected).toBeDefined();
+      expect((projected!.messages[0] as any).content).toContain("<codemode_vm>");
+
+      // 3. Branch switch with preserveVm: true -> vm_branch_switch ("preserve")
+      const bsPreserve = {
+        id: "e3",
+        parentId: "e1",
+        type: "branch_summary",
+        fromId: "e2",
+        summary: "grafted",
+        details: { preserveVm: true },
+      };
+      allEntries.push(bsPreserve);
+      branch = [allEntries[0], bsPreserve];
+      const r2 = await controller.executeCodemodeCall("tc-2", "return x;", undefined, ctx, "preserved branch");
+      expect(r2.ok).toBe(true);
+      expect(r2.text).toContain("42");
+
+      // 4. Branch switch WITHOUT preserveVm -> vm_branch_switch ("disposed") + second vm_cold_start
+      const bsDispose = {
+        id: "e4",
+        parentId: "e1",
+        type: "branch_summary",
+        fromId: "e3",
+        summary: "fresh branch",
+        details: { preserveVm: false },
+      };
+      allEntries.push(bsDispose);
+      branch = [allEntries[0], bsDispose];
+      const r3 = await controller.executeCodemodeCall("tc-3", "return 7;", undefined, ctx, "disposed branch");
+      expect(r3.ok).toBe(true);
+
+      await controller.shutdown();
+    } finally {
+      await controller.shutdown().catch(() => {});
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    expect(files.length).toBe(1);
+    const events = readFileSync(join(telDir, files[0]!), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>);
+
+    const coldStarts = events.filter((e) => e.event === "runtime_lifecycle" && e.kind === "vm_cold_start");
+    expect(coldStarts.length).toBeGreaterThanOrEqual(2);
+    expect(coldStarts[0]).toMatchObject({
+      sessionId: "sess-ctrl-anchor",
+      sessionFile,
+      entriesCount: 2,
+      leafId: "e2",
+      leafLine: 3,
+      toolCallId: "tc-1",
+      inT3: true,
+      provider: "openai",
+      modelId: "gpt-6",
+    });
+    expect(coldStarts[0]!.reason).toBeTruthy();
+
+    const gaps = events.filter((e) => e.event === "runtime_lifecycle" && e.kind === "checkpoint_gap");
+    expect(gaps.length).toBeGreaterThanOrEqual(1);
+    expect(gaps[0]).toMatchObject({
+      toolCallId: "tc-1",
+      reason: "key_store_unavailable",
+      detail: "stage=prepare fallback=none",
+    });
+
+    const switches = events.filter((e) => e.event === "runtime_lifecycle" && e.kind === "vm_branch_switch");
+    expect(switches.map((s) => s.detail)).toEqual(["preserve", "disposed"]);
+    expect(switches[0]).toMatchObject({ toolCallId: "tc-2", leafId: "e3", leafLine: 4 });
+    expect(switches[1]).toMatchObject({ toolCallId: "tc-3", leafId: "e4", leafLine: 5 });
+
+    const vmViews = events.filter((e) => e.event === "ephemeral_vm_view");
+    expect(vmViews.length).toBe(1);
+    expect(vmViews[0]).toMatchObject({
+      hasOneShot: false,
+      degradationKind: "checkpoint",
+      sessionFile,
+      leafId: "e2",
+      leafLine: 3,
+      modelId: "gpt-6",
+    });
+    expect(vmViews[0]!.viewText).toContain("<codemode_vm>");
+
+    // Verify scripts/telemetry-stats.ts renders new sections cleanly
+    const statsOut = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", telDir], {
+      cwd: join(import.meta.dir, ".."),
+      encoding: "utf8",
+    });
+    expect(statsOut).toContain("Ephemeral <codemode_vm> injections: 1");
+    expect(statsOut).toContain("vm_branch_switch");
+    expect(statsOut).toContain("checkpoint_gap");
+  });
+
+  test("SessionController records vm_compact_failed when compaction rejects unserializable blocker", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "telemetry");
+    const memKey = randomBytes(32);
+    const keyStore = {
+      available: true,
+      backendName: "memory-test",
+      async getOrCreateKey() { return memKey; },
+      async readKey() { return memKey; },
+      async deleteKey() {},
+    };
+    const entries: any[] = [
+      { id: "e1", parentId: null, type: "message", message: { role: "user", content: "hi" } },
+    ];
+    const pi = {
+      registerTool() {},
+      on() {},
+      appendEntry() {},
+      sendMessage() {},
+      getAllTools: () => [],
+      getActiveTools: () => ["codemode"],
+    } as any;
+    const sessionManager = {
+      getSessionId: () => "sess-compact-fail",
+      getSessionFile: () => join(dir, "sess-compact-fail.jsonl"),
+      isPersisted: () => true,
+      getLeafId: () => "e1",
+      getBranch: () => entries,
+      getEntries: () => entries,
+    };
+    const ctx = {
+      cwd: dir,
+      sessionManager,
+      model: { provider: "google", id: "gemini-4-neon" },
+      tools: [],
+      async executeTool() {
+        return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok" }] } };
+      },
+      ui: { notify() {}, async confirm() { return true; } },
+    } as any;
+    const cfg = resolveCodemodeConfig(
+      { codemode: { baseDir: join(dir, "cm"), snapshots: "off", telemetry: { enabled: true, dir: telDir } } },
+      {},
+    );
+    const controller = new SessionController(pi, cfg, { keyStore });
+    try {
+      // Allocate >16 MiB linear memory, keep a non-serializable closure blocker, then forget() the big buffer
+      // so shouldCompact triggers and compactVm fails with blockers=["blockerFn"].
+      const r1 = await controller.executeCodemodeCall(
+        "tc-alloc",
+        'const blockerFn = () => 1; let big = "x".repeat(20 * 1024 * 1024); return big.length;',
+        undefined,
+        ctx,
+      );
+      expect(r1.ok).toBe(true);
+      const r2 = await controller.executeCodemodeCall(
+        "tc-forget",
+        'forget("big"); return typeof blockerFn;',
+        undefined,
+        ctx,
+      );
+      expect(r2.ok).toBe(true);
+      await controller.shutdown();
+    } finally {
+      await controller.shutdown().catch(() => {});
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    const events = readFileSync(join(telDir, files[0]!), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const compactFail = events.find((e) => e.event === "runtime_lifecycle" && e.kind === "vm_compact_failed");
+    expect(compactFail).toBeDefined();
+    expect(compactFail!.toolCallId).toBe("tc-forget");
+    expect(compactFail!.reason).toBeTruthy();
+    expect(String(compactFail!.detail)).toContain("blockerFn");
   });
 });

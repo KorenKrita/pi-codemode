@@ -47,14 +47,22 @@ const norms = events.filter((e) => e.event === "schema_normalize");
 const toolFails = events.filter((e) => e.event === "tool_failure");
 const lookups = events.filter((e) => e.event === "discovery_lookup");
 const life = events.filter((e) => e.event === "runtime_lifecycle");
+const vmViews = events.filter((e) => e.event === "ephemeral_vm_view");
 
 const okCells = cells.filter((c) => c.ok).length;
 const truncCells = cells.filter((c) => c.truncated).length;
+const compactedCells = cells.filter((c) => c.truncationMode === "compacted").length;
 
 console.log(`=== pi-codemode telemetry (last ${days}d | ${events.length} events | ${dir}) ===`);
 console.log(
-  `\n[1] Cells: ${cells.length} total | ${okCells} ok (${cells.length ? ((okCells / cells.length) * 100).toFixed(1) : "0.0"}%) | ${truncCells} truncated`,
+  `\n[1] Cells: ${cells.length} total | ${okCells} ok (${cells.length ? ((okCells / cells.length) * 100).toFixed(1) : "0.0"}%) | ${truncCells} truncated | ${compactedCells} lossless-compacted`,
 );
+const truncBreakdown = cells
+  .filter((c) => typeof c.truncationMode === "string")
+  .map((c) => `${c.truncationMode}${c.truncationDetail ? `:${c.truncationDetail}` : ""}${c.autoPaged ? "[paged]" : ""}`);
+if (truncBreakdown.length > 0) {
+  console.log("    Truncation modes:", topCounts(truncBreakdown));
+}
 function classifyCellErrorLabel(c: Record<string, any>): string {
   const kind = String(c.errorKind ?? "unknown");
   const head = String(c.errorHead ?? "");
@@ -133,4 +141,18 @@ if (lookups.length > 0) {
 console.log(`\n[6] Runtime lifecycle events: ${life.length}`);
 if (life.length > 0) {
   console.log("    By kind:", topCounts(life.map((l) => String(l.kind))));
+  const details = life
+    .filter((l) => l.reason || l.kind === "vm_branch_switch" || l.kind === "vm_compact_failed" || l.kind === "checkpoint_gap")
+    .map((l) => `${l.kind}${l.reason ? `:${l.reason}` : l.detail ? `:${l.detail}` : ""}`);
+  if (details.length > 0) {
+    console.log("    Lifecycle breakdown:", topCounts(details));
+  }
+}
+
+console.log(`\n[7] Ephemeral <codemode_vm> injections: ${vmViews.length}`);
+if (vmViews.length > 0) {
+  console.log(
+    "    Breakdown:",
+    topCounts(vmViews.map((v) => `${v.hasOneShot ? "oneShot" : "noOneShot"}+${v.degradationKind ?? "none"}`)),
+  );
 }

@@ -120,21 +120,22 @@ function parseTelemetryConfig(
 ): TelemetryConfig {
   const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const envEnabled = env.PI_CODEMODE_TELEMETRY;
+  const hasExplicitEnv =
+    envEnabled === "1" || envEnabled === "true" || envEnabled === "0" || envEnabled === "false";
   const enabled =
     envEnabled === "1" || envEnabled === "true"
       ? true
       : envEnabled === "0" || envEnabled === "false"
         ? false
         : rec.enabled !== false;
-  const dir =
-    typeof rec.dir === "string" && rec.dir.trim().length > 0
-      ? rec.dir.trim()
-      : join(baseDir, "telemetry");
+  const hasExplicitDir = typeof rec.dir === "string" && rec.dir.trim().length > 0;
+  const dir = hasExplicitDir ? (rec.dir as string).trim() : join(baseDir, "telemetry");
   const maxPayloadChars =
     typeof rec.maxPayloadChars === "number" && Number.isFinite(rec.maxPayloadChars) && rec.maxPayloadChars >= 120
       ? Math.min(8_000, Math.trunc(rec.maxPayloadChars))
       : 1_200;
-  return { enabled, dir, maxPayloadChars };
+  const autoGuard = !hasExplicitEnv && typeof rec.enabled !== "boolean" && !hasExplicitDir;
+  return { enabled, dir, maxPayloadChars, ...(autoGuard ? { autoGuard: true } : {}) };
 }
 
 function parseKeepAliveMs(envVal: string | undefined, settingVal: unknown): number {

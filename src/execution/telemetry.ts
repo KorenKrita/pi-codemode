@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,12 +8,25 @@ export interface TelemetryConfig {
   enabled: boolean;
   dir: string;
   maxPayloadChars: number;
+  /**
+   * When true (default config without explicit enabled/dir override), skip writing
+   * inside test runners or for non-persisted sessions (aligned with pi-context).
+   */
+  autoGuard?: boolean;
 }
 
 export interface TelemetryContext {
   sessionId?: string;
+  sessionFile?: string | null;
+  isPersisted?: boolean;
+  entriesCount?: number;
   branchId?: string;
+  leafId?: string | null;
+  leafLine?: number | null;
   toolCallId?: string;
+  inT3?: boolean;
+  provider?: string;
+  modelId?: string;
 }
 
 export type ArgRepairTelemetryDecision =
@@ -60,7 +74,11 @@ export type TelemetryEvent =
       elapsedMs: number;
       nestedCallCount: number;
       outputChars: number;
+      rawOutputChars?: number;
       truncated: boolean;
+      truncationMode?: "compacted" | "structured" | "fallback";
+      truncationDetail?: string;
+      autoPaged?: boolean;
       lintWarningCount: number;
       lintWarnings?: string[];
       discardedBindingsCount: number;
@@ -90,12 +108,25 @@ export type TelemetryEvent =
         | "vm_cold_start"
         | "vm_recycle"
         | "vm_compact"
+        | "vm_compact_failed"
+        | "vm_branch_switch"
+        | "checkpoint_gap"
         | "vm_memory_bloat"
         | "vm_hard_cap"
         | "t3_keepalive_sent"
         | "job_wakeup_delivered";
       elapsedMs?: number;
       detail?: string;
+      reason?: string;
+      lostVarsCount?: number;
+      quarantinedCount?: number;
+    }
+  | {
+      event: "ephemeral_vm_view";
+      hasOneShot: boolean;
+      degradationKind?: "memory" | "checkpoint";
+      viewChars: number;
+      viewText: string;
     };
 
 const TELEMETRY_SCHEMA_VERSION = 1;
@@ -157,26 +188,52 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
       return {
         ...ev,
         ...(ev.detail !== undefined ? { detail: sanitizeString(ev.detail, 300) } : {}),
+        ...(ev.reason !== undefined ? { reason: sanitizeString(ev.reason, 200) } : {}),
+      };
+    case "ephemeral_vm_view":
+      return {
+        ...ev,
+        viewText: sanitizeString(ev.viewText, Math.max(maxChars, 2_000)),
       };
   }
 }
 
+function isTestRunnerEnv(): boolean {
+  return Boolean(
+    process.env.BUN_ENV === "test" ||
+      process.env.NODE_ENV === "test" ||
+      process.env.VITEST ||
+      process.env.JEST_WORKER_ID,
+  );
+}
+
 export class CodemodeTelemetry {
   readonly config: TelemetryConfig;
+  readonly procId: string;
   private dirEnsured = false;
   private writeChain: Promise<void> = Promise.resolve();
   private pendingCount = 0;
 
   constructor(config: TelemetryConfig) {
     this.config = config;
+    this.procId = `${process.pid}-${randomBytes(4).toString("hex")}`;
   }
 
   isEnabled(): boolean {
     return this.config.enabled;
   }
 
+  shouldRecord(isPersisted?: boolean): boolean {
+    if (!this.config.enabled) return false;
+    if (this.config.autoGuard) {
+      if (isTestRunnerEnv()) return false;
+      if (isPersisted === false) return false;
+    }
+    return true;
+  }
+
   record(ev: TelemetryEvent, ctx: TelemetryContext = {}): void {
-    if (!this.config.enabled) return;
+    if (!this.shouldRecord(ctx.isPersisted)) return;
     if (this.pendingCount >= MAX_PENDING_WRITES) return;
     const now = new Date();
     const clean = sanitizeEvent(ev, this.config.maxPayloadChars);
@@ -184,9 +241,17 @@ export class CodemodeTelemetry {
       JSON.stringify({
         ts: now.toISOString(),
         v: TELEMETRY_SCHEMA_VERSION,
+        procId: this.procId,
         ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+        ...(ctx.sessionFile !== undefined ? { sessionFile: ctx.sessionFile } : {}),
+        ...(ctx.entriesCount !== undefined ? { entriesCount: ctx.entriesCount } : {}),
         ...(ctx.branchId ? { branchId: ctx.branchId } : {}),
+        ...(ctx.leafId !== undefined ? { leafId: ctx.leafId } : {}),
+        ...(ctx.leafLine !== undefined ? { leafLine: ctx.leafLine } : {}),
         ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
+        ...(ctx.inT3 !== undefined ? { inT3: ctx.inT3 } : {}),
+        ...(ctx.provider ? { provider: ctx.provider } : {}),
+        ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
         ...clean,
       }) + "\n";
     const filePath = join(this.config.dir, monthFileName(now));
