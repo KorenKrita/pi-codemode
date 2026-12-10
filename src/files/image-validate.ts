@@ -3,11 +3,41 @@
  */
 export function validateImageStructure(mime: string, data: Buffer): boolean {
   if (mime === "image/png") {
-    return (
-      data.length >= 24 &&
-      data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
-      data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
-    );
+    if (
+      data.length < 33 ||
+      data[0] !== 0x89 || data[1] !== 0x50 || data[2] !== 0x4e || data[3] !== 0x47 ||
+      data[4] !== 0x0d || data[5] !== 0x0a || data[6] !== 0x1a || data[7] !== 0x0a
+    ) {
+      return false;
+    }
+    let offset = 8;
+    let sawIhdr = false;
+    let sawIdat = false;
+    let sawIend = false;
+    while (offset + 12 <= data.length) {
+      const chunkLen = data.readUInt32BE(offset);
+      if (chunkLen > 0x7fffffff) return false;
+      const chunkEnd = offset + 12 + chunkLen;
+      if (chunkEnd > data.length) return false;
+      const type = data.subarray(offset + 4, offset + 8).toString("latin1");
+      if (!/^[A-Za-z]{4}$/.test(type)) return false;
+      if (!sawIhdr) {
+        if (type !== "IHDR" || chunkLen !== 13) return false;
+        const width = data.readUInt32BE(offset + 8);
+        const height = data.readUInt32BE(offset + 12);
+        if (width === 0 || height === 0) return false;
+        sawIhdr = true;
+      } else if (type === "IDAT") {
+        sawIdat = true;
+      } else if (type === "IEND") {
+        if (chunkLen !== 0) return false;
+        sawIend = true;
+        offset = chunkEnd;
+        break;
+      }
+      offset = chunkEnd;
+    }
+    return sawIhdr && sawIdat && sawIend;
   }
   if (mime === "image/jpeg") {
     return data.length >= 4 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;

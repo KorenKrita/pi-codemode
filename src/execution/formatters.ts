@@ -186,14 +186,35 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   const fmtRow = (r: string[]) => `| ${r.map((cell, ci) => padDisplayEnd(cell, widths[ci]!)).join(" | ")} |`;
   const sep = `| ${widths.map((w) => "-".repeat(w)).join(" | ")} |`;
 
-  const lines = [fmtRow(matrix[0]!), sep, ...matrix.slice(1).map(fmtRow)];
-  if (omittedCols > 0) {
-    lines.push(`… (${omittedCols} more columns omitted)`);
+  const headerBlock = `${fmtRow(matrix[0]!)}\n${sep}`;
+  const dataLines = matrix.slice(1).map(fmtRow);
+  const omittedRowsByMax = Math.max(0, rows.length - sliced.length);
+  const buildNotes = (extraOmittedRows: number): string => {
+    const notes: string[] = [];
+    if (omittedCols > 0) notes.push(`… (${omittedCols} more columns omitted)`);
+    const totalOmittedRows = omittedRowsByMax + extraOmittedRows;
+    if (totalOmittedRows > 0) notes.push(`… (${totalOmittedRows} more rows omitted)`);
+    return notes.join("\n");
+  };
+  const assemble = (keptCount: number): string => {
+    const body = keptCount > 0 ? `${headerBlock}\n${dataLines.slice(0, keptCount).join("\n")}` : headerBlock;
+    const notes = buildNotes(dataLines.length - keptCount);
+    return notes ? `${body}\n\n${notes}` : body;
+  };
+  const full = assemble(dataLines.length);
+  if (full.length <= maxTotal) return full;
+  // Fit as many complete table rows as possible within maxTotal without slicing mid-row.
+  let best = "";
+  for (let keep = dataLines.length - 1; keep >= 0; keep--) {
+    const candidate = assemble(keep);
+    if (candidate.length <= maxTotal) {
+      best = candidate;
+      break;
+    }
   }
-  if (rows.length > maxRows) {
-    lines.push(`… (${rows.length - maxRows} more rows omitted)`);
-  }
-  return capTotalChars(lines.join("\n"), maxTotal);
+  if (best) return best;
+  if (headerBlock.length <= maxTotal) return headerBlock;
+  return capTotalChars(headerBlock, maxTotal);
 }
 
 export interface DiffOptions {
@@ -236,14 +257,33 @@ function detectLineEnding(text: string): DiffLineEnding {
   return "CR";
 }
 
-function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean; hasBom: boolean; lineEndings: DiffLineEnding } {
+function extractLineBreakSequence(text: string): string {
+  const breaks: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (text.charCodeAt(i + 1) === 10) {
+        breaks.push("C");
+        i++;
+      } else {
+        breaks.push("R");
+      }
+    } else if (ch === 10) {
+      breaks.push("L");
+    }
+  }
+  return breaks.join("");
+}
+
+function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean; hasBom: boolean; lineEndings: DiffLineEnding; eolSeq: string } {
   const hasBom = text.startsWith("\uFEFF");
   const withoutBom = hasBom ? text.slice(1) : text;
   const lineEndings = detectLineEnding(withoutBom);
-  if (withoutBom.length === 0) return { lines: [], trailingNewline: false, hasBom, lineEndings };
+  const eolSeq = lineEndings === "mixed" ? extractLineBreakSequence(withoutBom) : "";
+  if (withoutBom.length === 0) return { lines: [], trailingNewline: false, hasBom, lineEndings, eolSeq };
   const trailingNewline = /(?:\r\n|\n|\r)$/.test(withoutBom);
   const body = trailingNewline ? withoutBom.replace(/(?:\r\n|\n|\r)$/, "") : withoutBom;
-  return { lines: body.split(/\r\n|\n|\r/), trailingNewline, hasBom, lineEndings };
+  return { lines: body.split(/\r\n|\n|\r/), trailingNewline, hasBom, lineEndings, eolSeq };
 }
 
 function splitPatchLines(text: string): { lines: string[]; trailingNewline: boolean } {
@@ -348,6 +388,13 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     }
     if (displayA.lineEndings !== displayB.lineEndings) {
       formatNotes.push(`# format: line endings changed (${displayA.lineEndings} -> ${displayB.lineEndings})`);
+    } else if (displayA.lineEndings === "mixed" && displayA.eolSeq !== displayB.eolSeq) {
+      formatNotes.push("# format: line endings changed (mixed -> mixed, per-line endings differ)");
+    }
+    if (displayA.trailingNewline !== displayB.trailingNewline) {
+      formatNotes.push(
+        `# format: trailing newline ${displayB.trailingNewline ? "added" : "removed"} (${displayA.trailingNewline ? "yes" : "no"} -> ${displayB.trailingNewline ? "yes" : "no"})`,
+      );
     }
     if (opts.showFormat && formatNotes.length === 0) {
       formatNotes.push(`# format: bom=${displayA.hasBom ? "yes" : "no"} eol=${displayA.lineEndings} eof_nl=${displayA.trailingNewline ? "yes" : "no"} (unchanged)`);

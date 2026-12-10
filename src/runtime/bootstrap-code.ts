@@ -1588,22 +1588,7 @@ export const PRELUDE_SOURCE = `
         : first && typeof first === "object"
           ? { ...first }
           : { pattern: "" };
-    if (typeof obj.glob === "string" && obj.glob.trim()) {
-      const g = obj.glob.trim();
-      const base = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim().replace(/\\/+$/, "").replace(/\\/\\*\\*$/, "") : "";
-      obj.path = base ? base + "/**/" + g : "**/" + g;
-      delete obj.glob;
-    }
     if (obj.pattern === undefined) obj.pattern = "";
-    const pat = typeof obj.pattern === "string" ? obj.pattern.trim() : "";
-    if ((pat === "*" || /^\\*\\.[A-Za-z0-9._-]+$/.test(pat)) && typeof obj.path === "string" && obj.path.trim()) {
-      const p = obj.path.trim().replace(/\\/+$/, "");
-      const base = p.endsWith("/**") ? p.slice(0, -3) : p;
-      if (!base.includes("*")) {
-        obj.path = pat === "*" ? base + "/**" : base + "/**/" + pat;
-        obj.pattern = "";
-      }
-    }
     return obj;
   };
 
@@ -2394,7 +2379,12 @@ export const PRELUDE_SOURCE = `
     return String(rawOut)
       .split(/\\r?\\n/)
       .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.startsWith("[") && !/^Showing\\s|^Truncated\\s/i.test(line));
+      .filter((line) =>
+        line.length > 0 &&
+        !/^\\[(?:\\d+\\s+(?:more match|results?\\s+limit\\s+reached)|[0-9.]+(?:B|KB|MB|GB)\\s+limit\\s+reached|Query "|Showing\\s|Truncated\\s|Continue with cursor=)[^\\]]*\\]$/i.test(line) &&
+        !/^(?:Showing|Truncated)\\s/i.test(line) &&
+        !/^(?:Continue with )?cursor="[^"]+"$/i.test(line)
+      );
   };
 
   const globalsMap = {

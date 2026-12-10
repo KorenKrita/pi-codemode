@@ -59,6 +59,7 @@ describe("Markdown table output", () => {
       "| a\\|b\\|… |",
       "| ------- |",
       "| x\\|y\\|… |",
+      "",
       "… (1 more columns omitted)",
       "… (1 more rows omitted)",
     ]);

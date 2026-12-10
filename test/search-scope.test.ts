@@ -346,11 +346,11 @@ test("FFF ignoreCase/caseSensitive bridges auto, regex, literal, and exact-file 
 
     const grepCalls = f.calls.filter((c) => c.name === "grep").map((c) => c.args);
     expect(grepCalls).toEqual([
-      { path: f.cwd, pattern: "foo_bar", regex: false, caseSensitive: false },
-      { path: f.cwd, pattern: "foo_bar", regex: false, caseSensitive: false },
+      { path: f.cwd, pattern: "foo_bar", caseSensitive: false },
+      { path: f.cwd, pattern: "foo_bar", caseSensitive: false },
       { path: f.cwd, pattern: "(?i)FOO.BAR", regex: true, caseSensitive: false },
       { path: f.cwd, pattern: "(?i)FOO|BAR", regex: true, caseSensitive: false },
-      { path: f.cwd, pattern: "(?i)FOO.BAR", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "foo.bar", caseSensitive: false },
     ]);
 
     // 6. Exact-file path with caseSensitive: false matches both uppercase and lowercase lines
@@ -415,7 +415,7 @@ test("review round-1: FFF (?i) prefix preserves (?x) comments & partial groups, 
       { path: f.cwd, pattern: "(?i)(?i:FOO)BAR", regex: true, caseSensitive: false },
       { path: f.cwd, pattern: "[^^]", regex: true },
       { path: f.cwd, pattern: "(?i)[^^]", regex: true, caseSensitive: false },
-      { path: f.cwd, pattern: "foo(", regex: false, caseSensitive: false },
+      { path: f.cwd, pattern: "foo(", caseSensitive: false },
     ]);
 
     // A4 & B7: reversed character class range [z-a] and reversed repetition range a{2,1} fail with INVALID_REGEX
@@ -446,8 +446,8 @@ test("review round-2: Rust regex validation via rg accepts (?x) comments, [a--b]
     const grepCalls = f.calls.filter((c) => c.name === "grep").map((c) => c.args);
     expect(grepCalls).toEqual([
       { path: f.cwd, pattern: "(?i)(?x)foo # [z-a]", regex: true, caseSensitive: false },
-      { path: f.cwd, pattern: "(?i)(?x)foo # [z-a]", regex: true, caseSensitive: false },
-      { path: f.cwd, pattern: "(?i)[a--b]", regex: true, caseSensitive: false },
+      { path: f.cwd, pattern: "(?i)(?x)foo # [z-a]", caseSensitive: false },
+      { path: f.cwd, pattern: "[a--b]", caseSensitive: false },
       { path: f.cwd, pattern: "[😀-😂]", regex: true },
     ]);
 

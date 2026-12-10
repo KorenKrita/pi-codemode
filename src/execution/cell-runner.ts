@@ -1197,6 +1197,7 @@ export class CellRunner {
       includeRaw: boolean,
       details?: Record<string, unknown>,
       resolvedPathsOverride?: string[],
+      resolvePathLine?: (line: string) => string,
     ): { paths: string[]; cursor?: string; truncated: boolean; raw?: string } => {
       if (resolvedPathsOverride !== undefined) {
         return { paths: resolvedPathsOverride, truncated: false, ...(includeRaw ? { raw: text } : {}) };
@@ -1224,7 +1225,7 @@ export class CellRunner {
             if (/more match|truncated|limit reached/i.test(trimmed)) truncated = true;
             continue;
           }
-          paths.push(stripFffAnnotation(trimmed));
+          paths.push(resolvePathLine ? resolvePathLine(trimmed) : trimmed);
         }
       }
       return {
@@ -1233,6 +1234,20 @@ export class CellRunner {
         truncated,
         ...(includeRaw ? { raw: text } : {}),
       };
+    };
+
+    const resolveCwdFffFindLine = (line: string): string => {
+      const unannotated = stripFffAnnotation(line);
+      if (unannotated === line) return line;
+      const hasRaw = Boolean(concreteSearchFile(line, this.deps.cwd));
+      const hasStripped = Boolean(concreteSearchFile(unannotated, this.deps.cwd));
+      if (hasRaw && hasStripped) {
+        throw new Error(
+          `Cannot unambiguously resolve FFF find result ${JSON.stringify(line)}; both annotated and unannotated files exist`,
+        );
+      }
+      if (hasRaw) return line;
+      return unannotated;
     };
 
     const finalizeFind = async (
@@ -1254,8 +1269,12 @@ export class CellRunner {
       }
       // Only a recognized backend can confirm an ambiguous text-only result.
       const props = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
-      if (!props || !("cursor" in props) || !("exclude" in props)) {
-        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, outcome.details) : outcome.text;
+      const isFffFind = Boolean(props && "cursor" in props && "exclude" in props);
+      if (!isFffFind) {
+        // Non-FFF backends (e.g. builtin find) never append FFF annotations; keep real file identities verbatim.
+        if (wantStructured) return parseStructuredFindOutput(outcome.text, includeRaw, outcome.details);
+        if (wantPaths) return parseStructuredFindOutput(outcome.text, false, outcome.details).paths;
+        return outcome.text;
       }
       // Keep backend cursors opaque. External continuations must repeat path:
       // FFF resumes the index internally but does not return its auxiliary root.
@@ -1267,14 +1286,19 @@ export class CellRunner {
           if (wantStructured) return parseStructuredFindOutput(file, includeRaw, outcome.details, [file]);
           return wantPaths ? [file] : file;
         }
-        return wantStructured ? parseStructuredFindOutput(outcome.text, includeRaw, outcome.details, []) : outcome.text;
+        if (wantStructured) return parseStructuredFindOutput(outcome.text, includeRaw, outcome.details, []);
+        return wantPaths ? [] : outcome.text;
       }
       const rebased = !scoped
         ? outcome.text
         : outcome.text.split(/\r?\n/).map((line) =>
             !line || /^\[(?:\d+ more match|Query ")/.test(line) ? line : scoped(line)
           ).join("\n");
-      return wantStructured ? parseStructuredFindOutput(rebased, includeRaw, outcome.details) : rebased;
+      // External paths are already uniquely resolved by externalFffScope; cwd paths check disk before stripping annotations.
+      const lineResolver = scoped ? undefined : resolveCwdFffFindLine;
+      if (wantStructured) return parseStructuredFindOutput(rebased, includeRaw, outcome.details, undefined, lineResolver);
+      if (wantPaths) return parseStructuredFindOutput(rebased, false, outcome.details, undefined, lineResolver).paths;
+      return rebased;
     };
 
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
@@ -2503,6 +2527,7 @@ export class CellRunner {
           }
           const exactArgs = exactFile ? { ...raw } : undefined;
           let bridgedGlob = false;
+          let bridgedEffectiveGlob: string | undefined;
           if (props) {
             // Bridge literal <-> regex, ignoreCase <-> caseSensitive, and glob -> path transparently
             // so both Pi built-in grep and opensec-pi-fff grep honor the caller's intent.
@@ -2531,8 +2556,8 @@ export class CellRunner {
                 }
               }
               // opensec-pi-fff treats caseSensitive: false as smart-case (uppercase letters force
-              // case-sensitive matching), so honor explicit case-insensitivity across literal,
-              // regex, and auto modes.
+              // case-sensitive matching). Honor explicit case-insensitivity without overriding the
+              // backend's auto/audit mode when neither literal nor regex was explicitly requested.
               const explicitIgnoreCase = raw.caseSensitive === false;
               if (explicitIgnoreCase) {
                 const prependCaseInsensitive = (pat: string): string =>
@@ -2541,16 +2566,12 @@ export class CellRunner {
                   raw.pattern = raw.pattern.toLowerCase();
                 } else if (raw.regex === true) {
                   raw.pattern = prependCaseInsensitive(raw.pattern);
-                } else if (!/[.*+?^${}()|[\]\\]/.test(raw.pattern)) {
-                  raw.regex = false;
-                  raw.pattern = raw.pattern.toLowerCase();
-                } else if ((await validateRustRegex(raw.pattern, signal)) !== null) {
-                  // Auto mode preserves FFF's literal fallback for non-regex strings like "FOO(".
-                  raw.regex = false;
-                  raw.pattern = raw.pattern.toLowerCase();
-                } else {
-                  raw.regex = true;
-                  raw.pattern = prependCaseInsensitive(raw.pattern);
+                } else if (raw.pattern !== raw.pattern.toLowerCase()) {
+                  // Lowercase unescaped uppercase ASCII so FFF smart-case stays case-insensitive
+                  // while preserving backend auto/audit literal-vs-regex detection.
+                  raw.pattern = raw.pattern.replace(/\\.|([A-Z])/g, (m, upper) =>
+                    upper ? upper.toLowerCase() : m,
+                  );
                 }
               }
             }
@@ -2562,9 +2583,14 @@ export class CellRunner {
                 const existingPath = typeof raw.path === "string" ? raw.path.trim() : "";
                 if (!existingPath) {
                   raw.path = globStr;
+                  bridgedEffectiveGlob = cleanGlob;
                 } else {
                   const base = existingPath.replace(/\/+$/, "");
                   raw.path = cleanGlob.includes("/") ? `${base}/${cleanGlob}` : `${base}/**/${cleanGlob}`;
+                  const normBase = base.replace(/^\.?\/?/, "");
+                  bridgedEffectiveGlob = normBase
+                    ? (cleanGlob.includes("/") ? `${normBase}/${cleanGlob}` : `${normBase}/**/${cleanGlob}`)
+                    : cleanGlob;
                 }
               }
               delete raw.glob;
@@ -2636,7 +2662,7 @@ export class CellRunner {
             for (const match of [...parsed.matches, ...(parsed.suggestions ?? [])]) match.file = external(match.file);
           }
           if (parsed && bridgedGlob && requestedGlob && !external) {
-            const globRe = compileGlobPattern(requestedGlob);
+            const globRe = compileGlobPattern(bridgedEffectiveGlob ?? requestedGlob);
             parsed.matches = parsed.matches.filter((m) => globRe.test(m.file));
             if (parsed.suggestions) {
               parsed.suggestions = parsed.suggestions.filter((m) => globRe.test(m.file));
@@ -2679,42 +2705,66 @@ export class CellRunner {
           return external ? rebaseExternalFffGrepText(outcome.text, external) : outcome.text;
         }
 
-        case "find": {
-          const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
-          const wantPaths = args[1] === true;
-          const wantStructured = !wantPaths && Boolean(raw.structured);
-          const includeRaw = Boolean(raw.includeRaw);
-          if ("structured" in raw) delete raw.structured;
-          if ("includeRaw" in raw) delete raw.includeRaw;
-          if (typeof raw.path === "string") {
-            const p = raw.path.trim();
-            const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
-            if (isConcretePath && !existsSync(resolvePath(p))) {
-              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "find" });
-            }
-          }
-          const outcome = await runNestedToolAtCall("find", "find", raw);
-          return finalizeFind("find", raw, outcome, { wantPaths, wantStructured, includeRaw });
-        }
-
-
+        case "find":
         case "ffind": {
+          const isFfindCall = op === "ffind";
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
           const wantPaths = args[1] === true;
           const wantStructured = !wantPaths && Boolean(raw.structured);
           const includeRaw = Boolean(raw.includeRaw);
           if ("structured" in raw) delete raw.structured;
           if ("includeRaw" in raw) delete raw.includeRaw;
+          const snap = liveCatalog();
+          const target = isFfindCall
+            ? (snap.callable.some((t) => t.name === "ffind")
+                ? "ffind"
+                : snap.callable.some((t) => t.name === "find")
+                  ? "find"
+                  : "ffind")
+            : "find";
+          const findSchema = this.deps.nestedTools.getToolSchema(target);
+          const findProps = (findSchema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+          const isBuiltinFindBackend = Boolean(
+            findSchema?.isBuiltinFind || (findProps && !("cursor" in findProps) && !("exclude" in findProps)),
+          );
+          if (isBuiltinFindBackend) {
+            if (typeof raw.glob === "string" && raw.glob.trim()) {
+              if (!findProps || !("glob" in findProps)) {
+                if (typeof raw.pattern !== "string" || !raw.pattern.trim()) {
+                  raw.pattern = raw.glob.trim();
+                }
+                delete raw.glob;
+              }
+            }
+          } else {
+            // FFF accepts glob path constraints in `path`; keep the path-glob rewrite scoped to FFF backends.
+            if (typeof raw.glob === "string" && raw.glob.trim()) {
+              const g = raw.glob.trim();
+              const base =
+                typeof raw.path === "string" && raw.path.trim()
+                  ? raw.path.trim().replace(/\/+$/, "").replace(/\/\*\*$/, "")
+                  : "";
+              raw.path = base ? `${base}/**/${g}` : `**/${g}`;
+              delete raw.glob;
+            }
+            const pat = typeof raw.pattern === "string" ? raw.pattern.trim() : "";
+            if ((pat === "*" || /^\*\.[A-Za-z0-9._-]+$/.test(pat)) && typeof raw.path === "string" && raw.path.trim()) {
+              const p = raw.path.trim().replace(/\/+$/, "");
+              const base = p.endsWith("/**") ? p.slice(0, -3) : p;
+              if (!base.includes("*")) {
+                raw.path = pat === "*" ? `${base}/**` : `${base}/**/${pat}`;
+                raw.pattern = "";
+              }
+            }
+          }
           if (typeof raw.path === "string") {
             const p = raw.path.trim();
             const isConcretePath = p.length > 0 && !p.startsWith("!") && !/[*?[{,\s]/.test(p) && (p.includes("/") || p.startsWith(".") || p.startsWith("~"));
             if (isConcretePath && !existsSync(resolvePath(p))) {
-              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "ffind" });
+              throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: op });
             }
           }
-          const snap = liveCatalog();
-          const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
-          const outcome = await runNestedToolAtCall(target, "ffind", raw);
+          const outcome = await runNestedToolAtCall(target, op, raw);
           return finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
 

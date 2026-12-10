@@ -165,11 +165,18 @@ export function parseStructuredGrepOutput(
     }
     if (/^\s+\d+- ?/.test(line)) continue;
 
-    // Standard ripgrep single-line hit: path/to/file.ts:12:content
-    const rgHit = /^([^:\s][^:]*):(\d+):(.*)$/.exec(line);
-    if (rgHit && !opts.preserveFffHeader) {
-      bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
-      continue;
+    // Standard ripgrep / Pi builtin grep context line ("path-12- context") vs hit line ("path:12: content").
+    // Classify before scanning for ":line:" so context bodies containing "file.ts:42: ..." are not misparsed as hits.
+    if (!opts.preserveFffHeader) {
+      const rgHit = /^([^:\s][^:]*?):(\d+):(.*)$/.exec(line);
+      const rgContextBeforeColon = /^([^:\s][^:]*?)-(\d+)-(?: |$)/.exec(line);
+      if (rgContextBeforeColon && (!rgHit || rgContextBeforeColon[1]!.length < rgHit[1]!.length)) {
+        continue;
+      }
+      if (rgHit) {
+        bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
+        continue;
+      }
     }
 
     // opensec-pi-fff file header: "src/foo.ts" or "src/foo.ts  [often touched file]"

@@ -66,14 +66,25 @@ export function externalFffScope(path: unknown, cwd: string): ((resultPath: stri
 
 export function fileMatchesSearchFilters(file: string, cwd: string, glob: string | undefined, exclude: unknown): boolean {
   const rel = within(cwd, file) ? relative(cwd, file) : basename(file);
+  const parent = within(cwd, file) ? relative(cwd, dirname(file)) : dirname(file);
+  const parentPosix = parent.split(sep).join("/");
   const matches = (p: string, excluding = false) => {
-    const filter = expandHomePath(p.replace(/^\.\//, ""));
+    let filter = expandHomePath(p.replace(/^\.\//, ""));
+    if (excluding && filter && !isAbsolute(filter) && !filter.endsWith("/") && !globSyntax.test(filter)) {
+      const lastSeg = filter.split("/").pop() ?? "";
+      // Align with opensec-pi-fff normalizePathConstraint: bare tokens without an extension act as directory excludes.
+      if (!/\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSeg)) {
+        filter = `${filter}/`;
+      }
+    }
     if (filter.endsWith("/")) {
       const dir = filter.slice(0, -1);
-      // A bare FFF directory exclusion (test/) matches any ancestor named test.
-      if (excluding && dir && !dir.includes("/")) {
-        const parent = within(cwd, file) ? relative(cwd, dirname(file)) : dirname(file);
-        return parent.split(sep).includes(dir);
+      if (excluding && dir) {
+        if (!dir.includes("/")) {
+          if (parent.split(sep).includes(dir)) return true;
+        } else if (parentPosix === dir || parentPosix.endsWith(`/${dir}`) || parentPosix.includes(`/${dir}/`)) {
+          return true;
+        }
       }
       return within(resolve(cwd, filter), file);
     }
