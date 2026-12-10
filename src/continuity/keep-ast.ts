@@ -188,6 +188,29 @@ export function analyzeKeepHelper(
   return { ok: true, canonicalSource, sha256: createHash("sha256").update(canonicalSource).digest("hex"), dependencies } as const;
 }
 
+export function formatKeepHelperSignature(name: string, fnSource: string): string {
+  const firstLine = fnSource.split(/\r?\n/, 1)[0] ?? name;
+  const trimmed = fnSource.trim();
+  if (!trimmed.includes("\n") && firstLine.length <= 120) {
+    return firstLine;
+  }
+  const prefix = '"use strict"; (\n';
+  try {
+    const body = parse(prefix + fnSource + "\n)", { ecmaVersion: "latest" }).body as unknown as Ast[];
+    const expr = body[1]?.expression as (Ast & { body?: Ast }) | undefined;
+    if (expr && expr.body && typeof expr.body.start === "number") {
+      const bodyStart = Math.max(0, expr.body.start - prefix.length);
+      const header = fnSource.slice(0, bodyStart).replace(/\s+/g, " ").trim();
+      if (header.length > 0) {
+        return header.length > 300 ? `${header.slice(0, 299)}…` : header;
+      }
+    }
+  } catch {
+    // Fall back to first line on unparseable source
+  }
+  return firstLine.slice(0, 120);
+}
+
 export function validateKeepHelper(
   name: string,
   fnSource: string,

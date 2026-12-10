@@ -14,6 +14,7 @@ import {
   buildCodemodeLoadout,
   findAdapterByCallKey,
   findAdapterByTool,
+  findExactAdapterByTool,
   mapAdapterArgs,
   type CatalogSnapshot,
   type CodemodeLoadout,
@@ -21,6 +22,8 @@ import {
 } from "../catalog/index.ts";
 import {
   BranchKvStore,
+  KV_BRANCH_ENTRY_TYPE,
+  type KvBranchEntry,
   ContinuityCoordinator,
   PageStore,
   buildTrackAInstallScripts,
@@ -167,6 +170,8 @@ export class SessionController {
   >();
   private pendingBarrierKeepByCallId = new Map<string, KeepBranchEntry[]>();
   private pendingBarrierKeepEntries = new Map<string, { callId: string; entries: KeepBranchEntry[] }>();
+  private pendingBarrierKvByCallId = new Map<string, KvBranchEntry[]>();
+  private pendingBarrierKvEntries = new Map<string, { callId: string; entries: KvBranchEntry[] }>();
   private extraKeepEntriesOverride: KeepBranchEntry[] | null = null;
   private sessionKvStore!: BranchKvStore;
   private pageStore!: PageStore;
@@ -880,7 +885,11 @@ export class SessionController {
   }
 
   private async flushPendingBarrierCheckpoints(dropIfMissing: boolean, ctx?: ExtensionContext): Promise<void> {
-    if (this.pendingBarrierCheckpoints.size === 0 && this.pendingBarrierKeepEntries.size === 0) return;
+    if (
+      this.pendingBarrierCheckpoints.size === 0 &&
+      this.pendingBarrierKeepEntries.size === 0 &&
+      this.pendingBarrierKvEntries.size === 0
+    ) return;
     const allEntries = this.sessionManagerRef?.getEntries?.() ?? this.latestBranchEntries;
     const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
     const liveIds = new Set(liveBranch.map((e) => e.id));
@@ -906,6 +915,23 @@ export class SessionController {
           ...this.activeContextHash.context,
           branchHelpersHash: computeBranchHelpersHash(updatedKeepMap),
         };
+      }
+    }
+
+    for (const [oldEntryId, pendingKv] of Array.from(this.pendingBarrierKvEntries.entries())) {
+      const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
+      if (!anchorId || !liveIds.has(anchorId)) {
+        if (dropIfMissing) {
+          this.pendingBarrierKvEntries.delete(oldEntryId);
+        }
+        continue;
+      }
+      this.pendingBarrierKvEntries.delete(oldEntryId);
+      for (const entry of pendingKv.entries) {
+        this.pi.appendEntry(KV_BRANCH_ENTRY_TYPE, entry);
+      }
+      if (this.sessionManagerRef?.getBranch) {
+        this.latestBranchEntries = this.sessionManagerRef.getBranch();
       }
     }
 
@@ -1392,6 +1418,14 @@ export class SessionController {
       jobManager: this.jobManager,
       batchLatch: this.batchLatch,
       sessionKvStore: this.sessionKvStore,
+      onBarrierCrossKv: (targetId) => {
+        if (targetId === undefined) {
+          this.sessionKvStore.beginPostBarrier(undefined);
+        } else {
+          const targetBranch = targetId === null ? [] : (this.sessionManagerRef?.getBranch?.(targetId) ?? []);
+          this.sessionKvStore.beginPostBarrier(targetBranch);
+        }
+      },
       pageStore: this.pageStore,
       getVisiblePageContext: (barrierOverride) => {
         const all = this.sessionManagerRef?.getEntries?.();
@@ -1501,6 +1535,9 @@ export class SessionController {
     }
     if (result.postBarrierKeepEntries && result.postBarrierKeepEntries.length > 0) {
       this.pendingBarrierKeepByCallId.set(toolCallId, result.postBarrierKeepEntries);
+    }
+    if (result.postBarrierKvEntries && result.postBarrierKvEntries.length > 0) {
+      this.pendingBarrierKvByCallId.set(toolCallId, result.postBarrierKvEntries);
     }
 
     let postVm: VmClient | null = vm;
@@ -1880,15 +1917,18 @@ export class SessionController {
     const toolDef =
       ctx.tools.find((t) => t.name === adapter.tool) ??
       this.lastLoadout?.callable.find((t) => t.name === adapter.tool);
-    const termSchemaProps =
-      toolDef?.parameters &&
-      typeof toolDef.parameters === "object" &&
-      "properties" in toolDef.parameters &&
-      toolDef.parameters.properties &&
-      typeof toolDef.parameters.properties === "object"
-        ? new Set(Object.keys(toolDef.parameters.properties as Record<string, unknown>))
+    const termParams =
+      toolDef?.parameters && typeof toolDef.parameters === "object"
+        ? (toolDef.parameters as { properties?: Record<string, unknown>; required?: unknown })
         : undefined;
-    const payload = mapAdapterArgs(adapter, req.args, termSchemaProps);
+    const termSchemaProps =
+      termParams?.properties && typeof termParams.properties === "object"
+        ? new Set(Object.keys(termParams.properties))
+        : undefined;
+    const termRequiredKeys = Array.isArray(termParams?.required)
+      ? new Set(termParams.required.filter((k): k is string => typeof k === "string"))
+      : undefined;
+    const payload = mapAdapterArgs(adapter, req.args, termSchemaProps, termRequiredKeys);
 
     if (adapter.inject === "callMeta") {
       payload.__cmMeta = { processEpoch: this.processEpoch, outerToolCallId, dialogId };
@@ -2020,6 +2060,11 @@ export class SessionController {
         this.pendingBarrierKeepByCallId.delete(callId);
         this.pendingBarrierKeepEntries.set(entryId, { callId, entries: pendingKeepForCall });
       }
+      const pendingKvForCall = this.pendingBarrierKvByCallId.get(callId);
+      if (pendingKvForCall) {
+        this.pendingBarrierKvByCallId.delete(callId);
+        this.pendingBarrierKvEntries.set(entryId, { callId, entries: pendingKvForCall });
+      }
       if (this.pendingStagedByCallId.size === 0) continue;
       const stagedEntry = this.pendingStagedByCallId.get(callId);
       if (!stagedEntry) continue;
@@ -2102,7 +2147,7 @@ export class SessionController {
     ctx: ExtensionContext,
   ): void {
     if (durationMs === undefined) return;
-    const adapter = findAdapterByTool(toolName, this.config.toolAdapters);
+    const adapter = findExactAdapterByTool(toolName, this.config.toolAdapters);
     if (!adapter || (adapter.kind !== "terminal" && adapter.kind !== "barrier")) return;
     const kind = adapterCallKey(adapter);
     this.syncSessionMeta(ctx);
@@ -2404,6 +2449,8 @@ export class SessionController {
     this.pendingBarrierCheckpoints.clear();
     this.pendingBarrierKeepByCallId.clear();
     this.pendingBarrierKeepEntries.clear();
+    this.pendingBarrierKvByCallId.clear();
+    this.pendingBarrierKvEntries.clear();
     this.vmBranchLeafId = null;
     this.barrierHasPostState = false;
     this.sessionKvStore.resetOverlay();

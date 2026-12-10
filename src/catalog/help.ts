@@ -2,7 +2,7 @@ import { HOST_GLOBAL_NAMES } from "../source/index.ts";
 import { compactFirstSentence, isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
 import { inferMcpNamespace, resolveMcpServerTools } from "./mcp-resolver.ts";
 import { formatJsonSchemaAsTs } from "./schema-ts.ts";
-import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByCallKey, findAdapterByGlobal, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
+import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByCallKey, findAdapterByGlobal, findAdapterByTool, findExactAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
 
 export interface KeptHelperInfo {
   name: string;
@@ -340,31 +340,42 @@ function formatAdapterParamHint(adapter: ToolAdapterSpec, tool: LoadoutToolInfo 
   return adapter.inject === "cellEvidence" ? "" : "args";
 }
 
+function formatToolsAccessor(toolName: string, snapshot?: CatalogSnapshot): string {
+  if (VALID_JS_PROP_RE.test(toolName)) return `tools.${toolName}`;
+  const sName = scriptToolName(toolName);
+  const hasCollision = Boolean(
+    snapshot &&
+      callable(snapshot).some((t) => t.name !== toolName && (t.name === sName || scriptToolName(t.name) === sName)),
+  );
+  if (!hasCollision && VALID_JS_PROP_RE.test(sName)) return `tools.${sName}`;
+  return `tools[${JSON.stringify(toolName)}]`;
+}
+
 function preferredCallHint(tool: LoadoutToolInfo, snapshot: CatalogSnapshot): string | undefined {
-  const sName = scriptToolName(tool.name);
+  const toolsRef = formatToolsAccessor(tool.name, snapshot);
   const ns = namespaceOf(tool.name, snapshot);
   if (ns) {
     const shortNs = ns.replace(/^mcp__/, "").replace(/-/g, "_");
     const shortMethod = extractRawMcpMethod(tool.name, ns);
     const forceExact = hasConflictingMcpAlias(ns, shortMethod, snapshot);
-    return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true, forceExact)} (or tools.${sName}(args))`;
+    return `// Call via ${formatMcpCallExpr(shortNs, shortMethod, true, forceExact)} (or ${toolsRef}(args))`;
   }
-  const adapter = findAdapterByTool(tool.name, adaptersOf(snapshot));
+  const adapter = findExactAdapterByTool(tool.name, adaptersOf(snapshot));
   const terminalNote = adapter?.kind === "terminal" ? " [terminal: seals cell]" : adapter?.kind === "barrier" ? " [barrier: mid-cell crossing]" : "";
   if (adapter?.namespace && adapter.method) {
     const paramHint = formatAdapterParamHint(adapter, tool);
     const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
-    return `// Call directly as ${adapter.namespace}.${adapter.method}(${paramHint}) (or tools.${sName}(${toolsArg}))${terminalNote}`;
+    return `// Call directly as ${adapter.namespace}.${adapter.method}(${paramHint}) (or ${toolsRef}(${toolsArg}))${terminalNote}`;
   }
   if (adapter?.global) {
     const paramHint = formatAdapterParamHint(adapter, tool);
     const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
-    return `// Call directly as ${adapter.global}(${paramHint}) (or tools.${sName}(${toolsArg}))${terminalNote}`;
+    return `// Call directly as ${adapter.global}(${paramHint}) (or ${toolsRef}(${toolsArg}))${terminalNote}`;
   }
   if (adapter?.kind === "terminal") {
     const paramHint = formatAdapterParamHint(adapter, tool);
     const toolsArg = paramHint === "" ? "" : paramHint === "opts?" ? "opts?" : "args";
-    return `// Call via tools.${sName}(${toolsArg})${terminalNote}`;
+    return `// Call via ${toolsRef}(${toolsArg})${terminalNote}`;
   }
   if (SHADOWED_BUILTIN_TOOLS.has(tool.name)) {
     const globalKey = tool.name === "bash" || tool.name === "powershell" ? "$" : tool.name;
@@ -525,20 +536,21 @@ function resolveToolCallExpr(
     const forceExact = snapshot ? hasConflictingMcpAlias(ns, shortMethod, snapshot) : false;
     return { call: formatMcpCallExpr(shortNs, shortMethod, false, forceExact) };
   }
+  const toolsRef = formatToolsAccessor(toolName, snapshot);
   if (Object.hasOwn(WRAPPED_GLOBAL_CALLS, toolName)) {
-    return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: `tools.${sName}` };
+    return { call: WRAPPED_GLOBAL_CALLS[toolName]!, backendCall: toolsRef };
   }
-  const adapter = findAdapterByTool(toolName, adapters);
+  const adapter = findExactAdapterByTool(toolName, adapters);
   if (adapter?.namespace && adapter.method) {
-    return { call: adapterCallKey(adapter), backendCall: `tools.${sName}` };
+    return { call: adapterCallKey(adapter), backendCall: toolsRef };
   }
   if (adapter?.global) {
     if (adapter.kind === "terminal" && adapter.global === sName) {
       return { call: adapter.global };
     }
-    return { call: adapter.global, backendCall: `tools.${sName}` };
+    return { call: adapter.global, backendCall: toolsRef };
   }
-  return { call: `tools.${sName}` };
+  return { call: toolsRef };
 }
 
 export function searchTools(query: string, snapshot: CatalogSnapshot, opts: SearchToolsOptions = {}): ToolSearchResult[] {
@@ -574,7 +586,7 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
     if (tool.name === "codemode" && qNorm !== "codemode" && !opts.full) continue;
     const ns = namespaceOf(tool.name, snapshot);
     if (namespace !== undefined && namespace !== ns) continue;
-    const boundAdapter = findAdapterByTool(tool.name, adapters);
+    const boundAdapter = findExactAdapterByTool(tool.name, adapters);
     if (adapterNamespace !== undefined && boundAdapter?.namespace !== adapterNamespace) continue;
     const rawDesc = tool.description ?? "";
     const sName = scriptToolName(tool.name);
@@ -1027,13 +1039,18 @@ function namespaceDoc(
     return `${header}\n${body}${more}`;
   }
   if (!opts?.full) {
+    let hasExactCall = false;
     const lines = shownMethods.map((method) => {
       const tool = resolution.$call(method)!;
       const params = summarizeParamsInline(tool.parameters);
       const summary = compactFirstSentence(tool.description, 120);
-      return params
-        ? `- ${method}({ ${params} })${summary ? `: ${summary}` : ""}`
-        : `- ${method}({})${summary ? `: ${summary}` : ""}`;
+      const argObj = params ? `{ ${params} }` : "{}";
+      const forceExact = hasConflictingMcpAlias(resolution.namespace, method, snapshot) || isReservedMcpMethod(method);
+      if (forceExact) {
+        hasExactCall = true;
+        return `- $call(${JSON.stringify(method)}, ${argObj})${summary ? `: ${summary}` : ""}`;
+      }
+      return `- ${method}(${argObj})${summary ? `: ${summary}` : ""}`;
     });
     if (omittedCount > 0) {
       lines.push(`… (+${omittedCount} more; pass { limit } or { prefix, filter } to narrow)`);
@@ -1051,7 +1068,7 @@ function namespaceDoc(
       });
     const notesSuffix = notesTruncated ? " (truncated — pass { full: true } for complete server notes)" : "";
     return [
-      `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (compact summary; call via mcp("${short}").<method>(args); required params have no ?)`,
+      `MCP namespace: ${scriptToolName(resolution.namespace)} — ${countLabel} (compact summary; call via mcp("${short}").<method>(args)${hasExactCall ? `, or mcp("${short}").$call("name", args) for $call entries` : ""}; required params have no ?)`,
       lines.length > 0 ? lines.join("\n") : totalMatched > 0 ? `(limit=0; ${totalMatched} matching tools omitted)` : "(no matching tools)",
       ...(noteParts.length ? [`Notes: ${noteParts.join(" | ")}${notesSuffix}`] : []),
       `Use describeNamespace("${short}", { prefix?, filter?, namesOnly?, limit?, full?, structured? }) or describeTool("${short}.<method>", { signatureOnly?, argsOnly? }).`,
@@ -1133,7 +1150,7 @@ export function describeNamespace(
   return namespaceDoc(resolution, snapshot, opts);
 }
 
-export function help(topic: string | undefined, snapshot: CatalogSnapshot): string {
+export function help(topic: string | undefined, snapshot: CatalogSnapshot, opts?: { preferKept?: boolean }): string {
   const adapters = adaptersOf(snapshot);
   const liveNames = liveToolNameSet(snapshot);
   if (topic === undefined) {
@@ -1200,7 +1217,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
         return true;
       })
       .map(({ name, scriptName, call }) => {
-        const boundAdapter = name ? findAdapterByTool(name, activeAdapters) : undefined;
+        const boundAdapter = name ? findExactAdapterByTool(name, activeAdapters) : undefined;
         if (boundAdapter?.namespace && boundAdapter.method) return adapterCallKey(boundAdapter);
         return scriptName ?? call;
       });
@@ -1230,6 +1247,12 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
       : null;
   const withNs = (base: string) => (nsSection ? `${base}\n\n${nsSection}` : base);
 
+  if (opts?.preferKept) {
+    const keptPreferred = snapshot.keptHelpers?.find(({ name }) => name === topic);
+    if (keptPreferred) {
+      return withGuidelines([keptPreferred.signature, keptPreferred.description].filter(Boolean).join("\n"), keptPreferred.promptGuidelines);
+    }
+  }
   if (topic === "mcp") {
     return withNs(`${GLOBALS.mcp.join("\n")}\n\n${listLiveNamespacesText(snapshot)}`);
   }
@@ -1256,7 +1279,10 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot): stri
   if (nsSection) {
     return nsSection;
   }
-  const adapterForTopic = findAdapterByCallKey(topic, adapters) ?? findAdapterByTool(topic, adapters);
+  const exactToolForTopic = callable(snapshot).find((t) => t.name === topic);
+  const adapterForTopic =
+    findAdapterByCallKey(topic, adapters) ??
+    (exactToolForTopic ? findExactAdapterByTool(exactToolForTopic.name, adapters) : findAdapterByTool(topic, adapters));
   if (adapterForTopic) {
     if (!isAdapterPresent(adapterForTopic, liveNames)) {
       return `${topic} is not available in this environment (backing tool ${JSON.stringify(adapterForTopic.tool)} is not registered).`;

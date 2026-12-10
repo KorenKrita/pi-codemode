@@ -261,11 +261,18 @@ export function parseToolAdapters(raw: unknown): ToolAdapterSpec[] {
   return [...byTool.values()];
 }
 
+export function findExactAdapterByTool(
+  toolName: string,
+  adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
+): ToolAdapterSpec | undefined {
+  return adapters.find((a) => a.tool === toolName);
+}
+
 export function findAdapterByTool(
   toolName: string,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
 ): ToolAdapterSpec | undefined {
-  const exact = adapters.find((a) => a.tool === toolName);
+  const exact = findExactAdapterByTool(toolName, adapters);
   if (exact) return exact;
   const normalized = normName(toolName);
   return adapters.find((a) => normName(a.tool) === normalized);
@@ -303,19 +310,26 @@ export function mapAdapterArgs(
   adapter: ToolAdapterSpec,
   callArgs: readonly unknown[],
   schemaProps?: ReadonlySet<string>,
+  requiredKeys?: ReadonlySet<string>,
 ): Record<string, unknown> {
+  const canPassNamedObject = (first: Record<string, unknown>, keys: readonly string[]): boolean => {
+    if (keys.some((k) => k in first)) return true;
+    if (!schemaProps || schemaProps.size === 0) return false;
+    const objKeys = Object.keys(first);
+    if (!objKeys.every((k) => schemaProps.has(k))) return false;
+    const firstKeyRequired = requiredKeys ? requiredKeys.has(keys[0]!) : false;
+    // Empty {} or pure options object passes through whenever the leading positional key is optional
+    // (or when non-empty and requiredKeys wasn't provided by legacy callers).
+    if (objKeys.length === 0) return !firstKeyRequired;
+    return !firstKeyRequired;
+  };
+
   if (adapter.positionalArgs && adapter.positionalArgs.length > 0) {
     const keys = adapter.positionalArgs;
     if (callArgs.length === 0) return {};
     const first = callArgs[0];
-    if (callArgs.length === 1 && isPlainObject(first)) {
-      const objKeys = Object.keys(first);
-      if (
-        keys.some((k) => k in first) ||
-        (schemaProps && schemaProps.size > 0 && objKeys.length > 0 && objKeys.every((k) => schemaProps.has(k)))
-      ) {
-        return { ...first };
-      }
+    if (callArgs.length === 1 && isPlainObject(first) && canPassNamedObject(first, keys)) {
+      return { ...first };
     }
     const out: Record<string, unknown> = {};
     // Optional trailing options object after all positional keys
@@ -332,7 +346,7 @@ export function mapAdapterArgs(
   if (adapter.positionalArgKey) {
     const first = callArgs[0];
     const key = adapter.positionalArgKey;
-    if (isPlainObject(first) && key in first) {
+    if (callArgs.length === 1 && isPlainObject(first) && canPassNamedObject(first, [key])) {
       return { ...first };
     }
     const wrappedVal = key === "questions" ? (Array.isArray(first) ? first : []) : first;

@@ -1,4 +1,4 @@
-export { validateKeepHelper } from "./keep-ast.ts";
+export { validateKeepHelper, formatKeepHelperSignature } from "./keep-ast.ts";
 export { BranchKvStore, KV_BRANCH_ENTRY_TYPE, projectBranchKv, type KvBranchEntry } from "./branch-kv.ts";
 export { PageStore, collectHandedOffPageIds, type PageMeta, type PageReadOpts, type PageReadResult } from "./page-store.ts";
 export { PersonalLibraryStore, type PersonalLibraryEntry } from "./library.ts";

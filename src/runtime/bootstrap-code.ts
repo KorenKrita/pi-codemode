@@ -2734,7 +2734,7 @@ export const PRELUDE_SOURCE = `
         const mapped = helpTargetNames.get(topic);
         if (mapped) return callHost("help", [mapped]);
         for (const k of Object.keys(keptBindings)) {
-          if (ns[k] === topic) return callHost("help", [k]);
+          if (ns[k] === topic) return callHost("help", [k, { preferKept: true }]);
         }
         for (const k of Object.keys(ns)) {
           if (ns[k] === topic) return callHost("help", [k]);

@@ -37,6 +37,9 @@ export class BranchKvStore {
   private readonly fallback = new Map<string, unknown>();
   private readonly overlay = new Map<string, { deleted: true } | { deleted: false; value: unknown }>();
   private clearedInCell = false;
+  private inPostBarrier = false;
+  private postBarrierBase: readonly RawKvBranchCarrier[] | undefined = undefined;
+  private deferredPostBarrierEntries: KvBranchEntry[] = [];
 
   constructor(
     private readonly getBranchEntries: () => readonly RawKvBranchCarrier[],
@@ -44,8 +47,13 @@ export class BranchKvStore {
   ) {}
 
   private materialized(): Map<string, unknown> {
-    const entries = this.getBranchEntries();
-    const base = this.appendEntry && entries.length > 0 ? projectBranchKv(entries) : new Map(this.fallback);
+    let base: Map<string, unknown>;
+    if (this.inPostBarrier && this.postBarrierBase !== undefined) {
+      base = projectBranchKv(this.postBarrierBase);
+    } else {
+      const entries = this.getBranchEntries();
+      base = this.appendEntry && entries.length > 0 ? projectBranchKv(entries) : new Map(this.fallback);
+    }
     if (this.clearedInCell) base.clear();
     for (const [k, v] of this.overlay) {
       if (v.deleted) base.delete(k);
@@ -54,9 +62,28 @@ export class BranchKvStore {
     return base;
   }
 
+  beginPostBarrier(targetBranchEntries?: readonly RawKvBranchCarrier[]): void {
+    this.inPostBarrier = true;
+    this.postBarrierBase = targetBranchEntries;
+    this.overlay.clear();
+    this.clearedInCell = false;
+    this.deferredPostBarrierEntries = [];
+  }
+
+  drainPostBarrierEntries(): KvBranchEntry[] {
+    const out = this.deferredPostBarrierEntries;
+    this.deferredPostBarrierEntries = [];
+    this.inPostBarrier = false;
+    this.postBarrierBase = undefined;
+    return out;
+  }
+
   resetOverlay(): void {
     this.overlay.clear();
     this.clearedInCell = false;
+    this.inPostBarrier = false;
+    this.postBarrierBase = undefined;
+    this.deferredPostBarrierEntries = [];
   }
 
   resetAll(): void {
@@ -73,17 +100,25 @@ export class BranchKvStore {
   }
 
   set(key: string, value: unknown): this {
-    this.fallback.set(key, value);
     this.overlay.set(key, { deleted: false, value });
-    this.appendEntry?.(KV_BRANCH_ENTRY_TYPE, { op: "set", key, value });
+    if (this.inPostBarrier) {
+      this.deferredPostBarrierEntries.push({ op: "set", key, value });
+    } else {
+      this.fallback.set(key, value);
+      this.appendEntry?.(KV_BRANCH_ENTRY_TYPE, { op: "set", key, value });
+    }
     return this;
   }
 
   delete(key: string): boolean {
     const existed = this.materialized().has(key);
-    this.fallback.delete(key);
     this.overlay.set(key, { deleted: true });
-    if (existed) this.appendEntry?.(KV_BRANCH_ENTRY_TYPE, { op: "delete", key });
+    if (this.inPostBarrier) {
+      if (existed) this.deferredPostBarrierEntries.push({ op: "delete", key });
+    } else {
+      this.fallback.delete(key);
+      if (existed) this.appendEntry?.(KV_BRANCH_ENTRY_TYPE, { op: "delete", key });
+    }
     return existed;
   }
 
@@ -92,9 +127,13 @@ export class BranchKvStore {
   }
 
   clear(): void {
-    this.fallback.clear();
     this.overlay.clear();
     this.clearedInCell = true;
-    this.appendEntry?.(KV_BRANCH_ENTRY_TYPE, { op: "clear" });
+    if (this.inPostBarrier) {
+      this.deferredPostBarrierEntries.push({ op: "clear" });
+    } else {
+      this.fallback.clear();
+      this.appendEntry?.(KV_BRANCH_ENTRY_TYPE, { op: "clear" });
+    }
   }
 }

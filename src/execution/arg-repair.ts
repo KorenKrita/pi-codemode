@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ToolAdapterSpec } from "../catalog/index.ts";
-import { findAdapterByTool, normalizeArgsAgainstSchema } from "../catalog/index.ts";
+import { findExactAdapterByTool, normalizeArgsAgainstSchema } from "../catalog/index.ts";
 import { redactLedgerDetail, type ToolValidationHooks } from "./ledger.ts";
 import type { ArgRepairTelemetryDecision } from "./telemetry.ts";
 
@@ -1185,7 +1185,7 @@ export class ArgRepairEngine {
     }
     // Check declared tool adapters BEFORE user readOnlyTools so mixed read/write adapters
     // (e.g. conditional `notes` or non-readOnly adapters) can never be auto-replayed via readOnlyTools.
-    const adapter = findAdapterByTool(meta.name, adapters);
+    const adapter = findExactAdapterByTool(meta.name, adapters);
     if (adapter) {
       if (adapter.readOnly === true) {
         return { risk: "read_only", source: "static" };

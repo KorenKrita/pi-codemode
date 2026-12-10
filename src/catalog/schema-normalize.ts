@@ -22,9 +22,46 @@ function canonicalKey(key: string): string {
   return key.toLowerCase().replace(/[-_]/g, "");
 }
 
-function schemaAcceptsPrimitive(schema: unknown, primType: "string" | "number" | "boolean"): boolean {
+function resolveLocalRef(ref: string, rootSchema: unknown): { resolved: true; value: unknown } | { resolved: false } {
+  if (!ref.startsWith("#/")) return { resolved: false };
+  const parts = ref
+    .slice(2)
+    .split("/")
+    .map((seg) => seg.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur: unknown = rootSchema;
+  for (const part of parts) {
+    if (Array.isArray(cur)) {
+      const idx = Number(part);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return { resolved: false };
+      cur = cur[idx];
+    } else if (cur && typeof cur === "object" && Object.hasOwn(cur, part)) {
+      cur = (cur as Record<string, unknown>)[part];
+    } else {
+      return { resolved: false };
+    }
+  }
+  return { resolved: true, value: cur };
+}
+
+function schemaAcceptsPrimitive(
+  schema: unknown,
+  primType: "string" | "number" | "boolean",
+  rootSchema?: unknown,
+  seenRefs: ReadonlySet<string> = new Set(),
+  conservativeUnknown = false,
+): boolean {
+  if (schema === true) return conservativeUnknown;
+  if (schema === false) return false;
   const rec = asRecord(schema);
   if (!rec) return false;
+  if (typeof rec.$ref === "string") {
+    if (seenRefs.has(rec.$ref)) return conservativeUnknown;
+    const target = rootSchema ? resolveLocalRef(rec.$ref, rootSchema) : { resolved: false as const };
+    if (!target.resolved) return conservativeUnknown;
+    const nextSeen = new Set(seenRefs);
+    nextSeen.add(rec.$ref);
+    return schemaAcceptsPrimitive(target.value, primType, rootSchema, nextSeen, conservativeUnknown);
+  }
   if (Object.hasOwn(rec, "const")) {
     return typeof rec.const === primType;
   }
@@ -33,13 +70,17 @@ function schemaAcceptsPrimitive(schema: unknown, primType: "string" | "number" |
   }
   const alts = Array.isArray(rec.anyOf) ? rec.anyOf : Array.isArray(rec.oneOf) ? rec.oneOf : undefined;
   if (alts) {
-    return alts.some((opt) => schemaAcceptsPrimitive(opt, primType));
+    return alts.some((opt) => schemaAcceptsPrimitive(opt, primType, rootSchema, seenRefs, conservativeUnknown));
   }
   if (Array.isArray(rec.allOf)) {
-    return rec.allOf.every((part) => schemaAcceptsPrimitive(part, primType));
+    return rec.allOf.every((part) => schemaAcceptsPrimitive(part, primType, rootSchema, seenRefs, conservativeUnknown));
   }
   const t = rec.type;
   const types = Array.isArray(t) ? t : typeof t === "string" ? [t] : [];
+  if (types.length === 0) {
+    // Unconstrained schema (no type, enum, const, or combinator) cannot be ruled out as a competing field.
+    return conservativeUnknown && !rec.properties && !rec.items;
+  }
   if (primType === "number") {
     return types.includes("number") || types.includes("integer");
   }
@@ -118,13 +159,15 @@ export function normalizeArgsAgainstSchema(
     let targetKey: string | undefined;
     if (required.length === 1) {
       const sole = required[0]!;
-      if (Object.hasOwn(properties, sole) && schemaAcceptsPrimitive(properties[sole], primType)) {
+      if (Object.hasOwn(properties, sole) && schemaAcceptsPrimitive(properties[sole], primType, rec)) {
         targetKey = sole;
       }
     } else if (required.length === 0) {
-      const matching = Object.keys(properties).filter((k) => schemaAcceptsPrimitive(properties[k], primType));
-      if (matching.length === 1) {
-        targetKey = matching[0]!;
+      const couldAccept = Object.keys(properties).filter((k) =>
+        schemaAcceptsPrimitive(properties[k], primType, rec, new Set(), true),
+      );
+      if (couldAccept.length === 1 && schemaAcceptsPrimitive(properties[couldAccept[0]!], primType, rec)) {
+        targetKey = couldAccept[0]!;
       }
     }
 

@@ -4,6 +4,7 @@ export {
   buildAdapterBindingsPayload,
   findAdapterByCallKey,
   findAdapterByGlobal,
+  findExactAdapterByTool,
   findAdapterByTool,
   isAdapterReadOnly,
   isValidAdapterGlobal,

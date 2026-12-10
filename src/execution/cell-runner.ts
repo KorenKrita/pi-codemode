@@ -13,7 +13,7 @@ import {
   describeToolSchema,
   findAdapterByCallKey,
   findAdapterByGlobal,
-  findAdapterByTool,
+  findExactAdapterByTool,
   isAdapterReadOnly,
   mapAdapterArgs,
   normalizeArgsAgainstSchema,
@@ -27,7 +27,9 @@ import {
   type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
+  formatKeepHelperSignature,
   validateKeepHelper,
+  type KvBranchEntry,
   type ActiveKeepHelper,
   type KeepBranchEntry,
 } from "../continuity/index.ts";
@@ -161,7 +163,8 @@ export interface CellRunnerDeps {
   undoStore: UndoStore;
   jobManager: JobManager;
   batchLatch: AssistantBatchLatch;
-  sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number };
+  sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number; drainPostBarrierEntries?: () => KvBranchEntry[] };
+  onBarrierCrossKv?: (targetId: string | null | undefined) => void;
   pageStore?: PageStore;
   getVisiblePageContext?: (barrierOverride?: {
     targetId?: string | null;
@@ -224,6 +227,7 @@ export interface RunCodemodeCellResult {
   barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean };
   postBarrier?: BarrierPostResult;
   postBarrierKeepEntries?: KeepBranchEntry[];
+  postBarrierKvEntries?: KvBranchEntry[];
   jobPending?: { jobIds: string[] };
   forgetUsed: boolean;
   forgetAllRequested: boolean;
@@ -1276,8 +1280,7 @@ export class CellRunner {
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
       const out: KeptHelperInfo[] = [];
       for (const h of this.deps.getActiveKeepHelpers().values()) {
-        const firstLine = h.source.split(/\r?\n/, 1)[0] ?? h.name;
-        out.push({ name: h.name, signature: firstLine.slice(0, 120) });
+        out.push({ name: h.name, signature: formatKeepHelperSignature(h.name, h.source) });
       }
       return out;
     };
@@ -1378,13 +1381,16 @@ export class CellRunner {
           toolArgs = rawToolArgs;
         } else {
           const schemaObj = this.deps.nestedTools.getToolSchema(adapter.tool)?.parameters as
-            | { properties?: Record<string, unknown> }
+            | { properties?: Record<string, unknown>; required?: unknown }
             | undefined;
           const schemaProps =
             schemaObj?.properties && typeof schemaObj.properties === "object"
               ? new Set(Object.keys(schemaObj.properties))
               : undefined;
-          toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps);
+          const requiredKeys = Array.isArray(schemaObj?.required)
+            ? new Set(schemaObj.required.filter((k): k is string => typeof k === "string"))
+            : undefined;
+          toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps, requiredKeys);
         }
         // Run barrier tool mid-cell; on failure, abort the cell host-side before resuming guest so catch cannot swallow it.
         const outcome = await runNestedTool(adapter.tool, callKey, toolArgs);
@@ -1416,6 +1422,7 @@ export class CellRunner {
           ...(targetId !== undefined ? { targetId } : {}),
           ...(handedOffPageIds !== undefined ? { handedOffPageIds } : {}),
         };
+        this.deps.onBarrierCrossKv?.(targetId);
         resolveSlot("crossed");
         return resultValue;
       } catch (err) {
@@ -1479,13 +1486,16 @@ export class CellRunner {
           return runBarrierControl(callKey, callArgs, adapter, undefined, callMeta);
         }
         const schemaObj = this.deps.nestedTools.getToolSchema(adapter.tool)?.parameters as
-          | { properties?: Record<string, unknown> }
+          | { properties?: Record<string, unknown>; required?: unknown }
           | undefined;
         const schemaProps =
           schemaObj?.properties && typeof schemaObj.properties === "object"
             ? new Set(Object.keys(schemaObj.properties))
             : undefined;
-        const toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps);
+        const requiredKeys = Array.isArray(schemaObj?.required)
+          ? new Set(schemaObj.required.filter((k): k is string => typeof k === "string"))
+          : undefined;
+        const toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps, requiredKeys);
         const outcome = await runNestedToolAtCall(adapter.tool, callKey, toolArgs);
         return outcome.structuredContent ?? outcome.text;
       };
@@ -1552,7 +1562,7 @@ export class CellRunner {
           }
           // Generic tools.<terminal> calls MUST route through the full terminal-control lifecycle
           // (admission close + batch latch + abandon in-flight + cell seal + post-seal execution).
-          const boundAdapter = findAdapterByTool(toolName, adapters);
+          const boundAdapter = findExactAdapterByTool(toolName, adapters);
           if (boundAdapter?.kind === "terminal") {
             const termKind: TerminalControlKind = adapterCallKey(boundAdapter);
             return triggerTerminalControl(termKind, [toolArgs], boundAdapter);
@@ -2938,7 +2948,11 @@ export class CellRunner {
         // ---- Unified Discovery & Help ----
         case "help": {
           const topic = args[0] == null ? undefined : String(args[0]);
-          const res = help(topic, liveCatalog());
+          const helpOpts =
+            args[1] != null && typeof args[1] === "object" && (args[1] as { preferKept?: unknown }).preferKept === true
+              ? { preferKept: true }
+              : undefined;
+          const res = help(topic, liveCatalog(), helpOpts);
           emitTel({ event: "discovery_lookup", helper: "help", target: topic ?? "(index)" });
           return res;
         }
@@ -3503,6 +3517,7 @@ export class CellRunner {
         ...(terminalControlResult ? { terminalControl: terminalControlResult.kind } : {}),
       });
       const barrierFacts = buildFacts("pre");
+      const postBarrierKvEntries = this.deps.sessionKvStore.drainPostBarrierEntries?.() ?? [];
       return {
         ok: true,
         text: preText,
@@ -3513,6 +3528,7 @@ export class CellRunner {
         barrierCrossed: { tool: b.tool, callKey: b.callKey, preserveVm: b.preserveVm },
         postBarrier,
         ...(postBarrierKeepEntries.length > 0 ? { postBarrierKeepEntries } : {}),
+        ...(postBarrierKvEntries.length > 0 ? { postBarrierKvEntries } : {}),
         ...(jobPendingSeal ? { jobPending: { jobIds: launchedJobIds } } : {}),
         forgetUsed,
         forgetAllRequested,
@@ -3852,7 +3868,7 @@ function isReadOnlyLedgerToolCall(
   args: unknown,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
 ): boolean {
-  const adapter = findAdapterByTool(toolName, adapters);
+  const adapter = findExactAdapterByTool(toolName, adapters);
   if (adapter) return isAdapterReadOnly(adapter, args);
   return READ_ONLY_LEDGER_TOOLS.has(toolName);
 }

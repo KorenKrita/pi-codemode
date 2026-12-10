@@ -1,4 +1,4 @@
-import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
+import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findExactAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
 import { formatCompactToolSignature } from "./schema-ts.ts";
 
 export interface LoadoutToolInfo {
@@ -199,7 +199,8 @@ export function compactFirstSentence(description = "", maxChars = 250): string {
   let m: RegExpExecArray | null;
   while ((m = re.exec(compact)) !== null) {
     const before = compact.slice(Math.max(0, m.index - 6), m.index + 1).toLowerCase();
-    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|etc\.|vs\.)$/.test(before)) continue;
+    if (/(?:^|[\s(])(?:e\.g\.|i\.e\.|vs\.)$/.test(before)) continue;
+    if (/(?:^|[\s(])etc\.$/.test(before) && /^\s+[a-z]/.test(compact.slice(m.index + 1))) continue;
     if (m[0] === "?" && /^\s*[}\])]/.test(compact.slice(m.index + 1))) continue;
     end = m.index;
     break;
@@ -220,11 +221,11 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
   ]);
   hidden.delete("codemode");
   const adapters = opts.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
-  const terminalNames = new Set<string>();
+  const terminalToolNames = new Set<string>();
   for (const adapter of adapters) {
     if (adapter.kind === "terminal") {
-      terminalNames.add(scriptToolName(adapter.tool));
-      if (adapter.global) terminalNames.add(scriptToolName(adapter.global));
+      terminalToolNames.add(adapter.tool);
+      if (adapter.global) terminalToolNames.add(adapter.global);
     }
   }
 
@@ -258,7 +259,7 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
 
     if ((declared.has(name) && !hidden.has(name)) || WRAPPED_TOOLS.has(name)) continue;
     const tool = callable.get(name)!;
-    const boundAdapter = findAdapterByTool(name, adapters);
+    const boundAdapter = findExactAdapterByTool(name, adapters);
 
     if (boundAdapter?.kind === "terminal") {
       const ctrlCall = boundAdapter.namespace && boundAdapter.method
@@ -277,7 +278,7 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
       shownToolNames.add(name);
       continue;
     }
-    if (terminalNames.has(scriptToolName(name))) continue;
+    if (terminalToolNames.has(name)) continue;
 
     const nsInfo = loadout.getNamespace(name);
     const namespace = namespaceName(nsInfo);
@@ -297,9 +298,19 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     const displayCall = boundAdapter?.namespace && boundAdapter.method
       ? adapterCallKey(boundAdapter)
       : boundAdapter?.global ?? scriptToolName(name);
+    const sName = scriptToolName(name);
+    const hasScriptCollision =
+      !PINNED_VALID_IDENT_RE.test(name) &&
+      [...callable.keys()].some((other) => other !== name && (other === sName || scriptToolName(other) === sName));
+    const safeToolsExpr =
+      PINNED_VALID_IDENT_RE.test(name)
+        ? `tools.${name}`
+        : !hasScriptCollision && PINNED_VALID_IDENT_RE.test(sName)
+          ? `tools.${sName}`
+          : `tools[${JSON.stringify(name)}]`;
     const sigCallExpr = boundAdapter?.namespace && boundAdapter.method
       ? adapterCallKey(boundAdapter)
-      : boundAdapter?.global ?? `tools.${scriptToolName(name)}`;
+      : boundAdapter?.global ?? safeToolsExpr;
     const summary = compactFirstSentence(tool.description, 250);
     indexedExternalTools.push({
       name,
@@ -326,6 +337,17 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     shownToolNames,
     loadout,
   );
+
+  // CM-052: preserve host promptGuidelines for deferred tools that made it into pinnedTools.
+  const seenGuidelineTools = new Set(preservedGuidelines.map((g) => g.toolName));
+  for (const entry of pinnedTools) {
+    if (seenGuidelineTools.has(entry.name)) continue;
+    const guidelines = [...new Set(loadout.getPromptGuidelines(entry.name))];
+    if (guidelines.length) {
+      preservedGuidelines.push({ toolName: entry.name, guidelines });
+      seenGuidelineTools.add(entry.name);
+    }
+  }
 
   const sections = [buildCoreCodemodeDescription(callableLiveNames, adapters)];
   if (controlRenderLines.length) {

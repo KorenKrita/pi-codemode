@@ -425,14 +425,58 @@ function renderCompactObjectInline(
   maxKeys: number,
   skipKeys?: ReadonlySet<string>,
 ): { text: string; keyCount: number; hasRequired: boolean } {
-  const properties = record(schema.properties) ?? {};
+  const properties: Record<string, unknown> = { ...(record(schema.properties) ?? {}) };
   const required = new Set(
     Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : [],
   );
+  const branchRequiredAny = new Set<string>();
+
+  if (Array.isArray(schema.allOf)) {
+    for (const part of schema.allOf) {
+      const partRec = record(part);
+      if (!partRec) continue;
+      const partProps = record(partRec.properties);
+      if (partProps) {
+        for (const [k, v] of Object.entries(partProps)) {
+          if (!(k in properties)) properties[k] = v;
+        }
+      }
+      if (Array.isArray(partRec.required)) {
+        for (const k of partRec.required) if (typeof k === "string") required.add(k);
+      }
+    }
+  }
+
+  const alts = schema.anyOf ?? schema.oneOf;
+  if (Array.isArray(alts) && alts.length > 0) {
+    const branchReqSets: Set<string>[] = [];
+    for (const alt of alts) {
+      const altRec = record(alt);
+      if (!altRec) continue;
+      const altProps = record(altRec.properties);
+      if (altProps) {
+        for (const [k, v] of Object.entries(altProps)) {
+          if (!(k in properties)) properties[k] = v;
+        }
+      }
+      const reqSet = new Set(
+        Array.isArray(altRec.required) ? altRec.required.filter((k): k is string => typeof k === "string") : [],
+      );
+      for (const k of reqSet) branchRequiredAny.add(k);
+      branchReqSets.push(reqSet);
+    }
+    if (branchReqSets.length === alts.length && branchReqSets.length > 0) {
+      for (const k of branchReqSets[0]!) {
+        if (branchReqSets.every((s) => s.has(k))) required.add(k);
+      }
+    }
+  }
+
   const allKeys = [
     ...new Set([
       ...Object.keys(properties),
       ...[...required],
+      ...[...branchRequiredAny],
     ]),
   ].filter((k) => !skipKeys?.has(k));
 
@@ -440,10 +484,11 @@ function renderCompactObjectInline(
     return { text: "{}", keyCount: 0, hasRequired: false };
   }
 
-  // Required keys first (preserving schema declaration order), then optional keys
+  // Required keys first (preserving schema declaration order), then branch-required, then optional keys
   const reqKeys = allKeys.filter((k) => required.has(k));
-  const optKeys = allKeys.filter((k) => !required.has(k));
-  const ordered = [...reqKeys, ...optKeys];
+  const branchReqKeys = allKeys.filter((k) => !required.has(k) && branchRequiredAny.has(k));
+  const optKeys = allKeys.filter((k) => !required.has(k) && !branchRequiredAny.has(k));
+  const ordered = [...reqKeys, ...branchReqKeys, ...optKeys];
   const limit = Math.max(reqKeys.length, maxKeys);
   const shown = ordered.slice(0, limit);
   const overflow = ordered.length - shown.length;
@@ -648,10 +693,31 @@ export function formatCompactToolSignature(input: CompactToolSignatureInput): st
       callPart = formatInvoke(args.join(", "));
     } else {
       const rendered = renderCompactObjectInline(paramsRec, 0, maxObjectKeys);
+      const hasMinProps = typeof paramsRec.minProperties === "number" && paramsRec.minProperties > 0;
+      const hasOpenProps =
+        paramsRec.additionalProperties === true ||
+        Boolean(record(paramsRec.additionalProperties)) ||
+        Boolean(record(paramsRec.patternProperties)) ||
+        hasMinProps;
+      const isKnownEmptyObject =
+        (paramsRec.type === "object" || record(paramsRec.properties) !== undefined) &&
+        !hasOpenProps &&
+        !Array.isArray(paramsRec.anyOf) &&
+        !Array.isArray(paramsRec.oneOf) &&
+        !Array.isArray(paramsRec.allOf);
       if (rendered.keyCount === 0 && !hasRequiredAlternativeConstraint(paramsRec)) {
-        callPart = formatInvoke("");
+        if (isKnownEmptyObject) {
+          callPart = formatInvoke("");
+        } else if (hasOpenProps) {
+          const valType = record(paramsRec.additionalProperties)
+            ? renderCompactType(paramsRec.additionalProperties, 1)
+            : "unknown";
+          callPart = formatInvoke(`Record<string, ${valType}>${hasMinProps ? "" : "?"}`);
+        } else {
+          callPart = formatInvoke("args?");
+        }
       } else {
-        const optionalObj = !rendered.hasRequired && !hasRequiredAlternativeConstraint(paramsRec);
+        const optionalObj = !rendered.hasRequired && !hasRequiredAlternativeConstraint(paramsRec) && !hasMinProps;
         callPart = formatInvoke(`${rendered.text}${optionalObj ? "?" : ""}`);
       }
     }
