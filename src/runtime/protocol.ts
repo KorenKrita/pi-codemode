@@ -7,6 +7,7 @@ import type { BindingKind, CellSourceMap, EscapeLintWarning } from "../source/in
 export const CTRL_CANCEL_SLOT = 0;
 export const CTRL_SEAL_SLOT = 1;
 export const CTRL_INTERRUPT_REASON_SLOT = 2;
+export const CTRL_CANCEL_SEQ_SLOT = 3;
 export const CTRL_BUFFER_INTS = 4;
 
 export const INTERRUPT_NONE = 0;
@@ -50,9 +51,16 @@ export interface HostBridgeCall {
   args: unknown[];
 }
 
+export interface HostBridgeCallLocation {
+  filename: string;
+  line: number;
+  column: number;
+}
+
 export interface HostBridgeCallMeta {
   callId: string;
   hostReqId?: number;
+  location?: HostBridgeCallLocation;
 }
 
 export type HostBridgeHandler = (
@@ -87,6 +95,7 @@ export interface CellExecResult {
   vmDisposed: boolean;
   exitedEarly: boolean;
   sealed: boolean;
+  hasUnsettledHostCalls?: boolean;
   barrierOutputIndex?: number;
   implicitBarrierTailReturn?: boolean;
   hasPostBarrierState?: boolean;
@@ -133,6 +142,7 @@ export type WorkerCommand =
       rawBlocks: Record<string, string>;
       cpuBudgetMs: number;
       sourceMap?: CellSourceMap;
+      cellSeq?: number;
     }
   | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string; errorPropsJson?: string }
   | { type: "seal_cell"; reqId: string; reason: string }
@@ -155,7 +165,7 @@ export type WorkerCommand =
 // ---- Messages: Worker -> Host ----
 export type WorkerEvent =
   | { type: "response"; reqId: string; ok: boolean; payload?: unknown; error?: string }
-  | { type: "host_call"; callId: string; op: string; argsJson: string; hostReqId?: number }
+  | { type: "host_call"; callId: string; op: string; argsJson: string; hostReqId?: number; location?: HostBridgeCallLocation }
   | { type: "output"; event: CellOutputEvent }
   | { type: "forget_notice"; name: string; all?: boolean; includeKept?: boolean };
 

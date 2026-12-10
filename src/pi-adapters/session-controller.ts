@@ -165,6 +165,9 @@ export class SessionController {
     string,
     { callId: string; prepared: PreparedCheckpoint; vmGeneration: number }
   >();
+  private pendingBarrierKeepByCallId = new Map<string, KeepBranchEntry[]>();
+  private pendingBarrierKeepEntries = new Map<string, { callId: string; entries: KeepBranchEntry[] }>();
+  private extraKeepEntriesOverride: KeepBranchEntry[] | null = null;
   private sessionKvStore!: BranchKvStore;
   private pageStore!: PageStore;
   private vmBranchLeafId: string | null = null;
@@ -842,10 +845,35 @@ export class SessionController {
   }
 
   private async flushPendingBarrierCheckpoints(dropIfMissing: boolean, ctx?: ExtensionContext): Promise<void> {
-    if (this.pendingBarrierCheckpoints.size === 0) return;
+    if (this.pendingBarrierCheckpoints.size === 0 && this.pendingBarrierKeepEntries.size === 0) return;
     const allEntries = this.sessionManagerRef?.getEntries?.() ?? this.latestBranchEntries;
     const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
     const liveIds = new Set(liveBranch.map((e) => e.id));
+
+    for (const [oldEntryId, pendingKeep] of Array.from(this.pendingBarrierKeepEntries.entries())) {
+      const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
+      if (!anchorId || !liveIds.has(anchorId)) {
+        if (dropIfMissing) {
+          this.pendingBarrierKeepEntries.delete(oldEntryId);
+        }
+        continue;
+      }
+      this.pendingBarrierKeepEntries.delete(oldEntryId);
+      for (const entry of pendingKeep.entries) {
+        this.pi.appendEntry(KEEP_BRANCH_ENTRY_TYPE, entry);
+      }
+      if (this.sessionManagerRef?.getBranch) {
+        this.latestBranchEntries = this.sessionManagerRef.getBranch();
+      }
+      if (this.activeContextHash.context) {
+        const updatedKeepMap = projectActiveKeepHelpers(this.extractKeepEntries(this.latestBranchEntries));
+        this.activeContextHash.context = {
+          ...this.activeContextHash.context,
+          branchHelpersHash: computeBranchHelpersHash(updatedKeepMap),
+        };
+      }
+    }
+
     for (const [oldEntryId, pending] of Array.from(this.pendingBarrierCheckpoints.entries())) {
       const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
       if (!anchorId) {
@@ -1056,7 +1084,10 @@ export class SessionController {
       ? this.latestBranchEntries
       : this.resolveColdContinuityBranch(this.latestBranchEntries, opts.inFlightCall);
     const crossedBranch = continuityBranch !== this.latestBranchEntries;
-    const activeKeepEntries = this.extractKeepEntries(this.latestBranchEntries);
+    const baseKeepEntries = this.extractKeepEntries(this.latestBranchEntries);
+    const activeKeepEntries = this.extraKeepEntriesOverride
+      ? [...baseKeepEntries, ...this.extraKeepEntriesOverride]
+      : baseKeepEntries;
     const snapshotKeepEntries = crossedBranch ? this.extractKeepEntries(continuityBranch) : undefined;
     const rawBranchRefs = this.extractBranchMessageRefs(continuityBranch);
     const branchRefs =
@@ -1086,6 +1117,12 @@ export class SessionController {
     const coldDetailParts = [`init=${init.kind}`];
     if (crossedBranch) coldDetailParts.push("crossed=1");
     if (init.kind === "fresh" && init.unknownLoss) coldDetailParts.push("unknownLoss=1");
+    if (init.info.jitHealthy === false) {
+      coldDetailParts.push(`jit_slow=${init.info.jitWarmupMs}ms`);
+      const warnMsg = `pi-codemode: QuickJS JIT warmup slow (${init.info.jitWarmupMs}ms >= 150ms threshold); VM may be running interpreted`;
+      console.warn(warnMsg);
+      ctx.ui?.notify?.(warnMsg, "warning");
+    }
     this.telemetry.record(
       {
         event: "runtime_lifecycle",
@@ -1387,9 +1424,13 @@ export class SessionController {
     ) {
       this.vmBranchLeafId = liveAfterCell.at(-1)!.id;
     }
+    if (result.postBarrierKeepEntries && result.postBarrierKeepEntries.length > 0) {
+      this.pendingBarrierKeepByCallId.set(toolCallId, result.postBarrierKeepEntries);
+    }
+
     let postVm: VmClient | null = vm;
     if (result.forgetAllRequested) {
-      const cleanStats = await this.recycleVm(ctx, toolCallId);
+      const cleanStats = await this.recycleVm(ctx, toolCallId, result.postBarrierKeepEntries);
       this.latestCellCallId = toolCallId;
       postVm = this.vm;
       if (result.cellExec) {
@@ -1525,9 +1566,15 @@ export class SessionController {
           context: this.activeContextHash.context,
           memoryStats: result.cellExec.memoryStats,
           vars,
-          bridgeSealed: true,
-          guestQuiescent: !result.jobPending && result.cellExec.ok,
-          nonQuiescentReason: result.jobPending ? "job_pending" : !result.cellExec.ok ? "cell_error" : undefined,
+          bridgeSealed: !result.cellExec.hasUnsettledHostCalls,
+          guestQuiescent: !result.jobPending && result.cellExec.ok && !result.cellExec.hasUnsettledHostCalls,
+          nonQuiescentReason: result.cellExec.hasUnsettledHostCalls
+            ? "unsettled_host_calls"
+            : result.jobPending
+              ? "job_pending"
+              : !result.cellExec.ok
+                ? "cell_error"
+                : undefined,
           heapUnchanged: false,
           previousCheckpoint: result.forgetAllRequested ? undefined : this.lastCheckpoint,
         });
@@ -1892,6 +1939,11 @@ export class SessionController {
       const callId = entry.message.toolCallId;
       if (!callId) continue;
       this.pageStore.bindSourceEntry(callId, entryId);
+      const pendingKeepForCall = this.pendingBarrierKeepByCallId.get(callId);
+      if (pendingKeepForCall) {
+        this.pendingBarrierKeepByCallId.delete(callId);
+        this.pendingBarrierKeepEntries.set(entryId, { callId, entries: pendingKeepForCall });
+      }
       if (this.pendingStagedByCallId.size === 0) continue;
       const stagedEntry = this.pendingStagedByCallId.get(callId);
       if (!stagedEntry) continue;
@@ -2203,7 +2255,11 @@ export class SessionController {
     return { messages: projected };
   }
 
-  async recycleVm(ctx: ExtensionContext, toolCallId?: string): Promise<VmMemoryStats | undefined> {
+  async recycleVm(
+    ctx: ExtensionContext,
+    toolCallId?: string,
+    extraKeepEntries?: KeepBranchEntry[],
+  ): Promise<VmMemoryStats | undefined> {
     this.vmGeneration++;
     this.latestCellCallId = null;
     if (this.vm) {
@@ -2222,17 +2278,25 @@ export class SessionController {
       this.buildTelemetryContext(ctx, toolCallId),
     );
     let initStats: VmMemoryStats | undefined;
-    await this.ensureVmInitialized(ctx, {
-      skipSnapshotRestore: true,
-      ...(toolCallId ? { toolCallId } : {}),
-      onInitMemoryStats: (stats) => {
-        initStats = stats;
-      },
-    });
+    const prevOverride = this.extraKeepEntriesOverride;
+    this.extraKeepEntriesOverride = extraKeepEntries && extraKeepEntries.length > 0 ? extraKeepEntries : null;
+    try {
+      await this.ensureVmInitialized(ctx, {
+        skipSnapshotRestore: true,
+        ...(toolCallId ? { toolCallId } : {}),
+        onInitMemoryStats: (stats) => {
+          initStats = stats;
+        },
+      });
+    } finally {
+      this.extraKeepEntriesOverride = prevOverride;
+    }
     return initStats;
   }
 
   async resetForBranchOrSession(ctx: ExtensionContext): Promise<void> {
+    this.syncSessionMeta(ctx);
+    await this.flushPendingBarrierCheckpoints(false, ctx);
     this.vmGeneration++;
     this.latestCellCallId = null;
     if (this.vm) {
@@ -2247,6 +2311,8 @@ export class SessionController {
     this.lastCompactionFailure = null;
     this.pendingStagedByCallId.clear();
     this.pendingBarrierCheckpoints.clear();
+    this.pendingBarrierKeepByCallId.clear();
+    this.pendingBarrierKeepEntries.clear();
     this.vmBranchLeafId = null;
     this.barrierHasPostState = false;
     this.sessionKvStore.resetOverlay();

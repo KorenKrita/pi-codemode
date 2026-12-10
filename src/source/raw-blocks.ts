@@ -163,8 +163,8 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
       return false;
     }
     if (lastTokenKind === "control_kw") return false;
-    // Punctuation: `;`, `{`, `}` precede statements; `(`, `[`, `,`, `:`, `=`, `=>`, `?`, operators precede expressions.
-    return lastToken !== ";" && lastToken !== "{" && lastToken !== "}";
+    // Punctuation: `;`, `{`, `}`, and `)` precede statement/function/method blocks; `(`, `[`, `,`, `:`, `=`, `=>`, `?`, operators precede expressions.
+    return lastToken !== ";" && lastToken !== "{" && lastToken !== "}" && lastToken !== ")";
   };
 
   while (i < len) {

@@ -1839,7 +1839,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rR8Abandoned.ok).toBe(false);
-      expect(rR8Abandoned.text).toMatch(/\[abandoned\] bash\[shell\] \([^)]*job=[0-9a-f]+/);
+      expect(rR8Abandoned.text).toMatch(/\[abandoned\] bash\[shell\] cell\.js:\d+:\d+ \([^)]*job=[0-9a-f]+/);
 
       // 13. Round-9 regressions: Object.prototype.toJSON immunity across read/trash/$, job(id) async rejections,
       //     preview option validation, discovery option validation + limit: Infinity + { call } hit acceptance,

@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import {
   CTRL_BUFFER_INTS,
+  CTRL_CANCEL_SEQ_SLOT,
   CTRL_CANCEL_SLOT,
   CTRL_INTERRUPT_REASON_SLOT,
   INTERRUPT_CANCELLED,
@@ -55,6 +56,7 @@ worker.on("error", (err) => {
 });
 
 let shuttingDown = false;
+let currentCellSeq = 0;
 
 worker.on("exit", (code) => {
   if (shuttingDown) return;
@@ -67,9 +69,15 @@ worker.on("exit", (code) => {
 process.on("message", (msg: ParentToHostMessage) => {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "cancel_cell") {
+    Atomics.store(ctrl, CTRL_CANCEL_SEQ_SLOT, currentCellSeq);
     Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_CANCELLED);
     Atomics.store(ctrl, CTRL_CANCEL_SLOT, 1);
     worker.postMessage({ type: "cancel_wakeup" });
+    return;
+  }
+  if (msg.type === "run_cell") {
+    const cellSeq = ++currentCellSeq;
+    worker.postMessage({ ...msg, cellSeq });
     return;
   }
   worker.postMessage(msg);

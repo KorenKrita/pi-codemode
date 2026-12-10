@@ -177,6 +177,41 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       return { customInstructions: existing ? `${existing}\n\n${inv}` : inv };
     });
 
+    pi.on("session_before_compact", async (event) => {
+      const inv = await controller.getVarsInventoryLine();
+      if (!inv) return undefined;
+      const prep = (event as {
+        preparation?: {
+          messagesToSummarize?: unknown[];
+          turnPrefixMessages?: unknown[];
+        };
+      })?.preparation;
+      if (!prep) return undefined;
+      const target =
+        Array.isArray(prep.messagesToSummarize) && prep.messagesToSummarize.length > 0
+          ? prep.messagesToSummarize
+          : Array.isArray(prep.turnPrefixMessages)
+            ? prep.turnPrefixMessages
+            : null;
+      if (!target) return undefined;
+      const alreadyIncluded = target.some(
+        (m) =>
+          m &&
+          typeof m === "object" &&
+          (m as { customType?: unknown }).customType === "pi-codemode:vars-inventory",
+      );
+      if (!alreadyIncluded) {
+        target.push({
+          role: "custom",
+          customType: "pi-codemode:vars-inventory",
+          content: inv,
+          display: false,
+          timestamp: Date.now(),
+        });
+      }
+      return undefined;
+    });
+
 
 
 

@@ -15,7 +15,7 @@ export interface ParseCellOptionsResult {
   found: boolean;
 }
 
-const OPTIONS_LINE_RE = /^\s*\/\/\s*@options\s*:\s*(.+?)\s*$/i;
+const OPTIONS_LINE_RE = /^\s*\/\/\s*@options\s*:(.*)$/i;
 const BLOCK_OPTIONS_LINE_RE = /^\s*\/\*\s*@options\s*:/i;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const ALLOWED_OPTION_KEYS = new Set(["timeout_ms", "max_output_tokens"]);
@@ -36,9 +36,10 @@ export function parseCellOptions(jsSource: string): ParseCellOptionsResult {
     return { options: {}, found: false };
   }
 
+  const rawPayload = match[1]!.trim();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(match[1]!);
+    parsed = JSON.parse(rawPayload);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new CellOptionsError(`Invalid JSON in first-line // @options: directive: ${detail} (allowed keys: timeout_ms, max_output_tokens; JSON requires quoted keys)`);

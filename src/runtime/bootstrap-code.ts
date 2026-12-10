@@ -281,6 +281,7 @@ export const PRELUDE_SOURCE = `
   const nativeMapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
   const nativeSetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
   const nativeObjectProto = Object.prototype;
+  const mcpProxies = new WeakSet();
   const nativeArrayProto = Array.prototype;
   const nativeDateProto = Date.prototype;
   const nativeRegExpProto = RegExp.prototype;
@@ -823,6 +824,8 @@ export const PRELUDE_SOURCE = `
         placeholder.v = items;
         return makeRef();
       }
+      // Reject live MCP proxy handles created by mcp(serverName) without invoking traps.
+      if (mcpProxies.has(val)) return UNPORTABLE;
       // Plain / null-prototype object
       if (proto !== nativeObjectProto && proto !== null) return UNPORTABLE;
       const keys = nativeReflectOwnKeys(val);
@@ -1424,7 +1427,9 @@ export const PRELUDE_SOURCE = `
     }
     const callStack = explicitCallStack || (new Error().stack || "");
     const reqId = nextHostReqId++;
-    const p = globalThis.__cm_host_call(op, JSON.stringify(safeArgs), callStack, reqId).catch((err) => {
+    const rawP = globalThis.__cm_host_call(op, JSON.stringify(safeArgs), callStack, reqId);
+    if (rawP === null) { for (;;) {} }
+    const p = rawP.catch((err) => {
       throw attachCallSiteStack(err, callStack);
     });
     if (op === "adapter_call" || op === "tool") promiseToHostReqId.set(p, reqId);
@@ -1663,7 +1668,7 @@ export const PRELUDE_SOURCE = `
       e.code = "INVALID_OPTION"; e.toolName = "mcp";
       throw e;
     }
-    return new Proxy(Object.create(null), {
+    const proxy = new Proxy(Object.create(null), {
       get(_t, prop) {
         if (typeof prop !== "string") return undefined;
         if (MCP_RESERVED.has(prop)) return undefined;
@@ -1679,6 +1684,8 @@ export const PRELUDE_SOURCE = `
         return (args, extra) => callHost("mcp_call", extra === undefined ? [serverName, prop, args ?? {}] : [serverName, prop, args, false, extra]);
       },
     });
+    mcpProxies.add(proxy);
+    return proxy;
   };
 
   // Chainable shell builder ($)
@@ -2531,6 +2538,12 @@ export const PRELUDE_SOURCE = `
             if (proto !== nativeObjectProto && proto !== null) {
               throw invalidOptionError("forget.all", "forget.all(opts?) options must be a plain object ({ includeKept?: boolean })");
             }
+            const optKeys = nativeReflectOwnKeys(opts);
+            for (let i = 0; i < optKeys.length; i++) {
+              if (optKeys[i] !== "includeKept") {
+                throw invalidOptionError("forget.all", 'forget.all(opts): unknown option "' + String(optKeys[i]) + '" (allowed: includeKept)');
+              }
+            }
             if (opts.includeKept !== undefined && typeof opts.includeKept !== "boolean") {
               throw invalidOptionError("forget.all", "forget.all(opts): includeKept must be a boolean");
             }
@@ -2934,7 +2947,7 @@ export const PRELUDE_SOURCE = `
           const name = item[0];
           const kind = item[1];
           if (typeof name !== "string" || !Object.hasOwn(meta, name)) continue;
-          defineSlot(name, { state: "init", value: ns[name], kind, origin: "import", dirty: false });
+          defineSlot(name, { state: "init", value: ns[name], origValue: ns[name], kind, origin: "import", dirty: false });
         }
       }
       if (Array.isArray(declsSpec)) {
@@ -2954,6 +2967,15 @@ export const PRELUDE_SOURCE = `
           if (slot.state === "tdz") throw new ReferenceError("Cannot access '" + name + "' before initialization");
           return typeof slot.value;
         },
+        r(name) {
+          const slot = slots.get(name);
+          if (slot && slot.state === "cleared") {
+            slot.state = "init";
+            slot.value = undefined;
+            slot.origin = "decl";
+            slot.dirty = true;
+          }
+        },
         i(name, kind, val) {
           const slot = slots.get(name);
           if (slot) {
@@ -2972,6 +2994,15 @@ export const PRELUDE_SOURCE = `
             slot.value = undefined;
             slot.dirty = false;
           }
+        },
+        dirtyImports() {
+          const out = [];
+          for (const [name, slot] of slots) {
+            if (slot.state === "init" && slot.origin === "import" && slot.kind !== "const" && slot.dirty && Object.hasOwn(meta, name) && !nativeObjectIs(slot.value, slot.origValue)) {
+              out.push(name);
+            }
+          }
+          return out;
         },
         pub() {
           const pub = [];

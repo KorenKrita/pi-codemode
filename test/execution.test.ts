@@ -481,7 +481,7 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       expect(ledgerRes.text).not.toContain("— \uFEFFalpha");
       expect(ledgerRes.text).toContain("[ok] read.hex");
       expect(ledgerRes.text).toContain("[ok] write[modify]");
-      expect(ledgerRes.text).toMatch(/\[failed\] read \([^)]*retry=safe_retry\)/);
+      expect(ledgerRes.text).toMatch(/\[failed\] read cell\.js:\d+:\d+ \([^)]*retry=safe_retry\)/);
 
       // 2. Structured error codes + lineNumbers BOM stripping
       const errAndBomRes = await runner.run({

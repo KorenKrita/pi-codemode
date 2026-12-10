@@ -67,7 +67,7 @@ export interface WrapCellOptions {
   // Kept helpers are imported into cell scope like other bindings; direct keep(name, fn) literals stay verbatim.
 }
 
-const JS_BUILTIN_GLOBALS = new Set([
+export const JS_BUILTIN_GLOBALS = new Set([
   "globalThis", "undefined", "NaN", "Infinity", "eval",
   "isFinite", "isNaN", "parseFloat", "parseInt",
   "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
@@ -268,7 +268,7 @@ function collectEscapeLintWarnings(node: AcornNode | null | undefined, warnings:
  * - Rewrites a trailing ExpressionStatement into `return (<expr>);` without adding newlines so `_` captures it.
  */
 const TS_BODY_SENTINEL = "__cm_ts_body_start__";
-function tryStripTypeScriptBody(rawJsSource: string): string | null {
+export function tryStripTypeScriptBody(rawJsSource: string): string | null {
   const bunGlobal = (globalThis as {
     Bun?: {
       Transpiler?: new (opts: {
@@ -610,10 +610,10 @@ export function wrapCellSource(
   const rewrittenFnStmtIndex = new Map<AcornNode, number>();
   const rewrittenClassStmts = new Set<AcornNode>();
 
+  const hoistedScopedVarNames = new Set<string>();
   if (barrierAware) {
     for (const stmt of userStmts) {
       const stmtStart = stmt.start - PARSE_PREFIX.length;
-      const stmtEnd = Math.min(jsSource.length, stmt.end - PARSE_PREFIX.length);
       if (stmtStart < 0 || stmtStart > jsSource.length) continue;
 
       if (stmt.type === "VariableDeclaration") {
@@ -622,13 +622,10 @@ export function wrapCellSource(
         const allIds: AcornNode[] = [];
         for (const decl of decls) collectPatternIdentifiers(decl.id as AcornNode, allIds);
         const allNames = allIds.map((id) => String(id.name));
-        if (
-          allNames.length > 0 &&
-          allNames.every(isClearableName) &&
-          (kind !== "var" || allNames.every((n) => !nestedHoistedVarNames.has(n)))
-        ) {
+        const clearableNames = allNames.filter(isClearableName);
+        if (clearableNames.length > 0) {
           rewrittenVarStmts.add(stmt);
-          for (const n of allNames) {
+          for (const n of clearableNames) {
             rewrittenDeclNames.add(n);
             if (!scopedDeclInfo.has(n)) {
               scopedDeclInfo.set(n, { kind, tdz: kind !== "var" });
@@ -637,7 +634,7 @@ export function wrapCellSource(
         }
       } else if (stmt.type === "FunctionDeclaration" && stmt.id) {
         const name = String((stmt.id as AcornNode).name);
-        if (isClearableName(name) && !nestedHoistedVarNames.has(name)) {
+        if (isClearableName(name)) {
           rewrittenFnStmtIndex.set(stmt, rewrittenFnStmts.length);
           rewrittenFnStmts.push(stmt);
           rewrittenDeclNames.add(name);
@@ -652,6 +649,16 @@ export function wrapCellSource(
             scopedDeclInfo.set(name, { kind: "class", tdz: true });
           }
         }
+      }
+    }
+    for (const name of nestedHoistedVarNames) {
+      if (!isClearableName(name)) continue;
+      const existing = scopedDeclInfo.get(name);
+      if (existing && existing.kind !== "var" && existing.kind !== "function") continue;
+      hoistedScopedVarNames.add(name);
+      rewrittenDeclNames.add(name);
+      if (!existing) {
+        scopedDeclInfo.set(name, { kind: "var", tdz: false });
       }
     }
   }
@@ -849,11 +856,14 @@ export function wrapCellSource(
       }
     };
 
+    let fnDepth = 0;
+
     const walkFunction = (fn: AcornNode, stack: Set<string>[], includeId: boolean): void => {
       const paramScope = new Set<string>();
       if (includeId && fn.id && typeof (fn.id as AcornNode).name === "string") {
         paramScope.add((fn.id as AcornNode).name as string);
       }
+      fnDepth++;
       stack.push(paramScope);
       try {
         const params = (fn.params as AcornNode[]) ?? [];
@@ -884,6 +894,7 @@ export function wrapCellSource(
         }
       } finally {
         stack.pop();
+        fnDepth--;
       }
     };
 
@@ -904,11 +915,13 @@ export function wrapCellSource(
             const varIds: AcornNode[] = [];
             for (const s of stmts) collectHoistedVars(s, varIds);
             for (const id of varIds) if (typeof id.name === "string") sbScope.add(id.name);
+            fnDepth++;
             stack.push(sbScope);
             try {
               for (const s of stmts) walkStmt(s, stack);
             } finally {
               stack.pop();
+              fnDepth--;
             }
           } else {
             if (el.computed) walkExpr(el.key as AcornNode, stack);
@@ -1088,12 +1101,79 @@ export function wrapCellSource(
           }
           return;
         }
-        case "VariableDeclaration":
-          for (const decl of (stmt.declarations as AcornNode[]) ?? []) {
+        case "VariableDeclaration": {
+          const decls = (stmt.declarations as AcornNode[]) ?? [];
+          if (fnDepth === 0 && stmt.kind === "var") {
+            const ids: AcornNode[] = [];
+            for (const decl of decls) collectPatternIdentifiers(decl.id as AcornNode, ids);
+            const names = ids.map((id) => String(id.name));
+            if (names.length > 0 && names.every((n) => hoistedScopedVarNames.has(n))) {
+              const sStart = stmt.start - PARSE_PREFIX.length;
+              let prevEnd = sStart;
+              let lastClosedEnd = sStart;
+              for (let idx = 0; idx < decls.length; idx++) {
+                const decl = decls[idx]!;
+                const idNode = decl.id as AcornNode;
+                const initNode = decl.init as AcornNode | null | undefined;
+                const dStart = decl.start - PARSE_PREFIX.length;
+                const dEnd = Math.min(jsSource.length, decl.end - PARSE_PREFIX.length);
+                const sep = idx > 0 ? "," : "";
+                if (idNode.type === "Identifier") {
+                  const name = String(idNode.name);
+                  if (initNode) {
+                    const idEnd = idNode.end - PARSE_PREFIX.length;
+                    const initStart = initNode.start - PARSE_PREFIX.length;
+                    let eqScan = idEnd;
+                    let afterEq = initStart;
+                    while (eqScan < initStart) {
+                      const ch = jsSource[eqScan]!;
+                      if (/\s/.test(ch)) eqScan++;
+                      else if (ch === "/" && jsSource[eqScan + 1] === "/") {
+                        eqScan += 2;
+                        while (eqScan < initStart && jsSource[eqScan] !== "\n" && jsSource[eqScan] !== "\r" && jsSource[eqScan] !== "\u2028" && jsSource[eqScan] !== "\u2029") eqScan++;
+                      } else if (ch === "/" && jsSource[eqScan + 1] === "*") {
+                        eqScan += 2;
+                        while (eqScan + 1 < initStart && !(jsSource[eqScan] === "*" && jsSource[eqScan + 1] === "/")) eqScan++;
+                        eqScan += 2;
+                      } else if (ch === "=") {
+                        afterEq = eqScan + 1;
+                        break;
+                      } else break;
+                    }
+                    patches.addReplace(prevEnd, afterEq, `${sep}__cm_c.i(${JSON.stringify(name)},"var",(`, dStart);
+                    walkExpr(initNode, stack);
+                    patches.pushAfter(dEnd, "))", dEnd);
+                  } else {
+                    patches.addReplace(prevEnd, dEnd, `${sep}__cm_c.r(${JSON.stringify(name)})`, dStart);
+                  }
+                  prevEnd = dEnd;
+                  lastClosedEnd = dEnd;
+                } else {
+                  const dIds: AcornNode[] = [];
+                  collectPatternIdentifiers(idNode, dIds);
+                  const dNames = dIds.map((id) => String(id.name));
+                  const idStart = idNode.start - PARSE_PREFIX.length;
+                  const rCalls = dNames.map((n) => `__cm_c.r(${JSON.stringify(n)}),`).join("");
+                  patches.addReplace(prevEnd, idStart, `${sep}(${rCalls}(`, dStart);
+                  walkTargetPattern(idNode, stack);
+                  if (initNode) walkExpr(initNode, stack);
+                  patches.pushAfter(dEnd, "))", dEnd);
+                  prevEnd = dEnd;
+                  lastClosedEnd = dEnd;
+                }
+              }
+              if (lastClosedEnd === sStart) {
+                patches.addReplace(sStart, stmt.end - PARSE_PREFIX.length, "", sStart);
+              }
+              return;
+            }
+          }
+          for (const decl of decls) {
             walkDeclPattern(decl.id as AcornNode, stack);
             if (decl.init) walkExpr(decl.init as AcornNode, stack);
           }
           return;
+        }
         case "FunctionDeclaration":
           walkFunction(stmt, stack, false);
           return;
@@ -1156,9 +1236,34 @@ export function wrapCellSource(
           }
           stack.push(loopScope);
           try {
-            if (left.type === "VariableDeclaration") walkStmt(left, stack);
-            else walkTargetPattern(left, stack);
-            walkExpr(stmt.right as AcornNode, stack);
+            let rewrittenForInVar = false;
+            if (fnDepth === 0 && left.type === "VariableDeclaration" && left.kind === "var") {
+              const decl = ((left.declarations as AcornNode[]) ?? [])[0];
+              if (decl && decl.id) {
+                const ids: AcornNode[] = [];
+                collectPatternIdentifiers(decl.id as AcornNode, ids);
+                const names = ids.map((id) => String(id.name));
+                if (names.length > 0 && names.every((n) => hoistedScopedVarNames.has(n))) {
+                  rewrittenForInVar = true;
+                  const lStart = left.start - PARSE_PREFIX.length;
+                  const idStart = (decl.id as AcornNode).start - PARSE_PREFIX.length;
+                  patches.addReplace(lStart, idStart, "", lStart);
+                  walkTargetPattern(decl.id as AcornNode, stack);
+                  const rightNode = stmt.right as AcornNode;
+                  const rStart = rightNode.start - PARSE_PREFIX.length;
+                  const rEnd = Math.min(jsSource.length, rightNode.end - PARSE_PREFIX.length);
+                  const rCalls = names.map((n) => `__cm_c.r(${JSON.stringify(n)}),`).join("");
+                  patches.pushBefore(rStart, `(${rCalls}(`, rStart);
+                  walkExpr(rightNode, stack);
+                  patches.pushAfter(rEnd, "))", rEnd);
+                }
+              }
+            }
+            if (!rewrittenForInVar) {
+              if (left.type === "VariableDeclaration") walkStmt(left, stack);
+              else walkTargetPattern(left, stack);
+              walkExpr(stmt.right as AcornNode, stack);
+            }
             walkStmt(stmt.body as AcornNode, stack);
           } finally {
             stack.pop();
@@ -1226,7 +1331,14 @@ export function wrapCellSource(
           const sep = idx > 0 ? ";" : "";
           if (idNode.type === "Identifier") {
             const name = String(idNode.name);
-            if (initNode) {
+            if (!rewrittenDeclNames.has(name)) {
+              bodyPatches.addReplace(prevEnd, dStart, `${sep}${blockKw} `, dStart);
+              if (initNode) {
+                rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+              }
+              prevEnd = dEnd;
+              lastClosedEnd = dEnd;
+            } else if (initNode) {
               const idEnd = idNode.end - PARSE_PREFIX.length;
               const initStart = initNode.start - PARSE_PREFIX.length;
               let eqScan = idEnd;
@@ -1257,7 +1369,7 @@ export function wrapCellSource(
             } else {
               const noInitCall =
                 kind === "var"
-                  ? `${sep}(__cm_c.t(${JSON.stringify(name)})==="undefined"&&__cm_c.i(${JSON.stringify(name)},"var",undefined))`
+                  ? `${sep}__cm_c.r(${JSON.stringify(name)})`
                   : `${sep}__cm_c.i(${JSON.stringify(name)},${JSON.stringify(kind)},undefined)`;
               bodyPatches.addReplace(prevEnd, dEnd, noInitCall, dStart);
               prevEnd = dEnd;
@@ -1267,17 +1379,41 @@ export function wrapCellSource(
             const dIds: AcornNode[] = [];
             collectPatternIdentifiers(idNode, dIds);
             const dNames = dIds.map((id) => String(id.name));
+            const scopedDNames = dNames.filter((n) => rewrittenDeclNames.has(n));
+            const lexicalDNames = dNames.filter((n) => !rewrittenDeclNames.has(n));
             const idStart = idNode.start - PARSE_PREFIX.length;
-            bodyPatches.addReplace(prevEnd, idStart, `${sep}{ ${blockKw} `, dStart);
-            if (initNode) {
-              rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+            if (scopedDNames.length === 0) {
+              bodyPatches.addReplace(prevEnd, idStart, `${sep}${blockKw} `, dStart);
+              if (initNode) {
+                rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+              }
+              const patShadow = new Set<string>(dNames);
+              const fakeVarStmt: AcornNode = { type: "VariableDeclaration", kind: blockKw, declarations: [{ type: "VariableDeclarator", id: idNode, init: null, start: decl.start, end: decl.end }], start: decl.start, end: decl.end };
+              rewriteScopeRefs(bodyPatches, fakeVarStmt, [patShadow]);
+            } else if (lexicalDNames.length === 0) {
+              bodyPatches.addReplace(prevEnd, idStart, `${sep}{ ${blockKw} `, dStart);
+              if (initNode) {
+                rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+              }
+              const patShadow = new Set<string>(dNames);
+              const fakeVarStmt: AcornNode = { type: "VariableDeclaration", kind: blockKw, declarations: [{ type: "VariableDeclarator", id: idNode, init: null, start: decl.start, end: decl.end }], start: decl.start, end: decl.end };
+              rewriteScopeRefs(bodyPatches, fakeVarStmt, [patShadow]);
+              const regCalls = scopedDNames.map((n) => `__cm_c.i(${JSON.stringify(n)},${JSON.stringify(kind)},${n});`).join("");
+              bodyPatches.pushAfter(dEnd, `; ${regCalls} }`, dEnd);
+            } else {
+              const tmpDecls = lexicalDNames.map((_n, k) => `__cm_nc_${idx}_${k}`).join(",");
+              bodyPatches.addReplace(prevEnd, idStart, `${sep}let ${tmpDecls}; { ${blockKw} `, dStart);
+              if (initNode) {
+                rewriteScopeRefs(bodyPatches, { type: "ExpressionStatement", expression: initNode, start: initNode.start, end: initNode.end });
+              }
+              const patShadow = new Set<string>(dNames);
+              const fakeVarStmt: AcornNode = { type: "VariableDeclaration", kind: blockKw, declarations: [{ type: "VariableDeclarator", id: idNode, init: null, start: decl.start, end: decl.end }], start: decl.start, end: decl.end };
+              rewriteScopeRefs(bodyPatches, fakeVarStmt, [patShadow]);
+              const regCalls = scopedDNames.map((n) => `__cm_c.i(${JSON.stringify(n)},${JSON.stringify(kind)},${n});`).join("");
+              const saveLex = lexicalDNames.map((n, k) => `__cm_nc_${idx}_${k}=${n};`).join("");
+              const restoreLex = lexicalDNames.map((n, k) => `${blockKw} ${n}=__cm_nc_${idx}_${k};`).join("");
+              bodyPatches.pushAfter(dEnd, `; ${regCalls} ${saveLex} } ${restoreLex}`, dEnd);
             }
-            // Walk defaults/computed keys inside destructuring pattern with pattern-bound names shadowed.
-            const patShadow = new Set<string>(dNames);
-            const fakeVarStmt: AcornNode = { type: "VariableDeclaration", kind: blockKw, declarations: [{ type: "VariableDeclarator", id: idNode, init: null, start: decl.start, end: decl.end }], start: decl.start, end: decl.end };
-            rewriteScopeRefs(bodyPatches, fakeVarStmt, [patShadow]);
-            const regCalls = dNames.map((n) => `__cm_c.i(${JSON.stringify(n)},${JSON.stringify(kind)},${n});`).join("");
-            bodyPatches.pushAfter(dEnd, `; ${regCalls} }`, dEnd);
             prevEnd = dEnd;
             lastClosedEnd = dEnd;
           }
@@ -1399,6 +1535,14 @@ export function wrapCellSource(
 
   const publishCellCall = useCellScope ? "const __cm_pub = __cm_c.pub();" : "const __cm_pub = [];";
   const publishBody = `${publishCellCall} ${[...writeBackStmts, ...publishNewStmts].join(" ")} return __cm_pub;`;
+  const dirtyImportChecks = lexicalImports
+    .filter(([, kind]) => kind !== "const")
+    .map(
+      ([name]) =>
+        `try { if ((!__cm_has || __cm_has(${JSON.stringify(name)})) && !Object.is(__cm_get(${JSON.stringify(name)}), ${name})) __cm_mut.push(${JSON.stringify(name)}); } catch {}`,
+    );
+  const dirtyCellCall = useCellScope ? "const __cm_mut = __cm_c.dirtyImports();" : "const __cm_mut = [];";
+  const dirtyImportsBody = `${dirtyCellCall} ${dirtyImportChecks.join(" ")} return __cm_mut;`;
   const rehoistPostFns = rewrittenFnStmts.length > 0
     ? `for(let __i=0;__i<__cm_fn.length;__i++){if(!__cm_fr[__i])__cm_c.i(__cm_fn[__i][0],"function",__cm_fn[__i][1]);}`
     : "";
@@ -1413,6 +1557,7 @@ export function wrapCellSource(
     `(${headerParams} => (async () => { "use strict"; let __cm_pre = null;`,
     ...importStmts,
     `__cm_def(__cm_g, "__cellSnapshotPreBarrier", { value: () => { ${snapshotBody} }, configurable: true, writable: true, enumerable: false });`,
+    `__cm_def(__cm_g, "__cellMutatedImports", { value: () => { ${dirtyImportsBody} }, configurable: true, writable: true, enumerable: false });`,
     `__cm_def(__cm_g, "__cellPublish", { value: () => { ${publishBody} }, configurable: true, writable: true, enumerable: false });`,
   ];
   const singleLineHeader = headerParts.join(" ");

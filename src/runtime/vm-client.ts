@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
+import { dirname } from "node:path";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 
 function sliceUtf8Tail(buffer: Buffer, maxBytes: number): string {
@@ -45,9 +46,13 @@ const SCRUBBED_ENV_EXACT = new Set([
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
   "ANTHROPIC_API_KEY",
+  "ANTHROPIC_OAUTH_TOKEN",
   "OPENAI_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
+  "GOOGLE_CLOUD_API_KEY",
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "AWS_ACCESS_KEY_ID",
@@ -181,6 +186,7 @@ export class VmClient {
       : "ignore";
 
     const child = spawn(this.execPath, [hostPath], {
+      cwd: dirname(hostPath),
       env: scrubVmChildEnv(process.env),
       stdio: ["ignore", "ignore", stderrTarget, "ipc"],
       windowsHide: true,
@@ -447,7 +453,14 @@ export class VmClient {
   }
 
   async setAdapterGlobals(
-    spec: string[] | { readonly globals: readonly string[]; readonly namespaces: Readonly<Record<string, readonly string[]>> },
+    spec:
+      | string[]
+      | {
+          readonly globals: readonly string[];
+          readonly namespaces: Readonly<Record<string, readonly string[]>>;
+          readonly terminalCallKeys?: readonly string[];
+          readonly terminalToolNames?: readonly string[];
+        },
   ): Promise<void> {
     await this.ensureStarted();
     const namesJson = JSON.stringify(spec);
@@ -724,11 +737,15 @@ export class VmClient {
     }
 
     if (msg.type === "host_call") {
-      const { callId, op, argsJson, hostReqId } = msg;
+      const { callId, op, argsJson, hostReqId, location } = msg;
       void (async () => {
         try {
           const args = JSON.parse(argsJson) as unknown[];
-          const result = await this.bridge(op, args, { callId, ...(hostReqId !== undefined ? { hostReqId } : {}) });
+          const result = await this.bridge(op, args, {
+            callId,
+            ...(hostReqId !== undefined ? { hostReqId } : {}),
+            ...(location ? { location } : {}),
+          });
           if (this.child === sourceChild && sourceChild.connected) {
             sourceChild.send({
               type: "host_result",
@@ -742,7 +759,7 @@ export class VmClient {
             const errorProps: Record<string, unknown> = {};
             if (err && typeof err === "object") {
               const rec = err as Record<string, unknown>;
-              for (const key of ["code", "exitCode", "jobId", "status", "state", "killedBy", "signal", "toolName", "expectedHash", "actualHash", "truncated", "outputBytes", "outputLogPath"] as const) {
+              for (const key of ["code", "exitCode", "jobId", "status", "state", "killedBy", "signal", "toolName", "expectedHash", "actualHash", "truncated", "logWrapped", "outputBytes", "outputLogPath"] as const) {
                 if (rec[key] !== undefined) errorProps[key] = rec[key];
               }
               if (typeof rec.output === "string") {

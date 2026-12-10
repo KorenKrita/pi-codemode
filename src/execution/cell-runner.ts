@@ -216,6 +216,7 @@ export interface RunCodemodeCellResult {
   terminalControl?: { kind: TerminalControlKind; outcome: TerminalControlOutcome };
   barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean };
   postBarrier?: BarrierPostResult;
+  postBarrierKeepEntries?: KeepBranchEntry[];
   jobPending?: { jobIds: string[] };
   forgetUsed: boolean;
   forgetAllRequested: boolean;
@@ -387,6 +388,9 @@ export class CellRunner {
     let forgetUsed = false;
     let forgetAllRequested = false;
     let forgetAllIncludeKept = false;
+    const postBarrierKeepEntries: KeepBranchEntry[] = [];
+    const postBarrierDeletedKept = new Set<string>();
+    const postBarrierAddedKept = new Map<string, ActiveKeepHelper>();
 
     const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
     const factFiles: Array<{ value: string; seg: BarrierSegment }> = [];
@@ -711,11 +715,20 @@ export class CellRunner {
       args: unknown,
       overrideSignal?: AbortSignal,
       extraOpts?: unknown,
-      runOpts?: { suppressImageAttach?: boolean; ledgerDetailOverride?: string; quiet?: boolean; segmentOverride?: BarrierSegment },
+      runOpts?: {
+        suppressImageAttach?: boolean;
+        ledgerDetailOverride?: string;
+        quiet?: boolean;
+        segmentOverride?: BarrierSegment;
+        location?: { filename: string; line: number; column: number };
+      },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
       const initiatedSeg = runOpts?.segmentOverride ?? currentSegment();
-      const effectId = startLedgerInSeg({ toolName, op }, initiatedSeg);
+      const effectId = startLedgerInSeg(
+        { toolName, op, ...(runOpts?.location ? { location: runOpts.location } : {}) },
+        initiatedSeg,
+      );
       const effectiveSignal = overrideSignal ?? signal;
       const toolSchema = this.deps.nestedTools.getToolSchema(toolName);
       const normalizedArgs = toolSchema?.parameters
@@ -1412,6 +1425,23 @@ export class CellRunner {
 
     this.deps.vm.setOutputListener(this.deps.onOutput);
     this.deps.vm.setBridge(async (op: string, args: unknown[], callMeta) => {
+      const callLoc = callMeta?.location;
+      const runNestedToolAtCall = (
+        toolName: string,
+        toolOp: string,
+        toolArgs: unknown,
+        overrideSignal?: AbortSignal,
+        extraOpts?: unknown,
+        runOpts?: Parameters<typeof runNestedTool>[5],
+      ) =>
+        runNestedTool(
+          toolName,
+          toolOp,
+          toolArgs,
+          overrideSignal,
+          extraOpts,
+          callLoc && !runOpts?.location ? { ...runOpts, location: callLoc } : runOpts,
+        );
       const dispatchAdapterGlobal = async (callKey: string, callArgs: unknown[]): Promise<unknown> => {
         const adapter = findAdapterByCallKey(callKey, adapters);
         if (!adapter) {
@@ -1434,7 +1464,7 @@ export class CellRunner {
             ? new Set(Object.keys(schemaObj.properties))
             : undefined;
         const toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps);
-        const outcome = await runNestedTool(adapter.tool, callKey, toolArgs);
+        const outcome = await runNestedToolAtCall(adapter.tool, callKey, toolArgs);
         return outcome.structuredContent ?? outcome.text;
       };
 
@@ -1509,7 +1539,7 @@ export class CellRunner {
             const barrierKey = adapterCallKey(boundAdapter);
             return runBarrierControl(barrierKey, [toolArgs], boundAdapter, toolArgs, callMeta);
           }
-          const outcome = await runNestedTool(toolName, "tool", toolArgs, undefined, extraOpts);
+          const outcome = await runNestedToolAtCall(toolName, "tool", toolArgs, undefined, extraOpts);
           if (
             toolName === "bash" &&
             toolArgs &&
@@ -1573,7 +1603,7 @@ export class CellRunner {
               { code: "MCP_TOOL_NOT_FOUND", toolName: "mcp" },
             );
           }
-          const outcome = await runNestedTool(tool.name, "mcp_call", toolArgs, undefined, extraOpts);
+          const outcome = await runNestedToolAtCall(tool.name, "mcp_call", toolArgs, undefined, extraOpts);
           return unwrapToolOutcome(outcome);
         }
 
@@ -1599,7 +1629,7 @@ export class CellRunner {
             : `read ${filePath}`;
           let outcome: NestedToolOutcome;
           try {
-            outcome = await runNestedTool(
+            outcome = await runNestedToolAtCall(
               "read",
               "read",
               { path: filePath, ...nestedOpts },
@@ -1708,7 +1738,7 @@ export class CellRunner {
               { code: "BACKEND_UNSUPPORTED", toolName: "read.hex" },
             );
           }
-          const eff = ledger.start({ toolName: "read.hex", op: "read.hex" });
+          const eff = ledger.start({ toolName: "read.hex", op: "read.hex", ...(callLoc ? { location: callLoc } : {}) });
           const hexSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
           let outcome: NestedToolOutcome;
           try {
@@ -1772,7 +1802,7 @@ export class CellRunner {
           }
           const { abs, pre } = await readPreimageOrFail(filePath, "write", op);
           const expectedHash = explicitHash ?? pre.hash;
-          const outcome = await runNestedTool(
+          const outcome = await runNestedToolAtCall(
             "write",
             op,
             isBytes ? { path: filePath, contentBase64: payload, expectedHash } : { path: filePath, content: payload, expectedHash },
@@ -1812,7 +1842,7 @@ export class CellRunner {
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
             throw err;
           }
-          const outcome = await runNestedTool("edit", "edit", {
+          const outcome = await runNestedToolAtCall("edit", "edit", {
             path: filePath,
             content: nextContent,
             expectedHash: pre.hash,
@@ -1842,14 +1872,14 @@ export class CellRunner {
             const readSig = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
             readOutcome = await this.deps.nestedTools.executeTool("read", { path: filePath }, readSig);
           } catch (err) {
-            const eff = startLedgerInSeg({ toolName: "modify", op: "modify" }, initiatedSeg);
+            const eff = startLedgerInSeg({ toolName: "modify", op: "modify", ...(callLoc ? { location: callLoc } : {}) }, initiatedSeg);
             const msg = err instanceof Error ? err.message : String(err);
             ledger.finish(eff, { status: "failed", detail: msg });
             if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName: "modify" });
             throw err;
           }
           if (readOutcome.isError) {
-            const eff = startLedgerInSeg({ toolName: "modify", op: "modify" }, initiatedSeg);
+            const eff = startLedgerInSeg({ toolName: "modify", op: "modify", ...(callLoc ? { location: callLoc } : {}) }, initiatedSeg);
             const detail = readOutcome.text || `Cannot modify "${filePath}": read denied or failed`;
             const dCode = readOutcome.details?.code ?? readOutcome.structuredContent?.code;
             const code = typeof dCode === "string"
@@ -1915,7 +1945,7 @@ export class CellRunner {
           const nextText = nextBytes.toString("utf8");
           let outcome: NestedToolOutcome;
           try {
-            outcome = await runNestedTool(
+            outcome = await runNestedToolAtCall(
               "write",
               "modify",
               {
@@ -1975,7 +2005,7 @@ export class CellRunner {
           }
           const trashSeg = currentSegment();
           const abs = resolvePath(filePath);
-          const eff = startLedgerInSeg({ toolName: "trash", op: "trash" }, trashSeg);
+          const eff = startLedgerInSeg({ toolName: "trash", op: "trash", ...(callLoc ? { location: callLoc } : {}) }, trashSeg);
           const entryExists = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
           if (!entryExists(abs)) {
             if (opts?.ignoreMissing === true) {
@@ -2059,7 +2089,7 @@ export class CellRunner {
             throw err;
           }
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
-          const outcome = await runNestedTool("write", "undo", {
+          const outcome = await runNestedToolAtCall("write", "undo", {
             path: filePath,
             undoToken,
             expectedHash: cur.hash,
@@ -2113,7 +2143,7 @@ export class CellRunner {
             cfg.backgroundWake === true &&
             cfg.survive !== false &&
             this.deps.isT3ColdWakeEligible?.() === true;
-          const outcome = await runNestedTool(
+          const outcome = await runNestedToolAtCall(
             "bash",
             "shell",
             {
@@ -2278,7 +2308,7 @@ export class CellRunner {
           } else {
             this.deps.onJobCancelWakeup?.(jobId);
             if (waitRes.status === "killed") {
-              const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId });
+              const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId, ...(callLoc ? { location: callLoc } : {}) });
               ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
             }
           }
@@ -2311,7 +2341,7 @@ export class CellRunner {
         case "job_kill": {
           checkAdmission("job_kill", "job_kill");
           const jobId = String(args[0] ?? "");
-          const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId });
+          const eff = ledger.start({ toolName: "bash", op: "job_kill", jobId, ...(callLoc ? { location: callLoc } : {}) });
           try {
             const { receipt: res, disposition } = await this.deps.jobManager.killWithDisposition(
               jobId,
@@ -2481,7 +2511,7 @@ export class CellRunner {
           }
           // Local paging tokens are not meaningful to FFF's index cursor cache.
           if (localCursor) delete raw.cursor;
-          const outcome = await runNestedTool("grep", "grep", raw);
+          const outcome = await runNestedToolAtCall("grep", "grep", raw);
           if (exactFile && exactArgs && typeof exactArgs.pattern === "string") {
             if (!fileMatchesSearchFilters(exactFile, this.deps.cwd, requestedGlob, exactArgs.exclude)) {
               if (localCursor) throw new Error(exactGrepCursorError);
@@ -2594,7 +2624,7 @@ export class CellRunner {
               throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: "find" });
             }
           }
-          const outcome = await runNestedTool("find", "find", raw);
+          const outcome = await runNestedToolAtCall("find", "find", raw);
           return finalizeFind("find", raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
 
@@ -2615,14 +2645,14 @@ export class CellRunner {
           }
           const snap = liveCatalog();
           const target = snap.callable.some((t) => t.name === "ffind") ? "ffind" : "find";
-          const outcome = await runNestedTool(target, "ffind", raw);
+          const outcome = await runNestedToolAtCall(target, "ffind", raw);
           return finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
         }
 
         case "image": {
           checkAdmission("image", "image");
           const item = args[0];
-          const eff = ledger.start({ toolName: "image", op: "image" });
+          const eff = ledger.start({ toolName: "image", op: "image", ...(callLoc ? { location: callLoc } : {}) });
           const failImage = (detail: string, msg: string): never => {
             ledger.finish(eff, { status: "failed", detail });
             throw Object.assign(new Error(msg), { code: "INVALID_IMAGE", toolName: "image" });
@@ -2681,7 +2711,7 @@ export class CellRunner {
         case "store": {
           checkAdmission("store", "store");
           const key = String(args[0] ?? "");
-          const eff = ledger.start({ toolName: "store", op: "store" });
+          const eff = ledger.start({ toolName: "store", op: "store", ...(callLoc ? { location: callLoc } : {}) });
           this.deps.sessionKvStore.set(key, args[1]);
           ledger.finish(eff, { status: "ok", detail: `set key ${key}` });
           return { stored: key };
@@ -2699,7 +2729,7 @@ export class CellRunner {
               { code: "UNSERIALIZABLE", toolName: "store" },
             );
           }
-          const eff = ledger.start({ toolName: "store", op: "store" });
+          const eff = ledger.start({ toolName: "store", op: "store", ...(callLoc ? { location: callLoc } : {}) });
           this.deps.sessionKvStore.set(key, parsed);
           ledger.finish(eff, { status: "ok", detail: `set key ${key}` });
           return { stored: key };
@@ -2744,7 +2774,7 @@ export class CellRunner {
         case "store_delete": {
           checkAdmission("store", "store_delete");
           const key = String(args[0] ?? "");
-          const eff = ledger.start({ toolName: "store", op: "store_delete" });
+          const eff = ledger.start({ toolName: "store", op: "store_delete", ...(callLoc ? { location: callLoc } : {}) });
           const removed = this.deps.sessionKvStore.delete(key);
           ledger.finish(eff, { status: "ok", detail: removed ? `deleted key ${key}` : `key ${key} absent` });
           return removed;
@@ -2754,7 +2784,7 @@ export class CellRunner {
         }
         case "store_clear": {
           checkAdmission("store", "store_clear");
-          const eff = ledger.start({ toolName: "store", op: "store_clear" });
+          const eff = ledger.start({ toolName: "store", op: "store_clear", ...(callLoc ? { location: callLoc } : {}) });
           const count = this.deps.sessionKvStore.size;
           this.deps.sessionKvStore.clear();
           ledger.finish(eff, { status: "ok", detail: `cleared ${count} key(s)` });
@@ -2782,19 +2812,31 @@ export class CellRunner {
           if (!validation.ok) {
             throw Object.assign(new Error(validation.error), { code: "KEEP_INVALID", toolName: "keep" });
           }
-          const prev = this.deps.getActiveKeepHelpers().get(name);
+          const prev = postBarrierAddedKept.get(name) ?? (postBarrierDeletedKept.has(name) ? undefined : this.deps.getActiveKeepHelpers().get(name));
           const nextRev = this.deps.getNextKeepRevision
-            ? this.deps.getNextKeepRevision(name)
+            ? Math.max(this.deps.getNextKeepRevision(name), (prev?.revision ?? 0) + 1)
             : (prev?.revision ?? 0) + 1;
-          const eff = ledger.start({ toolName: "keep", op: "keep" });
-          this.deps.appendKeepEntry({
+          const eff = ledger.start({ toolName: "keep", op: "keep", ...(callLoc ? { location: callLoc } : {}) });
+          const keepEntry: KeepBranchEntry = {
             type: "keep_set",
             name,
             source: validation.canonicalSource,
             sha256: validation.sha256,
             revision: nextRev,
             createdAt: new Date().toISOString(),
-          });
+          };
+          if (currentSegment() === "post") {
+            postBarrierKeepEntries.push(keepEntry);
+            postBarrierDeletedKept.delete(name);
+            postBarrierAddedKept.set(name, {
+              name,
+              source: validation.canonicalSource,
+              sha256: validation.sha256,
+              revision: nextRev,
+            });
+          } else {
+            this.deps.appendKeepEntry(keepEntry);
+          }
           ledger.finish(eff, { status: "ok", detail: `kept ${name} (rev ${nextRev})` });
           return { kept: name, revision: nextRev, sha256: validation.sha256 };
         }
@@ -2853,7 +2895,7 @@ export class CellRunner {
         case "models_classify":
         case "models_generate_images": {
           const targetTool = op === "models_classify" ? "models_classify" : "models_generate_images";
-          const outcome = await runNestedTool(targetTool, op, args[0] ?? {});
+          const outcome = await runNestedToolAtCall(targetTool, op, args[0] ?? {});
           return outcome.structuredContent ?? outcome.text;
         }
 
@@ -2879,40 +2921,47 @@ export class CellRunner {
 
     this.deps.vm.setForgetListener((name, includeKept, all) => {
       forgetUsed = true;
+      const inPost = currentSegment() === "post";
+      const recordKeepDelete = (targetName: string, prevRev: number): void => {
+        const eff = ledger.start({ toolName: "forget", op: "forget" });
+        const nextRev = this.deps.getNextKeepRevision
+          ? Math.max(this.deps.getNextKeepRevision(targetName), prevRev + 1)
+          : prevRev + 1;
+        const delEntry: KeepBranchEntry = {
+          type: "keep_delete",
+          name: targetName,
+          revision: nextRev,
+          createdAt: new Date().toISOString(),
+        };
+        if (inPost) {
+          postBarrierKeepEntries.push(delEntry);
+          postBarrierAddedKept.delete(targetName);
+          postBarrierDeletedKept.add(targetName);
+        } else {
+          this.deps.appendKeepEntry(delEntry);
+        }
+        ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${targetName}` });
+      };
       if (all === true) {
         forgetAllRequested = true;
         forgetAllIncludeKept = Boolean(includeKept);
         if (includeKept) {
-          const remaining = [...this.deps.getActiveKeepHelpers().values()];
-          for (const existing of remaining) {
-            const eff = ledger.start({ toolName: "forget", op: "forget" });
-            const nextRev = this.deps.getNextKeepRevision
-              ? this.deps.getNextKeepRevision(existing.name)
-              : existing.revision + 1;
-            this.deps.appendKeepEntry({
-              type: "keep_delete",
-              name: existing.name,
-              revision: nextRev,
-              createdAt: new Date().toISOString(),
-            });
-            ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${existing.name}` });
+          const remaining = new Map<string, ActiveKeepHelper>();
+          for (const [k, v] of this.deps.getActiveKeepHelpers()) {
+            if (!postBarrierDeletedKept.has(k)) remaining.set(k, v);
+          }
+          for (const [k, v] of postBarrierAddedKept) remaining.set(k, v);
+          for (const existing of remaining.values()) {
+            recordKeepDelete(existing.name, existing.revision);
           }
         }
         return;
       }
-      const existing = this.deps.getActiveKeepHelpers().get(name);
+      const existing =
+        postBarrierAddedKept.get(name) ??
+        (postBarrierDeletedKept.has(name) ? undefined : this.deps.getActiveKeepHelpers().get(name));
       if (existing) {
-        const eff = ledger.start({ toolName: "forget", op: "forget" });
-        const nextRev = this.deps.getNextKeepRevision
-          ? this.deps.getNextKeepRevision(name)
-          : existing.revision + 1;
-        this.deps.appendKeepEntry({
-          type: "keep_delete",
-          name,
-          revision: nextRev,
-          createdAt: new Date().toISOString(),
-        });
-        ledger.finish(eff, { status: "ok", detail: `forgot kept helper ${name}` });
+        recordKeepDelete(name, existing.revision);
       }
     });
 
@@ -2970,7 +3019,22 @@ export class CellRunner {
     let cellExec: CellExecResult;
     try {
       await this.deps.vm.setAllTools(initialAllTools);
-      await this.deps.vm.setAdapterGlobals(buildAdapterBindingsPayload(adapters));
+      const adapterBindings = buildAdapterBindingsPayload(adapters);
+      const terminalCallKeys: string[] = [];
+      const terminalToolNames: string[] = [];
+      for (const adapter of adapters) {
+        if (adapter.kind !== "terminal") continue;
+        const hooks = this.deps.nestedTools.getValidationHooks(adapter.tool);
+        if (hooks.exists) {
+          terminalCallKeys.push(adapterCallKey(adapter));
+          terminalToolNames.push(adapter.tool);
+        }
+      }
+      await this.deps.vm.setAdapterGlobals({
+        ...adapterBindings,
+        terminalCallKeys,
+        terminalToolNames,
+      });
       cellExec = await this.deps.vm.runCell({
         source,
         signal,
@@ -3349,6 +3413,7 @@ export class CellRunner {
         ...(terminalControlResult ? { terminalControl: terminalControlResult } : {}),
         barrierCrossed: { tool: b.tool, callKey: b.callKey, preserveVm: b.preserveVm },
         postBarrier,
+        ...(postBarrierKeepEntries.length > 0 ? { postBarrierKeepEntries } : {}),
         ...(jobPendingSeal ? { jobPending: { jobIds: launchedJobIds } } : {}),
         forgetUsed,
         forgetAllRequested,
@@ -3548,6 +3613,11 @@ export class CellRunner {
       if (plainErrRepairs.length > 0) {
         sections.push(
           `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainErrRepairs.map(formatArgRepairNotice).join("\n")}`,
+        );
+      }
+      if (cellExec.lintWarnings.length > 0) {
+        sections.push(
+          `Lint hints:\n${cellExec.lintWarnings.map((w) => `- ${w.message}`).join("\n")}`,
         );
       }
       const ledgerSummary = ledger.formatSummary();

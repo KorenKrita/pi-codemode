@@ -1,10 +1,25 @@
 import * as acorn from "acorn";
+import { JS_BUILTIN_GLOBALS, tryStripTypeScriptBody } from "./cell-wrapper.ts";
+import { HOST_GLOBAL_NAME_SET } from "./reserved.ts";
 
 export type ReachesToolsResult = "all" | string[];
 
 const PARSE_PREFIX = '(async () => { "use strict";\n';
 const PARSE_SUFFIX = "\n;})()";
 const DYNAMIC_DISCOVERY_CALLS = new Set(["searchTools", "describeNamespace"]);
+const KNOWN_NON_OPAQUE_GLOBALS = new Set<string>([
+  ...JS_BUILTIN_GLOBALS,
+  ...[...HOST_GLOBAL_NAME_SET].filter((name) => name !== "personal"),
+  "eval",
+  "atob",
+  "btoa",
+  "structuredClone",
+  "queueMicrotask",
+  "setTimeout",
+  "clearTimeout",
+  "setInterval",
+  "clearInterval",
+]);
 
 interface AcornNode {
   type: string;
@@ -27,6 +42,35 @@ function getStaticStringValue(node: AcornNode | null | undefined): string | null
   return null;
 }
 
+function collectPatternNames(pattern: AcornNode | null | undefined, out: Set<string>): void {
+  if (!pattern || typeof pattern !== "object") return;
+  switch (pattern.type) {
+    case "Identifier":
+      if (typeof pattern.name === "string") out.add(pattern.name);
+      return;
+    case "AssignmentPattern":
+      collectPatternNames(pattern.left as AcornNode, out);
+      return;
+    case "RestElement":
+      collectPatternNames(pattern.argument as AcornNode, out);
+      return;
+    case "ArrayPattern":
+      for (const el of (pattern.elements as Array<AcornNode | null>) ?? []) {
+        if (el) collectPatternNames(el, out);
+      }
+      return;
+    case "ObjectPattern":
+      for (const prop of (pattern.properties as AcornNode[]) ?? []) {
+        if (prop.type === "RestElement") {
+          collectPatternNames(prop.argument as AcornNode, out);
+        } else {
+          collectPatternNames(prop.value as AcornNode, out);
+        }
+      }
+      return;
+  }
+}
+
 /**
  * Normalizes an MCP server name to Pi's built-in MCP tool prefix (`mcp__<normalized>`).
  * Mirrors `pi-mcp/naming.js` (`-` -> `_`).
@@ -36,9 +80,20 @@ export function normalizeMcpReachPrefix(serverName: string): string {
 }
 
 /**
+ * Normalizes a literal tool name accessed on `tools[...]` when it uses Pi's MCP naming prefix.
+ */
+function normalizeStaticToolReachName(toolName: string): string {
+  const m = /^mcp__(.+?)__(.+)$/.exec(toolName);
+  if (m) {
+    return `mcp__${m[1]!.replace(/-/g, "_")}__${m[2]!}`;
+  }
+  return toolName;
+}
+
+/**
  * Statically extracts tools and MCP server prefixes referenced by a codemode script.
- * Returns `"all"` ONLY when dynamic discovery (`searchTools`, `ALL_TOOLS`, computed `tools[expr]`,
- * or non-literal `mcp(expr)`) makes reach statically undecidable.
+ * Returns `"all"` when dynamic discovery (`searchTools`, `ALL_TOOLS`, computed `tools[expr]`,
+ * non-literal `mcp(expr)`, or opaque historical/kept helper calls) makes reach statically undecidable.
  */
 export function extractReachesTools(jsSource: string): ReachesToolsResult {
   let program: AcornNode;
@@ -48,9 +103,64 @@ export function extractReachesTools(jsSource: string): ReachesToolsResult {
       sourceType: "script",
     }) as unknown as AcornNode;
   } catch {
-    // Let normal cell execution report the real syntax error without forcing `"all"`.
-    return [];
+    const stripped = tryStripTypeScriptBody(jsSource);
+    if (stripped === null) {
+      // Let normal cell execution report the real syntax error without forcing `"all"`.
+      return [];
+    }
+    try {
+      program = acorn.parse(`${PARSE_PREFIX}${stripped}${PARSE_SUFFIX}`, {
+        ecmaVersion: "latest",
+        sourceType: "script",
+      }) as unknown as AcornNode;
+    } catch {
+      return [];
+    }
   }
+
+  // Collect all declarations defined within this cell (variables, functions, classes, params, catch params)
+  // so calls to local functions are not treated as opaque historical/kept helpers.
+  const cellDeclaredNames = new Set<string>();
+  const collectDecls = (node: AcornNode | null | undefined): void => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "VariableDeclaration") {
+      for (const decl of (node.declarations as AcornNode[]) ?? []) {
+        collectPatternNames(decl.id as AcornNode, cellDeclaredNames);
+      }
+    } else if (
+      (node.type === "FunctionDeclaration" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ClassDeclaration" ||
+        node.type === "ClassExpression") &&
+      node.id &&
+      typeof (node.id as AcornNode).name === "string"
+    ) {
+      cellDeclaredNames.add((node.id as AcornNode).name as string);
+    }
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression"
+    ) {
+      for (const p of (node.params as AcornNode[]) ?? []) {
+        collectPatternNames(p, cellDeclaredNames);
+      }
+    }
+    if (node.type === "CatchClause" && node.param) {
+      collectPatternNames(node.param as AcornNode, cellDeclaredNames);
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "type" || key === "start" || key === "end" || key === "loc") continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item && typeof item === "object" && "type" in item) collectDecls(item as AcornNode);
+        }
+      } else if (value && typeof value === "object" && "type" in value) {
+        collectDecls(value as AcornNode);
+      }
+    }
+  };
+  collectDecls(program);
 
   const reached = new Set<string>();
   let fallbackAll = false;
@@ -87,6 +197,17 @@ export function extractReachesTools(jsSource: string): ReachesToolsResult {
             fallbackAll = true;
             return;
           }
+        } else if (!cellDeclaredNames.has(name) && !KNOWN_NON_OPAQUE_GLOBALS.has(name)) {
+          // Calling a helper not declared in this cell (e.g. kept helper or prior-cell binding)
+          // may reach arbitrary MCP tools dynamically.
+          fallbackAll = true;
+          return;
+        }
+      } else if (callee?.type === "MemberExpression") {
+        const obj = callee.object as AcornNode | undefined;
+        if (obj?.type === "Identifier" && obj.name === "personal") {
+          fallbackAll = true;
+          return;
         }
       }
     }
@@ -96,11 +217,11 @@ export function extractReachesTools(jsSource: string): ReachesToolsResult {
       if (obj?.type === "Identifier" && obj.name === "tools") {
         const prop = node.property as AcornNode | undefined;
         if (node.computed === false && prop?.type === "Identifier") {
-          reached.add(String(prop.name));
+          reached.add(normalizeStaticToolReachName(String(prop.name)));
         } else if (node.computed === true) {
           const staticProp = getStaticStringValue(prop);
           if (staticProp !== null && staticProp.length > 0) {
-            reached.add(staticProp);
+            reached.add(normalizeStaticToolReachName(staticProp));
           } else {
             fallbackAll = true;
             return;
