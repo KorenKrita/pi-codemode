@@ -314,11 +314,22 @@ export class PageStore {
     }
   }
 
-  pin(idOrRef: string, pinned = true): PageMeta {
+  pin(
+    idOrRef: string,
+    pinned = true,
+    visibleEntryIds: ReadonlySet<string> | null = null,
+    hiddenIds: ReadonlySet<string> = new Set(),
+    handedOffPageIds?: ReadonlySet<string>,
+    activeCallId?: string | null,
+  ): PageMeta {
     const id = normalizePageId(idOrRef);
     const rec = this.loadRecord(id);
     if (!rec) {
       throw Object.assign(new Error(`Page "${idOrRef}" not found in this session`), { code: "ENOENT", toolName: "page" });
+    }
+    const { text: _initialDrop, ...initialMeta } = rec;
+    if (!this.isVisible(initialMeta, visibleEntryIds, hiddenIds, handedOffPageIds, activeCallId)) {
+      throw Object.assign(new Error(`Page "${idOrRef}" not found or not visible on this branch`), { code: "ENOENT", toolName: "page" });
     }
     rec.pinned = Boolean(pinned);
     this.writeRecord(rec);

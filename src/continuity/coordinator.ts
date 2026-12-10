@@ -7,7 +7,7 @@ import {
 } from "./branch-helpers.ts";
 import { PersonalLibraryStore } from "./library.ts";
 import {
-  computeSnapshotMetadataHash, resolveEffectiveSnapshotMode, type BranchMessageRef, type SnapshotContext, type SnapshotMetadata,
+  computeSnapshotMetadataHash, resolveEffectiveSnapshotMode, type BranchMessageRef, type SessionTreeEntryLike, type SnapshotContext, type SnapshotMetadata,
   type SnapshotMode, type SnapshotStore,
 } from "./snapshot-store.ts";
 
@@ -319,7 +319,11 @@ export class ContinuityCoordinator {
     }
   }
 
-  async commitCheckpoint(prepared: PreparedCheckpoint, branchEntryId: string): Promise<
+  async commitCheckpoint(
+    prepared: PreparedCheckpoint,
+    branchEntryId: string,
+    sessionTreeEntries?: readonly SessionTreeEntryLike[],
+  ): Promise<
     { kind: "committed"; checkpoint: ReusableCheckpoint } | CheckpointGap
   > {
     const { sessionId, invocationNonce, cleanReuseOfNonce, dataOnly, dataOnlyReason, metadata } = prepared;
@@ -332,6 +336,7 @@ export class ContinuityCoordinator {
         branchEntryId,
         cleanReuseOfNonce,
         ...(dataOnly ? { dataOnly: true, ...(dataOnlyReason ? { dataOnlyReason } : {}) } : {}),
+        ...(sessionTreeEntries ? { sessionTreeEntries } : {}),
       });
       return { kind: "committed", checkpoint: { invocationNonce, vars: metadata.vars } };
     } catch (err) {

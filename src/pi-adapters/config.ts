@@ -184,6 +184,15 @@ function resolveT3BinPath(env: NodeJS.ProcessEnv, settingVal: unknown): string |
   return undefined;
 }
 
+export function resolveAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  const home = (typeof env.HOME === "string" && env.HOME.length > 0 ? env.HOME : undefined) ?? homedir();
+  if (!raw) return join(home, ".pi", "agent");
+  if (raw === "~") return home;
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(home, raw.slice(2));
+  return raw;
+}
+
 export function resolveCodemodeConfig(
   settings?: RawSettingsLike,
   env: NodeJS.ProcessEnv = process.env,
@@ -204,10 +213,7 @@ export function resolveCodemodeConfig(
     return settingVal === true;
   };
 
-  const agentDir =
-    typeof env.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim().length > 0
-      ? env.PI_CODING_AGENT_DIR.trim()
-      : join(homedir(), ".pi", "agent");
+  const agentDir = resolveAgentDir(env);
   const baseDir =
     typeof cm.baseDir === "string" && cm.baseDir.length > 0
       ? cm.baseDir

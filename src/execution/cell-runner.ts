@@ -163,7 +163,11 @@ export interface CellRunnerDeps {
   batchLatch: AssistantBatchLatch;
   sessionKvStore: { get(k: string): unknown; set(k: string, v: unknown): unknown; delete(k: string): boolean; keys(): IterableIterator<string>; clear(): void; readonly size: number };
   pageStore?: PageStore;
-  getVisiblePageContext?: () => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string>; handedOffPageIds?: ReadonlySet<string> };
+  getVisiblePageContext?: (barrierOverride?: {
+    targetId?: string | null;
+    handedOffPageIds?: readonly string[];
+    prePageIds?: ReadonlySet<string>;
+  }) => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string>; handedOffPageIds?: ReadonlySet<string> };
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
   getNextKeepRevision?: (name: string) => number;
@@ -368,7 +372,10 @@ export class CellRunner {
       outputIndex: number;
       prePageIds: Set<string>;
       resultValue: unknown;
+      targetId?: string | null;
+      handedOffPageIds?: readonly string[];
     }
+    const upstreamTruncatedSeg = new Set<BarrierSegment>();
     let barrierState: ActiveBarrierState | null = null;
     let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
     const currentSegment = (): BarrierSegment => (barrierState !== null ? "post" : "pre");
@@ -1392,6 +1399,13 @@ export class CellRunner {
         forgetAllRequested = false;
         forgetAllIncludeKept = false;
         const resultValue = unwrapToolOutcome(outcome);
+        const rawTargetId = outcome.details?.targetId;
+        const targetId: string | null | undefined =
+          typeof rawTargetId === "string" || rawTargetId === null ? rawTargetId : undefined;
+        const rawHandedOff = outcome.details?.handedOffPageIds;
+        const handedOffPageIds = Array.isArray(rawHandedOff)
+          ? rawHandedOff.filter((x): x is string => typeof x === "string")
+          : undefined;
         barrierState = {
           tool: adapter.tool,
           callKey,
@@ -1399,6 +1413,8 @@ export class CellRunner {
           outputIndex: mark.marked ? mark.outputIndex : 0,
           prePageIds: new Set(createdPageIds),
           resultValue,
+          ...(targetId !== undefined ? { targetId } : {}),
+          ...(handedOffPageIds !== undefined ? { handedOffPageIds } : {}),
         };
         resolveSlot("crossed");
         return resultValue;
@@ -2547,6 +2563,14 @@ export class CellRunner {
           // Local paging tokens are not meaningful to FFF's index cursor cache.
           if (localCursor) delete raw.cursor;
           const outcome = await runNestedToolAtCall("grep", "grep", raw);
+          if (
+            outcome.details?.linesTruncated === true ||
+            (outcome.details?.truncation &&
+              typeof outcome.details.truncation === "object" &&
+              (outcome.details.truncation as { truncated?: unknown }).truncated === true)
+          ) {
+            upstreamTruncatedSeg.add(currentSegment());
+          }
           if (exactFile && exactArgs && typeof exactArgs.pattern === "string") {
             if (!fileMatchesSearchFilters(exactFile, this.deps.cwd, requestedGlob, exactArgs.exclude)) {
               if (localCursor) throw new Error(exactGrepCursorError);
@@ -2771,7 +2795,16 @@ export class CellRunner {
         }
         case "page_read": {
           if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
-          const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
+          const vis =
+            this.deps.getVisiblePageContext?.(
+              barrierState
+                ? {
+                    targetId: barrierState.targetId,
+                    handedOffPageIds: barrierState.handedOffPageIds,
+                    prePageIds: barrierState.prePageIds,
+                  }
+                : undefined,
+            ) ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
           return this.deps.pageStore.read(
             String(args[0] ?? ""),
             args[1] as PageReadOpts | undefined,
@@ -2794,13 +2827,39 @@ export class CellRunner {
         }
         case "page_list": {
           if (!this.deps.pageStore) return [];
-          const vis = this.deps.getVisiblePageContext?.() ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
+          const vis =
+            this.deps.getVisiblePageContext?.(
+              barrierState
+                ? {
+                    targetId: barrierState.targetId,
+                    handedOffPageIds: barrierState.handedOffPageIds,
+                    prePageIds: barrierState.prePageIds,
+                  }
+                : undefined,
+            ) ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
           return this.deps.pageStore.list(vis.visibleEntryIds, vis.hiddenIds, vis.handedOffPageIds, toolCallId);
         }
         case "page_pin": {
           checkAdmission("page", "page.pin");
           if (!this.deps.pageStore) throw Object.assign(new Error("Page store unavailable"), { code: "UNAVAILABLE", toolName: "page" });
-          return this.deps.pageStore.pin(String(args[0] ?? ""), args[1] !== false);
+          const vis =
+            this.deps.getVisiblePageContext?.(
+              barrierState
+                ? {
+                    targetId: barrierState.targetId,
+                    handedOffPageIds: barrierState.handedOffPageIds,
+                    prePageIds: barrierState.prePageIds,
+                  }
+                : undefined,
+            ) ?? { visibleEntryIds: null, hiddenIds: new Set<string>() };
+          return this.deps.pageStore.pin(
+            String(args[0] ?? ""),
+            args[1] !== false,
+            vis.visibleEntryIds,
+            vis.hiddenIds,
+            vis.handedOffPageIds,
+            toolCallId,
+          );
         }
         case "load": {
           const key = String(args[0] ?? "");
@@ -3173,9 +3232,12 @@ export class CellRunner {
       text: string,
       label: string,
       sourceCallId: string,
+      seg: BarrierSegment = "pre",
     ): { pageId?: string; pageHint?: string } => {
       if (text.length <= charBudget || !this.deps.pageStore) return {};
-      const upstreamClipped = /bytes omitted|output truncated|… \(truncated\)/i.test(text);
+      const upstreamClipped =
+        upstreamTruncatedSeg.has(seg) ||
+        /bytes omitted|output truncated|some lines truncated|… \(truncated\)/i.test(text);
       try {
         const meta = this.deps.pageStore.put(text, {
           label,
@@ -3302,6 +3364,7 @@ export class CellRunner {
                   fullText,
                   input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
                   `${toolCallId}:post`,
+                  "post",
                 ),
             });
             postBoundMeta = postTermDelivered;
@@ -3370,6 +3433,7 @@ export class CellRunner {
                   fullText,
                   input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
                   `${toolCallId}:post`,
+                  "post",
                 ),
             });
             postBoundMeta = postDelivered;

@@ -754,6 +754,182 @@ export function wrapCellSource(
     return { pushBefore, pushAfter, addReplace, renderRange };
   };
 
+  // Static resolver for unambiguous non-reassigned function bindings passed to keep(name, ident)
+  // so cell-wrapper's __cm_s rewrites inside the binding do not taint purity validation (CM-059).
+  const keepBindingRawSources = new Map<AcornNode, string>();
+  {
+    const mutatedNames = new Set<string>();
+    const markPatternMutated = (pat: AcornNode | null | undefined) => {
+      const ids: AcornNode[] = [];
+      collectPatternIdentifiers(pat, ids);
+      for (const id of ids) if (typeof id.name === "string") mutatedNames.add(id.name);
+    };
+    const scanMutations = (node: AcornNode | null | undefined): void => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "AssignmentExpression") {
+        markPatternMutated(node.left as AcornNode);
+      } else if (node.type === "UpdateExpression") {
+        markPatternMutated(node.argument as AcornNode);
+      } else if (node.type === "ForInStatement" || node.type === "ForOfStatement") {
+        const left = node.left as AcornNode | undefined;
+        if (left && left.type !== "VariableDeclaration") markPatternMutated(left);
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "loc" || k === "start" || k === "end") continue;
+        if (Array.isArray(v)) {
+          for (const item of v) if (item && typeof item === "object" && "type" in item) scanMutations(item as AcornNode);
+        } else if (v && typeof v === "object" && "type" in v) {
+          scanMutations(v as AcornNode);
+        }
+      }
+    };
+    for (const stmt of userStmts) scanMutations(stmt);
+
+    type StaticKeepBinding =
+      | { kind: "fn"; rawSource: string }
+      | { kind: "alias"; target: string; scopeIdx: number }
+      | { kind: "other" };
+
+    const addBinding = (map: Map<string, StaticKeepBinding>, name: string, binding: StaticKeepBinding) => {
+      if (map.has(name) || mutatedNames.has(name)) {
+        map.set(name, { kind: "other" });
+      } else {
+        map.set(name, binding);
+      }
+    };
+
+    const populateStmtListScope = (stmts: AcornNode[], map: Map<string, StaticKeepBinding>, scopeIdx: number) => {
+      for (const stmt of stmts) {
+        if (stmt.type === "FunctionDeclaration") {
+          const id = stmt.id as AcornNode | null | undefined;
+          if (id && typeof id.name === "string") {
+            const s = stmt.start - PARSE_PREFIX.length;
+            const e = Math.min(jsSource.length, stmt.end - PARSE_PREFIX.length);
+            addBinding(map, id.name, s >= 0 && e > s ? { kind: "fn", rawSource: jsSource.slice(s, e) } : { kind: "other" });
+          }
+        } else if (stmt.type === "ClassDeclaration") {
+          const id = stmt.id as AcornNode | null | undefined;
+          if (id && typeof id.name === "string") addBinding(map, id.name, { kind: "other" });
+        } else if (stmt.type === "VariableDeclaration") {
+          for (const decl of (stmt.declarations as AcornNode[]) ?? []) {
+            const id = decl.id as AcornNode | undefined;
+            if (id && id.type === "Identifier" && typeof id.name === "string") {
+              const init = decl.init as AcornNode | null | undefined;
+              if (init && (init.type === "FunctionExpression" || init.type === "ArrowFunctionExpression")) {
+                const s = init.start - PARSE_PREFIX.length;
+                const e = Math.min(jsSource.length, init.end - PARSE_PREFIX.length);
+                addBinding(map, id.name, s >= 0 && e > s ? { kind: "fn", rawSource: jsSource.slice(s, e) } : { kind: "other" });
+              } else if (stmt.kind === "const" && init && init.type === "Identifier" && typeof init.name === "string") {
+                addBinding(map, id.name, { kind: "alias", target: init.name, scopeIdx });
+              } else {
+                addBinding(map, id.name, { kind: "other" });
+              }
+            } else {
+              const ids: AcornNode[] = [];
+              collectPatternIdentifiers(id, ids);
+              for (const pid of ids) if (typeof pid.name === "string") addBinding(map, pid.name, { kind: "other" });
+            }
+          }
+        }
+      }
+    };
+
+    const resolveStaticFn = (
+      name: string,
+      scopes: Array<Map<string, StaticKeepBinding>>,
+      startIdx = scopes.length - 1,
+      visited = new Set<string>(),
+    ): string | undefined => {
+      if (visited.has(name)) return undefined;
+      visited.add(name);
+      for (let i = startIdx; i >= 0; i--) {
+        const entry = scopes[i]!.get(name);
+        if (!entry) continue;
+        if (entry.kind === "fn") return entry.rawSource;
+        if (entry.kind === "alias") return resolveStaticFn(entry.target, scopes, entry.scopeIdx, visited);
+        return undefined;
+      }
+      return undefined;
+    };
+
+    const isNameBound = (name: string, scopes: Array<Map<string, StaticKeepBinding>>): boolean =>
+      scopes.some((m) => m.has(name));
+
+    const walkForKeepBindings = (node: AcornNode | null | undefined, scopes: Array<Map<string, StaticKeepBinding>>): void => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "CallExpression") {
+        const callee = node.callee as AcornNode | undefined;
+        const callArgs = (node.arguments as AcornNode[]) ?? [];
+        if (
+          callee?.type === "Identifier" &&
+          callee.name === "keep" &&
+          !isNameBound("keep", scopes) &&
+          callArgs.length >= 2 &&
+          callArgs[1]?.type === "Identifier"
+        ) {
+          const raw = resolveStaticFn(String(callArgs[1].name), scopes);
+          if (raw !== undefined) keepBindingRawSources.set(node, raw);
+        }
+      }
+      let pushed = false;
+      if (node.type === "BlockStatement") {
+        const map = new Map<string, StaticKeepBinding>();
+        const idx = scopes.length;
+        populateStmtListScope((node.body as AcornNode[]) ?? [], map, idx);
+        scopes.push(map);
+        pushed = true;
+      } else if (
+        node.type === "FunctionDeclaration" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ArrowFunctionExpression"
+      ) {
+        const map = new Map<string, StaticKeepBinding>();
+        if (node.id && typeof (node.id as AcornNode).name === "string") {
+          map.set(String((node.id as AcornNode).name), { kind: "other" });
+        }
+        for (const p of (node.params as AcornNode[]) ?? []) {
+          const ids: AcornNode[] = [];
+          collectPatternIdentifiers(p, ids);
+          for (const id of ids) if (typeof id.name === "string") map.set(id.name, { kind: "other" });
+        }
+        scopes.push(map);
+        pushed = true;
+      } else if (node.type === "CatchClause") {
+        const map = new Map<string, StaticKeepBinding>();
+        const ids: AcornNode[] = [];
+        collectPatternIdentifiers(node.param as AcornNode | undefined, ids);
+        for (const id of ids) if (typeof id.name === "string") map.set(id.name, { kind: "other" });
+        scopes.push(map);
+        pushed = true;
+      } else if (node.type === "ForStatement" || node.type === "ForInStatement" || node.type === "ForOfStatement") {
+        const map = new Map<string, StaticKeepBinding>();
+        const initNode = (node.init ?? node.left) as AcornNode | undefined;
+        if (initNode?.type === "VariableDeclaration") {
+          populateStmtListScope([initNode], map, scopes.length);
+        }
+        scopes.push(map);
+        pushed = true;
+      }
+      try {
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "loc" || k === "start" || k === "end") continue;
+          if (Array.isArray(v)) {
+            for (const item of v) if (item && typeof item === "object" && "type" in item) walkForKeepBindings(item as AcornNode, scopes);
+          } else if (v && typeof v === "object" && "type" in v) {
+            walkForKeepBindings(v as AcornNode, scopes);
+          }
+        }
+      } finally {
+        if (pushed) scopes.pop();
+      }
+    };
+
+    const topMap = new Map<string, StaticKeepBinding>();
+    populateStmtListScope(userStmts, topMap, 0);
+    const scopes = [topMap];
+    for (const stmt of userStmts) walkForKeepBindings(stmt, scopes);
+  }
+
   const bodyPatches = makePatchSet();
   const hoistedPatches = makePatchSet();
 
@@ -1038,6 +1214,23 @@ export function wrapCellSource(
               arg &&
               (arg.type === "FunctionExpression" || arg.type === "ArrowFunctionExpression")
             ) {
+              continue;
+            }
+            const rawKeepSrc =
+              isDirectKeep && i === 1 && arg && arg.type === "Identifier"
+                ? keepBindingRawSources.get(node)
+                : undefined;
+            if (rawKeepSrc !== undefined && arg) {
+              const s = arg.start - PARSE_PREFIX.length;
+              const e = arg.end - PARSE_PREFIX.length;
+              const argName = String(arg.name);
+              const refExpr = isScopedRef(argName, stack) ? `__cm_s.${argName}` : argName;
+              patches.addReplace(
+                s,
+                e,
+                `((__cm_v)=>typeof __cm_v==="function"?(${rawKeepSrc}):__cm_v)(${refExpr})`,
+                s,
+              );
               continue;
             }
             walkExpr(callArgs[i], stack);

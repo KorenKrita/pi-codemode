@@ -5,7 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CORE_CODEMODE_DESCRIPTION } from "./catalog/index.ts";
 import { extractReachesTools, stripPostludeRawBlocks } from "./source/index.ts";
-import { resolveCodemodeConfig, T3_IDLE_CUTOFF_MS, type RawSettingsLike } from "./pi-adapters/config.ts";
+import { resolveAgentDir, resolveCodemodeConfig, T3_IDLE_CUTOFF_MS, type RawSettingsLike } from "./pi-adapters/config.ts";
 import { SessionController } from "./pi-adapters/session-controller.ts";
 import { checkOwnFileOverrideActive, registerToolOverrides } from "./pi-adapters/tool-overrides.ts";
 
@@ -28,9 +28,9 @@ export interface CreatePiCodemodeOptions {
   extensionPathHint?: string;
 }
 
-function readAgentSettingsSync(): RawSettingsLike {
+function readAgentSettingsSync(env: NodeJS.ProcessEnv = process.env): RawSettingsLike {
   try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent");
+    const agentDir = resolveAgentDir(env);
     const raw = readFileSync(join(agentDir, "settings.json"), "utf8");
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? (parsed as RawSettingsLike) : {};
@@ -41,7 +41,7 @@ function readAgentSettingsSync(): RawSettingsLike {
 
 export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
   return function piCodemodeExtension(pi: ExtensionAPI): { controller: SessionController } {
-    const rawSettings = opts.settings ?? readAgentSettingsSync();
+    const rawSettings = opts.settings ?? readAgentSettingsSync(opts.env);
     const config = resolveCodemodeConfig(rawSettings, opts.env);
     const ownToolMarker = Symbol("pi-codemode-override");
     const controller = new SessionController(pi, config, {
@@ -113,6 +113,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
             ...(res.pageId ? { pageId: res.pageId } : {}),
             ...(res.pageIds?.length ? { pageIds: res.pageIds } : {}),
             ...(res.postBarrier ? { postBarrier: res.postBarrier } : {}),
+            ...(res.forgetAllRequested ? { vmCleared: true } : {}),
           },
         };
       },
@@ -133,7 +134,14 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     });
 
     pi.on("turn_end", async (event, ctx) => {
-      await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx, event.messageEntryId);
+      const stopReason =
+        event.message && typeof event.message === "object" && "stopReason" in event.message && typeof (event.message as { stopReason?: unknown }).stopReason === "string"
+          ? (event.message as { stopReason: string }).stopReason
+          : undefined;
+      await controller.handleTurnEnd(event.toolResultEntryIds ?? [], ctx, event.messageEntryId, {
+        outcome: event.outcome,
+        stopReason,
+      });
     });
 
     pi.on("agent_settled", async () => {
@@ -148,6 +156,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         await controller.resetForBranchOrSession(ctx);
       } else {
         controller.syncSessionMeta(ctx);
+        await controller.ensureRecoveredJobsKeepAlive();
       }
       // Heal sessions reloaded/resumed from hashline-style extensions that disabled `edit`
       // while keeping `write` active: `/reload` does not re-enable previously disabled defaults.

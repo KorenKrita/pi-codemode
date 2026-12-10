@@ -39,6 +39,11 @@ export interface StageSnapshotOptions {
   keyStore?: KeyStore;
 }
 
+export interface SessionTreeEntryLike {
+  id: string;
+  parentId?: string | null;
+}
+
 export interface CommitSnapshotMappingOptions extends SnapshotMetadata {
   sessionId: string;
   branchEntryId: string;
@@ -46,11 +51,12 @@ export interface CommitSnapshotMappingOptions extends SnapshotMetadata {
   cleanReuseOfNonce?: string;
   dataOnly?: boolean;
   dataOnlyReason?: string;
+  sessionTreeEntries?: readonly SessionTreeEntryLike[];
 }
 
 export type BranchMessageRef =
   | { role: "assistant"; entryId: string; toolCalls: readonly { toolCallId: string; name: string }[] }
-  | { role: "toolResult"; entryId: string; toolCallId: string };
+  | { role: "toolResult"; entryId: string; toolCallId: string; vmCleared?: boolean };
 
 /** Supply the complete parent chain in root-to-leaf order, omitting non-tool messages. */
 export interface ExactCheckpointOptions {
@@ -420,7 +426,7 @@ export class SnapshotStore {
       const preferred = dataOnly
         ? this.portableBlobPath(sessionId, mapping.blobNonce)
         : join(this.baseDir, "blobs", this.blobName(sessionId, mapping.blobNonce));
-      await this.prune(key, preferred, target);
+      await this.prune(key, preferred, target, sessionId, options.sessionTreeEntries);
       if (!await fileExists(target)) throw new Error("Snapshot mapping exceeds retention limits");
     });
   }
@@ -491,6 +497,7 @@ export class SnapshotStore {
           mapping = await this.readMapping(this.mappingName(sessionId, entry.entryId), key);
         } catch (err) {
           if (entry === latest && !isMissing(err)) reason = "mapping_authentication_failed";
+          if (entry.vmCleared) return fail(reason, []);
           continue;
         }
         if (mapping.sessionId !== sessionId || mapping.cellCallId !== entry.toolCallId || mapping.branchEntryId !== entry.entryId) {
@@ -599,7 +606,13 @@ export class SnapshotStore {
     return loaded.filter((item): item is NonNullable<typeof item> => item !== undefined);
   }
 
-  private async prune(key: Buffer, preferredImage: string, preferredMapping?: string): Promise<void> {
+  private async prune(
+    key: Buffer,
+    preferredImage: string,
+    preferredMapping?: string,
+    activeSessionId?: string,
+    sessionTreeEntries?: readonly SessionTreeEntryLike[],
+  ): Promise<void> {
     const now = Date.now();
     const cut = now - TTL_MS;
     const stagedCut = now - STAGED_TTL_MS;
@@ -618,8 +631,44 @@ export class SnapshotStore {
     ]);
     const dataOnlyBlobs = pBlobs.filter((f) => referencedDataOnly.has(f.name));
     const sidecarBlobs = pBlobs.filter((f) => !referencedDataOnly.has(f.name));
+    // Identify latest mapped image per Pi tree leaf for the active session so internal-node
+    // snapshots cannot evict active leaf checkpoints under the per-session image cap (SPEC §3.3.5).
+    const leafLatestBlobs = new Set<string>();
+    if (activeSessionId && sessionTreeEntries && sessionTreeEntries.length > 0) {
+      const mappingByEntryId = new Map<string, Mapping>();
+      for (const { mapping } of liveMappings) {
+        if (mapping.sessionId === activeSessionId) {
+          mappingByEntryId.set(mapping.branchEntryId, mapping);
+        }
+      }
+      if (mappingByEntryId.size > 0) {
+        const entryById = new Map<string, SessionTreeEntryLike>();
+        const parentIds = new Set<string>();
+        for (const e of sessionTreeEntries) {
+          if (!e?.id) continue;
+          entryById.set(e.id, e);
+          if (typeof e.parentId === "string" && e.parentId) parentIds.add(e.parentId);
+        }
+        for (const e of sessionTreeEntries) {
+          if (!e?.id || parentIds.has(e.id)) continue;
+          let curId: string | null | undefined = e.id;
+          const visited = new Set<string>();
+          while (curId && !visited.has(curId)) {
+            visited.add(curId);
+            const m = mappingByEntryId.get(curId);
+            if (m) {
+              leafLatestBlobs.add(this.blobName(m.sessionId, m.blobNonce));
+              break;
+            }
+            curId = entryById.get(curId)?.parentId;
+          }
+        }
+      }
+    }
     const images = [...staged, ...pStaged, ...blobs, ...dataOnlyBlobs].sort((a, b) =>
-      Number(b.path === preferredImage) - Number(a.path === preferredImage) || b.mtime - a.mtime);
+      Number(b.path === preferredImage) - Number(a.path === preferredImage) ||
+      Number(leafLatestBlobs.has(b.name)) - Number(leafLatestBlobs.has(a.name)) ||
+      b.mtime - a.mtime);
     const keptBinaryBlobs = new Set<string>();
     const keptDataOnlyBlobs = new Set<string>();
     const keptMappings = new Map(mappings.map(({ file, mapping }) => [file.name, mapping]));

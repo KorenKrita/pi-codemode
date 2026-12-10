@@ -927,7 +927,11 @@ export class SessionController {
         continue;
       }
       this.pendingBarrierCheckpoints.delete(oldEntryId);
-      const committed = await this.coordinator.commitCheckpoint(pending.prepared, anchorId);
+      const committed = await this.coordinator.commitCheckpoint(
+        pending.prepared,
+        anchorId,
+        this.sessionManagerRef?.getEntries?.(),
+      );
       if (committed.kind === "committed") {
         if (
           liveIds.has(anchorId) &&
@@ -965,6 +969,12 @@ export class SessionController {
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]!;
       if (entry.type === "branch_summary") {
+        const meta = entry.details as BranchPreservationMeta | undefined;
+        // An explicit clear boundary (preserveVm !== true) truncates any ancestor checkpoints
+        // before it so hot reinit / cold recovery cannot resurrect a cleared heap (CM-019).
+        if (meta?.preserveVm !== true) {
+          refs.length = 0;
+        }
         const barrierCallId = this.findBarrierSourceCallId(entry.fromId, allById);
         if (barrierCallId && !seenCallIds.has(barrierCallId)) {
           const next = entries[i + 1];
@@ -1010,7 +1020,14 @@ export class SessionController {
           refs.push({ entryId: entry.id, role: "assistant", toolCalls });
         }
       } else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
-        refs.push({ entryId: entry.id, role: "toolResult", toolCallId: msg.toolCallId });
+        const vmCleared =
+          msg.details && typeof msg.details === "object" && (msg.details as { vmCleared?: unknown }).vmCleared === true;
+        refs.push({
+          entryId: entry.id,
+          role: "toolResult",
+          toolCallId: msg.toolCallId,
+          ...(vmCleared ? { vmCleared: true } : {}),
+        });
       }
     }
     return refs;
@@ -1376,13 +1393,34 @@ export class SessionController {
       batchLatch: this.batchLatch,
       sessionKvStore: this.sessionKvStore,
       pageStore: this.pageStore,
-      getVisiblePageContext: () => {
+      getVisiblePageContext: (barrierOverride) => {
         const all = this.sessionManagerRef?.getEntries?.();
         const live = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
         if (all && all.length > 0) {
           this.pageStore.backfillSourceEntriesFromEntries(all);
         } else if (live.length > 0) {
           this.pageStore.backfillSourceEntriesFromEntries(live);
+        }
+        if (barrierOverride && barrierOverride.targetId !== undefined) {
+          const targetBranch =
+            barrierOverride.targetId === null
+              ? []
+              : (this.sessionManagerRef?.getBranch?.(barrierOverride.targetId) ?? []);
+          const hiddenIds = collectHiddenEntryIds(targetBranch);
+          const visibleTarget = targetBranch.filter((e) => !hiddenIds.has(e.id));
+          const handedOff = collectHandedOffPageIds(visibleTarget);
+          for (const raw of barrierOverride.handedOffPageIds ?? []) {
+            const m = /^@?(p\d+)$/i.exec(raw.trim());
+            if (m) handedOff.add(m[1]!.toLowerCase());
+          }
+          for (const pid of barrierOverride.prePageIds ?? []) {
+            handedOff.add(pid);
+          }
+          return {
+            visibleEntryIds: new Set(targetBranch.map((e) => e.id)),
+            hiddenIds,
+            handedOffPageIds: handedOff,
+          };
         }
         const hiddenIds = collectHiddenEntryIds(live);
         const visibleLive = live.filter((e) => !hiddenIds.has(e.id));
@@ -1742,7 +1780,7 @@ export class SessionController {
       if (signal?.aborted) {
         return { text: `keep.save("${helperName}") interrupted.`, isError: false };
       }
-      if (typeof ctx.ui?.confirm !== "function") {
+      if (ctx.hasUI === false || typeof ctx.ui?.confirm !== "function") {
         return {
           text: `keep.save("${helperName}") is unavailable in non-interactive mode (no confirmation UI).`,
           isError: true,
@@ -1950,6 +1988,7 @@ export class SessionController {
     toolResultEntryIds: readonly string[],
     ctx: ExtensionContext,
     messageEntryId?: string,
+    turnInfo?: { outcome?: string; stopReason?: string },
   ): Promise<void> {
     this.touchActivity();
     this.syncSessionMeta(ctx);
@@ -1995,7 +2034,11 @@ export class SessionController {
         continue;
       }
 
-      const committed = await this.coordinator.commitCheckpoint(stagedEntry.prepared, entryId);
+      const committed = await this.coordinator.commitCheckpoint(
+        stagedEntry.prepared,
+        entryId,
+        this.sessionManagerRef?.getEntries?.(),
+      );
       if (committed.kind === "committed") {
         if (
           liveIds.has(entryId) &&
@@ -2031,8 +2074,19 @@ export class SessionController {
     await this.flushPendingBarrierCheckpoints(false, ctx);
     if (this.oneShotVmNotice) {
       const liveAfterTurn = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
-      if (this.oneShotVmNotice.shownInContext || !this.isNoticeStillOnCurrentBranch(liveAfterTurn)) {
+      const turnFailed =
+        turnInfo?.outcome === "error" ||
+        turnInfo?.outcome === "aborted" ||
+        turnInfo?.stopReason === "error" ||
+        turnInfo?.stopReason === "aborted";
+      if (!this.isNoticeStillOnCurrentBranch(liveAfterTurn)) {
         this.oneShotVmNotice = null;
+      } else if (this.oneShotVmNotice.shownInContext) {
+        if (turnFailed) {
+          this.oneShotVmNotice.shownInContext = false;
+        } else {
+          this.oneShotVmNotice = null;
+        }
       }
     }
   }
@@ -2371,6 +2425,24 @@ export class SessionController {
           ownerAncestors: reg.ownerAncestors,
         });
       }
+    }
+    await this.ensureRecoveredJobsKeepAlive();
+  }
+
+  async ensureRecoveredJobsKeepAlive(): Promise<void> {
+    if (this.disposed || this.shutdownAbort.signal.aborted) return;
+    if (!this.config.inT3 || !(this.config.t3KeepAliveMs > 0)) return;
+    if (this.keepAliveTimer !== null) return;
+    const ids = this.jobManager.scanReceipts();
+    if (ids.length === 0) return;
+    const candidates = ids.filter((id) => !this.coldWakeJobs.has(id) && !this.jobManager.isColdWakeJob(id));
+    if (candidates.length === 0) return;
+    const ancestors = this.getBranchAncestorIds();
+    const snaps = await Promise.all(
+      candidates.map((id) => this.jobManager.status(id, this.branchId, ancestors).catch(() => null)),
+    );
+    if (snaps.some((j) => j && (j.status === "running" || j.status === "starting"))) {
+      this.ensureKeepAliveTimer();
     }
   }
 

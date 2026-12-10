@@ -2714,6 +2714,9 @@ export const PRELUDE_SOURCE = `
               throw invalidOptionError("page", "page() " + key + " must be a number");
             }
           }
+          if (opts.grep !== undefined && typeof opts.grep !== "string") {
+            throw invalidOptionError("page", "page() grep must be a string");
+          }
           return callHost("page_read", [id, opts]);
         }
         return callHost("page_read", [id]);

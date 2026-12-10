@@ -145,6 +145,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     label: "Read",
     description: "Read raw file text with content hash or attach an image file.",
     parameters: readParams,
+    outputSchema: READ_OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const absPath = await resolvePathSymlinkSafe(params.path, ctx.cwd);
@@ -546,7 +547,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const jobManager = refs.getJobManager();
       const branchId = refs.getBranchId();
-      const waitForMs = params.waitForMs ?? DEFAULT_WAIT_FOR_MS;
+      const waitForMs = params.waitForMs ?? refs.config.defaultWaitForMs ?? DEFAULT_WAIT_FOR_MS;
 
       const killAfterMs =
         params.timeoutMs ?? (params.timeout !== undefined ? Math.max(1, Math.round(params.timeout * 1000)) : undefined);
@@ -716,7 +717,6 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
   });
 
   // Expose schema constant to satisfy unused check & external inspection
-  void READ_OUTPUT_SCHEMA;
 
   return { ownSourceTag };
 }
