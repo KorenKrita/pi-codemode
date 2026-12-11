@@ -39,7 +39,7 @@ function buildTemplateSyntaxHint(userLines: string[], line: number): string | un
   for (let i = 0; i < userLines.length; i++) {
     const text = userLines[i]!;
     const openMatch = /^=== raw:([A-Za-z0-9_$-]+) ===$/.exec(text);
-    if (openMatch && !firstRawOpen) {
+    if (openMatch && !firstRawOpen && i + 1 >= line) {
       firstRawOpen = { name: openMatch[1]!, line: i + 1 };
       continue;
     }

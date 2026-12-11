@@ -617,6 +617,13 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       expect(rFull.truncated).toBe(false);
       expect(rFull.hint).toBeUndefined();
 
+      // A3: when char cap hits mid-window, remaining line count includes unfinished lines inside the window
+      const crlfLog = Array.from({ length: 12 }, (_, i) => `entry-${String(i + 1).padStart(2, "0")}-${"L".repeat(140)}`).join("\r\n");
+      const mLog = store.put(crlfLog, { label: "crlf-log", sourceEntryId: "e-1" });
+      const rMid = store.read(mLog.id, { limit: 10, maxChars: 700 }, new Set(["e-1"]));
+      expect(rMid.truncated).toBe(true);
+      expect(rMid.hint).toContain("9 lines");
+
       // 2. Char-truncated single-line page: text.length + hint.length <= maxChars while reassembling losslessly
       const bigLine = Array.from({ length: 400 }, (_, i) => `seg${String(i).padStart(4, "0")}_${"X".repeat(40)}`).join("|");
       const mBig = store.put(bigLine, { label: "big", sourceEntryId: "e-1" });
@@ -687,6 +694,16 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
         expect(out.text).toContain("600 lines");
         expect(out.text.indexOf("grep")).toBeGreaterThanOrEqual(0);
         expect(out.text.indexOf("grep")).toBeLessThan(out.text.indexOf("offset?"));
+
+        // A11: tight 40-token budget (160 chars) keeps compact grep-first page hint instead of dropping to bare [@pN]
+        const tightOut = await runner.run({
+          source: `// @options: {"max_output_tokens": 40}\nreturn Array.from({ length: 600 }, (_, i) => "record-" + i).join("\\n");`,
+          toolCallId: "tc-hint-tight",
+          assistantEntryId: "a-hint-tight",
+        });
+        expect(tightOut.ok).toBe(true);
+        expect(tightOut.text.length).toBeLessThanOrEqual(40 * 4);
+        expect(tightOut.text).toContain("grep?");
       } finally {
         await jobManager.disposeAllAttached();
         await vm.dispose();

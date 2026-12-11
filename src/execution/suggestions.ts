@@ -1,6 +1,6 @@
-import { readdirSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { expandHomePath } from "../files/index.ts";
+import { readdir } from "node:fs/promises";
+import { basename, dirname } from "node:path";
+import { resolvePathSymlinkSafe } from "../files/index.ts";
 
 function canonicalToken(s: string): string {
   return s.toLowerCase().replace(/[-_./]/g, "");
@@ -110,6 +110,20 @@ export function rankSuggestions(
  * Inspects plain-object arguments against a JSON Schema `properties` map and
  * returns spelling suggestions for any unknown top-level keys.
  */
+function collectTopLevelSchemaKeys(schema: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 4 || !schema || typeof schema !== "object" || Array.isArray(schema)) return;
+  const rec = schema as Record<string, unknown>;
+  if (rec.properties && typeof rec.properties === "object" && !Array.isArray(rec.properties)) {
+    for (const k of Object.keys(rec.properties as Record<string, unknown>)) out.add(k);
+  }
+  for (const branchKey of ["anyOf", "oneOf", "allOf"] as const) {
+    const branches = rec[branchKey];
+    if (Array.isArray(branches)) {
+      for (const b of branches) collectTopLevelSchemaKeys(b, out, depth + 1);
+    }
+  }
+}
+
 export function suggestUnknownArgKeys(
   rawArgs: unknown,
   parametersSchema: unknown,
@@ -119,12 +133,10 @@ export function suggestUnknownArgKeys(
   if (!parametersSchema || typeof parametersSchema !== "object" || Array.isArray(parametersSchema)) {
     return { suggestions: [] };
   }
-  const props = (parametersSchema as { properties?: unknown }).properties;
-  if (!props || typeof props !== "object" || Array.isArray(props)) return { suggestions: [] };
-
-  const validKeys = Object.keys(props as Record<string, unknown>);
+  const validSet = new Set<string>();
+  collectTopLevelSchemaKeys(parametersSchema, validSet);
+  const validKeys = [...validSet];
   if (validKeys.length === 0) return { suggestions: [] };
-  const validSet = new Set(validKeys);
 
   const unknownKeys = Object.keys(rawArgs as Record<string, unknown>).filter((k) => !validSet.has(k));
   if (unknownKeys.length === 0) return { suggestions: [] };
@@ -134,15 +146,19 @@ export function suggestUnknownArgKeys(
   const parts: string[] = [];
 
   for (const uk of unknownKeys) {
+    if (allSuggested.length >= limit) break;
     const matches = rankSuggestions(uk, validKeys, { limit: 3 });
-    if (matches.length > 0) {
-      parts.push(`"${uk}" -> ${matches.join(" / ")}`);
-      for (const m of matches) {
-        if (!seen.has(m) && allSuggested.length < limit) {
-          seen.add(m);
-          allSuggested.push(m);
-        }
+    const keptForKey: string[] = [];
+    for (const m of matches) {
+      if (allSuggested.length >= limit) break;
+      if (!seen.has(m)) {
+        seen.add(m);
+        allSuggested.push(m);
+        keptForKey.push(m);
       }
+    }
+    if (keptForKey.length > 0) {
+      parts.push(`"${uk}" -> ${keptForKey.join(" / ")}`);
     }
   }
 
@@ -159,22 +175,21 @@ const MAX_SIBLING_SCAN = 500;
  * Suggests up to `limit` close sibling filenames in the parent directory of a missing path.
  * Preserves the caller's relative/directory prefix when formatting suggestions.
  */
-export function suggestSiblingPaths(
+export async function suggestSiblingPaths(
   filePath: string,
   cwd: string,
   limit = 5,
-): string[] {
+): Promise<string[]> {
   const trimmed = filePath.trim();
   if (!trimmed) return [];
-  const expanded = expandHomePath(trimmed);
-  const abs = resolve(cwd, expanded);
+  const abs = await resolvePathSymlinkSafe(trimmed, cwd);
   const absParent = dirname(abs);
   const targetName = basename(abs);
   if (!targetName || targetName === "." || targetName === "..") return [];
 
   let entries: string[];
   try {
-    entries = readdirSync(absParent);
+    entries = await readdir(absParent);
   } catch {
     return [];
   }
@@ -183,9 +198,11 @@ export function suggestSiblingPaths(
   const matchedNames = rankSuggestions(targetName, sample, { limit });
   if (matchedNames.length === 0) return [];
 
-  const rawDir = dirname(trimmed);
-  if (rawDir === "." && !trimmed.startsWith("./") && !trimmed.startsWith("../")) {
-    return matchedNames;
-  }
-  return matchedNames.map((name) => join(rawDir, name));
+  // Preserve the caller's directory prefix verbatim (without lexical `..` collapse)
+  // so retrying a symlink-relative path like `current/../config.json` reaches the exact same parent.
+  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (lastSep < 0) return matchedNames;
+  const rawPrefix = trimmed.slice(0, lastSep + 1);
+  if (rawPrefix === "./" || rawPrefix === ".\\") return matchedNames;
+  return matchedNames.map((name) => `${rawPrefix}${name}`);
 }

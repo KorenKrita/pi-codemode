@@ -461,7 +461,9 @@ export class PageStore {
         matches.push({ line: i + 1, text: l.length > 400 ? `${l.slice(0, 399)}…` : l });
       }
       const grepHint = truncated
-        ? `Results capped at limit=${limit}. Narrow the grep pattern or raise limit (max 200): await page("${rec.id}", { grep: ..., limit: 200 }).`
+        ? limit >= 200
+          ? `Results capped at max limit=200. Narrow the grep pattern via await page("${rec.id}", { grep: ... }).`
+          : `Results capped at limit=${limit}. Narrow the grep pattern or raise limit (max 200): await page("${rec.id}", { grep: ..., limit: 200 }).`
         : undefined;
       return {
         id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars,
@@ -508,25 +510,40 @@ export class PageStore {
     }
     const totalChars = lineSlicedText.length;
     const lineTruncated = startIdx + sliced.length < totalLines;
-    const remainingLines = Math.max(0, totalLines - (startIdx + sliced.length));
+    const afterSliceLines = Math.max(0, totalLines - (startIdx + sliced.length));
     let afterSliceChars = 0;
-    if (remainingLines > 0) {
+    if (afterSliceLines > 0) {
       const prevSep = lineSeps[startIdx + sliced.length - 1] ?? "\n";
       afterSliceChars += prevSep.length;
       for (let i = startIdx + sliced.length; i < totalLines; i++) {
-        afterSliceChars += allLines[i]!.length;
+        afterSliceChars += allLines[i]!.length + (opts.lineNumbers ? String(i + 1).length + 2 : 0);
         if (i + 1 < totalLines) afterSliceChars += (lineSeps[i] ?? "\n").length;
+      }
+    }
+    const windowLineEnds: number[] = [];
+    {
+      let pos = 0;
+      for (let i = 0; i < formattedLines.length; i++) {
+        const end = pos + formattedLines[i]!.length;
+        windowLineEnds.push(end);
+        pos = end + (i + 1 < formattedLines.length ? (lineSeps[startIdx + i] || "\n").length : 0);
       }
     }
     const lnOpt = opts.lineNumbers ? { lineNumbers: true } : {};
 
     const buildTextHint = (returnedLen: number, isCharTrunc: boolean, nextObj: PageReadNext): string => {
-      const sliceRemainingChars = Math.max(0, totalChars - (charOffset + returnedLen));
+      const deliveredEnd = charOffset + returnedLen;
+      let unfinishedWindowLines = 0;
+      for (let i = 0; i < windowLineEnds.length; i++) {
+        if (windowLineEnds[i]! > deliveredEnd) unfinishedWindowLines++;
+      }
+      const remainingLines = unfinishedWindowLines + afterSliceLines;
+      const sliceRemainingChars = Math.max(0, totalChars - deliveredEnd);
       const totalRemainingChars = sliceRemainingChars + afterSliceChars;
       const pageCharStep = Math.max(1, effectiveMaxChars);
       const slicePages = isCharTrunc ? Math.ceil(sliceRemainingChars / pageCharStep) : 0;
       const linePages = lineTruncated
-        ? Math.max(Math.ceil(remainingLines / limit), Math.ceil(afterSliceChars / pageCharStep))
+        ? Math.max(Math.ceil(afterSliceLines / limit), Math.ceil(afterSliceChars / pageCharStep))
         : 0;
       const estPages = Math.max(1, slicePages + linePages);
       const remParts: string[] = [];
@@ -550,7 +567,9 @@ export class PageStore {
         : undefined;
     let hint: string | undefined = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
 
-    if (hint && text.length + hint.length > effectiveMaxChars && effectiveMaxChars >= hint.length + 64) {
+    for (let pass = 0; pass < 4; pass++) {
+      if (!hint || text.length + hint.length <= effectiveMaxChars) break;
+      if (effectiveMaxChars < hint.length + 64) break;
       const reservedBudget = effectiveMaxChars - hint.length;
       text = lineSlicedText.slice(charOffset, charOffset + reservedBudget);
       charTruncated = charOffset + text.length < totalChars;
@@ -561,19 +580,6 @@ export class PageStore {
           ? { offset: offset + sliced.length, limit, ...lnOpt }
           : undefined;
       hint = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
-      // Second pass if updated numbers added a digit to hint length
-      if (hint && text.length + hint.length > effectiveMaxChars && effectiveMaxChars >= hint.length + 64) {
-        const finalBudget = effectiveMaxChars - hint.length;
-        text = lineSlicedText.slice(charOffset, charOffset + finalBudget);
-        charTruncated = charOffset + text.length < totalChars;
-        truncated = charTruncated || lineTruncated;
-        next = charTruncated
-          ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
-          : lineTruncated
-            ? { offset: offset + sliced.length, limit, ...lnOpt }
-            : undefined;
-        hint = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
-      }
     }
 
     return {

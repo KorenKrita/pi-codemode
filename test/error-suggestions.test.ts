@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,7 +10,7 @@ import {
   suggestUnknownArgKeys,
   type NestedToolExecutor,
 } from "../src/execution/index.ts";
-import { UndoStore } from "../src/files/index.ts";
+import { UndoStore, editNotFoundError, readLocalFileWithHash, resolvePathSymlinkSafe } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { VmClient } from "../src/runtime/index.ts";
 
@@ -42,7 +42,7 @@ describe("structured error suggestions", () => {
     expect(suggestUnknownArgKeys({ pattern: "ok" }, schema).suggestions).toEqual([]);
   });
 
-  test("suggestSiblingPaths suggests nearby filenames in the parent directory while preserving prefix", () => {
+  test("suggestSiblingPaths suggests nearby filenames in the parent directory while preserving prefix", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cm-sug-paths-"));
     try {
       writeFileSync(join(dir, "README.md"), "hi");
@@ -50,10 +50,10 @@ describe("structured error suggestions", () => {
       writeFileSync(join(dir, "tsconfig.json"), "{}");
       writeFileSync(join(dir, "unrelated.bin"), "x");
 
-      expect(suggestSiblingPaths("pacakge.json", dir)).toEqual(["package.json"]);
-      expect(suggestSiblingPaths("./READEM.md", dir)).toEqual(["README.md"]);
-      expect(suggestSiblingPaths(join(dir, "tsconfg.json"), dir)).toEqual([join(dir, "tsconfig.json")]);
-      expect(suggestSiblingPaths("completely-missing-99999.xyz", dir)).toEqual([]);
+      expect(await suggestSiblingPaths("pacakge.json", dir)).toEqual(["package.json"]);
+      expect(await suggestSiblingPaths("./READEM.md", dir)).toEqual(["README.md"]);
+      expect(await suggestSiblingPaths(join(dir, "tsconfg.json"), dir)).toEqual([join(dir, "tsconfig.json")]);
+      expect(await suggestSiblingPaths("completely-missing-99999.xyz", dir)).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -173,6 +173,165 @@ describe("structured error suggestions", () => {
       expect(parsed.editEnoent.code).toBe("ENOENT");
       expect(parsed.editEnoent.suggestions).toContain("package.json");
       expect(parsed.editEnoent.msg).toContain("did you mean: package.json");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("round-1 review E2E regressions (A18 union schema & 5-cap, A19 symlink+.. retry, A20 tools.read/edit ENOENT, A23 control tools extraOpts)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-r1-e2e-"));
+    mkdirSync(join(dir, "docs", "assets"), { recursive: true });
+    writeFileSync(join(dir, "config.json"), '{"origin":"ROOT"}');
+    writeFileSync(join(dir, "docs", "config.json"), '{"origin":"DOCS"}');
+    symlinkSync("docs/assets", join(dir, "current"));
+
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "rcpt") });
+    const unionSchema = {
+      anyOf: [
+        { type: "object", properties: { mode: { const: "byId" }, target: { type: "object" } }, required: ["mode", "target"] },
+        { type: "object", properties: { mode: { const: "byPath" }, target: { type: "string" } }, required: ["mode", "target"] },
+      ],
+    };
+    const multiKeySchema = {
+      type: "object",
+      properties: {
+        sourceRef: { type: "string" },
+        sourcePath: { type: "string" },
+        sourceRepo: { type: "string" },
+        targetRef: { type: "string" },
+        targetPath: { type: "string" },
+        targetRepo: { type: "string" },
+      },
+      required: ["sourceRef", "targetRef"],
+    };
+    const controlSchema = {
+      type: "object",
+      properties: {
+        body: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["body"],
+    };
+    const callable = [
+      { name: "locate_strict", description: "Locate", parameters: unionSchema },
+      { name: "compare_refs", description: "Compare", parameters: multiKeySchema },
+      { name: "probe_barrier", description: "Barrier", parameters: controlSchema },
+      { name: "probe_terminal", description: "Terminal", parameters: controlSchema },
+      { name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+      { name: "edit", description: "Edit", parameters: { type: "object", properties: { path: { type: "string" }, oldText: { type: "string" }, newText: { type: "string" } }, required: ["path", "oldText", "newText"] } },
+    ];
+    const adapters = [
+      { tool: "probe_barrier", global: "pBarrier", kind: "barrier" as const },
+      { tool: "probe_terminal", global: "pTerminal", kind: "terminal" as const },
+    ];
+    const recordedBarrierArgs: unknown[] = [];
+    const recordedTerminalArgs: unknown[] = [];
+    const nestedTools: NestedToolExecutor = {
+      isOwnFileOverrideActive: (name) => name === "read" || name === "edit",
+      getValidationHooks: (name) => ({
+        exists: callable.some((c) => c.name === name),
+        validateArguments: () => ({ valid: false, error: "Validation failed" }),
+      }),
+      getToolSchema: (name) => {
+        const hit = callable.find((c) => c.name === name);
+        return hit ? { description: hit.description, parameters: hit.parameters } : undefined;
+      },
+      executeTool: async (name, args) => {
+        if (name === "read") {
+          const p = (args as { path: string }).path;
+          const file = await readLocalFileWithHash(await resolvePathSymlinkSafe(p, dir));
+          if (!file.exists || file.bytes === null) {
+            return { isError: true, text: `File not found: ${p}` };
+          }
+          const content = file.bytes.toString("utf8");
+          return { isError: false, text: content, structuredContent: { content, hash: file.hash, lineCount: content.split("\n").length } };
+        }
+        if (name === "edit") {
+          const p = (args as { path: string }).path;
+          const file = await readLocalFileWithHash(await resolvePathSymlinkSafe(p, dir));
+          if (!file.exists || file.bytes === null) {
+            return { isError: true, text: editNotFoundError(p).message };
+          }
+          return { isError: false, text: "edited", structuredContent: { path: p, hash: file.hash } };
+        }
+        if (name === "probe_barrier") {
+          recordedBarrierArgs.push(args);
+          return { isError: false, text: "crossed", structuredContent: { received: args }, details: { preserveVm: true } };
+        }
+        return { isError: true, immediate: true, text: "Validation failed" };
+      },
+    };
+
+    try {
+      const runner = new CellRunner({
+        sessionId: "sess-r1",
+        branchId: "br-r1",
+        cwd: dir,
+        vm,
+        jobManager,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        nestedTools,
+        toolAdapters: adapters,
+        getCatalogSnapshot: () => ({ callable, toolAdapters: adapters }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async (req) => {
+          recordedTerminalArgs.push(req.args);
+          return { text: "term-ok" };
+        },
+      });
+
+      const res = await runner.run({
+        toolCallId: "tc-r1-1",
+        assistantEntryId: "asst-r1-1",
+        source: `
+          const out = {};
+          try { await tools.locate_strict({ mode: "byId", targt: {} }); } catch (e) { out.union = { sug: e.suggestions, msg: e.message }; }
+          try { await tools.compare_refs({ source: "a", target: "b" }); } catch (e) { out.cap5 = { sug: e.suggestions, msg: e.message }; }
+          try { await read("current/../confg.json"); } catch (e) {
+            out.symlinkErr = { code: e.code, sug: e.suggestions };
+            out.symlinkRetry = JSON.parse(await read(e.suggestions[0]));
+          }
+          try { await tools.read({ path: "docs/confg.json" }); } catch (e) { out.toolsRead = { code: e.code, sug: e.suggestions, msg: e.message }; }
+          try { await tools.edit({ path: "docs/confg.json", oldText: "1", newText: "2" }); } catch (e) { out.toolsEdit = { code: e.code, sug: e.suggestions, msg: e.message }; }
+          return out;
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      const parsed = JSON.parse(res.text);
+      expect(parsed.union.sug).toEqual(["target"]);
+      expect(parsed.cap5.sug.length).toBeLessThanOrEqual(5);
+      const dymLine = (parsed.cap5.msg as string).split("\n").find((l) => l.startsWith("Did you mean argument(s):")) ?? "";
+      const msgMatches = dymLine.match(/\b(?:source|target)(?:Ref|Path|Repo)\b/g) ?? [];
+      expect(msgMatches).toEqual(parsed.cap5.sug);
+      expect(parsed.symlinkErr.sug).toEqual(["current/../config.json"]);
+      expect(parsed.symlinkRetry).toEqual({ origin: "DOCS" });
+      expect(parsed.toolsRead.code).toBe("ENOENT");
+      expect(parsed.toolsRead.sug).toEqual(["docs/config.json"]);
+      expect(parsed.toolsEdit.code).toBe("ENOENT");
+      expect(parsed.toolsEdit.sug).toEqual(["docs/config.json"]);
+
+      // A23: tools.<barrier> and tools.<terminal> preserve second options object with positional string winning
+      const barRes = await runner.run({
+        toolCallId: "tc-r1-bar",
+        assistantEntryId: "asst-r1-bar",
+        source: `return await tools.probe_barrier("hello", { body: "other", tags: ["a"] });`,
+      });
+      expect(barRes.ok, barRes.text).toBe(true);
+      expect(recordedBarrierArgs[0]).toEqual({ body: "hello", tags: ["a"] });
+
+      const termRes = await runner.run({
+        toolCallId: "tc-r1-term",
+        assistantEntryId: "asst-r1-term",
+        source: `await tools.probe_terminal("hello", { body: "other", tags: ["a"] });`,
+      });
+      expect(termRes.ok, termRes.text).toBe(true);
+      expect(recordedTerminalArgs[0]).toEqual(["hello", { body: "other", tags: ["a"] }]);
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

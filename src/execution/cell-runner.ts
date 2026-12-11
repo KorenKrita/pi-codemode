@@ -1175,6 +1175,24 @@ export class CellRunner {
       const errCode = typeof (structuredErr as unknown as { code?: unknown }).code === "string"
         ? (structuredErr as unknown as { code: string }).code
         : undefined;
+      if (
+        errCode === "ENOENT" &&
+        (toolName === "read" || toolName === "edit") &&
+        this.deps.nestedTools.isOwnFileOverrideActive(toolName) &&
+        !(structuredErr as { suggestions?: unknown }).suggestions
+      ) {
+        const argPath =
+          normalizedArgs && typeof normalizedArgs === "object" && !Array.isArray(normalizedArgs)
+            ? (normalizedArgs as Record<string, unknown>).path
+            : undefined;
+        if (typeof argPath === "string" && argPath.trim()) {
+          const suggestions = await suggestSiblingPaths(argPath, this.deps.cwd, 5);
+          if (suggestions.length > 0) {
+            structuredErr.message = `${structuredErr.message} (did you mean: ${suggestions.join(", ")}?)`;
+            Object.assign(structuredErr, { suggestions });
+          }
+        }
+      }
       lastFailedToolName = toolName;
       lastFailedErrorCode = errCode;
       emitTel({
@@ -1454,9 +1472,18 @@ export class CellRunner {
         }
         const hooks = this.deps.nestedTools.getValidationHooks(adapter.tool);
         if (!hooks.exists) {
+          const snap = liveCatalog();
+          const cands: string[] = [];
+          for (const t of snap.callable) {
+            cands.push(t.name);
+            const sn = scriptToolName(t.name);
+            if (sn !== t.name) cands.push(sn);
+          }
+          const suggestions = rankSuggestions(adapter.tool, cands, { limit: 5 });
+          const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
           throw Object.assign(
-            new Error(`Tool "${adapter.tool}" is not available in this environment`),
-            { code: "TOOL_NOT_FOUND", toolName: kind },
+            new Error(`Tool "${adapter.tool}" is not available in this environment.${didYouMean}`),
+            { code: "TOOL_NOT_FOUND", toolName: kind, ...(suggestions.length > 0 ? { suggestions } : {}) },
           );
         }
       }
@@ -1516,9 +1543,18 @@ export class CellRunner {
         }
         const hooks = this.deps.nestedTools.getValidationHooks(adapter.tool);
         if (!hooks.exists) {
+          const snap = liveCatalog();
+          const cands: string[] = [];
+          for (const t of snap.callable) {
+            cands.push(t.name);
+            const sn = scriptToolName(t.name);
+            if (sn !== t.name) cands.push(sn);
+          }
+          const suggestions = rankSuggestions(adapter.tool, cands, { limit: 5 });
+          const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
           throw Object.assign(
-            new Error(`Tool "${adapter.tool}" is not available in this environment`),
-            { code: "TOOL_NOT_FOUND", toolName: callKey },
+            new Error(`Tool "${adapter.tool}" is not available in this environment.${didYouMean}`),
+            { code: "TOOL_NOT_FOUND", toolName: callKey, ...(suggestions.length > 0 ? { suggestions } : {}) },
           );
         }
         let toolArgs: unknown;
@@ -1721,11 +1757,14 @@ export class CellRunner {
           const boundAdapter = findExactAdapterByTool(toolName, adapters);
           if (boundAdapter?.kind === "terminal") {
             const termKind: TerminalControlKind = adapterCallKey(boundAdapter);
-            return triggerTerminalControl(termKind, [toolArgs], boundAdapter);
+            const termCallArgs = extraOpts === undefined ? [toolArgs] : [toolArgs, extraOpts];
+            return triggerTerminalControl(termKind, termCallArgs, boundAdapter);
           }
           if (boundAdapter?.kind === "barrier") {
             const barrierKey = adapterCallKey(boundAdapter);
-            return runBarrierControl(barrierKey, [toolArgs], boundAdapter, toolArgs, callMeta);
+            const barrierCallArgs = extraOpts === undefined ? [toolArgs] : [toolArgs, extraOpts];
+            const useMap = typeof toolArgs === "string" || extraOpts !== undefined;
+            return runBarrierControl(barrierKey, barrierCallArgs, boundAdapter, useMap ? undefined : toolArgs, callMeta);
           }
           const outcome = await runNestedToolAtCall(toolName, "tool", toolArgs, undefined, extraOpts);
           if (
@@ -1763,7 +1802,8 @@ export class CellRunner {
                 for (const a of info.aliases) if (a) liveNamespaces.add(a);
               }
             }
-            const suggestions = rankSuggestions(serverName, liveNamespaces, { limit: 5 });
+            const normalizedServer = serverName.replace(/^mcp__/, "");
+            const suggestions = rankSuggestions(normalizedServer, liveNamespaces, { limit: 5 });
             const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
             throw Object.assign(
               new Error(`MCP server "${serverName}" not found in live callable catalog.${didYouMean} (call describeNamespace() to list live namespaces)`),
@@ -1797,7 +1837,8 @@ export class CellRunner {
                 for (const a of info.aliases) if (a) liveNamespaces.add(a);
               }
             }
-            const suggestions = rankSuggestions(serverName, liveNamespaces, { limit: 5 });
+            const normalizedServer = serverName.replace(/^mcp__/, "");
+            const suggestions = rankSuggestions(normalizedServer, liveNamespaces, { limit: 5 });
             const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
             throw Object.assign(
               new Error(`MCP server "${serverName}" not found in live callable catalog.${didYouMean} (call describeNamespace() to list live namespaces)`),
@@ -1865,8 +1906,8 @@ export class CellRunner {
                   "use find() or find.paths() to list files",
                   "use $ to list files",
                 );
-              } else if (code === "ENOENT") {
-                const suggestions = suggestSiblingPaths(filePath, this.deps.cwd, 5);
+              } else if (code === "ENOENT" && !(err as { suggestions?: unknown }).suggestions) {
+                const suggestions = await suggestSiblingPaths(filePath, this.deps.cwd, 5);
                 if (suggestions.length > 0) {
                   err.message = `${err.message} (did you mean: ${suggestions.join(", ")}?)`;
                   Object.assign(err, { suggestions });
@@ -2013,7 +2054,7 @@ export class CellRunner {
               : classifyFileToolErrorCode(detail, { strict: true });
             if (inferredCode) errProps.code = inferredCode;
             if (inferredCode === "ENOENT") {
-              const suggestions = suggestSiblingPaths(filePath, this.deps.cwd, 5);
+              const suggestions = await suggestSiblingPaths(filePath, this.deps.cwd, 5);
               if (suggestions.length > 0) {
                 detail = `${detail} (did you mean: ${suggestions.join(", ")}?)`;
                 errProps.suggestions = suggestions;
@@ -2088,7 +2129,7 @@ export class CellRunner {
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
           const { pre } = await readPreimageOrFail(filePath, "edit", op, initiatedSeg);
           if (!pre.exists || pre.bytes === null) {
-            const suggestions = suggestSiblingPaths(filePath, this.deps.cwd, 5);
+            const suggestions = await suggestSiblingPaths(filePath, this.deps.cwd, 5);
             const suffix = suggestions.length > 0 ? ` (did you mean: ${suggestions.join(", ")}?)` : "";
             throw failLedger(
               "edit",
@@ -4558,7 +4599,8 @@ function deliverBoundedSections(opts: {
       paged.pageId ? `[paged as @${paged.pageId}]` : undefined,
     ].filter((c): c is string => Boolean(c));
     for (const c of candidates) {
-      if (budget >= noticeBase.length + 1 + c.length + 16) return c;
+      // Reserve space for newline separator + noticeBase + space + hint + at least 1 body char
+      if (budget >= noticeBase.length + 1 + c.length + 2) return c;
     }
     return candidates[candidates.length - 1];
   };
