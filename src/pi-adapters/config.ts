@@ -72,6 +72,10 @@ export interface RawSettingsLike {
     t3BinPath?: unknown;
     argRepair?: unknown;
     telemetry?: unknown;
+    helpers?: {
+      classify?: unknown;
+      llm?: unknown;
+    };
     classify?: unknown;
     llm?: unknown;
   };
@@ -133,6 +137,13 @@ function parseClampedInt(val: unknown, fallback: number, min: number, max: numbe
     if (n >= min) return Math.min(max, n);
   }
   return fallback;
+}
+
+function mergeHelperRawConfig(nested: unknown, flat: unknown): unknown {
+  const n = nested && typeof nested === "object" && !Array.isArray(nested) ? (nested as Record<string, unknown>) : undefined;
+  const f = flat && typeof flat === "object" && !Array.isArray(flat) ? (flat as Record<string, unknown>) : undefined;
+  if (n && f) return { ...f, ...n };
+  return n ?? f;
 }
 
 function parseClassifyConfig(raw: unknown, env: NodeJS.ProcessEnv): ClassifyHelperConfig {
@@ -359,7 +370,7 @@ export function resolveCodemodeConfig(
     },
     argRepair: parseArgRepairConfig(cm.argRepair, baseDir, env),
     telemetry: parseTelemetryConfig(cm.telemetry, baseDir, env),
-    classify: parseClassifyConfig(cm.classify, env),
-    llm: parseLlmConfig(cm.llm, env),
+    classify: parseClassifyConfig(mergeHelperRawConfig(cm.helpers?.classify, cm.classify), env),
+    llm: parseLlmConfig(mergeHelperRawConfig(cm.helpers?.llm, cm.llm), env),
   };
 }

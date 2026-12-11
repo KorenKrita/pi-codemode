@@ -115,7 +115,7 @@ const GLOBALS = {
   ],
   llm: [
     "await llm(prompt: string, opts?: { system?: string; input?: unknown; json?: boolean; schema?: Record<string, unknown>; images?: Array<{ data: string; mimeType: string; type?: 'image' }>; timeoutMs?: number }): Promise<string | unknown>",
-    "Stateless single-turn preset fast model call (queued concurrency; no tools; uses the configured model's maxTokens). Serializes and fences `input` inside <input_data> as untrusted data. `json: true` parses JSON; `schema` validates strictly against JSON Schema; both do 1 corrective retry. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR. Also tolerates single-object llm({ prompt, ...opts }).",
+    "Stateless single-turn preset fast model call (queued concurrency; no tools). Serializes and fences `input` inside <input_data> as untrusted data. `json: true` parses JSON; `schema` validates strictly against JSON Schema; both do 1 corrective retry. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR. Also tolerates single-object llm({ prompt, ...opts }).",
   ],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
 
@@ -1234,7 +1234,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot, opts?
         return scriptName ?? call;
       });
     return [
-      `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("classify")`,
+      `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw")`,
       `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, page/page.put/page.list/page.pin, personal | output: text, image, console, preview, table, diff${aiSegment} | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
       `External tools: ${externalTools.join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => `${scriptToolName(ns)} (${nsCounts.get(ns)})`).join(", ") || "none"}`,

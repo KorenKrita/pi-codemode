@@ -17,6 +17,7 @@ import type {
   ThinkingLevel,
   Usage,
 } from "@earendil-works/pi-ai";
+import { validateImageStructure } from "../files/index.ts";
 
 export type LlmReasoningLevel = "off" | ThinkingLevel;
 
@@ -184,26 +185,41 @@ export function isLlmHelperAvailable(
   return true;
 }
 
+export interface HelperErrorTelemetry {
+  retried?: boolean;
+  usage?: ModelHelperUsageSummary;
+}
+
 class AsyncSemaphore {
   private active = 0;
   private readonly queue: Array<{
+    limit: number;
     resolve: () => void;
     reject: (err: Error) => void;
     cleanup?: () => void;
   }> = [];
 
-  constructor(private readonly maxConcurrency: number) {}
-
-  async acquire(signal: AbortSignal | undefined, toolName: "classify" | "llm"): Promise<() => void> {
+  async acquire(
+    maxConcurrency: number,
+    signal: AbortSignal | undefined,
+    toolName: "classify" | "llm",
+  ): Promise<() => void> {
+    const limit = Math.max(1, maxConcurrency);
     if (signal?.aborted) {
       throw makeHelperError(toolName, "ECANCELLED", `${toolName}(): cancelled before dispatch`);
     }
-    if (this.active < this.maxConcurrency) {
+    if (this.active < limit && this.queue.length === 0) {
       this.active++;
       return this.createRelease();
     }
     await new Promise<void>((resolve, reject) => {
-      const waiter: { resolve: () => void; reject: (err: Error) => void; cleanup?: () => void } = {
+      const waiter: {
+        limit: number;
+        resolve: () => void;
+        reject: (err: Error) => void;
+        cleanup?: () => void;
+      } = {
+        limit,
         resolve,
         reject,
       };
@@ -212,14 +228,24 @@ class AsyncSemaphore {
           const idx = this.queue.indexOf(waiter);
           if (idx >= 0) this.queue.splice(idx, 1);
           reject(makeHelperError(toolName, "ECANCELLED", `${toolName}(): cancelled while waiting for concurrency slot`));
+          this.drain();
         };
         signal.addEventListener("abort", onAbort, { once: true });
         waiter.cleanup = () => signal.removeEventListener("abort", onAbort);
       }
       this.queue.push(waiter);
+      this.drain();
     });
-    this.active++;
     return this.createRelease();
+  }
+
+  private drain(): void {
+    while (this.queue.length > 0 && this.active < this.queue[0]!.limit) {
+      const next = this.queue.shift()!;
+      next.cleanup?.();
+      this.active++;
+      next.resolve();
+    }
   }
 
   private createRelease(): () => void {
@@ -228,28 +254,22 @@ class AsyncSemaphore {
       if (released) return;
       released = true;
       this.active = Math.max(0, this.active - 1);
-      const next = this.queue.shift();
-      if (next) {
-        next.cleanup?.();
-        next.resolve();
-      }
+      this.drain();
     };
   }
 }
 
+const processClassifySemaphore = new AsyncSemaphore();
+const processLlmSemaphore = new AsyncSemaphore();
+
 export class ModelHelperCellTracker {
-  private readonly classifySem: AsyncSemaphore;
-  private readonly llmSem: AsyncSemaphore;
   private classifyCalls = 0;
   private llmCalls = 0;
 
   constructor(
     private readonly classifyConfig: ClassifyHelperConfig,
     private readonly llmConfig: LlmHelperConfig,
-  ) {
-    this.classifySem = new AsyncSemaphore(Math.max(1, classifyConfig.maxConcurrency));
-    this.llmSem = new AsyncSemaphore(Math.max(1, llmConfig.maxConcurrency));
-  }
+  ) {}
 
   reserveClassifyCall(): void {
     const limit = this.classifyConfig.maxCallsPerCell;
@@ -276,11 +296,11 @@ export class ModelHelperCellTracker {
   }
 
   acquireClassify(signal?: AbortSignal): Promise<() => void> {
-    return this.classifySem.acquire(signal, "classify");
+    return processClassifySemaphore.acquire(this.classifyConfig.maxConcurrency, signal, "classify");
   }
 
   acquireLlm(signal?: AbortSignal): Promise<() => void> {
-    return this.llmSem.acquire(signal, "llm");
+    return processLlmSemaphore.acquire(this.llmConfig.maxConcurrency, signal, "llm");
   }
 }
 
@@ -349,22 +369,118 @@ function parseTimeoutMs(
   return Math.trunc(raw);
 }
 
-function normalizeImages(
+export type ResolveHelperImageFile = (
+  filePath: string,
+  index: number,
+  toolName: "classify" | "llm",
+) => Promise<ImageContent>;
+
+const ALLOWED_IMAGE_OBJECT_KEYS = new Set([
+  "data",
+  "mimeType",
+  "type",
+  // Metadata keys returned verbatim by read(path, { attach: false, includeData: true }).images
+  "bytes",
+  "originalBytes",
+  "width",
+  "height",
+  "originalWidth",
+  "originalHeight",
+  "scale",
+  "wasResized",
+]);
+
+const SUPPORTED_DATA_URL_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
+type ParsedImageSpec =
+  | { kind: "resolved"; image: ImageContent }
+  | { kind: "path"; path: string; index: number };
+
+function parseImageDataUrl(raw: string, index: number, toolName: "classify" | "llm"): ImageContent {
+  const m = /^data:([^;]+);base64,([\s\S]+)$/.exec(raw);
+  if (!m) {
+    throw makeHelperError(
+      toolName,
+      "INVALID_OPTION",
+      `${toolName}(): images[${index}] data URL must be base64-encoded (data:image/<type>;base64,<data>)`,
+    );
+  }
+  const rawMime = m[1]!.trim().toLowerCase();
+  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  if (!SUPPORTED_DATA_URL_IMAGE_MIMES.has(mimeType)) {
+    throw makeHelperError(
+      toolName,
+      "INVALID_OPTION",
+      `${toolName}(): images[${index}] has unsupported image MIME type "${rawMime}" (supported: image/png, image/jpeg, image/gif, image/webp)`,
+    );
+  }
+  const cleanB64 = m[2]!.replace(/\s+/g, "");
+  if (!cleanB64 || cleanB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+    throw makeHelperError(
+      toolName,
+      "INVALID_OPTION",
+      `${toolName}(): images[${index}] data URL contains invalid base64 data`,
+    );
+  }
+  const buf = Buffer.from(cleanB64, "base64");
+  if (!validateImageStructure(mimeType, buf)) {
+    throw makeHelperError(
+      toolName,
+      "INVALID_OPTION",
+      `${toolName}(): images[${index}] data URL bytes are not a valid complete ${mimeType} image`,
+    );
+  }
+  return { type: "image", data: cleanB64, mimeType };
+}
+
+function parseRawImageSpecs(
   raw: unknown,
   toolName: "classify" | "llm",
-): ImageContent[] {
+): ParsedImageSpec[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
     throw makeHelperError(toolName, "INVALID_OPTION", `${toolName}(): images must be an array`);
   }
-  const out: ImageContent[] = [];
+  const out: ParsedImageSpec[] = [];
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i];
+    if (typeof item === "string") {
+      if (item.startsWith("data:")) {
+        out.push({ kind: "resolved", image: parseImageDataUrl(item, i, toolName) });
+        continue;
+      }
+      const trimmed = item.trim();
+      if (!trimmed) {
+        throw makeHelperError(
+          toolName,
+          "INVALID_OPTION",
+          `${toolName}(): images[${i}] path must be a non-empty string`,
+        );
+      }
+      if (/^https?:\/\//i.test(trimmed)) {
+        throw makeHelperError(
+          toolName,
+          "INVALID_OPTION",
+          `${toolName}(): images[${i}] remote URLs are not supported (pass a local path, base64 data URL, or { data, mimeType } object)`,
+        );
+      }
+      out.push({ kind: "path", path: item, index: i });
+      continue;
+    }
     if (!isPlainObject(item)) {
-      throw makeHelperError(toolName, "INVALID_OPTION", `${toolName}(): images[${i}] must be a plain object`);
+      throw makeHelperError(
+        toolName,
+        "INVALID_OPTION",
+        `${toolName}(): images[${i}] must be an image object, base64 data URL, or local file path`,
+      );
     }
     for (const k of Object.keys(item)) {
-      if (k !== "data" && k !== "mimeType" && k !== "type") {
+      if (!ALLOWED_IMAGE_OBJECT_KEYS.has(k)) {
         throw makeHelperError(
           toolName,
           "INVALID_OPTION",
@@ -393,10 +509,43 @@ function normalizeImages(
         `${toolName}(): images[${i}].mimeType must be a non-empty string`,
       );
     }
+    const rawMime = item.mimeType.trim().toLowerCase();
+    out.push({
+      kind: "resolved",
+      image: {
+        type: "image",
+        data: item.data,
+        mimeType: rawMime === "image/jpg" ? "image/jpeg" : rawMime,
+      },
+    });
+  }
+  return out;
+}
+
+async function resolveImageSpecs(
+  specs: ParsedImageSpec[],
+  toolName: "classify" | "llm",
+  resolveImageFile?: ResolveHelperImageFile,
+): Promise<ImageContent[]> {
+  const out: ImageContent[] = [];
+  for (const spec of specs) {
+    if (spec.kind === "resolved") {
+      out.push(spec.image);
+      continue;
+    }
+    if (!resolveImageFile) {
+      throw makeHelperError(
+        toolName,
+        "INVALID_OPTION",
+        `${toolName}(): images[${spec.index}] local file path resolution is unavailable in this runtime`,
+      );
+    }
+    const loaded = await resolveImageFile(spec.path, spec.index, toolName);
+    const rawMime = loaded.mimeType.trim().toLowerCase();
     out.push({
       type: "image",
-      data: item.data,
-      mimeType: item.mimeType.trim().toLowerCase(),
+      data: loaded.data,
+      mimeType: rawMime === "image/jpg" ? "image/jpeg" : rawMime,
     });
   }
   return out;
@@ -562,6 +711,7 @@ export interface ExecuteClassifyDeps {
   registry?: ModelHelperRegistry | null;
   tracker: ModelHelperCellTracker;
   signal?: AbortSignal;
+  resolveImageFile?: ResolveHelperImageFile;
 }
 
 export async function executeClassify(
@@ -592,15 +742,19 @@ export async function executeClassify(
         (v.type === "choice" || v.type === "score" || v.type === "bool"),
     );
   };
-  const firstHasContextQuestions =
-    isPlainObject(first) && "questions" in first && isPlainObject(first.questions);
+  const isContextObject = (obj: unknown): boolean =>
+    isPlainObject(obj) &&
+    "state" in obj &&
+    "questions" in obj &&
+    looksLikeQuestionsMap(obj.questions) &&
+    Object.keys(obj).every((k) => k === "state" || k === "questions" || k === "images");
   const isPositionalForm =
     rawArgs.length === 3
       ? isPlainObject(first) && isPlainObject(second)
       : rawArgs.length === 2 &&
         isPlainObject(first) &&
         isPlainObject(second) &&
-        !firstHasContextQuestions &&
+        !isContextObject(first) &&
         looksLikeQuestionsMap(second);
 
   if (isPositionalForm) {
@@ -655,7 +809,7 @@ export async function executeClassify(
   }
   const state = assertJsonSafeState(ctxObj.state);
   const questions = validateClassifyQuestions(ctxObj.questions);
-  const images = normalizeImages(ctxObj.images, "classify");
+  const imageSpecs = parseRawImageSpecs(ctxObj.images, "classify");
   const timeoutMs = parseTimeoutMs(opts.timeoutMs, deps.config.timeoutMs, "classify");
 
   if (!deps.config.enabled) {
@@ -683,6 +837,8 @@ export async function executeClassify(
       );
     }
   }
+
+  const images = await resolveImageSpecs(imageSpecs, "classify", deps.resolveImageFile);
 
   if (images.length > 0) {
     if (Array.isArray(model.input) && !model.input.includes("image")) {
@@ -882,6 +1038,12 @@ export function validateSchemaDefinition(schema: unknown, root?: Record<string, 
     }
   }
 
+  if (schema.required !== undefined) {
+    if (!Array.isArray(schema.required) || !schema.required.every((r) => typeof r === "string")) {
+      throw makeHelperError("llm", "INVALID_OPTION", "llm(): schema.required must be an array of strings");
+    }
+  }
+
   if (schema.pattern !== undefined) {
     if (typeof schema.pattern !== "string") {
       throw makeHelperError("llm", "INVALID_OPTION", "llm(): schema.pattern must be a string");
@@ -951,11 +1113,27 @@ export function validateSchemaDefinition(schema: unknown, root?: Record<string, 
 const MAX_SCHEMA_ERRORS = 8;
 const MAX_SCHEMA_DEPTH = 64;
 
+function parseDecimalBigInt(n: number): { coeff: bigint; scale: number } {
+  const str = Math.abs(n).toString().toLowerCase();
+  const [mantissa, expPart] = str.split("e");
+  const exp = expPart ? Number.parseInt(expPart, 10) : 0;
+  const dotIdx = mantissa!.indexOf(".");
+  const digits = dotIdx >= 0 ? mantissa!.slice(0, dotIdx) + mantissa!.slice(dotIdx + 1) : mantissa!;
+  const fracLen = dotIdx >= 0 ? mantissa!.length - dotIdx - 1 : 0;
+  return { coeff: BigInt(digits), scale: exp - fracLen };
+}
+
 function isMultipleOf(val: number, divisor: number): boolean {
-  if (!Number.isFinite(divisor) || divisor <= 0) return false;
-  const quotient = val / divisor;
-  const nearest = Math.round(quotient);
-  return Math.abs(quotient - nearest) <= 1e-9 * Math.max(1, Math.abs(quotient));
+  if (!Number.isFinite(val) || !Number.isFinite(divisor) || divisor <= 0) return false;
+  if (val === 0) return true;
+  const a = parseDecimalBigInt(val);
+  const b = parseDecimalBigInt(divisor);
+  if (b.coeff === 0n) return false;
+  const diffScale = a.scale - b.scale;
+  if (diffScale >= 0) {
+    return (a.coeff * 10n ** BigInt(diffScale)) % b.coeff === 0n;
+  }
+  return a.coeff % (b.coeff * 10n ** BigInt(-diffScale)) === 0n;
 }
 
 export function validateJsonAgainstSchema(
@@ -1268,10 +1446,14 @@ function escapeInputDataFence(raw: string): string {
   return raw.replace(/<\/(\s*input_data\s*)>/gi, "<\\/$1>");
 }
 
-export function parseJsonMaybeFenced(rawText: string): { ok: true; value: unknown } | { ok: false; error: string } {
+export type JsonParseFailureKind = "empty" | "json" | "fenced_json";
+
+export function parseJsonMaybeFenced(
+  rawText: string,
+): { ok: true; value: unknown } | { ok: false; error: string; parseKind: JsonParseFailureKind } {
   const trimmed = rawText.trim();
   if (!trimmed) {
-    return { ok: false, error: "empty response; expected valid JSON" };
+    return { ok: false, error: "empty response; expected valid JSON", parseKind: "empty" };
   }
   try {
     return { ok: true, value: JSON.parse(trimmed) };
@@ -1284,12 +1466,14 @@ export function parseJsonMaybeFenced(rawText: string): { ok: true; value: unknow
         return {
           ok: false,
           error: `invalid JSON inside code fence: ${fencedErr instanceof Error ? fencedErr.message : String(fencedErr)}`,
+          parseKind: "fenced_json",
         };
       }
     }
     return {
       ok: false,
       error: `invalid JSON: ${directErr instanceof Error ? directErr.message : String(directErr)}`,
+      parseKind: "json",
     };
   }
 }
@@ -1309,6 +1493,7 @@ export interface ExecuteLlmDeps {
   registry?: ModelHelperRegistry | null;
   tracker: ModelHelperCellTracker;
   signal?: AbortSignal;
+  resolveImageFile?: ResolveHelperImageFile;
 }
 
 export async function executeLlm(
@@ -1371,7 +1556,7 @@ export async function executeLlm(
 
   const schema = opts.schema as Record<string, unknown> | undefined;
   const wantJson = opts.json === true || schema !== undefined;
-  const images = normalizeImages(opts.images, "llm");
+  const imageSpecs = parseRawImageSpecs(opts.images, "llm");
   const timeoutMs = parseTimeoutMs(opts.timeoutMs, deps.config.timeoutMs, "llm");
 
   let serializedInput: string | undefined;
@@ -1404,6 +1589,8 @@ export async function executeLlm(
       );
     }
   }
+
+  const images = await resolveImageSpecs(imageSpecs, "llm", deps.resolveImageFile);
 
   if (images.length > 0 && (!Array.isArray(model.input) || !model.input.includes("image"))) {
     throw makeHelperError(
@@ -1475,7 +1662,9 @@ export async function executeLlm(
     );
   };
 
-  const validateStructured = (text: string): { ok: true; value: unknown } | { ok: false; error: string } => {
+  const validateStructured = (
+    text: string,
+  ): { ok: true; value: unknown } | { ok: false; error: string; parseKind?: JsonParseFailureKind } => {
     const parsed = parseJsonMaybeFenced(text);
     if (!parsed.ok) return parsed;
     if (!schema) return parsed;
@@ -1589,11 +1778,24 @@ export async function executeLlm(
       };
     }
 
-    throw makeHelperError(
+    const safeReason =
+      secondCheck.parseKind === "empty"
+        ? "empty response; expected valid JSON"
+        : secondCheck.parseKind === "fenced_json"
+          ? "invalid JSON syntax inside code fence"
+          : secondCheck.parseKind === "json"
+            ? "invalid JSON syntax"
+            : secondCheck.error;
+    const validationErr = makeHelperError(
       "llm",
       "SCHEMA_VALIDATION",
-      `llm(): structured output failed validation after retry: ${secondCheck.error}`,
+      `llm(): structured output failed validation after retry: ${safeReason}`,
     );
+    Object.defineProperty(validationErr, "helperTelemetry", {
+      value: { retried: true, ...(usage ? { usage } : {}) } satisfies HelperErrorTelemetry,
+      enumerable: false,
+    });
+    throw validationErr;
   } catch (err) {
     if (err instanceof Error && (err as { toolName?: unknown }).toolName === "llm") {
       throw err;

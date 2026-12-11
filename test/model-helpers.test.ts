@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -36,9 +36,10 @@ import {
   validateJsonAgainstSchema,
   type ModelHelperRegistry,
 } from "../src/execution/index.ts";
-import { UndoStore } from "../src/files/index.ts";
+import { FileMutationQueue, UndoStore } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
+import { registerToolOverrides } from "../src/pi-adapters/tool-overrides.ts";
 import { VmClient } from "../src/runtime/index.ts";
 import { HOST_GLOBAL_NAMES } from "../src/source/index.ts";
 
@@ -790,6 +791,298 @@ describe("End-to-end QuickJS CellRunner integration + redacted ledger & telemetr
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("review regressions (A2/A32): nested codemode.helpers config and single-helper loadout cross-recommendation gating", () => {
+    const cfg = resolveCodemodeConfig(
+      {
+        codemode: {
+          helpers: {
+            classify: { provider: "openrouter", model: "typesafe/jev-latest", maxConcurrency: 4 },
+            llm: { provider: "alt-responses", model: "review-fast", reasoning: "high" },
+          },
+        },
+      },
+      {},
+    );
+    expect(cfg.classify.provider).toBe("openrouter");
+    expect(cfg.classify.model).toBe("typesafe/jev-latest");
+    expect(cfg.classify.maxConcurrency).toBe(4);
+    expect(cfg.llm.provider).toBe("alt-responses");
+    expect(cfg.llm.model).toBe("review-fast");
+    expect(cfg.llm.reasoning).toBe("high");
+
+    const partial = resolveCodemodeConfig(
+      {
+        codemode: {
+          helpers: { classify: { enabled: false } },
+        },
+      },
+      {},
+    );
+    expect(partial.classify.enabled).toBe(false);
+    expect(partial.llm.enabled).toBe(true);
+    expect(partial.llm.model).toBe(DEFAULT_LLM_CONFIG.model);
+
+    const emptyLoadout: LoadoutInput = {
+      registered: [],
+      declared: [],
+      callable: [],
+      getExposure: () => "callable",
+      getNamespace: () => undefined,
+      getPromptGuidelines: () => [],
+    };
+    const onlyClassify = buildCodemodeLoadout(emptyLoadout, { helpers: { classify: true, llm: false } });
+    expect(onlyClassify.description).toContain("classify(");
+    expect(onlyClassify.description).not.toContain("llm()");
+
+    const onlyLlm = buildCodemodeLoadout(emptyLoadout, { helpers: { classify: false, llm: true } });
+    expect(onlyLlm.description).toContain("llm(");
+    expect(onlyLlm.description).not.toContain("classify");
+  });
+
+  test("review regressions (A11/A13/A15/A21/A26/A29/A30): VM serialization guard, read images & paths, multipleOf, shared semaphore, failure usage & redaction", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-mh-reg-"));
+    const telDir = join(dir, "telemetry");
+    const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+    await writeFile(join(dir, "fixture.png"), pngBytes);
+    await writeFile(join(dir, "note.txt"), "not an image");
+
+    const toolsMap = new Map<string, any>();
+    const config = resolveCodemodeConfig({ images: { autoResize: false, blockImages: false } }, {});
+    const ovJobManager = new JobManager({ runDir: join(dir, "ov-run"), receiptDir: join(dir, "ov-rec") });
+    const ovUndo = new UndoStore({ storageMode: "memory" });
+    registerToolOverrides(
+      { registerTool: (def: any) => toolsMap.set(def.name, def) } as any,
+      {
+        getSessionId: () => "sess-ov",
+        getBranchId: () => "br-1",
+        getUndoStore: () => ovUndo,
+        getJobManager: () => ovJobManager,
+        fileQueue: new FileMutationQueue(),
+        config,
+        ownToolMarker: Symbol("test-own"),
+      },
+    );
+    const realReadTool = toolsMap.get("read");
+    const nestedTools = {
+      executeTool: async (name: string, args: any, sig?: AbortSignal) => {
+        if (name !== "read") return { isError: false, text: "ok" };
+        try {
+          const out = await realReadTool.execute("tc", args, sig, undefined, { cwd: dir });
+          const textParts = (out.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text);
+          const imageParts = (out.content ?? [])
+            .filter((c: any) => c.type === "image")
+            .map((c: any) => ({ data: c.data, mimeType: c.mimeType }));
+          return {
+            isError: false,
+            text: textParts.join("\n"),
+            ...(imageParts.length ? { images: imageParts } : {}),
+            ...(out.structuredContent ? { structuredContent: out.structuredContent } : {}),
+            ...(out.details ? { details: out.details } : {}),
+          };
+        } catch (err: any) {
+          return { isError: true, text: err?.message ?? String(err) };
+        }
+      },
+      getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: true }) }),
+      getToolSchema: () => undefined,
+      isOwnFileOverrideActive: () => true,
+    };
+
+    const vm1 = new VmClient();
+    const vm2 = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+
+    let classifyCalls = 0;
+    let inFlightClassify = 0;
+    let peakClassify = 0;
+    const receivedClassifyImageBytes: number[] = [];
+    const receivedLlmImageBytes: number[] = [];
+    let llmCallIdx = 0;
+
+    const registry = createMockRegistry({
+      onClassify: async (model, ctx) => {
+        classifyCalls++;
+        inFlightClassify++;
+        peakClassify = Math.max(peakClassify, inFlightClassify);
+        for (const img of ctx.images ?? []) {
+          receivedClassifyImageBytes.push(Buffer.from(img.data, "base64").byteLength);
+        }
+        if (ctx.state.slow) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        inFlightClassify--;
+        return {
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          answers: { ok: { type: "bool", probability: 0.91 } },
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+      onStreamSimple: async (_model, ctx) => {
+        llmCallIdx++;
+        const content = ctx.messages[0]?.content;
+        const promptText = Array.isArray(content)
+          ? content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("")
+          : String(content ?? "");
+        if (Array.isArray(content)) {
+          for (const b of content) {
+            if (b.type === "image") receivedLlmImageBytes.push(Buffer.from(b.data, "base64").byteLength);
+          }
+        }
+        const mkUsage = (input: number, output: number) => ({
+          input,
+          output,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: input + output,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        });
+        if (promptText.includes("MULT_BAD")) {
+          return makeAssistantMessage("1000000000.5", { usage: mkUsage(10, 2) });
+        }
+        if (promptText.includes("MULT_GOOD")) {
+          return makeAssistantMessage("0.3", { usage: mkUsage(10, 2) });
+        }
+        if (promptText.includes("ORDER_PO")) {
+          const isRetry = ctx.messages.length > 1;
+          return makeAssistantMessage("PO896002", { usage: isRetry ? mkUsage(43, 6) : mkUsage(23, 4) });
+        }
+        return makeAssistantMessage("seen");
+      },
+    });
+
+    const makeRunner = (vm: VmClient, sessionId: string) =>
+      new CellRunner({
+        sessionId,
+        branchId: "br-1",
+        cwd: dir,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        getCatalogSnapshot: () => ({ callable: [{ name: "read" }], helpers: { classify: true, llm: true } }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        telemetry,
+        modelRegistry: registry,
+        classifyConfig: { ...DEFAULT_CLASSIFY_CONFIG, maxConcurrency: 1 },
+        llmConfig: { ...DEFAULT_LLM_CONFIG, maxConcurrency: 1 },
+        nestedTools,
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+    try {
+      const r1 = makeRunner(vm1, "sess-1");
+      const r2 = makeRunner(vm2, "sess-2");
+
+      // A11 + A13 + A15 + A21
+      const res1 = await r1.run({
+        toolCallId: "tc-reg-1",
+        assistantEntryId: "a-reg-1",
+        source: `
+          const q = { ok: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } };
+          // A11: positional classify(issueWithStateAndSet, q) must fail locally with 0 provider calls
+          let a11Err;
+          try {
+            await classify({ state: { open: true }, labels: new Set(["checkout"]) }, q);
+          } catch (e) { a11Err = { code: e.code, toolName: e.toolName }; }
+
+          // A13: verbatim read(...).images (including bytes/width/height metadata) works for both helpers
+          const readImg = await read("fixture.png", { attach: false, includeData: true });
+          const cRead = await classify({ state: { kind: "read" }, questions: q, images: readImg.images });
+          const lRead = await llm("inspect read image", { images: readImg.images });
+
+          // A15: relative file path works for both helpers, text file is rejected
+          const cPath = await classify({ state: { kind: "path" }, questions: q, images: ["fixture.png"] });
+          const lPath = await llm("inspect path image", { images: ["fixture.png"] });
+          let a15TextErr;
+          try {
+            await llm("bad text img", { images: ["note.txt"] });
+          } catch (e) { a15TextErr = { code: e.code, toolName: e.toolName }; }
+
+          // A21: multipleOf exact decimal check
+          const mGood = await llm("MULT_GOOD", { schema: { type: "number", multipleOf: 0.1 } });
+          let mBadErr;
+          try {
+            await llm("MULT_BAD", { schema: { type: "number", multipleOf: 1 } });
+          } catch (e) { mBadErr = { code: e.code, toolName: e.toolName }; }
+
+          return { a11Err, cRead, lRead, cPath, lPath, a15TextErr, mGood, mBadErr };
+        `,
+      });
+      expect(res1.ok, res1.text).toBe(true);
+      const out1 = JSON.parse(res1.text);
+      expect(out1.a11Err).toEqual({ code: "INVALID_OPTION", toolName: "classify" });
+      expect(out1.cRead.ok.probability).toBe(0.91);
+      expect(out1.lRead).toBe("seen");
+      expect(out1.cPath.ok.probability).toBe(0.91);
+      expect(out1.lPath).toBe("seen");
+      expect(out1.a15TextErr).toEqual({ code: "INVALID_OPTION", toolName: "llm" });
+      expect(out1.mGood).toBe(0.3);
+      expect(out1.mBadErr).toEqual({ code: "SCHEMA_VALIDATION", toolName: "llm" });
+      expect(receivedClassifyImageBytes).toEqual([pngBytes.byteLength, pngBytes.byteLength]);
+      expect(receivedLlmImageBytes).toEqual([pngBytes.byteLength, pngBytes.byteLength]);
+
+      // A26: two concurrent cells in same process share semaphore (maxConcurrency: 1 => peak === 1)
+      peakClassify = 0;
+      const slowCell = `
+        const q = { ok: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } };
+        await Promise.all([
+          classify({ state: { slow: true, i: 1 }, questions: q }),
+          classify({ state: { slow: true, i: 2 }, questions: q }),
+        ]);
+        return "done";
+      `;
+      const [cRes1, cRes2] = await Promise.all([
+        r1.run({ toolCallId: "tc-sem-1", assistantEntryId: "a-sem-1", source: slowCell }),
+        r2.run({ toolCallId: "tc-sem-2", assistantEntryId: "a-sem-2", source: slowCell }),
+      ]);
+      expect(cRes1.ok, cRes1.text).toBe(true);
+      expect(cRes2.ok, cRes2.text).toBe(true);
+      expect(peakClassify).toBe(1);
+
+      // A29 & A30: failed 2-round SCHEMA_VALIDATION preserves retried+usage and never leaks PO896002
+      const failRes = await r1.run({
+        toolCallId: "tc-reg-fail",
+        assistantEntryId: "a-reg-fail",
+        source: `return await llm("ORDER_PO", { schema: { type: "string" } });`,
+      });
+      expect(failRes.ok).toBe(false);
+      expect(failRes.text).not.toContain("PO896002");
+      for (const entry of failRes.ledger) {
+        expect(entry.detail ?? "").not.toContain("PO896002");
+      }
+
+      await telemetry.flush();
+      const telFiles = await readdir(telDir);
+      const telLines = (await readFile(join(telDir, telFiles[0]!), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const rawTelText = JSON.stringify(telLines);
+      expect(rawTelText).not.toContain("PO896002");
+
+      const failedOrderEvent = telLines.find(
+        (ev) => ev.event === "model_helper" && ev.helper === "llm" && ev.ok === false && ev.errorCode === "SCHEMA_VALIDATION" && ev.usage?.totalTokens === 76,
+      );
+      expect(failedOrderEvent).toBeDefined();
+      expect(failedOrderEvent.retried).toBe(true);
+      expect(failedOrderEvent.usage).toEqual({ input: 66, output: 10, totalTokens: 76 });
+      expect(classifyCalls).toBe(6);
+      expect(llmCallIdx).toBeGreaterThan(0);
+    } finally {
+      await ovJobManager.disposeAllAttached();
+      await jobManager.disposeAllAttached();
+      await vm1.dispose();
+      await vm2.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

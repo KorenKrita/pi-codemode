@@ -116,8 +116,10 @@ import {
   executeClassify,
   executeLlm,
   type ClassifyHelperConfig,
+  type HelperErrorTelemetry,
   type LlmHelperConfig,
   type ModelHelperRegistry,
+  type ResolveHelperImageFile,
 } from "./model-helpers.ts";
 
 export interface NestedToolOutcome {
@@ -3388,69 +3390,103 @@ export class CellRunner {
           return res;
         }
 
-        case "classify": {
-          const initiatedSeg = currentSegment();
-          const eff = startLedgerInSeg({ toolName: "classify", op: "classify" }, initiatedSeg);
-          const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
-          const startedAt = Date.now();
-          try {
-            const { answers, meta } = await executeClassify(args, {
-              config: classifyCfg,
-              registry: this.deps.modelRegistry,
-              tracker: modelHelperTracker,
-              signal: helperSignal,
-            });
-            ledger.finish(eff, {
-              status: "ok",
-              detail: redactLedgerDetail(
-                `classify(${meta.provider}/${meta.model}, questions=${meta.questionCount}, images=${meta.imageCount})`,
-              ),
-            });
-            emitTel({
-              event: "model_helper",
-              helper: "classify",
-              provider: meta.provider,
-              model: meta.model,
-              ok: true,
-              elapsedMs: meta.elapsedMs,
-              questionCount: meta.questionCount,
-              imageCount: meta.imageCount,
-              ...(meta.usage ? { usage: meta.usage } : {}),
-            });
-            return answers;
-          } catch (err) {
-            const errCode = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
-            const code = typeof errCode === "string" ? errCode : "CLASSIFY_ERROR";
-            const msg = err instanceof Error ? err.message : String(err);
-            const status = code === "ECANCELLED" ? "killed" : "failed";
-            ledger.finish(eff, {
-              status,
-              retryAdvice: code === "INVALID_OPTION" || code === "UNAVAILABLE" ? "do_not_retry" : "safe_retry",
-              detail: redactLedgerDetail(`[${code}] ${msg}`),
-            });
-            emitTel({
-              event: "model_helper",
-              helper: "classify",
-              provider: classifyCfg.provider,
-              model: classifyCfg.model,
-              ok: false,
-              errorCode: code,
-              elapsedMs: Date.now() - startedAt,
-            });
-            throw err;
-          }
-        }
+        case "classify":
         case "llm": {
+          const helperName = op;
           const initiatedSeg = currentSegment();
-          const eff = startLedgerInSeg({ toolName: "llm", op: "llm" }, initiatedSeg);
+          const eff = startLedgerInSeg({ toolName: helperName, op: helperName }, initiatedSeg);
           const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
           const startedAt = Date.now();
+          const resolveImageFile: ResolveHelperImageFile = async (filePath, index, toolName) => {
+            let outcome: NestedToolOutcome;
+            try {
+              outcome = await this.deps.nestedTools.executeTool("read", { path: filePath, limit: 1 }, helperSignal);
+            } catch (err) {
+              const rawCode = err instanceof Error ? (err as { code?: unknown }).code : undefined;
+              const rawMsg = err instanceof Error ? err.message : String(err);
+              const code =
+                typeof rawCode === "string" && rawCode
+                  ? rawCode
+                  : classifyFileToolErrorCode(rawMsg) ?? "INVALID_OPTION";
+              throw Object.assign(new Error(`${toolName}(): images[${index}] failed to read "${filePath}": ${rawMsg}`), {
+                code,
+                toolName,
+              });
+            }
+            if (outcome.isError) {
+              const scCode =
+                typeof outcome.structuredContent?.code === "string" ? outcome.structuredContent.code : undefined;
+              const code = scCode ?? classifyFileToolErrorCode(outcome.text) ?? "INVALID_OPTION";
+              throw Object.assign(new Error(`${toolName}(): images[${index}] failed to read "${filePath}": ${outcome.text}`), {
+                code,
+                toolName,
+              });
+            }
+            const firstImg = outcome.images?.[0];
+            if (!firstImg || !firstImg.data || !firstImg.mimeType) {
+              throw Object.assign(new Error(`${toolName}(): images[${index}] "${filePath}" is not a supported image file`), {
+                code: "INVALID_OPTION",
+                toolName,
+              });
+            }
+            return { type: "image", data: firstImg.data, mimeType: firstImg.mimeType };
+          };
+          if (helperName === "classify") {
+            try {
+              const { answers, meta } = await executeClassify(args, {
+                config: classifyCfg,
+                registry: this.deps.modelRegistry,
+                tracker: modelHelperTracker,
+                signal: helperSignal,
+                resolveImageFile,
+              });
+              ledger.finish(eff, {
+                status: "ok",
+                detail: redactLedgerDetail(
+                  `classify(${meta.provider}/${meta.model}, questions=${meta.questionCount}, images=${meta.imageCount})`,
+                ),
+              });
+              emitTel({
+                event: "model_helper",
+                helper: "classify",
+                provider: meta.provider,
+                model: meta.model,
+                ok: true,
+                elapsedMs: meta.elapsedMs,
+                questionCount: meta.questionCount,
+                imageCount: meta.imageCount,
+                ...(meta.usage ? { usage: meta.usage } : {}),
+              });
+              return answers;
+            } catch (err) {
+              const errCode = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
+              const code = typeof errCode === "string" ? errCode : "CLASSIFY_ERROR";
+              const msg = err instanceof Error ? err.message : String(err);
+              const status = code === "ECANCELLED" ? "killed" : "failed";
+              ledger.finish(eff, {
+                status,
+                retryAdvice: code === "INVALID_OPTION" || code === "UNAVAILABLE" ? "do_not_retry" : "safe_retry",
+                detail: redactLedgerDetail(`[${code}] ${msg}`),
+              });
+              emitTel({
+                event: "model_helper",
+                helper: "classify",
+                provider: classifyCfg.provider,
+                model: classifyCfg.model,
+                ok: false,
+                errorCode: code,
+                elapsedMs: Date.now() - startedAt,
+              });
+              throw err;
+            }
+          }
           try {
             const { value, meta } = await executeLlm(args, {
               config: llmCfg,
               registry: this.deps.modelRegistry,
               tracker: modelHelperTracker,
               signal: helperSignal,
+              resolveImageFile,
             });
             ledger.finish(eff, {
               status: "ok",
@@ -3478,6 +3514,10 @@ export class CellRunner {
             const code = typeof errCode === "string" ? errCode : "LLM_ERROR";
             const msg = err instanceof Error ? err.message : String(err);
             const status = code === "ECANCELLED" ? "killed" : "failed";
+            const failTel =
+              err instanceof Error
+                ? (err as Error & { helperTelemetry?: HelperErrorTelemetry }).helperTelemetry
+                : undefined;
             ledger.finish(eff, {
               status,
               retryAdvice:
@@ -3493,6 +3533,8 @@ export class CellRunner {
               model: llmCfg.model,
               ok: false,
               errorCode: code,
+              ...(failTel?.retried !== undefined ? { retried: failTel.retried } : {}),
+              ...(failTel?.usage ? { usage: failTel.usage } : {}),
               elapsedMs: Date.now() - startedAt,
             });
             throw err;

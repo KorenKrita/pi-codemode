@@ -100,8 +100,9 @@ const CLASSIFY_CORE_BULLET =
 const LLM_CORE_BULLET =
   '- Fast LLM: await llm(prompt, { system?, input?, json?, schema?, images?, timeoutMs? }?) -> string | parsedJson (stateless single-turn preset fast model, queued concurrency; no tools). input is serialized and fenced as untrusted data. json: true parses JSON; schema (JSON Schema object) validates JSON; both perform 1 corrective retry and return parsed data. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR.';
 
-const CLASSIFY_GUIDELINES: readonly string[] = [
-  'Use classify() for atomic semantic judgments over state or PNG/JPEG images (triage, routing, sentiment, relevance, claim checks, scoring, Promise.all batches). Do NOT use it for arithmetic, dates, exact lookups, regex/policy rules (use JS), open-ended extraction/summarization (use llm()), or end decisions ("should we escalate?") instead of the underlying judgments.',
+function buildClassifyGuidelines(hasLlm: boolean): string[] {
+  return [
+    `Use classify() for atomic semantic judgments over state or PNG/JPEG images (triage, routing, sentiment, relevance, claim checks, scoring, Promise.all batches). Do NOT use it for arithmetic, dates, exact lookups, regex/policy rules (use JS), open-ended extraction/summarization${hasLlm ? " (use llm())" : ""}, or end decisions ("should we escalate?") instead of the underlying judgments.`,
   "Jev / System One craft:",
   "- Pass only relevant named fields in `state` (human test: could a person answer at a glance?); reference fields in backticks (e.g. `message`).",
   "- One judgment per question: split `and`/`or` clauses; questions are independent — bundle multiple questions over shared `state` in one call.",
@@ -109,12 +110,17 @@ const CLASSIFY_GUIDELINES: readonly string[] = [
   "Consume answers in a JS truth table:",
   "- Jev supplies probabilities; JS holds thresholds, weights, and the uncertain middle branch.",
   "- Rarely gate on `confidence` alone (`confidence` is peak concentration, not accuracy). For `bool`, start with >= 0.7 yes, <= 0.3 no, (0.3, 0.7) uncertain. For `choice`, read `choice` or inspect `probabilities[label]`. For `score`, `score` is a continuous expected index that pulls bimodal splits toward the middle — check `confidence`, or use `choice` when you need per-level probabilities.",
-];
+  ];
+}
 
-const LLM_GUIDELINES: readonly string[] = [
-  "Use llm() for stateless single-turn synthesis, summarization, rewriting, or structured JSON extraction where fixed labels (`classify`) or regex/JS cannot suffice. Do NOT use it for classification/gating/scoring (prefer `classify()`), deterministic parsing/math/file ops (use JS), or multi-step/tool-using work.",
-  "Put task/instructions in `prompt`, invariants/persona in `system`, and raw or untrusted payloads in `input` (avoid string-concatenating raw text into `prompt`). Prefer `schema` (or `json: true` for ad-hoc extraction) over regex-parsing prose, and fan out over items with `Promise.all()`.",
-];
+function buildLlmGuidelines(hasClassify: boolean): string[] {
+  return [
+    hasClassify
+      ? "Use llm() for stateless single-turn synthesis, summarization, rewriting, or structured JSON extraction where fixed labels (`classify`) or regex/JS cannot suffice. Do NOT use it for classification/gating/scoring (prefer `classify()`), deterministic parsing/math/file ops (use JS), or multi-step/tool-using work."
+      : "Use llm() for stateless single-turn synthesis, summarization, rewriting, or structured JSON extraction where regex/JS cannot suffice. Do NOT use it for deterministic parsing/math/file ops (use JS) or multi-step/tool-using work.",
+    "Put task/instructions in `prompt`, invariants/persona in `system`, and raw or untrusted payloads in `input` (avoid string-concatenating raw text into `prompt`). Prefer `schema` (or `json: true` for ad-hoc extraction) over regex-parsing prose, and fan out over items with `Promise.all()`.",
+  ];
+}
 
 export function buildCoreCodemodeDescription(
   liveToolNames?: ReadonlySet<string>,
@@ -385,11 +391,11 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
   }
 
   if (opts.helpers?.classify && !seenGuidelineTools.has("classify")) {
-    preservedGuidelines.push({ toolName: "classify", guidelines: [...CLASSIFY_GUIDELINES] });
+    preservedGuidelines.push({ toolName: "classify", guidelines: buildClassifyGuidelines(Boolean(opts.helpers?.llm)) });
     seenGuidelineTools.add("classify");
   }
   if (opts.helpers?.llm && !seenGuidelineTools.has("llm")) {
-    preservedGuidelines.push({ toolName: "llm", guidelines: [...LLM_GUIDELINES] });
+    preservedGuidelines.push({ toolName: "llm", guidelines: buildLlmGuidelines(Boolean(opts.helpers?.classify)) });
     seenGuidelineTools.add("llm");
   }
 
