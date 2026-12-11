@@ -579,7 +579,223 @@ function runConservationCheck(
   const conservedParentPaths = new Set<string>();
   const outMatchedInIdx = new Array<number>(outLeaves.length).fill(-1);
 
+  // Pre-match grouped array records whole-group 1-to-1 so valid full-record reorderings
+  // sharing leading field values (e.g. same `brand`, distinct `color`) are not rejected by
+  // greedy first-leaf locking, while cross-group regrouping/swaps stay rejected (A27).
+  const inGroupBuckets = new Map<string, number[]>();
+  const outGroupBuckets = new Map<string, number[]>();
+  for (let i = 0; i < inLeaves.length; i++) {
+    const g = inLeaves[i]!.arrayGroup;
+    if (g) {
+      const list = inGroupBuckets.get(g);
+      if (list) list.push(i);
+      else inGroupBuckets.set(g, [i]);
+    }
+  }
   for (let o = 0; o < outLeaves.length; o++) {
+    const g = outLeaves[o]!.arrayGroup;
+    if (g) {
+      const list = outGroupBuckets.get(g);
+      if (list) list.push(o);
+      else outGroupBuckets.set(g, [o]);
+    }
+  }
+
+  if (inGroupBuckets.size > 0 && outGroupBuckets.size > 0) {
+    interface GroupMatchPlan {
+      pairs: Array<{ outIdx: number; inIdx: number; anchorKind?: "path" | "line" }>;
+      discriminators: number[];
+      conservedPaths: string[];
+    }
+    const tryMatchGroupPair = (inIdxs: number[], outIdxs: number[]): GroupMatchPlan | null => {
+      const localConsumed = new Set<number>();
+      const localAnchorPath = new Set<number>();
+      const localAnchorLine = new Set<number>();
+      const pairs: GroupMatchPlan["pairs"] = [];
+      const discriminators: number[] = [];
+      const conservedPaths = new Set<string>();
+
+      for (const o of outIdxs) {
+        const outLeaf = outLeaves[o]!;
+        let matched = -1;
+        let anchorKind: "path" | "line" | undefined;
+        if (typeof outLeaf.value === "boolean") {
+          for (const preferSameKey of [true, false]) {
+            for (const i of inIdxs) {
+              if (localConsumed.has(i) || localAnchorPath.has(i) || localAnchorLine.has(i)) continue;
+              const inLeaf = inLeaves[i]!;
+              if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
+              if (booleanLeavesMatch(inLeaf, outLeaf, inBoolKeys, outBoolKeys)) {
+                matched = i;
+                localConsumed.add(i);
+                break;
+              }
+            }
+            if (matched >= 0) break;
+          }
+        } else {
+          for (const preferSameKey of [true, false]) {
+            for (const i of inIdxs) {
+              if (localConsumed.has(i) || localAnchorPath.has(i) || localAnchorLine.has(i)) continue;
+              const inLeaf = inLeaves[i]!;
+              if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
+              if (
+                (outLeaf.value === EMPTY_ARRAY_SENTINEL || outLeaf.value === EMPTY_OBJECT_SENTINEL) &&
+                inLeaf.key !== outLeaf.key &&
+                inEmptyContainerKeys.has(outLeaf.key)
+              ) {
+                continue;
+              }
+              if (nonBooleanLeavesMatch(inLeaf, outLeaf, enumInfo)) {
+                matched = i;
+                localConsumed.add(i);
+                break;
+              }
+            }
+            if (matched >= 0) break;
+          }
+          if (matched < 0) {
+            for (const i of inIdxs) {
+              if (localConsumed.has(i)) continue;
+              const anchor = parsedAnchors[i];
+              if (!anchor) continue;
+              if (!localAnchorPath.has(i) && outLeaf.value === anchor.path) {
+                localAnchorPath.add(i);
+                matched = i;
+                anchorKind = "path";
+                break;
+              }
+              if (!localAnchorLine.has(i) && outLeaf.value === anchor.line) {
+                localAnchorLine.add(i);
+                matched = i;
+                anchorKind = "line";
+                break;
+              }
+            }
+          }
+        }
+        if (matched >= 0) {
+          pairs.push({ outIdx: o, inIdx: matched, ...(anchorKind ? { anchorKind } : {}) });
+          conservedPaths.add(outLeaf.parentPath);
+          continue;
+        }
+        const allowedForProp = enumInfo.propertyEnums.get(outLeaf.key);
+        const isNestedDiscriminator =
+          outLeaf.parentPath !== "" &&
+          /^type$/i.test(outLeaf.key) &&
+          typeof outLeaf.value === "string" &&
+          Boolean(allowedForProp?.has(outLeaf.value));
+        if (isNestedDiscriminator) {
+          discriminators.push(o);
+          continue;
+        }
+        return null;
+      }
+
+      for (const o of discriminators) {
+        if (!conservedPaths.has(outLeaves[o]!.parentPath)) return null;
+      }
+      for (const i of inIdxs) {
+        if (localAnchorPath.has(i) || localAnchorLine.has(i)) {
+          if (localAnchorPath.has(i) && localAnchorLine.has(i)) localConsumed.add(i);
+          else return null;
+        }
+      }
+      // Every input leaf in the group must be consumed (or match an exact duplicate-alias collapse within the group).
+      for (const i of inIdxs) {
+        if (localConsumed.has(i)) continue;
+        const dropped = inLeaves[i]!;
+        let collapsed = false;
+        if (
+          !dropped.fromArray &&
+          typeof dropped.value !== "boolean" &&
+          dropped.value !== EMPTY_ARRAY_SENTINEL &&
+          dropped.value !== EMPTY_OBJECT_SENTINEL &&
+          dropped.key &&
+          !DIRECTIONAL_KEY_PREFIX_RE.test(dropped.key)
+        ) {
+          for (const p of pairs) {
+            const primaryIn = inLeaves[p.inIdx]!;
+            const outLeaf = outLeaves[p.outIdx]!;
+            if (primaryIn.fromArray || !primaryIn.key || primaryIn.key === dropped.key) continue;
+            if (DIRECTIONAL_KEY_PREFIX_RE.test(primaryIn.key)) continue;
+            const primaryIsKnown = enumInfo.allPropKeys.has(primaryIn.key) && primaryIn.key === outLeaf.key;
+            const droppedIsUnknown = !enumInfo.allPropKeys.has(dropped.key);
+            if (primaryIsKnown && droppedIsUnknown && isSameNormalizedValue(dropped.value, outLeaf.value)) {
+              collapsed = true;
+              break;
+            }
+          }
+        }
+        if (!collapsed) return null;
+      }
+
+      return { pairs, discriminators, conservedPaths: [...conservedPaths] };
+    };
+
+    const outGroupNames = [...outGroupBuckets.keys()];
+    const inGroupNames = [...inGroupBuckets.keys()];
+    const adj = new Map<string, Array<{ inGroup: string; plan: GroupMatchPlan }>>();
+    let allHaveCandidate = outGroupNames.length > 0;
+    for (const og of outGroupNames) {
+      const outIdxs = outGroupBuckets.get(og)!;
+      const candidates: Array<{ inGroup: string; plan: GroupMatchPlan }> = [];
+      // Prefer identical group name first for deterministic pairing when records are unchanged.
+      const orderedIn = inGroupBuckets.has(og)
+        ? [og, ...inGroupNames.filter((ig) => ig !== og)]
+        : inGroupNames;
+      for (const ig of orderedIn) {
+        const plan = tryMatchGroupPair(inGroupBuckets.get(ig)!, outIdxs);
+        if (plan) candidates.push({ inGroup: ig, plan });
+      }
+      if (candidates.length === 0) {
+        allHaveCandidate = false;
+        break;
+      }
+      adj.set(og, candidates);
+    }
+
+    if (allHaveCandidate) {
+      const assignedOutForIn = new Map<string, string>();
+      const augment = (og: string, seen: Set<string>): boolean => {
+        for (const { inGroup: ig } of adj.get(og) ?? []) {
+          if (seen.has(ig)) continue;
+          seen.add(ig);
+          const prevOg = assignedOutForIn.get(ig);
+          if (prevOg === undefined || augment(prevOg, seen)) {
+            assignedOutForIn.set(ig, og);
+            return true;
+          }
+        }
+        return false;
+      };
+      let matchedAllGroups = true;
+      for (const og of outGroupNames) {
+        if (!augment(og, new Set())) {
+          matchedAllGroups = false;
+          break;
+        }
+      }
+      if (matchedAllGroups) {
+        for (const [ig, og] of assignedOutForIn.entries()) {
+          inGroupToOutGroup.set(ig, og);
+          outGroupToInGroup.set(og, ig);
+          const chosen = adj.get(og)!.find((c) => c.inGroup === ig)!;
+          for (const p of chosen.plan.pairs) {
+            if (p.anchorKind === "path") anchorUsedPath[p.inIdx] = true;
+            else if (p.anchorKind === "line") anchorUsedLine[p.inIdx] = true;
+            else inConsumed[p.inIdx] = true;
+            outMatchedInIdx[p.outIdx] = p.inIdx;
+          }
+          for (const o of chosen.plan.discriminators) deferredDiscriminators.push(o);
+          for (const cp of chosen.plan.conservedPaths) conservedParentPaths.add(cp);
+        }
+      }
+    }
+  }
+
+  for (let o = 0; o < outLeaves.length; o++) {
+    if (outMatchedInIdx[o] >= 0 || deferredDiscriminators.includes(o)) continue;
     const outLeaf = outLeaves[o]!;
     let matchedIdx = -1;
 

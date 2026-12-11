@@ -204,15 +204,22 @@ export function formatTable(rows: unknown, opts: TableOptions = {}): string {
   const full = assemble(dataLines.length);
   if (full.length <= maxTotal) return full;
   // Fit as many complete table rows as possible within maxTotal without slicing mid-row.
-  let best = "";
-  for (let keep = dataLines.length - 1; keep >= 0; keep--) {
+  // Prefer keeping at least 1 complete data row with detailed notes; if detailed notes
+  // leave no room for any data row, fall back to a short out-of-table ellipsis marker
+  // so complete rows + omission signal still fit within budget (A92).
+  for (let keep = dataLines.length - 1; keep >= 1; keep--) {
     const candidate = assemble(keep);
-    if (candidate.length <= maxTotal) {
-      best = candidate;
-      break;
-    }
+    if (candidate.length <= maxTotal) return candidate;
   }
-  if (best) return best;
+  for (let keep = dataLines.length; keep >= 1; keep--) {
+    const body = `${headerBlock}\n${dataLines.slice(0, keep).join("\n")}`;
+    const shortCandidate = `${body}\n\n…`;
+    if (shortCandidate.length <= maxTotal) return shortCandidate;
+  }
+  const zeroDetailed = assemble(0);
+  if (zeroDetailed.length <= maxTotal) return zeroDetailed;
+  if (`${headerBlock}\n\n…`.length <= maxTotal) return `${headerBlock}\n\n…`;
+  if (`${headerBlock}\n…`.length <= maxTotal) return `${headerBlock}\n…`;
   if (headerBlock.length <= maxTotal) return headerBlock;
   return capTotalChars(headerBlock, maxTotal);
 }

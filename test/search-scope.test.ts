@@ -465,3 +465,42 @@ test("review round-2: Rust regex validation via rg accepts (?x) comments, [a--b]
     expect(f.calls.length).toBe(callsBefore);
   });
 });
+
+test("A87 regression: equivalent absolute search root inside cwd keeps matching FFF glob results", async () => {
+  await fixture(async (f) => {
+    const absSrc = join(f.cwd, "src");
+    await mkdir(join(absSrc, "components"), { recursive: true });
+    await mkdir(join(absSrc, "views", "components"), { recursive: true });
+    await writeFile(join(absSrc, "Other.ts"), "export const other = 'ScopeMarker';\n");
+    await writeFile(join(absSrc, "components", "Button.ts"), "export const btn = 'ScopeMarker';\n");
+    await writeFile(join(absSrc, "views", "components", "Panel.ts"), "export const panel = 'ScopeMarker';\n");
+    await writeFile(join(absSrc, "notes.md"), "ScopeMarker in markdown\n");
+
+    f.reply = (name) =>
+      name === "grep"
+        ? {
+            isError: false,
+            text: [
+              "src/Other.ts",
+              " 1: export const other = 'ScopeMarker';",
+              "src/components/Button.ts",
+              " 1: export const btn = 'ScopeMarker';",
+              "src/views/components/Panel.ts",
+              " 1: export const panel = 'ScopeMarker';",
+              "src/notes.md",
+              " 1: ScopeMarker in markdown",
+            ].join("\n"),
+          }
+        : undefined;
+
+    const res = value(await f.cell(
+      `await grep("ScopeMarker", { path: ${JSON.stringify(absSrc)}, glob: "*.ts", exclude: "test/", structured: true, includeRaw: true })`,
+    )) as { matches: Array<{ file: string; line: number; text: string }>; truncated: boolean };
+
+    expect(res.matches.map((m) => m.file)).toEqual([
+      "src/Other.ts",
+      "src/components/Button.ts",
+      "src/views/components/Panel.ts",
+    ]);
+  });
+});

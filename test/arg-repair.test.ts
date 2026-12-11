@@ -1579,4 +1579,81 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
       await vm.dispose();
     }
   });
+
+  test("A27 regression: full-record array reordering sharing leading fields passes conservation while cross-record swaps and drops still fail", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        filters: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              brand: { type: "string" },
+              color: { type: "string" },
+            },
+            required: ["brand", "color"],
+          },
+        },
+      },
+      required: ["query", "filters"],
+    };
+
+    const raw = {
+      q: "shoes",
+      filters: [
+        { brand: "acme", color: "red" },
+        { brand: "acme", color: "blue" },
+      ],
+    };
+
+    const validSwap = checkBidirectionalValueConservation(
+      raw,
+      {
+        query: "shoes",
+        filters: [
+          { brand: "acme", color: "blue" },
+          { brand: "acme", color: "red" },
+        ],
+      },
+      schema,
+    );
+    expect(validSwap).toEqual({ ok: true });
+
+    const crossSwap = checkBidirectionalValueConservation(
+      {
+        q: "shoes",
+        filters: [
+          { brand: "acme", color: "red" },
+          { brand: "beta", color: "blue" },
+        ],
+      },
+      {
+        query: "shoes",
+        filters: [
+          { brand: "acme", color: "blue" },
+          { brand: "beta", color: "red" },
+        ],
+      },
+      schema,
+    );
+    expect(crossSwap.ok).toBe(false);
+
+    const dupDrop = checkBidirectionalValueConservation(
+      {
+        q: "shoes",
+        filters: [
+          { brand: "acme", color: "red" },
+          { brand: "acme", color: "red" },
+        ],
+      },
+      {
+        query: "shoes",
+        filters: [{ brand: "acme", color: "red" }],
+      },
+      schema,
+    );
+    expect(dupDrop.ok).toBe(false);
+  });
 });

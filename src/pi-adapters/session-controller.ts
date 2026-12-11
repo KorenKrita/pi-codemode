@@ -136,7 +136,9 @@ export class SessionController {
     if (postHash === ABSENT_PREIMAGE) {
       await this.staleTracker.recordDeleted(absPath, expectedGen);
     } else {
-      await this.staleTracker.recordWrite(absPath, postHash, expectedGen);
+      this.trashedPaths.delete(absPath);
+      const canonical = await this.staleTracker.recordWrite(absPath, postHash, expectedGen);
+      if (canonical) this.trashedPaths.delete(canonical);
     }
   }
   readonly batchLatch = new AssistantBatchLatch();

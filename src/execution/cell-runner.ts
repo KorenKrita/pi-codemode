@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
   DEFAULT_TOOL_ADAPTERS,
   adapterCallKey,
@@ -383,7 +383,23 @@ export class CellRunner {
       targetId?: string | null;
       handedOffPageIds?: readonly string[];
     }
-    const upstreamTruncatedSeg = new Set<BarrierSegment>();
+    const upstreamTruncatedPayloads = new Map<BarrierSegment, Set<string>>();
+    const upstreamCleanPayloads = new Map<BarrierSegment, Set<string>>();
+    const recordUpstreamPayload = (seg: BarrierSegment, payload: string, truncated: boolean): void => {
+      const trimmed = payload.trim();
+      if (!trimmed) return;
+      const bucketMap = truncated ? upstreamTruncatedPayloads : upstreamCleanPayloads;
+      let set = bucketMap.get(seg);
+      if (!set) {
+        set = new Set<string>();
+        bucketMap.set(seg, set);
+      }
+      set.add(payload);
+      if (trimmed !== payload) set.add(trimmed);
+      // Also record JSON-escaped form so truncated text returned inside an object/array matches.
+      const escaped = JSON.stringify(payload).slice(1, -1);
+      if (escaped !== payload) set.add(escaped);
+    };
     let barrierState: ActiveBarrierState | null = null;
     let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
     const currentSegment = (): BarrierSegment => (barrierState !== null ? "post" : "pre");
@@ -2655,11 +2671,34 @@ export class CellRunner {
                   bridgedEffectiveGlob = cleanGlob;
                 } else {
                   const base = existingPath.replace(/\/+$/, "");
+                  // Unify search root relative to cwd when existingPath resolves inside cwd
+                  // (including equivalent absolute or symlinked paths), so FFF bridging and
+                  // post-filtering evaluate glob against the exact same path base (A87).
+                  let relBase: string | null = null;
+                  if (isAbsolute(base) || base.startsWith("~") || base.startsWith("..")) {
+                    const resolvedBase = resolvePath(base);
+                    let rel = relative(this.deps.cwd, resolvedBase);
+                    if (rel.startsWith("..") || isAbsolute(rel)) {
+                      try {
+                        rel = relative(realpathSync(this.deps.cwd), realpathSync(resolvedBase));
+                      } catch {
+                        // keep lexical relative check
+                      }
+                    }
+                    if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+                      relBase = rel.split(sep).join("/").replace(/^\.\/?/, "").replace(/\/+$/, "");
+                    }
+                  } else {
+                    relBase = base.replace(/^\.\/?/, "").replace(/\/+$/, "");
+                  }
                   raw.path = cleanGlob.includes("/") ? `${base}/${cleanGlob}` : `${base}/**/${cleanGlob}`;
-                  const normBase = base.replace(/^\.?\/?/, "");
-                  bridgedEffectiveGlob = normBase
-                    ? (cleanGlob.includes("/") ? `${normBase}/${cleanGlob}` : `${normBase}/**/${cleanGlob}`)
-                    : cleanGlob;
+                  if (relBase !== null) {
+                    bridgedEffectiveGlob = relBase
+                      ? (cleanGlob.includes("/") ? `${relBase}/${cleanGlob}` : `${relBase}/**/${cleanGlob}`)
+                      : cleanGlob;
+                  } else {
+                    bridgedEffectiveGlob = undefined;
+                  }
                 }
               }
               delete raw.glob;
@@ -2668,15 +2707,27 @@ export class CellRunner {
           // Local paging tokens are not meaningful to FFF's index cursor cache.
           if (localCursor) delete raw.cursor;
           const outcome = await runNestedToolAtCall("grep", "grep", raw);
-          if (
+          const grepUpstreamTruncated = Boolean(
             outcome.details?.linesTruncated === true ||
-            outcome.details?.matchLimitReached !== undefined ||
-            (outcome.details?.truncation &&
-              typeof outcome.details.truncation === "object" &&
-              (outcome.details.truncation as { truncated?: unknown }).truncated === true)
-          ) {
-            upstreamTruncatedSeg.add(currentSegment());
-          }
+              outcome.details?.matchLimitReached !== undefined ||
+              (outcome.details?.truncation &&
+                typeof outcome.details.truncation === "object" &&
+                (outcome.details.truncation as { truncated?: unknown }).truncated === true),
+          );
+          const grepSeg = currentSegment();
+          const trackGrepReturn = <T>(val: T): T => {
+            if (typeof val === "string") {
+              recordUpstreamPayload(grepSeg, val, grepUpstreamTruncated);
+            } else if (val && typeof val === "object") {
+              try {
+                recordUpstreamPayload(grepSeg, JSON.stringify(val), grepUpstreamTruncated);
+                recordUpstreamPayload(grepSeg, JSON.stringify(val, null, 2), grepUpstreamTruncated);
+              } catch {
+                // ignore non-serializable
+              }
+            }
+            return val;
+          };
           if (exactFile && exactArgs && typeof exactArgs.pattern === "string") {
             if (!fileMatchesSearchFilters(exactFile, this.deps.cwd, requestedGlob, exactArgs.exclude)) {
               if (localCursor) throw new Error(exactGrepCursorError);
@@ -2739,8 +2790,8 @@ export class CellRunner {
               if (parsed.suggestions.length === 0) delete parsed.suggestions;
             }
             if (!wantStructured) {
-              if (parsed.matches.length === 0) return "No matches found";
-              return formatFilteredGrepText(parsed.matches, parsed.cursor);
+              if (parsed.matches.length === 0) return trackGrepReturn("No matches found");
+              return trackGrepReturn(formatFilteredGrepText(parsed.matches, parsed.cursor));
             }
           }
           if (wantStructured && parsed) {
@@ -2769,10 +2820,10 @@ export class CellRunner {
                 }
               }
             }
-            return parsed;
+            return trackGrepReturn(parsed);
           }
-          if (outcome.structuredContent !== undefined) return outcome.structuredContent;
-          return external ? rebaseExternalFffGrepText(outcome.text, external) : outcome.text;
+          if (outcome.structuredContent !== undefined) return trackGrepReturn(outcome.structuredContent);
+          return trackGrepReturn(external ? rebaseExternalFffGrepText(outcome.text, external) : outcome.text);
         }
 
         case "find":
@@ -3083,13 +3134,13 @@ export class CellRunner {
         }
         case "describeTool": {
           const name = String(args[0] ?? "");
+          const catalog = liveCatalog();
           const res = describeTool(
             name,
-            liveCatalog(),
+            catalog,
             args[1] != null && typeof args[1] === "object" ? (args[1] as { signatureOnly?: boolean; argsOnly?: boolean }) : undefined,
           );
-          const hitCount =
-            typeof res === "string" && /^(?:No callable tool named|Tool ".+" not found)/i.test(res) ? 0 : 1;
+          const hitCount = describeToolSchema(name, catalog) !== null ? 1 : 0;
           emitTel({ event: "discovery_lookup", helper: "describeTool", target: name, hitCount });
           return res;
         }
@@ -3101,16 +3152,19 @@ export class CellRunner {
         }
         case "describeNamespace": {
           const ns = args[0] == null ? undefined : String(args[0]);
-          const res = describeNamespace(
-            ns,
-            liveCatalog(),
+          const catalog = liveCatalog();
+          const nsOpts =
             args[1] != null && typeof args[1] === "object"
               ? (args[1] as { full?: boolean; filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; structured?: boolean })
-              : undefined,
-          );
+              : undefined;
+          const res = describeNamespace(ns, catalog, nsOpts);
+          const structuredRes =
+            nsOpts?.structured && res && typeof res === "object"
+              ? res
+              : describeNamespace(ns, catalog, { ...(nsOpts ?? {}), structured: true });
           let hitCount: number | undefined;
-          if (res && typeof res === "object") {
-            const rec = res as { found?: unknown; matched?: unknown; tools?: unknown; namespaces?: unknown };
+          if (structuredRes && typeof structuredRes === "object") {
+            const rec = structuredRes as { found?: unknown; matched?: unknown; tools?: unknown; namespaces?: unknown };
             if (typeof rec.found === "boolean") {
               hitCount = rec.found
                 ? typeof rec.matched === "number"
@@ -3122,10 +3176,6 @@ export class CellRunner {
             } else if (Array.isArray(rec.namespaces)) {
               hitCount = rec.namespaces.length;
             }
-          } else if (typeof res === "string") {
-            hitCount = /^(?:No callable MCP namespace named|Namespace ".+" not found|No live MCP|No tools matching)/i.test(res)
-              ? 0
-              : 1;
           }
           emitTel({ event: "discovery_lookup", helper: "describeNamespace", target: ns ?? "(all)", ...(hitCount !== undefined ? { hitCount } : {}) });
           return res;
@@ -3372,8 +3422,30 @@ export class CellRunner {
       force = false,
     ): { pageId?: string; pageHint?: string } => {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
+      const hasTruncatedPayloadInText = (): boolean => {
+        const truncSet = upstreamTruncatedPayloads.get(seg);
+        if (!truncSet || truncSet.size === 0) return false;
+        // Strip any clean upstream payloads present in `text` so a prior truncated probe that
+        // happens to be a literal prefix of a larger complete retry does not taint the clean output,
+        // while keeping truncated output detected even if a later clean call also ran (INC2).
+        let residual = text;
+        const cleanSet = upstreamCleanPayloads.get(seg);
+        if (cleanSet && cleanSet.size > 0) {
+          const cleanByLen = [...cleanSet].sort((a, b) => b.length - a.length);
+          for (const clean of cleanByLen) {
+            if (clean && residual.includes(clean)) {
+              residual = residual.split(clean).join("");
+            }
+          }
+        }
+        if (!residual.trim()) return false;
+        for (const sample of truncSet) {
+          if (sample && residual.includes(sample)) return true;
+        }
+        return false;
+      };
       const upstreamClipped =
-        upstreamTruncatedSeg.has(seg) ||
+        hasTruncatedPayloadInText() ||
         /bytes omitted|output truncated|some lines truncated|… \(truncated\)|\[\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\s+limit reached(?:\.|\]|\b)|\[\d+\s+(?:matches|results|entries)\s+limit reached(?:\.|\]|\b)/i.test(
           text,
         );
@@ -4288,18 +4360,36 @@ function deliverBoundedSections(opts: {
     }
   }
 
-  // Phase 5 fallback: character truncation (head/tail + pageHint), preserving critical suffix (e.g. Arg repair notices).
+  // Phase 5 fallback: character truncation (head/tail + pageHint), preserving critical suffix (e.g. Arg repair notices)
+  // while keeping total delivery within totalBudget by falling back to a short page ref before truncating (INC3).
   const deliveredBody = preservedSuffix
     ? (() => {
         const noticeBase = makeTruncNoticeBase(fullBody.length, maxOutputTokens);
         const noticeCore = paged.pageHint ? `${noticeBase} ${paged.pageHint}` : noticeBase;
-        if (bodyBudget < noticeCore.length + 16) {
+        if (bodyBudget >= noticeCore.length + 16) {
+          return boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+        }
+        if (bodyBudget >= noticeCore.length) {
           return noticeCore;
         }
-        return boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+        const shortRefs = paged.pageId
+          ? [`[output truncated; paged as @${paged.pageId}]`, `[paged as @${paged.pageId}]`, `[@${paged.pageId}]`]
+          : ["[output truncated]"];
+        for (const shortRef of shortRefs) {
+          if (bodyBudget >= shortRef.length + 16) {
+            const avail = bodyBudget - shortRef.length - 1;
+            return `${sliceCodePointsAtOffsets(fullBody, 0, avail)}\n${shortRef}`;
+          }
+          if (bodyBudget >= shortRef.length) {
+            return shortRef;
+          }
+        }
+        return bodyBudget > 0 ? sliceCodePointsAtOffsets(shortRefs[shortRefs.length - 1]!, 0, bodyBudget) : "";
       })()
     : boundGuestText(fullBody, maxOutputTokens, keepTailOnFallback, paged.pageHint);
-  const delivered = attachSuffix(deliveredBody);
+  const delivered = preservedSuffix
+    ? (deliveredBody ? `${deliveredBody}\n\n${preservedSuffix}` : preservedSuffix)
+    : deliveredBody;
   return {
     text: delivered,
     truncated: deliveredBody !== fullBody || delivered.includes("[output truncated"),
