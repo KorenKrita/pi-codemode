@@ -1025,6 +1025,28 @@ export class SessionController {
     return typeof src.message.toolCallId === "string" && src.message.toolCallId ? src.message.toolCallId : null;
   }
 
+  private isInSameBatchResultChain(
+    fromId: string | undefined,
+    targetEntryId: string,
+    allById: ReadonlyMap<string, RawBranchEntry>,
+  ): boolean {
+    let curId = fromId;
+    const visited = new Set<string>();
+    while (curId && !visited.has(curId)) {
+      if (curId === targetEntryId) return true;
+      visited.add(curId);
+      const entry = allById.get(curId);
+      if (!entry) break;
+      if (entry.type === "custom" || entry.type === "context_edit") {
+        curId = entry.parentId ?? undefined;
+        continue;
+      }
+      if (!entry.message || entry.message.role !== "toolResult") break;
+      curId = entry.parentId ?? undefined;
+    }
+    return false;
+  }
+
   private findPostCrossingCheckpointAnchor(
     allEntries: readonly RawBranchEntry[],
     oldToolResultEntryId: string,
@@ -1036,7 +1058,7 @@ export class SessionController {
       const e = allEntries[i]!;
       if (
         e.type === "branch_summary" &&
-        (e.fromId === oldToolResultEntryId || this.findBarrierSourceEntry(e.fromId, allById)?.id === oldToolResultEntryId)
+        this.isInSameBatchResultChain(e.fromId, oldToolResultEntryId, allById)
       ) {
         summary = e;
         break;
@@ -1093,6 +1115,18 @@ export class SessionController {
       if (this.suppressedWakeupJobs.has(jobId) || this.jobManager.isWakeupConsumed(jobId)) continue;
       if (ancestors.has(reg.ownerBranchId)) {
         ids.add(jobId);
+      }
+    }
+    if (this.isT3ColdWakeEligible()) {
+      for (const jobId of this.jobManager.scanReceipts()) {
+        if (exclude?.has(jobId) || ids.has(jobId)) continue;
+        if (this.suppressedWakeupJobs.has(jobId) || this.deliveredColdWakeJobs.has(jobId)) continue;
+        const wakeupState = this.jobManager.readWakeupState(jobId);
+        if (wakeupState !== "absent" && wakeupState !== "cold_dispatched") continue;
+        if (!this.coldWakeJobs.has(jobId) && !this.jobManager.isColdWakeJob(jobId)) continue;
+        if (this.jobManager.isJobOwnedByBranch(jobId, this.branchId, ancestors)) {
+          ids.add(jobId);
+        }
       }
     }
     return Array.from(ids);

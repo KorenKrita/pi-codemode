@@ -1877,8 +1877,169 @@ describe("generic kind: barrier tool adapter", () => {
       await waitUntil(() => treeH.sentMessages.some((m) => m.msg.details?.jobId === toAdoptId));
       expect(treeH.sentMessages.find((m) => m.msg.details?.jobId === toAdoptId)?.msg.content).toContain("TREE_ADOPTED_WAKE");
       expect(treeH.sentMessages.some((m) => m.msg.details?.jobId === isolatedId)).toBe(false);
+
+      // A11 regression: sibling branch calling redacted job(id).waitFor(ms) without adopt() must NOT register a watcher or hijack the job on a subsequent graft
+      treeH.switchTreeBranch("ta2");
+      await treeH.emit("session_tree", {});
+      treeH.pushEntry({ id: "ta3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc3", name: "codemode" }] } });
+      const rt3 = await treeH.codemode.execute(
+        "tc3",
+        { code: `const h = await $("echo A11_SECRET && sleep 5").background({ wake: true }); return { id: h.jobId };` },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      const { id: a11Id } = JSON.parse(rt3.content[0].text.split("\n\nEffect ledger:")[0]) as { id: string };
+      treeH.pushEntry({ id: "ttr3", type: "message", message: { role: "toolResult", toolCallId: "tc3", toolName: "codemode", details: rt3.details } });
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttr3"], messageEntryId: "ta3", outcome: "completed", toolResults: [{ isError: false }] });
+
+      treeH.switchTreeBranch("tb1");
+      await treeH.emit("session_tree", {});
+      treeH.pushEntry({ id: "tb2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tcb2", name: "codemode" }] } });
+      const rtb2 = await treeH.codemode.execute(
+        "tcb2",
+        {
+          code: `
+            const w = await job(${JSON.stringify(a11Id)}).waitFor(50);
+            await acm.graft("root", "sibling graft after waitFor");
+            return { wOutcome: w.outcome, wSummary: w.commandSummary };
+          `,
+        },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      expect(rtb2.isError, rtb2.content[0].text).toBe(false);
+      treeH.pushEntry({ id: "ttrb2", type: "message", message: { role: "toolResult", toolCallId: "tcb2", toolName: "codemode", details: rtb2.details } });
+      treeH.commitGraftToRoot("ttrb2", "tbs2", "tpb2");
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttrb2"], messageEntryId: "tb2", outcome: "completed", toolResults: [{ isError: false }] });
+
+      treeH.pushEntry({ id: "tb3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tcb3", name: "codemode" }] } });
+      const rtb3 = await treeH.codemode.execute(
+        "tcb3",
+        {
+          code: `
+            const st = await job(${JSON.stringify(a11Id)}).status();
+            let tailErr = "";
+            try { await job(${JSON.stringify(a11Id)}).tail(); } catch (e) { tailErr = e.message; }
+            return { summary: st.commandSummary, tailErr };
+          `,
+        },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      const parsedA11 = JSON.parse(rtb3.content[0].text.split("\n\nEffect ledger:")[0]) as { summary: string; tailErr: string };
+      expect(parsedA11.summary).toBe("Shell command");
+      expect(parsedA11.tailErr).toContain("another branch");
+      await treeH.controller.getJobManager().kill(a11Id, "ta3").catch(() => {});
+
+      // A14 regression: top-level acm_graft followed by a sibling toolResult in the same batch still hands off active jobs
+      treeH.pushEntry({ id: "ta4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc4", name: "codemode" }] } });
+      const rt4 = await treeH.codemode.execute(
+        "tc4",
+        { code: `const h = await $("echo A14_TOP_SIBLING && sleep 5").background({ wake: false }); return { id: h.jobId };` },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      const { id: a14Id } = JSON.parse(rt4.content[0].text.split("\n\nEffect ledger:")[0]) as { id: string };
+      treeH.pushEntry({ id: "ttr4", type: "message", message: { role: "toolResult", toolCallId: "tc4", toolName: "codemode", details: rt4.details } });
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttr4"], messageEntryId: "ta4", outcome: "completed", toolResults: [{ isError: false }] });
+
+      treeH.pushEntry({
+        id: "ta5",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "top_graft_1", name: "acm_graft" },
+            { type: "toolCall", id: "sib_bash_1", name: "bash" },
+          ],
+        },
+      });
+      await treeH.emit("tool_execution_end", { toolName: "acm_graft", toolCallId: "top_graft_1", durationMs: 2 });
+      treeH.pushEntry({ id: "ttr5_graft", parentId: "ta5", type: "message", message: { role: "toolResult", toolCallId: "top_graft_1", toolName: "acm_graft", details: { targetId: null } } });
+      treeH.pushEntry({ id: "ttr5_sib", parentId: "ttr5_graft", type: "message", message: { role: "toolResult", toolCallId: "sib_bash_1", toolName: "bash", details: {} } });
+      // branch_summary.fromId points to the trailing sibling toolResult (ttr5_sib), not ttr5_graft
+      treeH.commitGraftToRoot("ttr5_sib", "tbs3", "tpb3");
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttr5_graft", "ttr5_sib"], messageEntryId: "ta5", outcome: "completed", toolResults: [{ isError: false }, { isError: false }] });
+
+      treeH.pushEntry({ id: "ta6", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc6", name: "codemode" }] } });
+      const rt6 = await treeH.codemode.execute(
+        "tc6",
+        {
+          code: `
+            const tail = await job(${JSON.stringify(a14Id)}).tail();
+            const killed = await job(${JSON.stringify(a14Id)}).kill();
+            return { tail, killed: killed.killed };
+          `,
+        },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      expect(rt6.isError, rt6.content[0].text).toBe(false);
+      const parsedA14 = JSON.parse(rt6.content[0].text.split("\n\nEffect ledger:")[0]) as { tail: string; killed: boolean };
+      expect(parsedA14.tail).toContain("A14_TOP_SIBLING");
+      expect(parsedA14.killed).toBe(true);
     } finally {
       await treeH.controller.shutdown();
+    }
+
+    // --- Part 5 (A1 regression): terminal T3 cold-wake job whose cold RPC has not been consumed yet still hands off across acm.graft ---
+    const coldPending = makeExtHarness({ t3ColdWake: true });
+    try {
+      const findPendingExitPath = (jobId: string): string | null => {
+        const jobsRoot = join(dir, "cm-cold", "jobs");
+        if (!existsSync(jobsRoot)) return null;
+        for (const seg of readdirSync(jobsRoot)) {
+          const candidate = join(jobsRoot, seg, jobId, "exit.json");
+          if (existsSync(candidate)) return candidate;
+        }
+        return null;
+      };
+      await coldPending.emit("session_start", { reason: "new" });
+      coldPending.pushEntry({ id: "pu1", type: "message", message: { role: "user", content: [] } });
+      coldPending.pushEntry({ id: "pa1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "pc1", name: "codemode" }] } });
+      const rp1 = await coldPending.codemode.execute(
+        "pc1",
+        { code: `const h = await $("sleep 0.08 && echo A1_PENDING_COLD").background({ wake: true }); return { id: h.jobId };` },
+        undefined,
+        undefined,
+        coldPending.makeCtx(),
+      );
+      const { id: pendingColdId } = JSON.parse(rp1.content[0].text.split("\n\nEffect ledger:")[0]) as { id: string };
+      coldPending.pushEntry({ id: "ptr1", type: "message", message: { role: "toolResult", toolCallId: "pc1", toolName: "codemode", details: rp1.details } });
+      await coldPending.emit("turn_end", { toolResultEntryIds: ["ptr1"], messageEntryId: "pa1", outcome: "completed", toolResults: [{ isError: false }] });
+      // Thread goes idle; job exits while idle so hot watcher yields and drops registeredWakeupJobs entry
+      await coldPending.emit("agent_settled", {});
+      await waitUntil(() => findPendingExitPath(pendingColdId) !== null);
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Before cold-wake RPC arrives, next turn runs acm.graft("root", ...)
+      coldPending.pushEntry({ id: "pa2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "pc2", name: "codemode" }] } });
+      const rp2 = await coldPending.codemode.execute(
+        "pc2",
+        { code: `await acm.graft("root", "graft with pending cold wake"); return "ok";` },
+        undefined,
+        undefined,
+        coldPending.makeCtx(),
+      );
+      coldPending.pushEntry({ id: "ptr2", type: "message", message: { role: "toolResult", toolCallId: "pc2", toolName: "codemode", details: rp2.details } });
+      coldPending.commitGraftToRoot("ptr2", "pbs1", "ppb1");
+      await coldPending.emit("turn_end", { toolResultEntryIds: ["ptr2"], messageEntryId: "pa2", outcome: "completed", toolResults: [{ isError: false }] });
+
+      // Cold-wake RPC now lands on new branch ppb1
+      const [rpcRes] = await coldPending.emit("input", {
+        text: `[pi-codemode:job-done] job=${pendingColdId} status=exited exit_code=0 elapsed=0s`,
+        source: "rpc",
+      });
+      expect(rpcRes).toEqual({ action: "handled" });
+      expect(coldPending.sentMessages.some((m) => m.msg.details?.jobId === pendingColdId && m.msg.content.includes("A1_PENDING_COLD"))).toBe(true);
+      expect(JSON.parse(readFileSync(findPendingExitPath(pendingColdId)!, "utf8")).ownerBranchId).toBe("ppb1");
+    } finally {
+      await coldPending.controller.shutdown();
     }
   });
 });

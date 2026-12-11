@@ -2874,10 +2874,19 @@ export class CellRunner {
             this.deps.branchAncestorIds,
           );
           const quietJob = isQuietJob(jobId);
+          const ownedByBranch = this.deps.jobManager.isJobOwnedByBranch(
+            jobId,
+            this.deps.branchId,
+            this.deps.branchAncestorIds,
+          );
           if (waitRes.outcome !== "finished") {
-            this.deps.onJobWatchForWakeup?.(jobId, quietJob ? { quiet: true } : undefined);
+            if (ownedByBranch) {
+              this.deps.onJobWatchForWakeup?.(jobId, quietJob ? { quiet: true } : undefined);
+            }
           } else {
-            this.deps.onJobCancelWakeup?.(jobId);
+            if (ownedByBranch) {
+              this.deps.onJobCancelWakeup?.(jobId);
+            }
             const receipt = waitRes.receipt;
             const effectiveLogWrapped = Boolean(
               receipt?.logWrapped ||
