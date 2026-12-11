@@ -1794,11 +1794,8 @@ export function wrapCellSource(
         }
       }
     }
-    for (const ident of hoistedVarIdents) {
-      if (typeof ident.name === "string") bumpDecl(ident.name);
-    }
-
-    // Reuses `topLevelMutated` collected during `walkForKeepScopes`.
+    // Hoisted block `var` writes (initializers and for-in/of) are already tracked in `topLevelMutated`;
+    // uninitialized `{ var x; }` redeclarations do not rebind and must not veto pure-function candidates.
 
     const topShadowedNames = new Set<string>([
       ...Object.keys(existingBindings),
@@ -1921,14 +1918,20 @@ export function wrapCellSource(
 
     for (const cp of pureComputedProps) {
       const pStart = cp.prop.start - PARSE_PREFIX.length;
+      const pEnd = Math.min(jsSource.length, cp.prop.end - PARSE_PREFIX.length);
       const kStart = cp.key.start - PARSE_PREFIX.length;
       const kEnd = cp.key.end - PARSE_PREFIX.length;
       const vStart = cp.value.start - PARSE_PREFIX.length;
       const vEnd = Math.min(jsSource.length, cp.value.end - PARSE_PREFIX.length);
-      if (pStart < 0 || kStart < pStart || kEnd > vStart || vEnd <= vStart) continue;
+      if (pStart < 0 || kStart < pStart || kEnd > vStart || vEnd <= vStart || pEnd < vEnd) continue;
       bodyPatches.addReplace(pStart, kStart, "...__cm_pure_prop((", pStart);
       bodyPatches.addReplace(kEnd, vStart, "),(", kEnd);
-      bodyPatches.pushAfter(vEnd, `),${JSON.stringify(cp.canonicalSource)},"")`, vEnd, false);
+      const closeText = `),${JSON.stringify(cp.canonicalSource)},"")`;
+      if (pEnd > vEnd) {
+        bodyPatches.addReplace(vEnd, pEnd, closeText, vEnd);
+      } else {
+        bodyPatches.pushAfter(vEnd, closeText, vEnd, false);
+      }
     }
   }
 

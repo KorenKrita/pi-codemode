@@ -1565,4 +1565,64 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await rm(dir41, { recursive: true, force: true });
     }
   });
+
+  test("round-2 review regression (A6/A9): parenthesized computed-key pure function property compacts with name and alias preserved", async () => {
+    const vm = new VmClient();
+    try {
+      await vm.ensureStarted();
+      const setup = await vm.runCell({
+        source: `
+          let junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; junk = null;
+          const freshKey = "title";
+          const grouped = { [freshKey]: ((s) => s.trim()), tail: 1 };
+          const alias = grouped.title;
+          return [grouped.title("  Doc  "), grouped.title === alias, grouped.title.name, grouped.tail];
+        `,
+      });
+      expect(setup.ok, setup.error).toBe(true);
+      expect(setup.value).toEqual(["Doc", true, "title", 1]);
+
+      const comp = await vm.compactVm();
+      expect(comp.compacted).toBe(true);
+      expect(comp.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+
+      const after = await vm.runCell({
+        source: `return [grouped.title("  Hi  "), grouped.title === alias, grouped.title.name, grouped.tail];`,
+      });
+      expect(after.ok, after.error).toBe(true);
+      expect(after.value).toEqual(["Hi", true, "title", 1]);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("round-2 review regression (A11): uninitialized block var redeclaration does not veto top-level recursive pure function compaction", async () => {
+    const vm = new VmClient();
+    try {
+      await vm.ensureStarted();
+      const setup = await vm.runCell({
+        source: `
+          let junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; junk = null;
+          function helper(n) { return n <= 1 ? 1 : n * helper(n - 1); }
+          const alias = helper;
+          { var helper; }
+          return [helper(5), helper === alias];
+        `,
+      });
+      expect(setup.ok, setup.error).toBe(true);
+      expect(setup.value).toEqual([120, true]);
+
+      const comp = await vm.compactVm();
+      expect(comp.compacted).toBe(true);
+      expect(comp.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+
+      const after = await vm.runCell({
+        source: `return [helper(5), helper === alias];`,
+      });
+      expect(after.ok, after.error).toBe(true);
+      expect(after.value).toEqual([120, true]);
+    } finally {
+      await vm.dispose();
+    }
+  });
 });

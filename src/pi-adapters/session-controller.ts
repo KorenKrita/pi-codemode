@@ -94,7 +94,7 @@ function sourceMentionsAnyBlocker(source: string, blockers: readonly string[] | 
     if (raw === "_") continue;
     const ident = raw.startsWith("globalThis.") ? raw.slice("globalThis.".length) : raw;
     if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(ident)) {
-      if (new RegExp(`(?<![A-Za-z0-9_$])${ident.replace(/[$]/g, "\\$")}(?![A-Za-z0-9_$])`).test(source)) return true;
+      if (new RegExp(`(?<![\\p{ID_Continue}$_\\u200C\\u200D])${ident.replace(/[$]/g, "\\$")}(?![\\p{ID_Continue}$_\\u200C\\u200D])`, "u").test(source)) return true;
     } else if (raw.startsWith("globalThis[") && source.includes("globalThis")) {
       return true;
     }
