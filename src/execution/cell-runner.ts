@@ -389,7 +389,7 @@ export class CellRunner {
         return;
       }
       const targetKey = detected.compositeNext
-        ? extractContinuationTargetKey(args, detected.compositeNext)
+        ? extractContinuationTargetKey(toolName, args, detected.compositeNext)
         : undefined;
       truncationContinuations.set(id, {
         toolName,
@@ -423,7 +423,7 @@ export class CellRunner {
         }
         if (ident.compositeNext) {
           if (!argRec) continue;
-          if (ident.targetKey !== extractContinuationTargetKey(argRec, ident.compositeNext)) continue;
+          if (ident.targetKey !== extractContinuationTargetKey(toolName, argRec, ident.compositeNext)) continue;
           if (matchesCompositeNextArgs(argRec, ident.compositeNext)) {
             matchedIds.add(prevId);
           }
@@ -4728,6 +4728,7 @@ const CONTINUATION_TARGET_KEYS = [
 ] as const;
 
 function extractContinuationTargetKey(
+  toolName: string,
   args: unknown,
   compositeNext: Record<string, string | number | boolean>,
 ): string {
@@ -4737,8 +4738,13 @@ function extractContinuationTargetKey(
   for (const key of CONTINUATION_TARGET_KEYS) {
     if (key in compositeNext) continue;
     const val = rec[key];
-    if (typeof val === "string" && val.trim()) parts.push(`${key}=${val.trim()}`);
-    else if (typeof val === "number" && Number.isFinite(val)) parts.push(`${key}=${val}`);
+    if (typeof val === "string" && val.trim()) {
+      const trimmed = val.trim();
+      const norm = toolName === "acm_read" && key === "ref" ? trimmed.toUpperCase() : trimmed;
+      parts.push(`${key}=${norm}`);
+    } else if (typeof val === "number" && Number.isFinite(val)) {
+      parts.push(`${key}=${val}`);
+    }
   }
   return parts.join("\0");
 }

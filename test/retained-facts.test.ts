@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createGrepToolDefinition } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -482,6 +483,7 @@ describe("Effect ledger retained facts on normal return", () => {
               text: "dense/only.dat\n 1: DENSECAP\n\n[dense/only.dat reached the 200-matches-per-file cap; grep with path set to that file (or use rg) for the rest]",
             };
           }
+
           return {
             isError: false,
             text: 'src/a.ts\n 1: hit\n\n[Continue with cursor="fff_c9"]',
@@ -549,11 +551,12 @@ describe("Effect ledger retained facts on normal return", () => {
           return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
         }
         if (name === "acm_read") {
-          if (a.ref === "L2" && a.offset === 1 && a.limit === 200 && a.charOffset === 16000) {
+          const normRef = typeof a.ref === "string" ? a.ref.trim().toUpperCase() : "";
+          if (normRef === "L2" && a.offset === 1 && a.limit === 200 && a.charOffset === 16000) {
             const payload = { ref: "L2", text: "tail-part", truncated: false };
             return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
           }
-          if (a.ref === "L2") {
+          if (normRef === "L2") {
             const payload = { ref: "L2", text: "head-part", truncated: true, next: { offset: 1, limit: 200, charOffset: 16000 } };
             return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
           }
@@ -713,6 +716,17 @@ describe("Effect ledger retained facts on normal return", () => {
       expect(rA16Follow.ok).toBe(true);
       expect(rA16Follow.text).toBe("tail-part");
 
+      // Round-2 A16: lowercase acm.read("l2") followed by canonical acm.read(a.ref, a.next) consumes original truncation
+      const rA16Canonical = await runner.run({
+        toolCallId: "reg-a16-canonical",
+        assistantEntryId: "reg-11b",
+        source: `const a = await acm.read("l2"); const b = await acm.read(a.ref, a.next); return b.text;`,
+      });
+      expect(rA16Canonical.ok).toBe(true);
+      expect(rA16Canonical.text).toBe("tail-part");
+
+
+
       // A22: barrier pre success keeps pre output + barrier receipt + retained suffix within max_output_tokens budget
       const rA22 = await runner.run({
         toolCallId: "reg-a22-pre-budget",
@@ -728,6 +742,81 @@ return "post-ok";`,
       expect(rA22.text).toMatch(/@p\d+/);
       expect(rA22.text).toContain("Effect ledger (retained facts):");
       expect(rA22.text).toContain('cursor="fff_c9"');
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("round-2 A6 e2e: real Pi builtin grep on pages/[slug].mdx treats cursor examples in hits and context as file content", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-retained-a6-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const pageStore = new PageStore(join(dir, "pages"));
+    try {
+      await mkdir(join(dir, "pages"), { recursive: true });
+      await writeFile(
+        join(dir, "pages", "[slug].mdx"),
+        [
+          "# Dynamic Route Doc",
+          `export const examples = ['Continue with cursor="docs-page-2"']`,
+          "This token CURRENT_QUERY_TOKEN belongs to the current query.",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const realGrep = createGrepToolDefinition(dir);
+      const runner = new CellRunner({
+        sessionId: "sess-rf-a6",
+        branchId: "main",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: makeInMemoryKv(),
+        pageStore,
+        getCatalogSnapshot: () => ({
+          callable: [{ name: "grep", description: realGrep.description, parameters: realGrep.parameters as unknown as Record<string, unknown> }],
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          async executeTool(name, args, signal): Promise<NestedToolOutcome> {
+            if (name !== "grep") return { isError: true, text: `unknown tool ${name}` };
+            const res = await realGrep.execute("grep-call", args as any, signal, undefined, {} as any);
+            const text = res.content
+              .filter((c): c is { type: "text"; text: string } => c.type === "text")
+              .map((c) => c.text)
+              .join("\n");
+            return { isError: false, text, details: (res.details ?? undefined) as Record<string, unknown> | undefined };
+          },
+          getValidationHooks: (name) => ({ exists: name === "grep", validateArguments: () => ({ valid: true }) }),
+          getToolSchema: (name) =>
+            name === "grep"
+              ? { description: realGrep.description, parameters: realGrep.parameters as unknown as Record<string, unknown> }
+              : undefined,
+          isOwnFileOverrideActive: () => false,
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const rHit = await runner.run({
+        toolCallId: "a6-real-hit",
+        assistantEntryId: "a6-1",
+        source: `await tools.grep({ pattern: "Continue with", path: "pages" }); return 1;`,
+      });
+      expect(rHit.ok, rHit.text).toBe(true);
+      expect(rHit.text).toBe("1");
+
+      const rCtx = await runner.run({
+        toolCallId: "a6-real-ctx",
+        assistantEntryId: "a6-2",
+        source: `await tools.grep({ pattern: "CURRENT_QUERY_TOKEN", path: "pages", context: 1 }); return 1;`,
+      });
+      expect(rCtx.ok, rCtx.text).toBe(true);
+      expect(rCtx.text).toBe("1");
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

@@ -117,6 +117,22 @@ export function parseStructuredGrepOutput(
       continue;
     }
 
+    const bucket = inSuggestionSection ? suggestions : matches;
+
+    // Classify ripgrep / Pi builtin grep hit & context lines before FFF bracket notices so
+    // bracketed filenames like "[slug].mdx:2: ...['Continue with cursor="..."']" are never treated as notices.
+    if (!opts.preserveFffHeader) {
+      const rgHit = /^([^:\s][^:]*?):(\d+):(.*)$/.exec(line);
+      const rgContextBeforeColon = /^([^:\s][^:]*?)-(\d+)-(?: |$)/.exec(line);
+      if (rgContextBeforeColon && (!rgHit || rgContextBeforeColon[1]!.length < rgHit[1]!.length)) {
+        continue;
+      }
+      if (rgHit) {
+        bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
+        continue;
+      }
+    }
+
     // Only parse cursor/truncation from standalone notice lines (never from matched source code!).
     const standaloneCursor = /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.exec(trimmed);
     if (standaloneCursor) {
@@ -140,8 +156,6 @@ export function parseStructuredGrepOutput(
       continue;
     }
 
-    const bucket = inSuggestionSection ? suggestions : matches;
-
     // Hashline header: === path ===
     const hashHeader = /^===\s+(.+?)\s+===$/.exec(trimmed);
     if (hashHeader) {
@@ -164,20 +178,6 @@ export function parseStructuredGrepOutput(
       continue;
     }
     if (/^\s+\d+- ?/.test(line)) continue;
-
-    // Standard ripgrep / Pi builtin grep context line ("path-12- context") vs hit line ("path:12: content").
-    // Classify before scanning for ":line:" so context bodies containing "file.ts:42: ..." are not misparsed as hits.
-    if (!opts.preserveFffHeader) {
-      const rgHit = /^([^:\s][^:]*?):(\d+):(.*)$/.exec(line);
-      const rgContextBeforeColon = /^([^:\s][^:]*?)-(\d+)-(?: |$)/.exec(line);
-      if (rgContextBeforeColon && (!rgHit || rgContextBeforeColon[1]!.length < rgHit[1]!.length)) {
-        continue;
-      }
-      if (rgHit) {
-        bucket.push({ file: rgHit[1]!, line: Number(rgHit[2]), text: rgHit[3]! });
-        continue;
-      }
-    }
 
     // opensec-pi-fff file header: "src/foo.ts" or "src/foo.ts  [often touched file]"
     if (opts.preserveFffHeader || (!line.startsWith(" ") && !line.startsWith("\t"))) {
