@@ -1534,6 +1534,20 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
         cell.settled = true;
         activeCell = null;
+        let hasOtherPendingCalls = false;
+        if (cmd.reason === "wait_for_seal") {
+          hasOtherPendingCalls = cell.pendingCalls.size > 1;
+        } else {
+          for (const callId of cell.pendingCalls.keys()) {
+            if (callId !== cell.awaitingTerminalSealCallId) {
+              hasOtherPendingCalls = true;
+              break;
+            }
+          }
+        }
+        if (hasOtherPendingCalls) {
+          lastCellHadUnsettledHostCalls = true;
+        }
         clearPendingCellHandles(cell);
 
         // Terminal control & waitFor seal: explicitly publish initialized bindings (SPEC §1.2.3 & §6.2.2)
@@ -1553,6 +1567,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vmDisposed: false,
           exitedEarly: false,
           sealed: true,
+          ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
           ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
         });
         respond(cmd.reqId, true, { sealed: true, reason: cmd.reason });
@@ -1576,6 +1591,12 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
         cell.settled = true;
         activeCell = null;
+        for (const callId of cell.pendingCalls.keys()) {
+          if (callId !== cmd.callId) {
+            lastCellHadUnsettledHostCalls = true;
+            break;
+          }
+        }
         clearPendingCellHandles(cell);
         const abortDiscarded = collectDiscardedBindings(vm, cell.declaredNames);
         safeDeletePublish(vm);
@@ -1596,6 +1617,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vmDisposed: false,
           exitedEarly: false,
           sealed: true,
+          ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
           ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
         });
         respond(cmd.reqId, true, { aborted: true });
@@ -1809,7 +1831,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         if (activeCell) throw new Error("Cannot import portable data while cell is active");
         guestDirtySinceLastSample = true;
         const rawRes = vm
-          .evalCode(`globalThis.__cm_import_portable_json(${JSON.stringify(cmd.payloadJson)})`)
+          .evalCode(`globalThis.__cm_import_portable_json(${JSON.stringify(cmd.payloadJson)}, false)`)
           .consume((h) => h.toString());
         const parsed = JSON.parse(rawRes) as { imported: string[] };
         respond(cmd.reqId, true, {
@@ -1940,7 +1962,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           }
           try {
             nextVm
-              .evalCode("(() => { const s = globalThis.__cm_tmp_compact; delete globalThis.__cm_tmp_compact; return globalThis.__cm_import_portable_json(s); })()")
+              .evalCode("(() => { const s = globalThis.__cm_tmp_compact; delete globalThis.__cm_tmp_compact; return globalThis.__cm_import_portable_json(s, true); })()")
               .dispose();
           } finally {
             try {

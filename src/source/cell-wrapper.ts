@@ -514,7 +514,30 @@ export function wrapCellSource(
     }
   };
 
-  const walkForKeepScopes = (node: AcornNode | null | undefined, nestedStack: Set<string>[]): void => {
+  const topLevelMutated = new Set<string>();
+  const markTopWrite = (pat: AcornNode | null | undefined, writeShadowStack: Set<string>[]): void => {
+    const ids: AcornNode[] = [];
+    collectPatternIdentifiers(pat, ids);
+    for (const id of ids) {
+      if (typeof id.name !== "string") continue;
+      let shadowed = false;
+      for (let i = writeShadowStack.length - 1; i >= 0; i--) {
+        if (writeShadowStack[i]!.has(id.name)) {
+          shadowed = true;
+          break;
+        }
+      }
+      if (!shadowed) topLevelMutated.add(id.name);
+    }
+  };
+
+  const walkForKeepScopes = (
+    node: AcornNode | null | undefined,
+    nestedStack: Set<string>[],
+    writeShadowStack: Set<string>[],
+    inFunction: boolean,
+    isDirectTopStmt: boolean,
+  ): void => {
     if (!node || typeof node !== "object") return;
     if (
       node.type === "CallExpression" &&
@@ -525,33 +548,69 @@ export function wrapCellSource(
       recordKeepCallAt(node, nestedStack);
     }
 
+    // Track writes to top-level bindings (including nested block `var` initializers/loops)
+    // while ignoring writes to shadowed inner-scope bindings.
+    if (node.type === "AssignmentExpression") {
+      markTopWrite(node.left as AcornNode, writeShadowStack);
+    } else if (node.type === "UpdateExpression") {
+      markTopWrite(node.argument as AcornNode, writeShadowStack);
+    } else if (node.type === "VariableDeclaration" && node.kind === "var" && !inFunction && !isDirectTopStmt) {
+      for (const decl of (node.declarations as AcornNode[]) ?? []) {
+        if (decl.init) markTopWrite(decl.id as AcornNode, writeShadowStack);
+      }
+    }
+
     let pushed: Set<string> | null = null;
+    let pushedWrite: Set<string> | null = null;
+    let nextInFunction = inFunction;
     if (node.type === "BlockStatement") {
       pushed = new Set<string>();
       collectDirectScopeDecls((node.body as AcornNode[]) ?? [], pushed);
+      pushedWrite = new Set<string>();
+      collectDirectScopeDecls((node.body as AcornNode[]) ?? [], pushedWrite, true);
     } else if (
       node.type === "FunctionDeclaration" ||
       node.type === "FunctionExpression" ||
       node.type === "ArrowFunctionExpression"
     ) {
+      nextInFunction = true;
       pushed = new Set<string>();
+      pushedWrite = new Set<string>();
       if (node.id && typeof (node.id as AcornNode).name === "string") {
-        pushed.add((node.id as AcornNode).name as string);
+        const fnName = (node.id as AcornNode).name as string;
+        pushed.add(fnName);
+        if (node.type === "FunctionExpression") pushedWrite.add(fnName);
       }
       for (const p of (node.params as AcornNode[]) ?? []) {
         const ids: AcornNode[] = [];
         collectPatternIdentifiers(p, ids);
-        for (const id of ids) if (typeof id.name === "string") pushed.add(id.name);
+        for (const id of ids) {
+          if (typeof id.name === "string") {
+            pushed.add(id.name);
+            pushedWrite.add(id.name);
+          }
+        }
       }
       if (node.body && (node.body as AcornNode).type === "BlockStatement") {
-        collectDirectScopeDecls(((node.body as AcornNode).body as AcornNode[]) ?? [], pushed);
+        const bodyStmts = ((node.body as AcornNode).body as AcornNode[]) ?? [];
+        collectDirectScopeDecls(bodyStmts, pushed);
+        collectDirectScopeDecls(bodyStmts, pushedWrite);
+        const fnHoisted: AcornNode[] = [];
+        for (const bs of bodyStmts) if (bs.type !== "VariableDeclaration") collectHoistedVars(bs, fnHoisted);
+        for (const h of fnHoisted) if (typeof h.name === "string") pushedWrite.add(h.name);
       }
     } else if (node.type === "CatchClause") {
       pushed = new Set<string>();
+      pushedWrite = new Set<string>();
       if (node.param) {
         const ids: AcornNode[] = [];
         collectPatternIdentifiers(node.param as AcornNode, ids);
-        for (const id of ids) if (typeof id.name === "string") pushed.add(id.name);
+        for (const id of ids) {
+          if (typeof id.name === "string") {
+            pushed.add(id.name);
+            pushedWrite.add(id.name);
+          }
+        }
       }
     } else if (
       node.type === "ForStatement" ||
@@ -559,32 +618,61 @@ export function wrapCellSource(
       node.type === "ForOfStatement"
     ) {
       pushed = new Set<string>();
+      pushedWrite = new Set<string>();
       const initNode = (node.init ?? node.left) as AcornNode | undefined;
       if (initNode && initNode.type === "VariableDeclaration") {
         collectDirectScopeDecls([initNode], pushed);
+        if (initNode.kind !== "var") collectDirectScopeDecls([initNode], pushedWrite, true);
       }
+      if (node.type === "ForInStatement" || node.type === "ForOfStatement") {
+        const left = node.left as AcornNode | undefined;
+        if (left?.type === "VariableDeclaration") {
+          if (left.kind === "var" && !inFunction) {
+            for (const d of (left.declarations as AcornNode[]) ?? []) markTopWrite(d.id as AcornNode, writeShadowStack);
+          }
+        } else if (left) {
+          markTopWrite(left, writeShadowStack);
+        }
+      }
+    } else if (node.type === "SwitchStatement") {
+      pushedWrite = new Set<string>();
+      for (const c of (node.cases as AcornNode[]) ?? []) {
+        collectDirectScopeDecls((c.consequent as AcornNode[]) ?? [], pushedWrite, true);
+      }
+    } else if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
+      if (node.id && typeof (node.id as AcornNode).name === "string") {
+        pushedWrite = new Set<string>([String((node.id as AcornNode).name)]);
+      }
+    } else if (node.type === "StaticBlock") {
+      nextInFunction = true;
+      pushedWrite = new Set<string>();
+      collectDirectScopeDecls((node.body as AcornNode[]) ?? [], pushedWrite);
     }
 
     if (pushed) {
       for (const n of pushed) allCellNestedDecls.add(n);
       nestedStack.push(pushed);
     }
+    if (pushedWrite) writeShadowStack.push(pushedWrite);
     try {
       for (const [k, v] of Object.entries(node)) {
         if (k === "loc" || k === "start" || k === "end") continue;
         if (Array.isArray(v)) {
           for (const item of v) {
-            if (item && typeof item === "object" && "type" in item) walkForKeepScopes(item as AcornNode, nestedStack);
+            if (item && typeof item === "object" && "type" in item) {
+              walkForKeepScopes(item as AcornNode, nestedStack, writeShadowStack, nextInFunction, false);
+            }
           }
         } else if (v && typeof v === "object" && "type" in v) {
-          walkForKeepScopes(v as AcornNode, nestedStack);
+          walkForKeepScopes(v as AcornNode, nestedStack, writeShadowStack, nextInFunction, false);
         }
       }
     } finally {
       if (pushed) nestedStack.pop();
+      if (pushedWrite) writeShadowStack.pop();
     }
   };
-  for (const stmt of userStmts) walkForKeepScopes(stmt, []);
+  for (const stmt of userStmts) walkForKeepScopes(stmt, [], [], false, true);
 
   const allNestedSorted = Array.from(allCellNestedDecls).sort();
   const keepCallShadows = {
@@ -1689,6 +1777,7 @@ export function wrapCellSource(
   // compaction and portable export can safely recompile them in a fresh VM.
   const pureFnDecls = new Map<AcornNode, { canonicalSource: string; name: string; selfName: string }>();
   const pureExprNodes: Array<{ node: AcornNode; canonicalSource: string; inferredName: string; selfName: string }> = [];
+  const pureComputedProps: Array<{ prop: AcornNode; key: AcornNode; value: AcornNode; canonicalSource: string }> = [];
   {
     const topDeclCounts = new Map<string, number>();
     const bumpDecl = (name: string) => topDeclCounts.set(name, (topDeclCounts.get(name) ?? 0) + 1);
@@ -1705,6 +1794,11 @@ export function wrapCellSource(
         }
       }
     }
+    for (const ident of hoistedVarIdents) {
+      if (typeof ident.name === "string") bumpDecl(ident.name);
+    }
+
+    // Reuses `topLevelMutated` collected during `walkForKeepScopes`.
 
     const topShadowedNames = new Set<string>([
       ...Object.keys(existingBindings),
@@ -1736,7 +1830,7 @@ export function wrapCellSource(
     for (const stmt of userStmts) {
       if (stmt.type === "FunctionDeclaration" && stmt.id && typeof (stmt.id as AcornNode).name === "string") {
         const name = String((stmt.id as AcornNode).name);
-        if (!declaredMap.has(name) || topDeclCounts.get(name) !== 1 || mutatedNames.has(name)) continue;
+        if (!declaredMap.has(name) || topDeclCounts.get(name) !== 1 || topLevelMutated.has(name)) continue;
         const s = stmt.start - PARSE_PREFIX.length;
         const e = Math.min(jsSource.length, stmt.end - PARSE_PREFIX.length);
         if (s < 0 || e <= s) continue;
@@ -1756,19 +1850,43 @@ export function wrapCellSource(
           if (!idNode || idNode.type !== "Identifier" || typeof idNode.name !== "string" || !initNode) continue;
           const name = idNode.name;
           if (initNode.type === "FunctionExpression" || initNode.type === "ArrowFunctionExpression") {
-            const canSelf = declaredMap.has(name) && topDeclCounts.get(name) === 1 && !mutatedNames.has(name);
+            const canSelf = declaredMap.has(name) && topDeclCounts.get(name) === 1 && !topLevelMutated.has(name);
             tryRecordPureExpr(initNode, name, canSelf ? name : undefined);
           } else if (initNode.type === "ObjectExpression") {
             for (const prop of (initNode.properties as AcornNode[]) ?? []) {
-              if (prop.type !== "Property" || prop.kind !== "init" || prop.method || prop.computed) continue;
+              if (prop.type !== "Property" || prop.kind !== "init" || prop.method) continue;
+              const valNode = prop.value as AcornNode | undefined;
+              if (prop.computed) {
+                if (!valNode || (valNode.type !== "FunctionExpression" && valNode.type !== "ArrowFunctionExpression")) continue;
+                const vs = valNode.start - PARSE_PREFIX.length;
+                const ve = Math.min(jsSource.length, valNode.end - PARSE_PREFIX.length);
+                if (vs < 0 || ve <= vs) continue;
+                const rawSrc = jsSource.slice(vs, ve);
+                const res = analyzePureTopLevelFunction(valNode, rawSrc, {
+                  shadowedNames: topShadowedNames,
+                  ...(allowedGlobals ? { allowedGlobals } : {}),
+                });
+                if (res.ok) {
+                  pureComputedProps.push({
+                    prop,
+                    key: prop.key as AcornNode,
+                    value: valNode,
+                    canonicalSource: res.canonicalSource,
+                  });
+                }
+                continue;
+              }
               const keyNode = prop.key as AcornNode | undefined;
               const propName =
                 keyNode?.type === "Identifier" && typeof keyNode.name === "string"
                   ? keyNode.name
-                  : keyNode?.type === "Literal" && typeof keyNode.value === "string"
-                    ? keyNode.value
+                  : keyNode?.type === "Literal" &&
+                      (typeof keyNode.value === "string" ||
+                        typeof keyNode.value === "number" ||
+                        typeof keyNode.value === "bigint")
+                    ? String(keyNode.value)
                     : "";
-              tryRecordPureExpr(prop.value as AcornNode | undefined, propName);
+              tryRecordPureExpr(valNode, propName);
             }
           } else if (initNode.type === "ArrayExpression") {
             for (const el of (initNode.elements as Array<AcornNode | null>) ?? []) {
@@ -1799,6 +1917,18 @@ export function wrapCellSource(
         e,
         false,
       );
+    }
+
+    for (const cp of pureComputedProps) {
+      const pStart = cp.prop.start - PARSE_PREFIX.length;
+      const kStart = cp.key.start - PARSE_PREFIX.length;
+      const kEnd = cp.key.end - PARSE_PREFIX.length;
+      const vStart = cp.value.start - PARSE_PREFIX.length;
+      const vEnd = Math.min(jsSource.length, cp.value.end - PARSE_PREFIX.length);
+      if (pStart < 0 || kStart < pStart || kEnd > vStart || vEnd <= vStart) continue;
+      bodyPatches.addReplace(pStart, kStart, "...__cm_pure_prop((", pStart);
+      bodyPatches.addReplace(kEnd, vStart, "),(", kEnd);
+      bodyPatches.pushAfter(vEnd, `),${JSON.stringify(cp.canonicalSource)},"")`, vEnd, false);
     }
   }
 
@@ -1916,11 +2046,11 @@ export function wrapCellSource(
     : "";
   const snapshotBody = `__cm_pre = new Map(); ${snapshotPreStmts.join(" ")} ${rehoistPostFns}`;
   const headerParams = barrierAware
-    ? "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_pure, __cm_new_scope, __cm_tail_await, __cm_tail_return)"
-    : "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_pure)";
+    ? "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_pure, __cm_pure_prop, __cm_new_scope, __cm_tail_await, __cm_tail_return)"
+    : "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_pure, __cm_pure_prop)";
   const headerArgs = barrierAware
-    ? "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_pure || ((f) => f), globalThis.__cm_new_scope, globalThis.__cm_tail_await, globalThis.__cm_tail_return"
-    : "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_pure || ((f) => f)";
+    ? "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_pure || ((f) => f), globalThis.__cm_pure_prop || ((k, f) => ({ [k]: f })), globalThis.__cm_new_scope, globalThis.__cm_tail_await, globalThis.__cm_tail_return"
+    : "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_pure || ((f) => f), globalThis.__cm_pure_prop || ((k, f) => ({ [k]: f }))";
   const nonRewrittenPureDeclStmts: string[] = [];
   for (const [fnStmt, info] of pureFnDecls) {
     if (!rewrittenFnStmtIndex.has(fnStmt)) {

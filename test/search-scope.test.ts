@@ -383,6 +383,20 @@ test("external FFF find and grep silently filter out-of-scope sibling and deeper
       matches: [{ file: topFile, line: 1, text: "  needle top" }],
       truncated: false,
     });
+    // A10: external structured grep raw (explicit includeRaw or context-implied) filters out-of-scope file blocks while preserving original in-scope preview text
+    expect(value(await f.cell(`await grep("needle", {path:${shallowGlob}, structured:true, includeRaw:true})`))).toEqual({
+      matches: [{ file: topFile, line: 1, text: "  needle top" }],
+      truncated: false,
+      raw: "top.ts\n 1: needle top",
+    });
+    f.reply = (name) => name === "grep"
+      ? fff("nested/deep.ts\n 1- out before\n 2: needle deep\n 3- out after\n\ntop.ts\n 1: needle top")
+      : undefined;
+    expect(value(await f.cell(`await grep("needle", {path:${shallowGlob}, structured:true, context:1})`))).toEqual({
+      matches: [{ file: topFile, line: 1, text: "  needle top" }],
+      truncated: false,
+      raw: "top.ts\n 1: needle top",
+    });
 
     // 3. All hits out of scope yields empty results / "No matches found" cleanly
     f.reply = (name) => name === "find"

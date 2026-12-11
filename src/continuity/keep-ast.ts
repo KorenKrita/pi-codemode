@@ -325,7 +325,17 @@ export function analyzePureTopLevelFunction(
         if (node.type === "ClassDeclaration") bind(node.id as Ast, current, current, hasOwnThis, classDepth);
         bind(node.id as Ast | null, inner, inner, hasOwnThis, classDepth);
         walk(node.superClass as Ast, inner, hasOwnThis, classDepth);
-        walk(node.body as Ast, inner, true, classDepth + 1);
+        const classBody = node.body as Ast | undefined;
+        for (const el of (classBody?.body as Ast[] | undefined) ?? []) {
+          if (el.type === "MethodDefinition" || el.type === "PropertyDefinition") {
+            if (el.computed) walk(el.key as Ast, inner, hasOwnThis, classDepth);
+            walk(el.value as Ast, inner, true, classDepth + 1);
+          } else if (el.type === "StaticBlock") {
+            walk(el, inner, true, classDepth + 1);
+          } else {
+            walk(el, inner, hasOwnThis, classDepth);
+          }
+        }
         return;
       }
       case "BlockStatement":

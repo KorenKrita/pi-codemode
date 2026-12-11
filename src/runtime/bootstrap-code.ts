@@ -310,6 +310,10 @@ export const PRELUDE_SOURCE = `
       const protoPropObj = hasProtoProp && protoDesc && "value" in protoDesc ? protoDesc.value : null;
       const expectedProtoParent =
         protoPropObj && typeof protoPropObj === "object" ? nativeGetPrototypeOf(protoPropObj) : null;
+      const expectedProtoKeyCount =
+        hasProtoProp && protoPropObj && typeof protoPropObj === "object"
+          ? nativeReflectOwnKeys(protoPropObj).length
+          : 0;
       pureFnMeta.set(fn, {
         src,
         selfName: typeof selfName === "string" && selfName ? selfName : "",
@@ -328,9 +332,33 @@ export const PRELUDE_SOURCE = `
         protoPropC: Boolean(protoDesc?.configurable),
         protoPropObj,
         expectedProtoParent,
+        expectedProtoKeyCount,
       });
     } catch {}
     return fn;
+  };
+  const recordComputedPureProp = (key, fn, src, selfName) => {
+    const holder = { [key]: fn };
+    const propKey = nativeReflectOwnKeys(holder)[0];
+    if (typeof fn === "function") {
+      try {
+        const curName = nativeGetOwnPropertyDescriptor(fn, "name");
+        if (curName && "value" in curName && curName.value === "" && curName.configurable) {
+          const inferred =
+            typeof propKey === "symbol"
+              ? (propKey.description === undefined ? "" : "[" + propKey.description + "]")
+              : String(propKey);
+          nativeObjectDefineProperty(fn, "name", {
+            value: inferred,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      } catch {}
+      recordPureFn(fn, src, selfName, "");
+    }
+    return holder;
   };
   const isPureFnIntact = (fn, fm) => {
     if (nativeGetPrototypeOf(fn) !== fm.proto) return false;
@@ -372,19 +400,22 @@ export const PRELUDE_SOURCE = `
       if (nativeGetPrototypeOf(pObj) !== fm.expectedProtoParent) return false;
       if (!nativeObjectIsExtensible(pObj)) return false;
       const pKeys = nativeReflectOwnKeys(pObj);
-      if (pKeys.length === 1) {
-        if (pKeys[0] !== "constructor") return false;
+      if (fm.expectedProtoKeyCount === 1) {
+        if (pKeys.length !== 1 || pKeys[0] !== "constructor") return false;
         const cDesc = nativeGetOwnPropertyDescriptor(pObj, "constructor");
         if (!cDesc || !("value" in cDesc) || cDesc.value !== fn || !cDesc.writable || cDesc.enumerable || !cDesc.configurable) {
           return false;
         }
-      } else if (pKeys.length !== 0) {
+      } else if (fm.expectedProtoKeyCount === 0) {
+        if (pKeys.length !== 0) return false;
+      } else {
         return false;
       }
     }
     return true;
   };
   defineLocked(globalThis, "__cm_pure", recordPureFn, false);
+  defineLocked(globalThis, "__cm_pure_prop", recordComputedPureProp, false);
   const nativeArrayProto = Array.prototype;
   const nativeDateProto = Date.prototype;
   const nativeRegExpProto = RegExp.prototype;
@@ -1097,12 +1128,14 @@ export const PRELUDE_SOURCE = `
     return obj;
   };
 
-  const createGraphDecoder = (nodes, buffers) => {
+  const FAILED_NODE = Symbol("failed_node");
+  const createGraphDecoder = (nodes, buffers, strict = true) => {
     const decodedBuffers = new Array(buffers.length);
     for (let i = 0; i < buffers.length; i++) {
       decodedBuffers[i] = decodeU8B64(buffers[i]).buffer;
     }
     const decodedNodes = new Array(nodes.length);
+    const failedNodes = new Set();
     // Pass 1: pre-allocate all containers so cycles & shared refs resolve cleanly.
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
@@ -1115,17 +1148,23 @@ export const PRELUDE_SOURCE = `
           decodedNodes[i] = {};
           break;
         case "fn": {
-          if (typeof n.s !== "string" || !n.s || typeof globalThis.__cm_compile_pure !== "function") {
-            throw new Error("Cannot restore pure function node");
+          try {
+            if (typeof n.s !== "string" || !n.s || typeof globalThis.__cm_compile_pure !== "function") {
+              throw new Error("Cannot restore pure function node");
+            }
+            const fnName = typeof n.n === "string" ? n.n : "";
+            const fnSelf = typeof n.sn === "string" ? n.sn : "";
+            const compiled = globalThis.__cm_compile_pure(n.s, fnName, fnSelf);
+            if (typeof compiled !== "function") {
+              throw new Error("Pure function recompilation did not return a function");
+            }
+            recordPureFn(compiled, n.s, fnSelf, fnName);
+            decodedNodes[i] = compiled;
+          } catch (err) {
+            if (strict) throw err;
+            failedNodes.add(i);
+            decodedNodes[i] = FAILED_NODE;
           }
-          const fnName = typeof n.n === "string" ? n.n : "";
-          const fnSelf = typeof n.sn === "string" ? n.sn : "";
-          const compiled = globalThis.__cm_compile_pure(n.s, fnName, fnSelf);
-          if (typeof compiled !== "function") {
-            throw new Error("Pure function recompilation did not return a function");
-          }
-          recordPureFn(compiled, n.s, fnSelf, fnName);
-          decodedNodes[i] = compiled;
           break;
         }
         case "arr":
@@ -1166,6 +1205,39 @@ export const PRELUDE_SOURCE = `
       }
     }
 
+    if (failedNodes.size > 0) {
+      const valIsFailed = (v) =>
+        v !== null &&
+        typeof v === "object" &&
+        nativeObjectHasOwn(v, PORTABLE_TAG) &&
+        v[PORTABLE_TAG] === "ref" &&
+        failedNodes.has(v.id);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let i = 0; i < nodes.length; i++) {
+          if (failedNodes.has(i)) continue;
+          const n = nodes[i];
+          let tainted = false;
+          if (n.t === "obj" || n.t === "job") {
+            for (let j = 0; j < n.e.length; j++) if (valIsFailed(n.e[j][1])) { tainted = true; break; }
+          } else if (n.t === "arr" || n.t === "set") {
+            for (let j = 0; j < n.v.length; j++) if (valIsFailed(n.v[j])) { tainted = true; break; }
+          } else if (n.t === "map") {
+            for (let j = 0; j < n.e.length; j++) if (valIsFailed(n.e[j][0]) || valIsFailed(n.e[j][1])) { tainted = true; break; }
+          } else if (n.t === "err") {
+            for (let j = 0; j < n.std.length; j++) if (valIsFailed(n.std[j][1])) { tainted = true; break; }
+            if (!tainted) for (let j = 0; j < n.p.length; j++) if (valIsFailed(n.p[j][1])) { tainted = true; break; }
+          }
+          if (tainted) {
+            failedNodes.add(i);
+            decodedNodes[i] = FAILED_NODE;
+            changed = true;
+          }
+        }
+      }
+    }
+
     const resolve = (val) => {
       if (val === null || typeof val !== "object") return val;
       if (nativeObjectHasOwn(val, PORTABLE_TAG)) {
@@ -1180,6 +1252,7 @@ export const PRELUDE_SOURCE = `
 
     // Pass 2: populate containers.
     for (let i = 0; i < nodes.length; i++) {
+      if (failedNodes.has(i)) continue;
       const n = nodes[i];
       const target = decodedNodes[i];
       if (n.t === "obj" || n.t === "job") {
@@ -1239,6 +1312,7 @@ export const PRELUDE_SOURCE = `
 
     // Pass 3: apply non-extensibility after all cyclic properties are populated.
     for (let i = 0; i < nodes.length; i++) {
+      if (failedNodes.has(i)) continue;
       if ((nodes[i].t === "obj" || nodes[i].t === "job") && nodes[i].ne) {
         nativeObjectPreventExtensions(decodedNodes[i]);
       }
@@ -1446,7 +1520,7 @@ export const PRELUDE_SOURCE = `
     return safeJsonStringify(inv);
   }, false);
 
-  defineLocked(globalThis, "__cm_import_portable_json", (jsonStr) => {
+  defineLocked(globalThis, "__cm_import_portable_json", (jsonStr, strict = false) => {
     const parsed = nativeJsonParse(String(jsonStr));
     jsonStr = "";
     if (!parsed || (parsed.v !== 1 && parsed.v !== 2) || !nativeIsArray(parsed.entries)) {
@@ -1473,14 +1547,16 @@ export const PRELUDE_SOURCE = `
     if (!nativeIsArray(parsed.nodes) || !nativeIsArray(parsed.buffers)) {
       throw new Error("Invalid portable v2 state payload");
     }
-    const resolve = createGraphDecoder(parsed.nodes, parsed.buffers);
+    const resolve = createGraphDecoder(parsed.nodes, parsed.buffers, Boolean(strict));
     for (const item of parsed.entries) {
       if (!item || typeof item.name !== "string" || !item.name || item.name.startsWith("__")) continue;
       if (nativeObjectHasOwn(keptBindings, item.name) || nativeObjectHasOwn(meta, item.name)) continue;
       if (typeof globalsMap === "object" && nativeObjectHasOwn(globalsMap, item.name)) continue;
       if (!VALID_KINDS.has(item.kind)) continue;
       try {
-        ns[item.name] = resolve(item.v);
+        const val = resolve(item.v);
+        if (val === FAILED_NODE) continue;
+        ns[item.name] = val;
         meta[item.name] = item.kind;
         imported.push(item.name);
       } catch {
@@ -1488,7 +1564,8 @@ export const PRELUDE_SOURCE = `
       }
     }
     if (parsed.hasLastResult === true) {
-      lastResult = resolve(parsed.lastResult);
+      const lr = resolve(parsed.lastResult);
+      if (lr !== FAILED_NODE) lastResult = lr;
     }
     if (nativeIsArray(parsed.globals)) {
       for (const g of parsed.globals) {
@@ -1500,12 +1577,14 @@ export const PRELUDE_SOURCE = `
         ) {
           continue;
         }
+        const gv = resolve(g.v);
+        if (gv === FAILED_NODE) continue;
         if (nativeObjectHasOwn(keptGlobals, g.name)) {
           delete globalThis[g.name];
           delete keptGlobals[g.name];
         }
         nativeObjectDefineProperty(globalThis, g.name, {
-          value: resolve(g.v),
+          value: gv,
           writable: Boolean(g.w),
           enumerable: Boolean(g.e),
           configurable: Boolean(g.c),

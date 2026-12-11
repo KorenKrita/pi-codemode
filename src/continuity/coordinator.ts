@@ -43,6 +43,8 @@ export interface InitializeContinuityOptions {
   createVm?: () => VmClient;
   /** Skip snapshot restoration (used by forget.all() VM rebuilds to start a clean heap with Track A helpers). */
   skipSnapshotRestore?: boolean;
+  /** Active adapter globals to sync onto a fresh VM before importing portable data. */
+  adapterGlobals?: Parameters<VmClient["setAdapterGlobals"]>[0];
 }
 
 export interface ReusableCheckpoint {
@@ -218,6 +220,9 @@ export class ContinuityCoordinator {
         }
       }
       const installed = await installTrackAIntoVm(vm, branch, personal.helpers);
+      if (options.adapterGlobals) {
+        await vm.setAdapterGlobals(options.adapterGlobals);
+      }
       const quarantined: ContinuityQuarantine[] = [...personal.quarantined, ...installed.quarantined];
       const quarantinedBranchNames = new Set(
         installed.quarantined.filter((item) => item.track === "branch").map((item) => item.name),

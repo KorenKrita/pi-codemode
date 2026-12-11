@@ -1374,4 +1374,195 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
     expect(validatePureFunctionSource("(n) => n <= 1 ? 1 : n * fact(n - 1)", "fact").ok).toBe(true);
     expect(validatePureFunctionSource("(x) => x", "123bad").ok).toBe(false);
   });
+
+  test("review regressions (A24, A28, A31, A33, A38, A41): $-prefixed blocker bypass, computed-key pure props, block var rebind, class computed key this, deleted prototype.constructor, and cold-start adapter/best-effort portable import", async () => {
+    // A24: $-prefixed blocker name triggers in-place compaction retry bypass
+    const dir24 = await mkdtemp(join(tmpdir(), "pi-cm-rev-a24-"));
+    try {
+      const h24 = createHarness(dir24, { codemode: { snapshots: "off", baseDir: join(dir24, "cm"), jobRunDir: join(dir24, "run") } });
+      const ctrl24 = new SessionController(h24.pi, h24.config, { keyStore: makeMemKeyStore() });
+      const ctx24 = h24.makeCtx();
+      try {
+        const r1 = await ctrl24.executeCodemodeCall(
+          "a24-1",
+          `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+           let secret = 1;
+           const $box = { payload: () => ++secret };
+           return 1;`,
+          undefined,
+          ctx24,
+        );
+        expect(r1.ok, r1.text).toBe(true);
+        expect(r1.cellExec!.memoryStats.linearMemoryBytes).toBeGreaterThan(32 * 1024 * 1024);
+
+        const r2 = await ctrl24.executeCodemodeCall("a24-2", `$box.payload = 9; return $box.payload;`, undefined, ctx24);
+        expect(r2.ok, r2.text).toBe(true);
+        expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+      } finally {
+        await ctrl24.shutdown();
+      }
+    } finally {
+      await rm(dir24, { recursive: true, force: true });
+    }
+
+    // A28 + A31 + A33 + A38 on VmClient
+    const vm = new VmClient();
+    try {
+      // A28: computed property key with pure arrow evaluates key once, preserves .name, and compacts
+      // A31 (positive): inner local write to same name does not block top-level pure helper
+      const r28 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          let keyEvals = 0;
+          const column = "title";
+          const normalizers = { [(keyEvals++, column)]: (s) => s.trim() };
+          function helper(x) { return x + 1; }
+          function other() { let helper = 0; helper = 99; return helper; }
+          return { keyEvals, fnName: normalizers.title.name, val: normalizers.title(" hi ") };
+        `,
+      });
+      expect(r28.ok, r28.error).toBe(true);
+      expect(r28.value).toEqual({ keyEvals: 1, fnName: "title", val: "hi" });
+      const c28 = await vm.compactVm();
+      expect(c28.compacted, JSON.stringify(c28)).toBe(true);
+      const after28 = await vm.runCell({
+        source: `return [normalizers.title(" ok "), normalizers.title.name, helper(4), other()];`,
+      });
+      expect(after28.ok, after28.error).toBe(true);
+      expect(after28.value).toEqual(["ok", "title", 5, 99]);
+
+      // A31: nested block `var` rebinding of a recursive function must stay unportable
+      const r31 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          var flatten = (x) => (Array.isArray(x) ? flatten(x[0]) : x);
+          const savedFlatten = flatten;
+          if (true) { var flatten = (x) => x; }
+          return savedFlatten([[1]]);
+        `,
+      });
+      expect(r31.ok, r31.error).toBe(true);
+      expect(r31.value).toEqual([1]);
+      const c31 = await vm.compactVm();
+      expect(c31.compacted).toBe(false);
+      expect(c31.reason).toBe("unportable");
+      expect(c31.blockers).toContain("savedFlatten");
+
+      // A33: class computed method key capturing outer `this` inside an arrow must stay unportable
+      const r33 = await vm.runCell({
+        source: `
+          forget("flatten"); forget("savedFlatten");
+          const makeRenderer = () => class { [this.renderMethod]() { return 1; } };
+          return typeof makeRenderer;
+        `,
+      });
+      expect(r33.ok, r33.error).toBe(true);
+      const c33 = await vm.compactVm();
+      expect(c33.compacted).toBe(false);
+      expect(c33.reason).toBe("unportable");
+      expect(c33.blockers).toContain("makeRenderer");
+
+      // A38: deleting default Function.prototype.constructor must force UNPORTABLE rather than silently restoring it
+      const r38 = await vm.runCell({
+        source: `
+          forget("makeRenderer");
+          function F(x) { return x + 1; }
+          delete F.prototype.constructor;
+          return Object.hasOwn(F.prototype, "constructor");
+        `,
+      });
+      expect(r38.ok, r38.error).toBe(true);
+      expect(r38.value).toBe(false);
+      const c38 = await vm.compactVm();
+      expect(c38.compacted).toBe(false);
+      expect(c38.reason).toBe("unportable");
+      expect(c38.blockers).toContain("F");
+      const check38 = await vm.runCell({ source: `return Object.hasOwn(F.prototype, "constructor");` });
+      expect(check38.value).toBe(false);
+    } finally {
+      await vm.dispose();
+    }
+
+    // A41: cold recovery syncs active adapters before portable import, and best-effort import skips rejected fn without losing independent data
+    const dir41 = await mkdtemp(join(tmpdir(), "pi-cm-rev-a41-"));
+    try {
+      const memKey = makeMemKeyStore();
+      const adapterTool = {
+        name: "local_inc",
+        description: "increment",
+        parameters: { type: "object", properties: { n: { type: "number" } } },
+        execute: (args: any) => ({ content: [{ type: "text", text: String(Number(args?.n ?? 0) + 1) }] }),
+      };
+      const settingsWithAdapter = {
+        codemode: {
+          snapshots: "on",
+          baseDir: join(dir41, "cm"),
+          jobRunDir: join(dir41, "run"),
+          toolAdapters: [{ tool: "local_inc", global: "localInc", kind: "direct" }],
+        },
+      };
+      const h1 = createHarness(dir41, settingsWithAdapter, [adapterTool]);
+      const ctrl1 = new SessionController(h1.pi, h1.config, { keyStore: memKey });
+      const ctx1 = h1.makeCtx();
+      let savedBranch: any[] = [];
+      try {
+        h1.pushBranch({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+        const r1 = await ctrl1.executeCodemodeCall(
+          "c1",
+          `const big = new Uint8Array(68 * 1024 * 1024); big[0] = 1;
+           const dynamicFn = async (x) => Number(await localInc({ n: x }));
+           const pureHelper = (x) => x * 6;
+           const numberValue = 23;
+           let c = 0; const counter = () => ++c;
+           return { d: await dynamicFn(8), h: pureHelper(7), n: numberValue, c: counter() };`,
+          undefined,
+          ctx1,
+        );
+        expect(r1.ok, r1.text).toBe(true);
+        h1.pushBranch({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } });
+        await ctrl1.handleTurnEnd(["tr1"], ctx1, "a1");
+        savedBranch = [...h1.getBranch()];
+      } finally {
+        await ctrl1.shutdown();
+      }
+
+      // Cold start WITH the same adapter: dynamicFn + pureHelper + numberValue all recover
+      const h2 = createHarness(dir41, settingsWithAdapter, [adapterTool]);
+      h2.setBranch([...savedBranch]);
+      const ctrl2 = new SessionController(h2.pi, h2.config, { keyStore: memKey });
+      const ctx2 = h2.makeCtx();
+      try {
+        const r2 = await ctrl2.executeCodemodeCall(
+          "c2",
+          `return { d: await dynamicFn(8), h: pureHelper(7), n: numberValue, c: typeof counter };`,
+          undefined,
+          ctx2,
+        );
+        expect(r2.ok, r2.text).toBe(true);
+        expect(JSON.parse(r2.text)).toEqual({ d: 9, h: 42, n: 23, c: "undefined" });
+      } finally {
+        await ctrl2.shutdown();
+      }
+
+      // Cold start WITHOUT the adapter: dynamicFn is skipped cleanly while independent pureHelper & numberValue survive
+      const h3 = createHarness(dir41, { codemode: { snapshots: "on", baseDir: join(dir41, "cm"), jobRunDir: join(dir41, "run") } }, []);
+      h3.setBranch([...savedBranch]);
+      const ctrl3 = new SessionController(h3.pi, h3.config, { keyStore: memKey });
+      const ctx3 = h3.makeCtx();
+      try {
+        const r3 = await ctrl3.executeCodemodeCall(
+          "c3",
+          `return { d: typeof dynamicFn, h: pureHelper(7), n: numberValue, c: typeof counter };`,
+          undefined,
+          ctx3,
+        );
+        expect(r3.ok, r3.text).toBe(true);
+        expect(JSON.parse(r3.text)).toEqual({ d: "undefined", h: 42, n: 23, c: "undefined" });
+      } finally {
+        await ctrl3.shutdown();
+      }
+    } finally {
+      await rm(dir41, { recursive: true, force: true });
+    }
+  });
 });

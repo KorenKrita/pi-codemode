@@ -3225,6 +3225,9 @@ export class CellRunner {
               parsed.suggestions = rebaseList(parsed.suggestions);
               if (parsed.suggestions.length === 0) delete parsed.suggestions;
             }
+            if (parsed.raw !== undefined) {
+              parsed.raw = rebaseExternalFffGrepText(parsed.raw, external, { keepOriginalHeader: true });
+            }
           }
           if (parsed && bridgedGlob && requestedGlob && !external) {
             const globRe = compileGlobPattern(bridgedEffectiveGlob ?? requestedGlob);

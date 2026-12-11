@@ -16,13 +16,18 @@ function isFffBracketNotice(trimmed: string, nextLine?: string): boolean {
   if (isFffHitOrContextLine(nextLine)) return false;
   return (
     /^\[mode:\s/i.test(trimmed) ||
+    /^\[Dropped \d+ engine match(?:es)? that did not match within a single line\]$/i.test(trimmed) ||
     /Continue with cursor="/i.test(trimmed) ||
     /cursor="[^"]+"\s+to continue/i.test(trimmed) ||
     /truncated|limit reached|more match(?:es)?|matches-per-file cap|no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)
   );
 }
 
-export function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => string | null): string {
+export function rebaseExternalFffGrepText(
+  raw: string,
+  rebase: (resultPath: string) => string | null,
+  opts: { keepOriginalHeader?: boolean } = {},
+): string {
   const lines = raw.split(/\r?\n/);
   let currentFile: string | null = "";
   let keptHitOrHeader = false;
@@ -71,7 +76,7 @@ export function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: stri
     currentFile = rebased;
     if (rebased !== null) {
       keptHitOrHeader = true;
-      out.push(rebased);
+      out.push(opts.keepOriginalHeader ? line : rebased);
     }
   }
   while (out.length > 0 && out[out.length - 1] === "") out.pop();

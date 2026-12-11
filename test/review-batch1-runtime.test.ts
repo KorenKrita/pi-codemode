@@ -230,4 +230,47 @@ describe("Batch CM-1 regressions: runtime & source wrapping", () => {
       await vm.dispose();
     }
   });
+
+  test("A1: terminal control seal while a sibling host call is in flight still blocks snapshot export", async () => {
+    let releaseSlow: (() => void) | null = null;
+    const vm = new VmClient({
+      bridge: async (op) => {
+        if (op === "sleep") {
+          return await new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+        }
+        if (op === "keep_save") {
+          await vm.sealCurrentCell("terminal:keep_save");
+          return await new Promise<never>(() => {});
+        }
+        return undefined;
+      },
+    });
+    try {
+      await vm.ensureStarted();
+      const sealedWithSibling = await vm.runCell({
+        source: `const bg = sleep(500); keep.save("demo");`,
+      });
+      expect(sealedWithSibling.ok).toBe(true);
+      expect(sealedWithSibling.sealed).toBe(true);
+      expect(sealedWithSibling.hasUnsettledHostCalls).toBe(true);
+      await expect(vm.exportSnapshot()).rejects.toThrow(/unsettled host calls/i);
+
+      // Next clean terminal seal (no other pending host call) does NOT flag unsettled host calls,
+      // and a subsequent quiescent cell exports a snapshot cleanly.
+      (releaseSlow as (() => void) | null)?.();
+      const cleanSeal = await vm.runCell({ source: `const x = 1; keep.save("demo");` });
+      expect(cleanSeal.ok).toBe(true);
+      expect(cleanSeal.sealed).toBe(true);
+      expect(cleanSeal.hasUnsettledHostCalls).toBeUndefined();
+      const quiescent = await vm.runCell({ source: `return x + 1;` });
+      expect(quiescent.ok).toBe(true);
+      expect(quiescent.value).toBe(2);
+      const snap = await vm.exportSnapshot();
+      expect(snap.snapshotBase64.length).toBeGreaterThan(0);
+    } finally {
+      await vm.dispose();
+    }
+  });
 });

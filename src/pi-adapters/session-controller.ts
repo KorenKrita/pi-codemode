@@ -12,6 +12,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   adapterCallKey,
+  buildAdapterBindingsPayload,
   buildCodemodeLoadout,
   findAdapterByCallKey,
   findAdapterByTool,
@@ -93,7 +94,7 @@ function sourceMentionsAnyBlocker(source: string, blockers: readonly string[] | 
     if (raw === "_") continue;
     const ident = raw.startsWith("globalThis.") ? raw.slice("globalThis.".length) : raw;
     if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(ident)) {
-      if (new RegExp(`\\b${ident.replace(/[$]/g, "\\$")}\\b`).test(source)) return true;
+      if (new RegExp(`(?<![A-Za-z0-9_$])${ident.replace(/[$]/g, "\\$")}(?![A-Za-z0-9_$])`).test(source)) return true;
     } else if (raw.startsWith("globalThis[") && source.includes("globalThis")) {
       return true;
     }
@@ -1286,6 +1287,17 @@ export class SessionController {
       !crossedBranch && opts.inFlightCall && this.isInFlightTailAssistant(this.latestBranchEntries, opts.inFlightCall)
         ? this.stripInFlightCall(rawBranchRefs, opts.inFlightCall)
         : rawBranchRefs;
+    const adapterBindings = buildAdapterBindingsPayload(this.config.toolAdapters);
+    const availableToolNames = new Set((this.pi.getAllTools?.() ?? []).map((t) => t.name));
+    const terminalCallKeys: string[] = [];
+    const terminalToolNames: string[] = [];
+    for (const adapter of this.config.toolAdapters) {
+      if (adapter.kind !== "terminal") continue;
+      if (availableToolNames.has(adapter.tool)) {
+        terminalCallKeys.push(adapterCallKey(adapter));
+        terminalToolNames.push(adapter.tool);
+      }
+    }
     const init = await this.coordinator.initialize({
       sessionId: this.sessionId,
       keepEntries: activeKeepEntries,
@@ -1294,6 +1306,11 @@ export class SessionController {
       rewriterHash: REWRITER_HASH,
       trustContext: { cwd: ctx.cwd, mode: this.config.snapshots },
       skipSnapshotRestore: opts.skipSnapshotRestore,
+      adapterGlobals: {
+        ...adapterBindings,
+        terminalCallKeys,
+        terminalToolNames,
+      },
       createVm: () =>
         new VmClient({
           defaultCpuBudgetMs: this.config.defaultCpuBudgetMs,
