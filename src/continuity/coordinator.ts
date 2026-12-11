@@ -134,14 +134,28 @@ function bloatReason(stats: VmMemoryStats): string | undefined {
 }
 
 export class ContinuityCoordinator {
-  readonly snapshotMode: "off" | "on";
+  private _snapshotMode: "off" | "on";
+  private _degradedReason: string | null = null;
   private readonly library: PersonalLibraryStore;
   private readonly store?: SnapshotStore;
 
   constructor(options: ContinuityCoordinatorOptions = {}) {
-    this.snapshotMode = resolveEffectiveSnapshotMode(options.snapshots ?? "off", options.env);
+    this._snapshotMode = resolveEffectiveSnapshotMode(options.snapshots ?? "off", options.env);
     this.library = options.personalLibrary ?? new PersonalLibraryStore();
     this.store = options.snapshotStore;
+  }
+
+  get snapshotMode(): "off" | "on" {
+    return this._snapshotMode;
+  }
+
+  get degradedReason(): string | null {
+    return this._degradedReason;
+  }
+
+  private degradeToOff(reason: string): void {
+    this._snapshotMode = "off";
+    this._degradedReason = reason;
   }
 
   async initialize(options: InitializeContinuityOptions): Promise<ContinuityInitResult> {
@@ -155,7 +169,7 @@ export class ContinuityCoordinator {
         branchHelpersHash: computeBranchHelpersHash(branch),
         // An unknown index or any quarantined personal helper must never look like a verified library.
         personalLibHash: personal.quarantined.length > 0 || personal.hash === undefined ? personalLibraryIntegrityFailed : personal.hash };
-      let reason = options.skipSnapshotRestore ? "recycled" : "snapshots_off";
+      let reason = options.skipSnapshotRestore ? "recycled" : (this._degradedReason ?? "snapshots_off");
       let errorDetail: string | undefined;
       let lostVarNames: string[] = [];
       let unknownLoss = false;
@@ -195,6 +209,9 @@ export class ContinuityCoordinator {
             }
           } else {
             reason = checkpoint.reason;
+            if (checkpoint.reason === "key_store_unavailable") {
+              this.degradeToOff("key_store_unavailable");
+            }
             lostVarNames = checkpoint.lostVarNames;
             portableFallbackJson = checkpoint.portableFallback?.payloadJson;
           }
@@ -271,7 +288,8 @@ export class ContinuityCoordinator {
           dataOnly: true,
         });
         return { kind: "staged", sessionId, invocationNonce: fallbackNonce, dataOnly: true, dataOnlyReason: reason, metadata };
-      } catch {
+      } catch (err) {
+        if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");
         return undefined;
       }
     };
@@ -337,6 +355,7 @@ export class ContinuityCoordinator {
       });
       return { kind: "staged", sessionId, invocationNonce, metadata };
     } catch (err) {
+      if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");
       return gap(
         cellCallId,
         vars,
@@ -368,6 +387,7 @@ export class ContinuityCoordinator {
       });
       return { kind: "committed", checkpoint: { invocationNonce, vars: metadata.vars } };
     } catch (err) {
+      if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");
       return gap(
         metadata.cellCallId,
         metadata.vars,

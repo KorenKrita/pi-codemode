@@ -1874,6 +1874,11 @@ export class SessionController {
               kind: "checkpoint",
               text: formatCheckpointUnavailableNotice(prep.reason),
             };
+          } else if (prep.kind === "off" && this.coordinator.degradedReason) {
+            this.persistentVmDegradation = {
+              kind: "checkpoint",
+              text: formatCheckpointUnavailableNotice(this.coordinator.degradedReason),
+            };
           } else if (
             prep.kind === "staged" ||
             prep.kind === "reuse" ||
