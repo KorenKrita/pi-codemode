@@ -4950,6 +4950,11 @@ function matchesCompositeNextArgs(
     if (Boolean(args.lineNumbers) !== Boolean(compositeNext.lineNumbers)) {
       return false;
     }
+    if (toolName === "page") {
+      const expectedCharOffset = typeof compositeNext.charOffset === "number" ? compositeNext.charOffset : 0;
+      const actualCharOffset = typeof args.charOffset === "number" ? args.charOffset : 0;
+      if (actualCharOffset !== expectedCharOffset) return false;
+    }
   }
   return true;
 }
