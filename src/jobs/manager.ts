@@ -851,6 +851,49 @@ export class JobManager {
     }
   }
 
+  async rebindBranch(jobId: string, newBranchId: string, auditNote?: string): Promise<boolean> {
+    let entry: Entry;
+    try {
+      entry = this.requireJob(jobId);
+    } catch {
+      return false;
+    }
+    if (entry.launching && entry.launchSettled) {
+      await entry.launchSettled;
+    }
+    const existingExit = this.exit(entry);
+    if (existingExit) {
+      if (existingExit.ownerBranchId === newBranchId) {
+        entry.ownerBranchId = newBranchId;
+        return false;
+      }
+      this.adoptTerminalReceipt(entry, existingExit, newBranchId, auditNote);
+      return true;
+    }
+    if (entry.ownerBranchId === newBranchId) {
+      return false;
+    }
+    await this.adopt(jobId, newBranchId, auditNote);
+    return true;
+  }
+
+  rebindTerminalBranchSync(jobId: string, newBranchId: string, auditNote?: string): boolean {
+    let entry: Entry;
+    try {
+      entry = this.requireJob(jobId);
+    } catch {
+      return false;
+    }
+    const existingExit = this.exit(entry);
+    if (!existingExit) return false;
+    if (existingExit.ownerBranchId === newBranchId) {
+      entry.ownerBranchId = newBranchId;
+      return false;
+    }
+    this.adoptTerminalReceipt(entry, existingExit, newBranchId, auditNote);
+    return true;
+  }
+
   isJobOwnedByBranch(
     jobId: string,
     branchId: string,

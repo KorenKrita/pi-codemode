@@ -256,6 +256,7 @@ export interface RunCodemodeCellResult {
   postBarrier?: BarrierPostResult;
   postBarrierKeepEntries?: KeepBranchEntry[];
   postBarrierKvEntries?: KvBranchEntry[];
+  postBarrierJobIds?: string[];
   jobPending?: { jobIds: string[] };
   forgetUsed: boolean;
   forgetAllRequested: boolean;
@@ -466,6 +467,11 @@ export class CellRunner {
       localQuietJobIds.has(jobId) || Boolean(this.deps.isJobQuiet?.(jobId));
     const preparedModifies = new Map<string, PreparedModify>();
     const launchedJobIds: string[] = [];
+    const postBarrierJobIds: string[] = [];
+    const recordPostBarrierJob = (jobId: string): void => {
+      if (jobId && !postBarrierJobIds.includes(jobId)) postBarrierJobIds.push(jobId);
+    };
+    let activePreShellCalls = 0;
     const createdPageIds = new Set<string>();
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -2630,6 +2636,7 @@ export class CellRunner {
 
         // ---- Shell & Unified Jobs ----
         case "shell": {
+          const shellSeg = currentSegment();
           const cfg = (args[0] ?? {}) as ShellBuilderConfig;
           const explicitWaitFor = cfg.waitForMs !== undefined;
           const timeoutLinkedWait =
@@ -2645,32 +2652,39 @@ export class CellRunner {
             cfg.survive !== false &&
             this.deps.isT3ColdWakeEligible?.() === true;
           let bashEffectId: string | undefined;
-          const outcome = await runNestedToolAtCall(
-            "bash",
-            "shell",
-            {
-              command: cfg.command,
-              cwd: cfg.cwd ? resolvePath(cfg.cwd) : this.deps.cwd,
-              mode: "job",
-              timeoutMs: cfg.timeoutMs,
-              waitForMs,
-              survive: cfg.survive === true,
-              ...(wantColdWake ? { coldWake: true } : {}),
-              nothrow: Boolean(cfg.nothrow),
-              ...(cfg.quiet ? { quiet: true } : {}),
-            },
-            undefined,
-            undefined,
-            {
-              ...(cfg.quiet ? { quiet: true } : {}),
-              onEffectId: (id) => {
-                bashEffectId = id;
+          if (shellSeg === "pre") activePreShellCalls++;
+          let outcome: NestedToolOutcome;
+          try {
+            outcome = await runNestedToolAtCall(
+              "bash",
+              "shell",
+              {
+                command: cfg.command,
+                cwd: cfg.cwd ? resolvePath(cfg.cwd) : this.deps.cwd,
+                mode: "job",
+                timeoutMs: cfg.timeoutMs,
+                waitForMs,
+                survive: cfg.survive === true,
+                ...(wantColdWake ? { coldWake: true } : {}),
+                nothrow: Boolean(cfg.nothrow),
+                ...(cfg.quiet ? { quiet: true } : {}),
               },
-            },
-          );
+              undefined,
+              undefined,
+              {
+                ...(cfg.quiet ? { quiet: true } : {}),
+                onEffectId: (id) => {
+                  bashEffectId = id;
+                },
+              },
+            );
+          } finally {
+            if (shellSeg === "pre") activePreShellCalls--;
+          }
           const sc = outcome.structuredContent ?? {};
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
           if (jobId && !launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
+          if (jobId && shellSeg === "post") recordPostBarrierJob(jobId);
           if (cfg.quiet && jobId) {
             markQuietJob(jobId);
           }
@@ -2945,9 +2959,12 @@ export class CellRunner {
 
         case "job_adopt": {
           checkAdmission("job_adopt", "job_adopt");
+          const adoptSeg = currentSegment();
           const jobId = String(args[0] ?? "");
           const reason = typeof args[1] === "string" && args[1].trim() ? args[1] : "explicit adopt";
-          return this.deps.jobManager.adopt(jobId, this.deps.branchId, reason);
+          const adoptRes = await this.deps.jobManager.adopt(jobId, this.deps.branchId, reason);
+          if (adoptSeg === "post") recordPostBarrierJob(jobId);
+          return adoptRes;
         }
 
         // ---- Search & Data Plane Helpers ----
@@ -3947,6 +3964,9 @@ export class CellRunner {
 
     this.deps.registerActiveJobLaunchListener?.((jobId) => {
       if (!launchedJobIds.includes(jobId)) launchedJobIds.push(jobId);
+      if (currentSegment() === "post" && activePreShellCalls === 0) {
+        recordPostBarrierJob(jobId);
+      }
       ledger.attachJobIdToLatestBash(jobId);
     });
 
@@ -4534,6 +4554,7 @@ export class CellRunner {
         postBarrier,
         ...(postBarrierKeepEntries.length > 0 ? { postBarrierKeepEntries } : {}),
         ...(postBarrierKvEntries.length > 0 ? { postBarrierKvEntries } : {}),
+        ...(postBarrierJobIds.length > 0 ? { postBarrierJobIds } : {}),
         ...(jobPendingSeal ? { jobPending: { jobIds: launchedJobIds } } : {}),
         forgetUsed,
         forgetAllRequested,

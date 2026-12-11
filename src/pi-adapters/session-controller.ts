@@ -199,6 +199,7 @@ export class SessionController {
       isBarrierCrossed?: boolean;
       keepEntries?: KeepBranchEntry[];
       kvEntries?: KvBranchEntry[];
+      postBarrierJobIds?: string[];
     }
   >();
   private pendingBarrierCheckpoints = new Map<
@@ -209,6 +210,7 @@ export class SessionController {
       vmGeneration: number;
       keepEntries?: KeepBranchEntry[];
       kvEntries?: KvBranchEntry[];
+      postBarrierJobIds?: string[];
     }
   >();
   private pendingBarrierVmState: {
@@ -610,9 +612,9 @@ export class SessionController {
       } finally {
         this.shutdownAbort.signal.removeEventListener("abort", onStop);
         sessionSignal.removeEventListener("abort", onStop);
-        this.watchedWakeupJobs.delete(jobId);
         if (this.watchedWakeupAborts.get(jobId) === combined) {
           this.watchedWakeupAborts.delete(jobId);
+          this.watchedWakeupJobs.delete(jobId);
         }
       }
     })();
@@ -670,6 +672,7 @@ export class SessionController {
     ) {
       return { action: "handled" };
     }
+    this.rebindPendingTerminalBarrierJob(jobId);
     const info = this.jobManager.readExitWakeupInfo(jobId, this.branchId, this.getBranchAncestorIds());
     if (!info) {
       return { action: "handled" };
@@ -955,15 +958,102 @@ export class SessionController {
     return summary.id;
   }
 
-  private async flushPendingBarrierCheckpoints(
-    dropIfMissing: boolean,
-    ctx?: ExtensionContext,
-    opts: { rollbackUnbound?: boolean } = {},
-  ): Promise<void> {
-    if (this.pendingBarrierCheckpoints.size === 0 && this.pendingBarrierVmState === null) return;
+  private refreshBranchFromSessionManager(): void {
+    const sm = this.sessionManagerRef;
+    if (!sm) return;
+    if (typeof sm.getLeafId === "function") {
+      this.branchId = sm.getLeafId() ?? "root";
+    }
+    if (typeof sm.getBranch === "function") {
+      this.latestBranchEntries = sm.getBranch() ?? [];
+    }
+  }
+
+  private collectAnchorAncestors(anchorId: string, liveBranch: readonly RawBranchEntry[], liveIds: ReadonlySet<string>): Set<string> {
+    const byAnchor = this.sessionManagerRef?.getBranch?.(anchorId);
+    const source = byAnchor && byAnchor.length > 0 ? byAnchor : liveIds.has(anchorId) ? liveBranch : [];
+    const ancestors = new Set<string>(["root", anchorId]);
+    for (const e of source) {
+      if (e && typeof e.id === "string") ancestors.add(e.id);
+    }
+    return ancestors;
+  }
+
+  private rebindPendingTerminalBarrierJob(jobId: string): void {
+    if (this.pendingBarrierCheckpoints.size === 0) return;
     const allEntries = this.sessionManagerRef?.getEntries?.() ?? this.latestBranchEntries;
     const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
     const liveIds = new Set(liveBranch.map((e) => e.id));
+    for (const [oldEntryId, pending] of this.pendingBarrierCheckpoints.entries()) {
+      if (!pending.postBarrierJobIds?.includes(jobId)) continue;
+      const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
+      if (!anchorId || !liveIds.has(anchorId)) continue;
+      this.jobManager.rebindTerminalBranchSync(jobId, anchorId, "post-barrier commit");
+      return;
+    }
+  }
+
+  private async migratePostBarrierJobs(
+    jobIds: readonly string[],
+    anchorId: string,
+    anchorAncestors: ReadonlySet<string>,
+    anchorIsLive: boolean,
+  ): Promise<void> {
+    const uniqueIds = Array.from(new Set(jobIds));
+    await Promise.allSettled(
+      uniqueIds.map(async (jobId) => {
+        const reg = this.registeredWakeupJobs.get(jobId);
+        // Stop any pre-crossing watcher before rebinding so it cannot observe the new ownerBranchId with stale branch args.
+        const oldAbort = this.watchedWakeupAborts.get(jobId);
+        if (oldAbort) {
+          this.watchedWakeupAborts.delete(jobId);
+          this.watchedWakeupJobs.delete(jobId);
+          oldAbort.abort();
+        }
+        await this.jobManager.rebindBranch(jobId, anchorId, "post-barrier commit").catch(() => false);
+        for (const notice of this.pendingWakeups) {
+          if (notice.jobId === jobId) {
+            notice.ownerBranchId = anchorId;
+          }
+        }
+        if (reg && reg.sessionId === this.sessionId) {
+          const nextAncestors = new Set<string>(anchorAncestors);
+          this.registeredWakeupJobs.set(jobId, {
+            ...reg,
+            ownerBranchId: anchorId,
+            ownerAncestors: nextAncestors,
+          });
+          const alreadyQueued = this.pendingWakeups.some((n) => n.jobId === jobId);
+          if (
+            anchorIsLive &&
+            !this.disposed &&
+            !this.shutdownAbort.signal.aborted &&
+            !this.suppressedWakeupJobs.has(jobId) &&
+            !this.jobManager.isWakeupConsumed(jobId) &&
+            !alreadyQueued
+          ) {
+            this.watchJobForWakeup(jobId, {
+              quiet: reg.quiet,
+              ownerBranchId: anchorId,
+              ownerAncestors: nextAncestors,
+            });
+          }
+        }
+      }),
+    );
+  }
+
+  private async flushPendingBarrierCheckpoints(
+    dropIfMissing: boolean,
+    ctx?: ExtensionContext,
+    opts: { rollbackUnbound?: boolean; deferWakeupFlush?: boolean } = {},
+  ): Promise<void> {
+    if (this.pendingBarrierCheckpoints.size === 0 && this.pendingBarrierVmState === null) return;
+    this.refreshBranchFromSessionManager();
+    const allEntries = this.sessionManagerRef?.getEntries?.() ?? this.latestBranchEntries;
+    const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    const liveIds = new Set(liveBranch.map((e) => e.id));
+    let migratedAnyJobs = false;
 
     if (this.pendingBarrierVmState) {
       const pendingVm = this.pendingBarrierVmState;
@@ -1025,7 +1115,13 @@ export class SessionController {
         continue;
       }
       this.pendingBarrierCheckpoints.delete(oldEntryId);
-      if (liveIds.has(anchorId)) {
+      const anchorIsLive = liveIds.has(anchorId);
+      if (pending.postBarrierJobIds?.length) {
+        const anchorAncestors = this.collectAnchorAncestors(anchorId, liveBranch, liveIds);
+        await this.migratePostBarrierJobs(pending.postBarrierJobIds, anchorId, anchorAncestors, anchorIsLive);
+        migratedAnyJobs = true;
+      }
+      if (anchorIsLive) {
         if (pending.keepEntries?.length) {
           for (const entry of pending.keepEntries) {
             this.pi.appendEntry(KEEP_BRANCH_ENTRY_TYPE, entry);
@@ -1036,9 +1132,7 @@ export class SessionController {
             this.pi.appendEntry(KV_BRANCH_ENTRY_TYPE, entry);
           }
         }
-        if (this.sessionManagerRef?.getBranch) {
-          this.latestBranchEntries = this.sessionManagerRef.getBranch();
-        }
+        this.refreshBranchFromSessionManager();
         if (this.activeContextHash.context) {
           const updatedKeepMap = projectActiveKeepHelpers(this.extractKeepEntries(this.latestBranchEntries));
           this.activeContextHash.context = {
@@ -1055,7 +1149,7 @@ export class SessionController {
       );
       if (committed.kind === "committed") {
         if (
-          liveIds.has(anchorId) &&
+          anchorIsLive &&
           pending.vmGeneration === this.vmGeneration &&
           pending.callId === this.latestCellCallId &&
           !pending.prepared.dataOnly
@@ -1079,6 +1173,9 @@ export class SessionController {
           "warning",
         );
       }
+    }
+    if (migratedAnyJobs && !opts.deferWakeupFlush && this.activeCodemodeCallId === null) {
+      this.flushJobWakeups();
     }
   }
 
@@ -1205,7 +1302,7 @@ export class SessionController {
     } = {},
   ): Promise<VmClient> {
     this.syncSessionMeta(ctx);
-    await this.flushPendingBarrierCheckpoints(true, ctx);
+    await this.flushPendingBarrierCheckpoints(true, ctx, { deferWakeupFlush: true });
     const callId = opts.toolCallId ?? opts.inFlightCall?.toolCallId;
     if (this.vm && this.vm.isRunning) {
       const stillOnBranch =
@@ -1706,12 +1803,17 @@ export class SessionController {
       result.postBarrierKvEntries && result.postBarrierKvEntries.length > 0
         ? result.postBarrierKvEntries
         : undefined;
-    if (postBarrierKeepEntries || postBarrierKvEntries) {
+    const postBarrierJobIds =
+      result.postBarrierJobIds && result.postBarrierJobIds.length > 0
+        ? result.postBarrierJobIds
+        : undefined;
+    if (postBarrierKeepEntries || postBarrierKvEntries || postBarrierJobIds) {
       this.pendingStagedByCallId.set(toolCallId, {
         vmGeneration: this.vmGeneration,
         isBarrierCrossed: true,
         ...(postBarrierKeepEntries ? { keepEntries: postBarrierKeepEntries } : {}),
         ...(postBarrierKvEntries ? { kvEntries: postBarrierKvEntries } : {}),
+        ...(postBarrierJobIds ? { postBarrierJobIds } : {}),
       });
     }
 
@@ -2338,6 +2440,7 @@ export class SessionController {
           vmGeneration: stagedEntry.vmGeneration,
           ...(stagedEntry.keepEntries ? { keepEntries: stagedEntry.keepEntries } : {}),
           ...(stagedEntry.kvEntries ? { kvEntries: stagedEntry.kvEntries } : {}),
+          ...(stagedEntry.postBarrierJobIds ? { postBarrierJobIds: stagedEntry.postBarrierJobIds } : {}),
         });
         continue;
       }
@@ -2430,6 +2533,7 @@ export class SessionController {
   async handleAgentSettled(): Promise<void> {
     // An interrupted run may settle without emitting turn_end for every batch.
     this.batchLatch.pruneExcept();
+    this.refreshBranchFromSessionManager();
     await this.flushPendingBarrierCheckpoints(true, undefined, { rollbackUnbound: true });
     this.touchActivity();
     this.flushJobWakeups();

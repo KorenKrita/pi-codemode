@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -12,6 +12,7 @@ import {
   UndoStore,
   VmClient,
   buildCodemodeLoadout,
+  createPiCodemodeExtension,
   collectHandedOffPageIds,
   help,
   parseToolAdapters,
@@ -1283,6 +1284,376 @@ describe("generic kind: barrier tool adapter", () => {
       }
     } finally {
       await vm.dispose();
+    }
+  });
+
+  test("post-barrier jobs migrate ownership, hot wakeups, and T3 cold-wake to the committed new branch while preserving pre-barrier isolation", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTempDir("pi-cm-barrier-jobs-");
+    const mockT3Bin = join(dir, "mock-t3.sh");
+    writeFileSync(mockT3Bin, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(mockT3Bin, 0o755);
+
+    const makeExtHarness = (opts: { t3ColdWake: boolean }) => {
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, Array<(...a: any[]) => any>>();
+      const sentMessages: Array<{ msg: any; opts: any }> = [];
+      let allEntries: Array<Record<string, unknown>> = [];
+      let activeBranch: Array<Record<string, unknown>> = [];
+      const branchesById = new Map<string, Array<Record<string, unknown>>>();
+
+      const recordBranch = (leafId: string, branch: Array<Record<string, unknown>>) => {
+        branchesById.set(leafId, [...branch]);
+      };
+
+      const pi = {
+        registerTool(def: any) {
+          tools.set(def.name, def);
+        },
+        on(event: string, fn: (...a: any[]) => any) {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
+        },
+        appendEntry() {},
+        getAllTools() {
+          return [...tools.values(), { name: "acm_graft", description: "Graft" }];
+        },
+        getActiveTools() {
+          return [...tools.keys(), "acm_graft"];
+        },
+        setActiveTools() {},
+        sendMessage(msg: any, sendOpts: any) {
+          sentMessages.push({ msg, opts: sendOpts });
+        },
+      } as unknown as ExtensionAPI;
+
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        ...(opts.t3ColdWake
+          ? {
+              T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+              T3CODE_THREAD_ID: "mcp:barrier-thread",
+              PI_CODEMODE_T3_COLD_WAKE: "true",
+              PI_CODEMODE_T3_BIN: mockT3Bin,
+            }
+          : {}),
+      };
+      const ext = createPiCodemodeExtension({
+        settings: {
+          codemode: {
+            snapshots: "off",
+            baseDir: join(dir, opts.t3ColdWake ? "cm-cold" : "cm-hot"),
+            jobRunDir: join(dir, opts.t3ColdWake ? "run-cold" : "run-hot"),
+            toolAdapters: [ACM_BARRIER_ADAPTER],
+            t3ColdWake: opts.t3ColdWake,
+            ...(opts.t3ColdWake ? { t3BinPath: mockT3Bin } : {}),
+          },
+        },
+        env,
+      });
+      const { controller } = ext(pi);
+
+      const makeCtx = (): ExtensionToolContext =>
+        ({
+          cwd: dir,
+          sessionManager: {
+            getSessionId: () => (opts.t3ColdWake ? "sess-barrier-cold" : "sess-barrier-hot"),
+            getLeafId: () => (activeBranch.at(-1)?.id as string | undefined) ?? null,
+            getBranch: (id?: string) => (id ? (branchesById.get(id) ?? []) : [...activeBranch]),
+            getEntries: () => [...allEntries],
+          },
+          tools: [...tools.values(), { name: "acm_graft", description: "Graft" }],
+          async executeTool(name: string, args: unknown) {
+            if (name === "acm_graft") {
+              return {
+                result: {
+                  content: [{ type: "text", text: "Graft staged -> root" }],
+                  details: { preserveVm: false, targetId: null },
+                },
+                isError: false,
+              };
+            }
+            const t = tools.get(name);
+            if (!t) throw new Error(`unknown tool ${name}`);
+            const out = await t.execute(`nested-${name}-${Date.now()}`, args, undefined, undefined, makeCtx());
+            return { result: out, isError: Boolean(out?.isError) };
+          },
+        }) as unknown as ExtensionToolContext;
+
+      const emit = async (eventName: string, payload: unknown) => {
+        const results: unknown[] = [];
+        for (const fn of handlers.get(eventName) ?? []) {
+          results.push(await fn(payload, makeCtx()));
+        }
+        return results;
+      };
+
+      const pushEntry = (entry: Record<string, unknown>) => {
+        allEntries.push(entry);
+        activeBranch.push(entry);
+        recordBranch(String(entry.id), activeBranch);
+      };
+
+      const commitGraftToRoot = (fromId: string, bsId: string, pbId: string) => {
+        const bs = { id: bsId, type: "branch_summary", parentId: null, fromId, summary: "grafted", details: { kind: "acm_graft", preserveVm: false } };
+        const pb = { id: pbId, type: "custom_message", customType: "acm:post_barrier", parentId: bsId, content: "post" };
+        allEntries.push(bs, pb);
+        activeBranch = [bs, pb];
+        recordBranch(bsId, [bs]);
+        recordBranch(pbId, activeBranch);
+      };
+
+      return {
+        controller,
+        codemode: tools.get("codemode")!,
+        sentMessages,
+        makeCtx,
+        emit,
+        pushEntry,
+        commitGraftToRoot,
+        getBranchId: () => (activeBranch.at(-1)?.id as string | undefined) ?? "root",
+      };
+    };
+
+    const waitUntil = async (pred: () => boolean, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(pred()).toBe(true);
+    };
+
+    // --- Part 1: Hot wakeups + running job control + pre-barrier isolation (Order A: pi-codemode turn_end before pi-context commit) ---
+    const hot = makeExtHarness({ t3ColdWake: false });
+    try {
+      await hot.emit("session_start", { reason: "new" });
+      hot.pushEntry({ id: "u1", type: "message", message: { role: "user", content: [] } });
+      hot.pushEntry({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+
+      const r1 = await hot.codemode.execute(
+        "c1",
+        {
+          code: `
+            const pre = await $("sleep 5").background({ wake: false });
+            text("PRE_JOB=" + pre.jobId);
+            await acm.graft("root", "switch branch");
+            const postCtrl = await $("echo POST_LIVE && sleep 5").background({ wake: false });
+            const postWake = await $("sleep 0.35 && echo POST_HOT_WAKE").background({ wake: true });
+            const postFastWake = await $("echo POST_FAST_WAKE").background({ wake: true });
+            await sleep(120);
+            return { postCtrlId: postCtrl.jobId, postWakeId: postWake.jobId, postFastWakeId: postFastWake.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        hot.makeCtx(),
+      );
+      expect(r1.isError).toBe(false);
+      expect(r1.details.postBarrier.ok, r1.details.postBarrier.text).toBe(true);
+      const preMatch = /PRE_JOB=([a-f0-9]+)/.exec(r1.content[0].text as string);
+      expect(preMatch).not.toBeNull();
+      const postText = r1.details.postBarrier.text as string;
+      const postIds = JSON.parse(postText.split("\n\nEffect ledger:")[0]!) as {
+        postCtrlId: string;
+        postWakeId: string;
+        postFastWakeId: string;
+      };
+      const ids = { preId: preMatch![1]!, ...postIds };
+
+      // Append toolResult on departed branch, run pi-codemode turn_end BEFORE pi-context commits branch_summary (Order A)
+      hot.pushEntry({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", details: r1.details } });
+      await hot.emit("turn_end", { toolResultEntryIds: ["tr1"], messageEntryId: "a1", outcome: "completed", toolResults: [{ isError: false }] });
+
+      // Now pi-context commits branch_summary + acm:post_barrier onto root, then agent settles
+      hot.commitGraftToRoot("tr1", "bs1", "pb1");
+      await hot.emit("agent_settled", {});
+
+      // Wait for postWake (350ms) and postFastWake to both deliver hot wakeups on the new branch
+      await waitUntil(() => hot.sentMessages.some((m) => m.msg.details?.jobId === ids.postWakeId));
+      await waitUntil(() => hot.sentMessages.some((m) => m.msg.details?.jobId === ids.postFastWakeId));
+      expect(hot.sentMessages.find((m) => m.msg.details?.jobId === ids.postWakeId)?.msg.content).toContain("POST_HOT_WAKE");
+      expect(hot.sentMessages.find((m) => m.msg.details?.jobId === ids.postFastWakeId)?.msg.content).toContain("POST_FAST_WAKE");
+
+      // Next cell on new branch: postCtrl must be reachable, tail-readable, and killable; pre-barrier job must stay isolated
+      hot.pushEntry({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      const r2 = await hot.codemode.execute(
+        "c2",
+        {
+          code: `
+            const preSnap = await job(${JSON.stringify(ids.preId)}).status();
+            let preTailErr = "";
+            try { await job(${JSON.stringify(ids.preId)}).tail(); } catch (e) { preTailErr = e.message; }
+            const postSnap = await job(${JSON.stringify(ids.postCtrlId)}).status();
+            const postTail = await job(${JSON.stringify(ids.postCtrlId)}).tail();
+            const postKill = await job(${JSON.stringify(ids.postCtrlId)}).kill();
+            return {
+              preSummary: preSnap.commandSummary,
+              preTailErr,
+              postSummary: postSnap.commandSummary,
+              postReachable: postSnap.reachable,
+              postTail,
+              postKilled: postKill.killed,
+            };
+          `,
+        },
+        undefined,
+        undefined,
+        hot.makeCtx(),
+      );
+      expect(r2.isError, r2.content[0].text).toBe(false);
+      const parsed2 = JSON.parse(r2.content[0].text.split("\n\nEffect ledger:")[0]);
+      expect(parsed2.preSummary).toBe("Shell command");
+      expect(parsed2.preTailErr).toContain("another branch");
+      expect(parsed2.postSummary).toContain("POST_LIVE");
+      expect(parsed2.postReachable).toBe(true);
+      expect(parsed2.postTail).toContain("POST_LIVE");
+      expect(parsed2.postKilled).toBe(true);
+
+      const findExitPath = (cmDir: string, jobId: string): string | null => {
+        const jobsRoot = join(cmDir, "jobs");
+        if (!existsSync(jobsRoot)) return null;
+        for (const seg of readdirSync(jobsRoot)) {
+          const candidate = join(jobsRoot, seg, jobId, "exit.json");
+          if (existsSync(candidate)) return candidate;
+        }
+        return null;
+      };
+
+      // Verify exit.json for postCtrl has ownerBranchId === "pb1" (NOT departed "a1")
+      const exitPath = findExitPath(join(dir, "cm-hot"), ids.postCtrlId);
+      expect(exitPath).not.toBeNull();
+      expect(JSON.parse(readFileSync(exitPath!, "utf8")).ownerBranchId).toBe("pb1");
+
+      // Clean up pre-barrier job on its departed branch
+      await hot.controller.getJobManager().kill(ids.preId, "a1").catch(() => {});
+    } finally {
+      await hot.controller.shutdown();
+    }
+
+    // --- Part 2: Deferred hot wakeup (exits after commitGraftToRoot, before agent_settled) + uncommitted barrier rollback ---
+    const deferred = makeExtHarness({ t3ColdWake: false });
+    try {
+      await deferred.emit("session_start", { reason: "new" });
+      deferred.pushEntry({ id: "du1", type: "message", message: { role: "user", content: [] } });
+      deferred.pushEntry({ id: "da1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "dc1", name: "codemode" }] } });
+
+      const rd1 = await deferred.codemode.execute(
+        "dc1",
+        {
+          code: `
+            await acm.graft("root", "deferred hot wake");
+            const j = await $("sleep 0.15 && echo DEFERRED_HOT_WAKE").background({ wake: true });
+            return { jobId: j.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        deferred.makeCtx(),
+      );
+      expect(rd1.isError).toBe(false);
+      const { jobId: defJobId } = JSON.parse((rd1.details.postBarrier.text as string).split("\n\nEffect ledger:")[0]!) as { jobId: string };
+      deferred.pushEntry({ id: "dtr1", type: "message", message: { role: "toolResult", toolCallId: "dc1", toolName: "codemode", details: rd1.details } });
+      await deferred.emit("turn_end", { toolResultEntryIds: ["dtr1"], messageEntryId: "da1", outcome: "completed", toolResults: [{ isError: false }] });
+      deferred.commitGraftToRoot("dtr1", "dbs1", "dpb1");
+      // Sync branch meta before job exits so flushJobWakeups sees the new branch and defers the old-branch wakeup
+      deferred.controller.syncSessionMeta(deferred.makeCtx());
+      await new Promise((r) => setTimeout(r, 300));
+      expect(deferred.sentMessages.some((m) => m.msg.details?.jobId === defJobId)).toBe(false);
+      await deferred.emit("agent_settled", {});
+      await waitUntil(() => deferred.sentMessages.some((m) => m.msg.details?.jobId === defJobId));
+      expect(deferred.sentMessages.find((m) => m.msg.details?.jobId === defJobId)?.msg.content).toContain("DEFERRED_HOT_WAKE");
+
+      // Rollback case: sibling tool error prevents barrier commit -> job stays owned by current branch ("da2")
+      deferred.pushEntry({ id: "da2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "dc2", name: "codemode" }] } });
+      const rd2 = await deferred.codemode.execute(
+        "dc2",
+        {
+          code: `
+            await acm.graft("root", "will not commit");
+            const j = await $("echo STAY_ON_OLD").background({ wake: false });
+            return { jobId: j.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        deferred.makeCtx(),
+      );
+      const { jobId: stayedId } = JSON.parse((rd2.details.postBarrier.text as string).split("\n\nEffect ledger:")[0]!) as { jobId: string };
+      deferred.pushEntry({ id: "dtr2", type: "message", message: { role: "toolResult", toolCallId: "dc2", toolName: "codemode", details: rd2.details } });
+      await deferred.emit("turn_end", { toolResultEntryIds: ["dtr2"], messageEntryId: "da2", outcome: "completed", toolResults: [{ isError: true }] });
+      const stayedSnap = await deferred.controller.getJobManager().status(stayedId, "da2", new Set(["root", "dbs1", "dpb1", "da2"]));
+      expect(stayedSnap.commandSummary).toContain("STAY_ON_OLD");
+    } finally {
+      await deferred.controller.shutdown();
+    }
+
+    // --- Part 3: T3 cold-wake fast-exit race (Order A: [pi-codemode:job-done] arrives BEFORE agent_settled) AND post-commit exit ---
+    const cold = makeExtHarness({ t3ColdWake: true });
+    try {
+      const findColdExitPath = (jobId: string): string | null => {
+        const jobsRoot = join(dir, "cm-cold", "jobs");
+        if (!existsSync(jobsRoot)) return null;
+        for (const seg of readdirSync(jobsRoot)) {
+          const candidate = join(jobsRoot, seg, jobId, "exit.json");
+          if (existsSync(candidate)) return candidate;
+        }
+        return null;
+      };
+
+      await cold.emit("session_start", { reason: "new" });
+      cold.pushEntry({ id: "cu1", type: "message", message: { role: "user", content: [] } });
+      cold.pushEntry({ id: "ca1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "cc1", name: "codemode" }] } });
+
+      const rc1 = await cold.codemode.execute(
+        "cc1",
+        {
+          code: `
+            await acm.graft("root", "cold wake graft");
+            const fast = await $("sleep 0.08 && echo COLD_FAST_RACE").background({ wake: true });
+            const slow = await $("sleep 0.4 && echo COLD_AFTER_SETTLE").background({ wake: true });
+            return { fastId: fast.jobId, slowId: slow.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        cold.makeCtx(),
+      );
+      expect(rc1.isError).toBe(false);
+      const coldIds = JSON.parse((rc1.details.postBarrier.text as string).split("\n\nEffect ledger:")[0]!) as {
+        fastId: string;
+        slowId: string;
+      };
+
+      // Order A: pi-codemode turn_end first, then pi-context commits graft
+      cold.pushEntry({ id: "ctr1", type: "message", message: { role: "toolResult", toolCallId: "cc1", toolName: "codemode", details: rc1.details } });
+      await cold.emit("turn_end", { toolResultEntryIds: ["ctr1"], messageEntryId: "ca1", outcome: "completed", toolResults: [{ isError: false }] });
+      cold.commitGraftToRoot("ctr1", "cbs1", "cpb1");
+
+      // Wait for fast job's exit.json BEFORE agent_settled runs, then simulate T3 delivering cold-wake RPC input immediately
+      await waitUntil(() => findColdExitPath(coldIds.fastId) !== null);
+      const [fastInputRes] = await cold.emit("input", {
+        text: `[pi-codemode:job-done] job=${coldIds.fastId} status=exited exit_code=0 elapsed=0s`,
+        source: "rpc",
+      });
+      expect(fastInputRes).toEqual({ action: "handled" });
+      expect(cold.sentMessages.some((m) => m.msg.details?.jobId === coldIds.fastId && m.msg.content.includes("COLD_FAST_RACE"))).toBe(true);
+
+      // Now agent settles (migrating slow running job's supervisor + handoff.json to cpb1)
+      await cold.emit("agent_settled", {});
+      await waitUntil(() => findColdExitPath(coldIds.slowId) !== null);
+      const slowExitPath = findColdExitPath(coldIds.slowId)!;
+      expect(JSON.parse(readFileSync(slowExitPath, "utf8")).ownerBranchId).toBe("cpb1");
+
+      const [slowInputRes] = await cold.emit("input", {
+        text: `[pi-codemode:job-done] job=${coldIds.slowId} status=exited exit_code=0 elapsed=0s`,
+        source: "rpc",
+      });
+      expect(slowInputRes).toEqual({ action: "handled" });
+      expect(cold.sentMessages.some((m) => m.msg.details?.jobId === coldIds.slowId && m.msg.content.includes("COLD_AFTER_SETTLE"))).toBe(true);
+    } finally {
+      await cold.controller.shutdown();
     }
   });
 });
