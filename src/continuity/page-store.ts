@@ -62,15 +62,16 @@ export interface PageReadResult {
   returnedChars?: number;
   truncated: boolean;
   next?: PageReadNext;
+  hint?: string;
   truncatedUpstream?: boolean;
   text?: string;
   json?: unknown;
   matches?: Array<{ line: number; text: string }>;
 }
 
-const DEFAULT_PAGE_READ_LINES = 200;
+export const DEFAULT_PAGE_READ_LINES = 200;
 const MAX_PAGE_READ_LINES = 2_000;
-const DEFAULT_PAGE_READ_CHARS = 16_000;
+export const DEFAULT_PAGE_READ_CHARS = 16_000;
 const MAX_PAGE_READ_CHARS = 100_000;
 
 function invalidPageOption(message: string): Error {
@@ -459,9 +460,13 @@ export class PageStore {
         }
         matches.push({ line: i + 1, text: l.length > 400 ? `${l.slice(0, 399)}…` : l });
       }
+      const grepHint = truncated
+        ? `Results capped at limit=${limit}. Narrow the grep pattern or raise limit (max 200): await page("${rec.id}", { grep: ..., limit: 200 }).`
+        : undefined;
       return {
         id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars,
         truncated,
+        ...(grepHint ? { hint: grepHint } : {}),
         ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
         matches,
       };
@@ -502,16 +507,74 @@ export class PageStore {
       }
     }
     const totalChars = lineSlicedText.length;
-    const text = lineSlicedText.slice(charOffset, charOffset + effectiveMaxChars);
-    const charTruncated = charOffset + text.length < totalChars;
     const lineTruncated = startIdx + sliced.length < totalLines;
-    const truncated = charTruncated || lineTruncated;
+    const remainingLines = Math.max(0, totalLines - (startIdx + sliced.length));
+    let afterSliceChars = 0;
+    if (remainingLines > 0) {
+      const prevSep = lineSeps[startIdx + sliced.length - 1] ?? "\n";
+      afterSliceChars += prevSep.length;
+      for (let i = startIdx + sliced.length; i < totalLines; i++) {
+        afterSliceChars += allLines[i]!.length;
+        if (i + 1 < totalLines) afterSliceChars += (lineSeps[i] ?? "\n").length;
+      }
+    }
     const lnOpt = opts.lineNumbers ? { lineNumbers: true } : {};
-    const next: PageReadNext | undefined = charTruncated
+
+    const buildTextHint = (returnedLen: number, isCharTrunc: boolean, nextObj: PageReadNext): string => {
+      const sliceRemainingChars = Math.max(0, totalChars - (charOffset + returnedLen));
+      const totalRemainingChars = sliceRemainingChars + afterSliceChars;
+      const pageCharStep = Math.max(1, effectiveMaxChars);
+      const slicePages = isCharTrunc ? Math.ceil(sliceRemainingChars / pageCharStep) : 0;
+      const linePages = lineTruncated
+        ? Math.max(Math.ceil(remainingLines / limit), Math.ceil(afterSliceChars / pageCharStep))
+        : 0;
+      const estPages = Math.max(1, slicePages + linePages);
+      const remParts: string[] = [];
+      if (remainingLines > 0) remParts.push(`${remainingLines} ${remainingLines === 1 ? "line" : "lines"}`);
+      remParts.push(`${totalRemainingChars} chars`);
+      const nextArgs: string[] = [`offset: ${nextObj.offset}`, `limit: ${nextObj.limit}`];
+      if (nextObj.charOffset !== undefined) nextArgs.push(`charOffset: ${nextObj.charOffset}`);
+      if (nextObj.lineNumbers) nextArgs.push("lineNumbers: true");
+      return `Search first: await page("${rec.id}", { grep: "..." }) instead of sequential paging. Remaining: ${remParts.join(", ")} (~${estPages} ${estPages === 1 ? "page" : "pages"} left). Next: await page("${rec.id}", { ${nextArgs.join(", ")} }).`;
+    };
+
+    // Reserve hint length inside effectiveMaxChars when truncating (and budget is roomy enough)
+    // so text + hint fits within the page budget without re-triggering downstream truncation.
+    let text = lineSlicedText.slice(charOffset, charOffset + effectiveMaxChars);
+    let charTruncated = charOffset + text.length < totalChars;
+    let truncated = charTruncated || lineTruncated;
+    let next: PageReadNext | undefined = charTruncated
       ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
       : lineTruncated
         ? { offset: offset + sliced.length, limit, ...lnOpt }
         : undefined;
+    let hint: string | undefined = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
+
+    if (hint && text.length + hint.length > effectiveMaxChars && effectiveMaxChars >= hint.length + 64) {
+      const reservedBudget = effectiveMaxChars - hint.length;
+      text = lineSlicedText.slice(charOffset, charOffset + reservedBudget);
+      charTruncated = charOffset + text.length < totalChars;
+      truncated = charTruncated || lineTruncated;
+      next = charTruncated
+        ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+        : lineTruncated
+          ? { offset: offset + sliced.length, limit, ...lnOpt }
+          : undefined;
+      hint = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
+      // Second pass if updated numbers added a digit to hint length
+      if (hint && text.length + hint.length > effectiveMaxChars && effectiveMaxChars >= hint.length + 64) {
+        const finalBudget = effectiveMaxChars - hint.length;
+        text = lineSlicedText.slice(charOffset, charOffset + finalBudget);
+        charTruncated = charOffset + text.length < totalChars;
+        truncated = charTruncated || lineTruncated;
+        next = charTruncated
+          ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+          : lineTruncated
+            ? { offset: offset + sliced.length, limit, ...lnOpt }
+            : undefined;
+        hint = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
+      }
+    }
 
     return {
       id: rec.id,
@@ -526,6 +589,7 @@ export class PageStore {
       chars: rec.chars,
       truncated,
       ...(next ? { next } : {}),
+      ...(hint ? { hint } : {}),
       ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
       text,
     };
@@ -551,7 +615,7 @@ export class PageStore {
       const flags = [m.pinned ? "pinned" : "", m.truncatedUpstream ? "partial-upstream" : ""].filter(Boolean).join(",");
       lines.push(`- ${m.ref} [${m.label}${flags ? ` · ${flags}` : ""}] (${m.chars} chars): ${m.preview}`);
     }
-    lines.push("Use await page(\"pN\", { offset?, limit?, lineNumbers?, charOffset?, maxChars?, grep?, json? }) to inspect any page (1-based line offset; 0-based charOffset).");
+    lines.push("Search first with await page(\"pN\", { grep: \"...\" }), or paginate with { offset?, limit?, lineNumbers?, charOffset?, maxChars?, json? } (1-based line offset; 0-based charOffset).");
     lines.push("</active_pages>");
     return lines.join("\n");
   }

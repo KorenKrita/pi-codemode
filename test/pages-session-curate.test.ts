@@ -14,6 +14,10 @@ import {
 import { PageStore,
   type PageReadOpts, collectHandedOffPageIds } from "../src/continuity/page-store.ts";
 import { collectHiddenEntryIds } from "../src/continuity/branch-helpers.ts";
+import { AssistantBatchLatch, CellRunner, type NestedToolExecutor } from "../src/execution/index.ts";
+import { UndoStore } from "../src/files/index.ts";
+import { JobManager } from "../src/jobs/index.ts";
+import { VmClient } from "../src/runtime/index.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-cm-compat-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -590,6 +594,103 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     } finally {
       await ctrl.shutdown();
     }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test("OneCompression #1: page() and autoPage hints put grep first, report remaining lines/chars/pages, and reserve hint length inside page budget", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-page-hint-"));
+    try {
+      const store = new PageStore(dir);
+      // 1. Multi-line page: hint prioritizes grep, reports remaining lines/chars/pages, untruncated omits hint
+      const linesText = Array.from({ length: 12 }, (_, i) => `line-${i + 1}-${"a".repeat(30)}`).join("\n");
+      const mLines = store.put(linesText, { label: "lines", sourceEntryId: "e-1" });
+      const r1 = store.read(mLines.id, { offset: 1, limit: 4 }, new Set(["e-1"]));
+      expect(r1.truncated).toBe(true);
+      expect(typeof r1.hint).toBe("string");
+      expect(r1.hint!.indexOf("grep")).toBeGreaterThanOrEqual(0);
+      expect(r1.hint!.indexOf("grep")).toBeLessThan(r1.hint!.indexOf("offset:"));
+      expect(r1.hint).toContain("8 lines");
+      expect(r1.hint).toContain("~2 pages left");
+
+      const rFull = store.read(mLines.id, { offset: 1, limit: 20 }, new Set(["e-1"]));
+      expect(rFull.truncated).toBe(false);
+      expect(rFull.hint).toBeUndefined();
+
+      // 2. Char-truncated single-line page: text.length + hint.length <= maxChars while reassembling losslessly
+      const bigLine = Array.from({ length: 400 }, (_, i) => `seg${String(i).padStart(4, "0")}_${"X".repeat(40)}`).join("|");
+      const mBig = store.put(bigLine, { label: "big", sourceEntryId: "e-1" });
+      const pageCap = 4_000;
+      let reassembled = "";
+      let cursor: PageReadOpts = { maxChars: pageCap };
+      let pages = 0;
+      while (true) {
+        const res = store.read(mBig.id, cursor, new Set(["e-1"]));
+        pages++;
+        reassembled += res.text ?? "";
+        if (!res.truncated) {
+          expect(res.hint).toBeUndefined();
+          break;
+        }
+        expect(typeof res.hint).toBe("string");
+        expect((res.text?.length ?? 0) + res.hint!.length).toBeLessThanOrEqual(pageCap);
+        expect(res.hint!.indexOf("grep")).toBeGreaterThanOrEqual(0);
+        expect(res.next).toBeDefined();
+        cursor = { ...res.next!, maxChars: pageCap };
+        expect(pages).toBeLessThan(20);
+      }
+      expect(reassembled).toBe(bigLine);
+      expect(pages).toBeGreaterThanOrEqual(5);
+
+      // 3. grep mode truncation hint
+      const manyHits = Array.from({ length: 10 }, (_, i) => `match-row-${i}`).join("\n");
+      const mHits = store.put(manyHits, { label: "hits", sourceEntryId: "e-1" });
+      const rGrep = store.read(mHits.id, { grep: "match-row", limit: 3 }, new Set(["e-1"]));
+      expect(rGrep.truncated).toBe(true);
+      expect(rGrep.hint).toContain("limit=3");
+
+      // 4. autoPage hint in cell output puts grep first with lines/chars/pages and stays within char budget
+      const vm = new VmClient();
+      const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "rcpt") });
+      const nestedTools: NestedToolExecutor = {
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: true }) }),
+        isOwnFileOverrideActive: () => false,
+        executeTool: async () => ({ isError: true, text: "unused", immediate: true }),
+      };
+      try {
+        const runner = new CellRunner({
+          sessionId: "sess-hint",
+          branchId: "br-hint",
+          cwd: dir,
+          vm,
+          jobManager,
+          undoStore: new UndoStore({ storageMode: "memory" }),
+          batchLatch: new AssistantBatchLatch(),
+          sessionKvStore: new Map(),
+          nestedTools,
+          pageStore: store,
+          getVisiblePageContext: () => ({ visibleEntryIds: null, hiddenIds: new Set() }),
+          getCatalogSnapshot: () => ({ callable: [] }),
+          getActiveKeepHelpers: () => new Map(),
+          appendKeepEntry: () => {},
+          onTerminalControl: async () => ({ text: "ok" }),
+        });
+        const out = await runner.run({
+          source: `// @options: {"max_output_tokens": 250}\nreturn Array.from({ length: 600 }, (_, i) => "row-" + i + "-" + "z".repeat(40)).join("\\n");`,
+          toolCallId: "tc-hint-1",
+          assistantEntryId: "a-hint-1",
+        });
+        expect(out.ok).toBe(true);
+        expect(out.text.length).toBeLessThanOrEqual(250 * 4);
+        expect(out.text).toContain("full output paged as @p");
+        expect(out.text).toContain("600 lines");
+        expect(out.text.indexOf("grep")).toBeGreaterThanOrEqual(0);
+        expect(out.text.indexOf("grep")).toBeLessThan(out.text.indexOf("offset?"));
+      } finally {
+        await jobManager.disposeAllAttached();
+        await vm.dispose();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

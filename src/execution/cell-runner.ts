@@ -27,6 +27,8 @@ import {
   type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
+  DEFAULT_PAGE_READ_CHARS,
+  DEFAULT_PAGE_READ_LINES,
   formatKeepHelperSignature,
   buildTrackAInstallScripts,
   projectActiveKeepHelpers,
@@ -3493,7 +3495,7 @@ export class CellRunner {
       seg: BarrierSegment = "pre",
       force = false,
       directSearchTruncated?: boolean,
-    ): { pageId?: string; pageHint?: string } => {
+    ): { pageId?: string; pageHint?: string; compactPageHint?: string } => {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
       const segSearch = searchOutputsBySeg.get(seg);
       const exactSearch = segSearch ? [...segSearch].reverse().find((e) => e.text === text) : undefined;
@@ -3523,9 +3525,17 @@ export class CellRunner {
         });
         createdPageIds.add(meta.id);
         const scopeLabel = upstreamClipped ? "received output" : "full output";
+        const totalLines = text.length === 0 ? 1 : text.split(/\r?\n/).length;
+        const estPages = Math.max(
+          1,
+          Math.ceil(totalLines / DEFAULT_PAGE_READ_LINES),
+          Math.ceil(meta.chars / DEFAULT_PAGE_READ_CHARS),
+        );
+        const pageWord = estPages === 1 ? "page" : "pages";
         return {
           pageId: meta.id,
-          pageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { offset?, limit?, grep?, json? })]`,
+          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars, ~${estPages} ${pageWord}); search first: await page("${meta.id}", { grep: "..." }), or paginate: { offset?, limit?, json? }]`,
+          compactPageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { grep?, offset?, limit?, json? })]`,
         };
       } catch {
         return {};
@@ -4318,7 +4328,7 @@ function deliverBoundedSections(opts: {
   readonly preservedSuffix?: string;
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
-  readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string };
+  readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string; compactPageHint?: string };
 }): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
   const { sections, jsonSectionIndex, outputJsonSpans, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
   const totalBudget = computeCharBudget(maxOutputTokens);
@@ -4422,13 +4432,22 @@ function deliverBoundedSections(opts: {
         sections.length === 1 &&
         structuredTarget.start === 0 &&
         structuredTarget.end === sections[0]!.length;
-      const structured = tryBoundStructuredJson({
+      let structured = tryBoundStructuredJson({
         jsonText: structuredTarget.text,
         sectionBudget: remBudget,
         noticeBase,
         pageHint: paged.pageHint,
         label: isWholeSingleSection ? "structured JSON" : "structured return JSON",
       });
+      if (!structured.ok && paged.compactPageHint && paged.compactPageHint !== paged.pageHint) {
+        structured = tryBoundStructuredJson({
+          jsonText: structuredTarget.text,
+          sectionBudget: remBudget,
+          noticeBase,
+          pageHint: paged.compactPageHint,
+          label: isWholeSingleSection ? "structured JSON" : "structured return JSON",
+        });
+      }
       if (structured.ok) {
         const allReps = [...otherReps, { span: structuredTarget, replacement: structured.json }];
         const next = applySpanReplacements(sections, allReps);
@@ -4448,13 +4467,25 @@ function deliverBoundedSections(opts: {
   }
 
   // Phase 5 fallback: character truncation (head/tail + pageHint), preserving critical suffix (e.g. Arg repair notices)
-  // while keeping total delivery within totalBudget by falling back to a short page ref before truncating (INC3).
+  // while keeping total delivery within totalBudget by falling back to compact page hints before truncating (INC3).
+  const pickFittingPageHint = (budget: number, noticeBase: string): string | undefined => {
+    const candidates = [
+      paged.pageHint,
+      paged.compactPageHint,
+      paged.pageId ? `[paged as @${paged.pageId}]` : undefined,
+    ].filter((c): c is string => Boolean(c));
+    for (const c of candidates) {
+      if (budget >= noticeBase.length + 1 + c.length + 16) return c;
+    }
+    return candidates[candidates.length - 1];
+  };
+  const noticeBaseForFallback = makeTruncNoticeBase(fullBody.length, maxOutputTokens);
+  const chosenPageHint = pickFittingPageHint(bodyBudget, noticeBaseForFallback);
   const deliveredBody = preservedSuffix
     ? (() => {
-        const noticeBase = makeTruncNoticeBase(fullBody.length, maxOutputTokens);
-        const noticeCore = paged.pageHint ? `${noticeBase} ${paged.pageHint}` : noticeBase;
+        const noticeCore = chosenPageHint ? `${noticeBaseForFallback} ${chosenPageHint}` : noticeBaseForFallback;
         if (bodyBudget >= noticeCore.length + 16) {
-          return boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+          return boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, chosenPageHint);
         }
         if (bodyBudget >= noticeCore.length) {
           return noticeCore;
@@ -4473,7 +4504,7 @@ function deliverBoundedSections(opts: {
         }
         return bodyBudget > 0 ? sliceCodePointsAtOffsets(shortRefs[shortRefs.length - 1]!, 0, bodyBudget) : "";
       })()
-    : boundGuestText(fullBody, maxOutputTokens, keepTailOnFallback, paged.pageHint);
+    : boundGuestText(fullBody, maxOutputTokens, keepTailOnFallback, chosenPageHint);
   const delivered = preservedSuffix
     ? (deliveredBody ? `${deliveredBody}\n\n${preservedSuffix}` : preservedSuffix)
     : deliveredBody;
