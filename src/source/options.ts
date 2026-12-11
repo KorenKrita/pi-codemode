@@ -25,7 +25,7 @@ const ALLOWED_OPTION_KEYS = new Set(["timeout_ms", "max_output_tokens"]);
  * Must be called AFTER `stripPostludeRawBlocks` so raw block contents never interfere.
  */
 export function parseCellOptions(jsSource: string): ParseCellOptionsResult {
-  const firstNewline = jsSource.search(/\r?\n/);
+  const firstNewline = jsSource.search(/\r\n|\r|\n/);
   const firstLine = firstNewline === -1 ? jsSource : jsSource.slice(0, firstNewline);
   const cleanFirstLine = firstLine.charCodeAt(0) === 0xfeff ? firstLine.slice(1) : firstLine;
   if (BLOCK_OPTIONS_LINE_RE.test(cleanFirstLine)) {

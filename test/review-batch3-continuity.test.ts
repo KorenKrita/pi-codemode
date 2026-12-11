@@ -1079,4 +1079,177 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       await c2.shutdown();
     }
   });
+
+  test("A73 regression: tilde-prefixed PI_CODING_AGENT_DIR writes VM prelude cache into expanded profile directory, never extension tree", async () => {
+    const fakeHome = makeTmp("cm3-a73-home-");
+    const profileDir = join(fakeHome, "profile");
+    mkdirSync(profileDir, { recursive: true });
+    const prevHome = process.env.HOME;
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevCache = process.env.PI_CODEMODE_PRELUDE_CACHE;
+    const { existsSync, readdirSync } = await import("node:fs");
+    const { VmClient } = await import("../src/runtime/index.ts");
+    const runtimeTildeDir = join(process.cwd(), "src", "runtime", "~");
+    const existedBefore = existsSync(runtimeTildeDir);
+    process.env.HOME = fakeHome;
+    process.env.PI_CODING_AGENT_DIR = "~/profile";
+    delete process.env.PI_CODEMODE_PRELUDE_CACHE;
+    const vm = new VmClient();
+    try {
+      await vm.ensureStarted();
+      const cacheDir = join(profileDir, "codemode", "cache");
+      expect(existsSync(cacheDir)).toBe(true);
+      const files = readdirSync(cacheDir).filter((f) => f.startsWith("prelude-") && f.endsWith(".snap.gz"));
+      expect(files.length).toBeGreaterThanOrEqual(1);
+      if (!existedBefore) {
+        expect(existsSync(runtimeTildeDir)).toBe(false);
+      }
+    } finally {
+      await vm.dispose();
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevCache === undefined) delete process.env.PI_CODEMODE_PRELUDE_CACHE;
+      else process.env.PI_CODEMODE_PRELUDE_CACHE = prevCache;
+    }
+  });
+
+  test("A81 regression: keep(name, boundFn) respects switch lexical scope and does not fall back to outer same-named function", async () => {
+    const dir = makeTmp("cm3-a81-");
+    const ks = makeKeyStore();
+    const config = resolveCodemodeConfig({
+      codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const entries: any[] = [];
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => {
+        entries.push({ id: `k${entries.length}`, type: "custom", customType, data });
+      },
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [],
+        executeTool: async () => ({ isError: true, result: { content: [{ type: "text", text: "unused" }] } }),
+        sessionManager: {
+          getSessionId: () => "sess-a81",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const c1 = new SessionController(pi, config, { keyStore: ks });
+    try {
+      entries.push({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await c1.executeCodemodeCall(
+        "c1",
+        `
+          await keep("basePrice", (cents) => cents + 2);
+          const priceRule = (cents) => basePrice(cents);
+          let selected = null;
+          switch ("member") {
+            case "member":
+              const priceRule = (cents) => basePrice(cents) - 3;
+              selected = priceRule(20);
+              await keep("activePrice", priceRule);
+              break;
+          }
+          // Ambiguous mutated switch binding must NOT fall back to outer priceRule
+          let ambigErr = null;
+          switch ("x") {
+            case "x":
+              let priceRule2 = (cents) => basePrice(cents) - 5;
+              priceRule2 = (cents) => basePrice(cents) - 6;
+              try {
+                await keep("ambigPrice", priceRule2);
+              } catch (e) {
+                ambigErr = e.code || e.message;
+              }
+              break;
+          }
+          return { selected, kept: activePrice(20), ambigErr };
+        `,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect((r1.cellExec?.value as any).selected).toBe(19);
+      expect((r1.cellExec?.value as any).kept).toBe(19);
+    } finally {
+      await c1.shutdown();
+    }
+
+    // Reopen session and confirm activePrice persisted with the switch-case discount (- 3)
+    const c2 = new SessionController(pi, config, { keyStore: ks });
+    try {
+      entries.push({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      const r2 = await c2.executeCodemodeCall("c2", `return activePrice(20);`, undefined, makeCtx());
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.cellExec?.value).toBe(19);
+    } finally {
+      await c2.shutdown();
+    }
+  });
+
+  test("INC4 regression: for..of mixed var destructuring with host-global name writes and reads both bindings consistently", async () => {
+    const dir = makeTmp("cm3-inc4-");
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier", positionalArgs: ["to", "headline", "payload"] },
+        ],
+      },
+    });
+    const entries: any[] = [{ id: "u0", parentId: null, type: "message", message: { role: "user", content: [] } }];
+    const pi = {
+      appendEntry: () => {},
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const makeCtx = (preserveVm: boolean): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [{ name: "acm_graft", description: "barrier", parameters: { type: "object", properties: {} } }],
+        executeTool: async (name: string) =>
+          name === "acm_graft"
+            ? { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "staged" }], details: { targetId: "u0", preserveVm } } }
+            : { isError: true, result: { content: [{ type: "text", text: "unused" }] } },
+        sessionManager: {
+          getSessionId: () => "sess-inc4",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
+    try {
+      entries.push({ id: "a1", parentId: "u0", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `
+          const nodes = [{ text: "hello", ref: "L31" }];
+          const seen = [];
+          for (var { text, ref } of nodes) {
+            seen.push([text, ref]);
+          }
+          await acm.graft("u0", "dep", "sum");
+          return { seen, afterType: typeof ref };
+        `,
+        undefined,
+        makeCtx(true),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.cellExec?.value).toEqual({ seen: [["hello", "L31"]], afterType: "string" });
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
 });

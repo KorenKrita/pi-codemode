@@ -871,6 +871,27 @@ export function wrapCellSource(
           if (raw !== undefined) keepBindingRawSources.set(node, raw);
         }
       }
+      if (node.type === "SwitchStatement") {
+        walkForKeepBindings(node.discriminant as AcornNode, scopes);
+        const map = new Map<string, StaticKeepBinding>();
+        const idx = scopes.length;
+        const cases = (node.cases as AcornNode[]) ?? [];
+        const caseStmts: AcornNode[] = [];
+        for (const c of cases) {
+          for (const s of (c.consequent as AcornNode[]) ?? []) caseStmts.push(s);
+        }
+        populateStmtListScope(caseStmts, map, idx);
+        scopes.push(map);
+        try {
+          for (const c of cases) {
+            if (c.test) walkForKeepBindings(c.test as AcornNode, scopes);
+            for (const s of (c.consequent as AcornNode[]) ?? []) walkForKeepBindings(s, scopes);
+          }
+        } finally {
+          scopes.pop();
+        }
+        return;
+      }
       let pushed = false;
       if (node.type === "BlockStatement") {
         const map = new Map<string, StaticKeepBinding>();
@@ -932,6 +953,7 @@ export function wrapCellSource(
 
   const bodyPatches = makePatchSet();
   const hoistedPatches = makePatchSet();
+  const hoistedLocalVarNames = new Set<string>();
 
   const collectLexicalDecls = (stmts: AcornNode[], into: Set<string>): void => collectDirectScopeDecls(stmts, into, true);
 
@@ -1436,7 +1458,11 @@ export function wrapCellSource(
                 const ids: AcornNode[] = [];
                 collectPatternIdentifiers(decl.id as AcornNode, ids);
                 const names = ids.map((id) => String(id.name));
-                if (names.length > 0 && names.every((n) => hoistedScopedVarNames.has(n))) {
+                const scopedLoopNames = names.filter((n) => hoistedScopedVarNames.has(n));
+                if (scopedLoopNames.length > 0) {
+                  for (const n of names) {
+                    if (!hoistedScopedVarNames.has(n)) hoistedLocalVarNames.add(n);
+                  }
                   rewrittenForInVar = true;
                   const lStart = left.start - PARSE_PREFIX.length;
                   const idStart = (decl.id as AcornNode).start - PARSE_PREFIX.length;
@@ -1445,7 +1471,7 @@ export function wrapCellSource(
                   const rightNode = stmt.right as AcornNode;
                   const rStart = rightNode.start - PARSE_PREFIX.length;
                   const rEnd = Math.min(jsSource.length, rightNode.end - PARSE_PREFIX.length);
-                  const rCalls = names.map((n) => `__cm_c.r(${JSON.stringify(n)}),`).join("");
+                  const rCalls = scopedLoopNames.map((n) => `__cm_c.r(${JSON.stringify(n)}),`).join("");
                   patches.pushBefore(rStart, `(${rCalls}(`, rStart);
                   walkExpr(rightNode, stack);
                   patches.pushAfter(rEnd, "))", rEnd);
@@ -1705,9 +1731,15 @@ export function wrapCellSource(
   if (rewrittenFnStmts.length > 0) {
     importStmts.push(`const __cm_fn=[],__cm_fr=[];`);
   }
+  const lexicalImportNames = new Set<string>();
   for (const [name, kind] of lexicalImports) {
+    lexicalImportNames.add(name);
     const declKw = kind === "const" ? "const" : "let";
     importStmts.push(`${declKw} ${name} = __cm_get(${JSON.stringify(name)});`);
+  }
+  const localVarDeclNames = [...hoistedLocalVarNames].filter((n) => !lexicalImportNames.has(n));
+  if (localVarDeclNames.length > 0) {
+    importStmts.push(`var ${localVarDeclNames.join(",")};`);
   }
 
   const writeBackStmts = lexicalImports

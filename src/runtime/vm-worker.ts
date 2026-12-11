@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { resolveAgentDir } from "../pi-adapters/config.ts";
 import { parentPort, workerData } from "node:worker_threads";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { Deferred, JSValueHandle, QuickJS as QuickJSType, QuickJSOptions } from "quickjs-wasi";
@@ -154,7 +154,7 @@ function decompressGzip(buf: Uint8Array): Uint8Array {
 function getPreludeCachePath(): string | null {
   if (process.env.PI_CODEMODE_PRELUDE_CACHE === "0") return null;
   if (process.platform === "win32") return null;
-  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const agentDir = resolveAgentDir(process.env);
   const key = createHash("sha256")
     .update(JSON.stringify([qjsPkg.version, WASM_HASH, EXTENSION_HASHES, PRELUDE_HASH]))
     .digest("hex")
