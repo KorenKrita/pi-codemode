@@ -43,6 +43,7 @@ export interface CellOutputEvent {
   kind: "text" | "console";
   level?: "log" | "warn" | "error" | "info";
   text: string;
+  upstreamTruncated?: boolean;
 }
 
 export interface HostBridgeCall {
@@ -98,6 +99,7 @@ export interface CellExecResult {
   sealed: boolean;
   hasUnsettledHostCalls?: boolean;
   barrierOutputIndex?: number;
+  returnUpstreamTruncated?: boolean;
   implicitBarrierTailReturn?: boolean;
   hasPostBarrierState?: boolean;
   maxOutputTokens?: number;
@@ -148,7 +150,7 @@ export type WorkerCommand =
   | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string; errorPropsJson?: string }
   | { type: "seal_cell"; reqId: string; reason: string }
   | { type: "abort_cell"; reqId: string; error: string; errorCode?: string; errorToolName?: string; errorKind?: CellExecResult["errorKind"]; callId?: string }
-  | { type: "barrier_cross"; reqId: string; clearVm: boolean; barrierHostReqId?: number }
+  | { type: "barrier_cross"; reqId: string; clearVm: boolean; barrierHostReqId?: number; trackAScripts?: string[] }
   | { type: "barrier_commit_backup"; reqId: string }
   | { type: "barrier_rollback_backup"; reqId: string }
   | { type: "eval_internal"; reqId: string; code: string }

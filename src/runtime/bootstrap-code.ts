@@ -2388,8 +2388,32 @@ export const PRELUDE_SOURCE = `
       );
   };
 
+  const searchTruncatedMeta = new WeakMap();
+  defineLocked(
+    globalThis,
+    "__cm_search_truncated",
+    (val) => (val && typeof val === "object" && searchTruncatedMeta.has(val) ? searchTruncatedMeta.get(val) : undefined),
+    false,
+  );
+  const unwrapSearchResult = (res, transform) => {
+    if (res && typeof res === "object" && !Array.isArray(res) && res.__cm_search_meta__ === true) {
+      const out = transform ? transform(res.value) : res.value;
+      if (out && typeof out === "object") {
+        searchTruncatedMeta.set(out, Boolean(res.truncated));
+      }
+      return out;
+    }
+    return transform ? transform(res) : res;
+  };
+
   const globalsMap = {
-    text: (val) => emitSync("text", { text: safeFormatDiagValue(val, true) }),
+    text: (val) => {
+      const payload = { text: safeFormatDiagValue(val, true) };
+      if (val && typeof val === "object" && searchTruncatedMeta.has(val)) {
+        payload.upstreamTruncated = searchTruncatedMeta.get(val);
+      }
+      return emitSync("text", payload);
+    },
     image: async (val) => {
       if (typeof val === "string") return callHost("image", [val]);
       if (val && typeof val === "object" && !Array.isArray(val)) {
@@ -2407,7 +2431,7 @@ export const PRELUDE_SOURCE = `
     edit: editFn,
     write: writeFn,
     modify: modifyFn,
-    grep: (first, second) => {
+    grep: async (first, second) => {
       const normalized =
         typeof first === "string"
           ? typeof second === "string"
@@ -2416,15 +2440,15 @@ export const PRELUDE_SOURCE = `
               ? { ...second, pattern: first }
               : { pattern: first }
           : first;
-      return callHost("grep", [normalized]);
+      return unwrapSearchResult(await callHost("grep", [normalized]));
     },
     find: Object.assign(
-      (first, second) => callHost("find", [normalizeFindArgs(first, second)]),
-      { paths: async (first, second) => parseFindPaths(await callHost("find", [normalizeFindArgs(first, second), true])) },
+      async (first, second) => unwrapSearchResult(await callHost("find", [normalizeFindArgs(first, second)])),
+      { paths: async (first, second) => unwrapSearchResult(await callHost("find", [normalizeFindArgs(first, second), true]), parseFindPaths) },
     ),
     ffind: Object.assign(
-      (first, second) => callHost("ffind", [normalizeFindArgs(first, second)]),
-      { paths: async (first, second) => parseFindPaths(await callHost("ffind", [normalizeFindArgs(first, second), true])) },
+      async (first, second) => unwrapSearchResult(await callHost("ffind", [normalizeFindArgs(first, second)])),
+      { paths: async (first, second) => unwrapSearchResult(await callHost("ffind", [normalizeFindArgs(first, second), true]), parseFindPaths) },
     ),
     preview: (val, opts) => Promise.resolve().then(() => formatPreviewVm(val, opts)),
     table: async (rows, opts) => {
@@ -3055,7 +3079,7 @@ export const PRELUDE_SOURCE = `
     () => {
       if (!barrierClearedThisCell || !postBarrierGlobalKeys) return false;
       for (const k of Object.getOwnPropertyNames(globalThis)) {
-        if (postBarrierGlobalKeys.has(k) || dynamicAdapterGlobals.has(k) || BARRIER_TEMP_KEYS.has(k)) {
+        if (postBarrierGlobalKeys.has(k) || dynamicAdapterGlobals.has(k) || BARRIER_TEMP_KEYS.has(k) || Object.hasOwn(keptGlobals, k)) {
           continue;
         }
         return true;

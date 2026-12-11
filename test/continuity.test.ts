@@ -435,6 +435,36 @@ describe("Track B", () => {
     expect(await readdir(join(root, "staged"))).toEqual(["newest.enc"]);
   }));
 
+  test("A26: prune sacrifices orphaned .tmp-* files before evicting real committed snapshots or their mappings", async () => withTemp(async (root) => {
+    const store = new SnapshotStore({ baseDir: root, keyStore });
+    await commit(store, "target-cell", "sess-target");
+    const [blobName] = await readdir(join(root, "blobs"));
+    const [mapName] = await readdir(join(root, "mappings"));
+    const blobSize = (await stat(join(root, "blobs", blobName!))).size;
+    const mapSize = (await stat(join(root, "mappings", mapName!))).size;
+
+    // Leave a fresh interrupted staged/.tmp-* large enough that real blob + temp fits in 1 GiB
+    // ONLY by pushing out the required mapping if temp were allocated before mappings.
+    const orphanTmp = join(root, "staged", ".tmp-99999-0123456789abcdef");
+    await writeFile(orphanTmp, Buffer.alloc(1));
+    await truncate(orphanTmp, 1024 ** 3 - blobSize - Math.floor(mapSize / 2));
+
+    await store.stageSnapshot({
+      sessionId: "sess-other",
+      invocationNonce: "fresh-stage",
+      metadata: { ...metadata, cellCallId: "fresh-stage" },
+      snapshotBytes: Buffer.from("small-heap"),
+    });
+
+    expect(await readdir(join(root, "staged"))).toEqual(["fresh-stage.enc"]);
+    expect(await readdir(join(root, "mappings"))).toEqual([mapName!]);
+    expect(
+      await store.findExactRestorableCheckpoint(
+        expected([assistant("target-cell"), result("target-cell")], metadata, "sess-target"),
+      ),
+    ).toMatchObject({ ok: true });
+  }));
+
   test("applies mode, quiescence/dirty proof, retention by image count, TTL and keyless purge", async () => withTemp(async (root) => {
     expect(resolveEffectiveSnapshotMode("t3", {})).toBe("off");
     expect(resolveEffectiveSnapshotMode("t3", { T3_MCP_URL: "http://t3" })).toBe("on");

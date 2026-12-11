@@ -2504,6 +2504,12 @@ export class SessionController {
     const lines: string[] = [];
     if (this.oneShotVmNotice?.text) lines.push(this.oneShotVmNotice.text);
     if (this.persistentVmDegradation?.text) lines.push(this.persistentVmDegradation.text);
+    if (
+      this.coordinator.degradedReason &&
+      this.persistentVmDegradation?.kind !== "checkpoint"
+    ) {
+      lines.push(formatCheckpointUnavailableNotice(this.coordinator.degradedReason));
+    }
     if (lines.length === 0) return undefined;
 
     const targetIdx = findTrailingVmTargetIndex(messages);

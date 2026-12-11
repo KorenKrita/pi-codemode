@@ -456,10 +456,10 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
       return targetVm.newString(cachedAllToolsJson);
     }
     if (activeCell && (kind === "text" || kind === "console")) {
-      const parsed = JSON.parse(payloadJson) as { text?: string; level?: "log" | "warn" | "error" | "info" };
+      const parsed = JSON.parse(payloadJson) as { text?: string; level?: "log" | "warn" | "error" | "info"; upstreamTruncated?: boolean };
       const evt: CellOutputEvent =
         kind === "text"
-          ? { kind: "text", text: String(parsed.text ?? "") }
+          ? { kind: "text", text: String(parsed.text ?? ""), ...(typeof parsed.upstreamTruncated === "boolean" ? { upstreamTruncated: parsed.upstreamTruncated } : {}) }
           : { kind: "console", level: parsed.level ?? "log", text: String(parsed.text ?? "") };
       activeCell.outputs.push(evt);
       post({ type: "output", event: evt });
@@ -896,25 +896,33 @@ function captureReturnHandle(
   handle: JSValueHandle,
   cell: ActiveCell,
   skipLastResult = false,
-): unknown {
+): { value: unknown; returnUpstreamTruncated?: boolean } {
   targetVm.setProp(targetVm.global, "__cm_tmp_res", handle);
-  const unawaitedKeys = targetVm
+  const metaStr = targetVm
     .evalCode(
       `(() => {
         const v = globalThis.__cm_tmp_res;
         ${skipLastResult ? "" : "globalThis.__cm_set_last_result(v);"}
         delete globalThis.__cm_tmp_res;
-        if (!v || typeof v !== "object" || Array.isArray(v)) return "";
+        const t = !${skipLastResult} && typeof globalThis.__cm_search_truncated === "function"
+          ? globalThis.__cm_search_truncated(v)
+          : undefined;
+        const tag = t === true ? "1:" : t === false ? "0:" : ":";
+        if (!v || typeof v !== "object" || Array.isArray(v)) return tag;
         const keys = Object.keys(v).filter((k) => {
           try {
             const p = v[k];
             return p && (p instanceof Promise || typeof p.then === "function");
           } catch { return false; }
         });
-        return keys.length ? keys.join(", ") : "";
+        return keys.length ? tag + keys.join(", ") : tag;
       })()`,
     )
     .consume((h) => h.toString());
+  const colonIdx = metaStr.indexOf(":");
+  const tag = colonIdx >= 0 ? metaStr.slice(0, colonIdx) : "";
+  const unawaitedKeys = colonIdx >= 0 ? metaStr.slice(colonIdx + 1) : "";
+  const returnUpstreamTruncated = tag === "1" ? true : tag === "0" ? false : undefined;
   if (unawaitedKeys) {
     cell.outputs.push({
       kind: "console",
@@ -938,7 +946,10 @@ function captureReturnHandle(
         })()`,
       )
       .consume((h) => h.toString());
-    return jsonText === "" ? undefined : JSON.parse(jsonText);
+    return {
+      value: jsonText === "" ? undefined : JSON.parse(jsonText),
+      ...(returnUpstreamTruncated !== undefined ? { returnUpstreamTruncated } : {}),
+    };
   } catch {
     try {
       targetVm.evalCode("delete globalThis.__cm_tmp_res;").dispose();
@@ -946,9 +957,9 @@ function captureReturnHandle(
       // ignore cleanup failure
     }
     try {
-      return targetVm.dump(handle);
+      return { value: targetVm.dump(handle), ...(returnUpstreamTruncated !== undefined ? { returnUpstreamTruncated } : {}) };
     } catch {
-      return "[Unserializable return value]";
+      return { value: "[Unserializable return value]", ...(returnUpstreamTruncated !== undefined ? { returnUpstreamTruncated } : {}) };
     }
   }
 }
@@ -1051,6 +1062,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     };
     let implicitTail = false;
     let hasPostGlobals = false;
+    let returnUpstreamTruncated: boolean | undefined;
     try {
       implicitTail = targetVm
         .evalCode("Boolean(globalThis.__cm_was_implicit_barrier_tail && globalThis.__cm_was_implicit_barrier_tail())")
@@ -1062,7 +1074,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       }
       // Commit __cellPublish ONLY on fulfillment with zero pump errors (SPEC §2.4).
       pubResult = invokeCellPublish(targetVm, cell.declaredNames);
-      val = captureReturnHandle(targetVm, settled.value, cell, Boolean(cell.barrierCleared && implicitTail));
+      const captured = captureReturnHandle(targetVm, settled.value, cell, Boolean(cell.barrierCleared && implicitTail));
+      val = captured.value;
+      returnUpstreamTruncated = captured.returnUpstreamTruncated;
     } finally {
       settled.value.dispose();
     }
@@ -1087,6 +1101,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
       ...(implicitTail ? { implicitBarrierTailReturn: true } : {}),
       ...(hasPostBarrierState ? { hasPostBarrierState: true } : {}),
+      ...(returnUpstreamTruncated !== undefined ? { returnUpstreamTruncated } : {}),
     });
     return;
   }
@@ -1119,10 +1134,13 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     const pubResult = invokeCellPublish(targetVm, cell.declaredNames);
     let val: unknown = undefined;
     const hasExitVal = targetVm.evalCode("Boolean(globalThis.__cm_exit_has_value())").consume((h) => h.toBoolean());
+    let returnUpstreamTruncated: boolean | undefined;
     if (hasExitVal) {
       const exitHandle = targetVm.evalCode("globalThis.__cm_take_exit_value()");
       try {
-        val = captureReturnHandle(targetVm, exitHandle, cell);
+        const captured = captureReturnHandle(targetVm, exitHandle, cell);
+        val = captured.value;
+        returnUpstreamTruncated = captured.returnUpstreamTruncated;
       } finally {
         exitHandle.dispose();
       }
@@ -1148,6 +1166,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
       ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
       ...(hasPostBarrierState ? { hasPostBarrierState: true } : {}),
+      ...(returnUpstreamTruncated !== undefined ? { returnUpstreamTruncated } : {}),
     });
     return;
   }
@@ -1570,6 +1589,15 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           activeCell.barrierCleared = true;
           guestDirtySinceLastSample = true;
           vm.evalCode("globalThis.__cm_barrier_clear();").dispose();
+          if (Array.isArray(cmd.trackAScripts)) {
+            for (const script of cmd.trackAScripts) {
+              try {
+                vm.evalCode(script, "internal.js", EvalFlags.TYPE_GLOBAL).dispose();
+              } catch {
+                // Skip quarantined target helper so barrier crossing still completes.
+              }
+            }
+          }
         }
         respond(cmd.reqId, true, { marked: true, outputIndex });
         return;

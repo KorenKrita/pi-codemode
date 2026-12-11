@@ -553,13 +553,13 @@ export class SnapshotStore {
       return fail(reason);
   }
 
-  private async files(dir: string, includeTemp = false) {
+  private async files(dir: string, patternOverride?: RegExp) {
     const entries = await readdir(join(this.baseDir, dir), { withFileTypes: true }).catch((err: unknown) => {
       if (isMissing(err)) return [];
       throw err;
     });
-    const pattern = dir === "staged" || dir === join("portable", "staged") ? STAGED_NAME : COMMITTED_NAME;
-    return (await Promise.all(entries.filter((entry) => entry.isFile() && (pattern.test(entry.name) || (includeTemp && TEMP_NAME.test(entry.name)))).map(async (entry) => {
+    const pattern = patternOverride ?? (dir === "staged" || dir === join("portable", "staged") ? STAGED_NAME : COMMITTED_NAME);
+    return (await Promise.all(entries.filter((entry) => entry.isFile() && pattern.test(entry.name)).map(async (entry) => {
       const path = join(this.baseDir, dir, entry.name);
       const stats = await stat(path).catch((err: unknown) => { if (!isMissing(err)) throw err; });
       return stats && { name: entry.name, path, ino: stats.ino, ctime: stats.ctimeMs, mtime: stats.mtimeMs, size: stats.size, dir };
@@ -623,12 +623,15 @@ export class SnapshotStore {
       .map(({ mapping }) => this.blobName(mapping.sessionId, mapping.blobNonce)));
     const referencedDataOnly = new Set(liveMappings.filter(({ mapping }) => mapping.dataOnly)
       .map(({ mapping }) => this.blobName(mapping.sessionId, mapping.blobNonce)));
-    const [staged, blobs, records, pStaged, pBlobs] = await Promise.all([
-      this.files("staged", true),
+    const [staged, blobs, records, pStaged, pBlobs, stagedTemps, pStagedTemps, mappingTemps] = await Promise.all([
+      this.files("staged"),
       this.files("blobs"),
-      this.files("mappings", true),
-      this.files(join("portable", "staged"), true),
+      this.files("mappings"),
+      this.files(join("portable", "staged")),
       this.files(join("portable", "blobs")),
+      this.files("staged", TEMP_NAME),
+      this.files(join("portable", "staged"), TEMP_NAME),
+      this.files("mappings", TEMP_NAME),
     ]);
     const dataOnlyBlobs = pBlobs.filter((f) => referencedDataOnly.has(f.name));
     const sidecarBlobs = pBlobs.filter((f) => !referencedDataOnly.has(f.name));
@@ -668,11 +671,10 @@ export class SnapshotStore {
     }
     const images = [...staged, ...pStaged, ...blobs, ...dataOnlyBlobs].sort((a, b) =>
       Number(b.path === preferredImage) - Number(a.path === preferredImage) ||
-      Number(TEMP_NAME.test(a.name)) - Number(TEMP_NAME.test(b.name)) ||
       Number(leafLatestBlobs.has(b.name)) - Number(leafLatestBlobs.has(a.name)) ||
       b.mtime - a.mtime);
-    const keptBinaryBlobs = new Set<string>();
-    const keptDataOnlyBlobs = new Set<string>();
+    const keptBinaryBlobs = new Map<string, number>();
+    const keptDataOnlyBlobs = new Map<string, number>();
     const keptMappings = new Map(mappings.map(({ file, mapping }) => [file.name, mapping]));
     const sessions = new Map<string, number>();
     let size = 0;
@@ -691,10 +693,10 @@ export class SnapshotStore {
       } else {
         size += file.size;
         if (isBinaryBlob) {
-          keptBinaryBlobs.add(file.name);
+          keptBinaryBlobs.set(file.name, file.size);
           sessions.set(session, count + 1);
         } else if (isDataOnlyBlob) {
-          keptDataOnlyBlobs.add(file.name);
+          keptDataOnlyBlobs.set(file.name, file.size);
           sessions.set(session, count + 1);
         }
       }
@@ -714,15 +716,29 @@ export class SnapshotStore {
         else mappedBinary.add(blob!);
       }
     }
-    for (const blob of keptBinaryBlobs) {
-      if (!mappedBinary.has(blob)) await removeFile(join(this.baseDir, "blobs", blob));
+    for (const [blob, blobSize] of keptBinaryBlobs) {
+      if (!mappedBinary.has(blob)) {
+        await removeFile(join(this.baseDir, "blobs", blob));
+        size = Math.max(0, size - blobSize);
+      }
     }
-    for (const blob of keptDataOnlyBlobs) {
-      if (!mappedDataOnly.has(blob)) await removeFile(join(this.baseDir, "portable", "blobs", blob));
+    for (const [blob, blobSize] of keptDataOnlyBlobs) {
+      if (!mappedDataOnly.has(blob)) {
+        await removeFile(join(this.baseDir, "portable", "blobs", blob));
+        size = Math.max(0, size - blobSize);
+      }
     }
     // Keep portable sidecars only while their owning binary blob is retained and within global cap.
     for (const file of sidecarBlobs) {
       if (!mappedBinary.has(file.name) || file.mtime <= cut || size + file.size > GLOBAL_CAP_BYTES) {
+        await removeFile(file.path);
+      } else {
+        size += file.size;
+      }
+    }
+    // Allocate any remaining global quota to unexpired writer temp files (.tmp-*) across all atomic-write dirs.
+    for (const file of [...stagedTemps, ...pStagedTemps, ...mappingTemps].sort((a, b) => b.mtime - a.mtime)) {
+      if (file.mtime <= stagedCut || size + file.size > GLOBAL_CAP_BYTES) {
         await removeFile(file.path);
       } else {
         size += file.size;

@@ -503,13 +503,14 @@ export class VmClient {
     })) as { aborted: boolean };
   }
 
-  async markBarrierCross(opts: { clearVm: boolean; barrierHostReqId?: number }): Promise<{ marked: boolean; outputIndex: number }> {
+  async markBarrierCross(opts: { clearVm: boolean; barrierHostReqId?: number; trackAScripts?: string[] }): Promise<{ marked: boolean; outputIndex: number }> {
     if (!this.child) return { marked: false, outputIndex: 0 };
     if (opts.clearVm) this.cachedMeta = null;
     return (await this.sendRequest({
       type: "barrier_cross",
       clearVm: opts.clearVm,
       ...(opts.barrierHostReqId !== undefined ? { barrierHostReqId: opts.barrierHostReqId } : {}),
+      ...(opts.trackAScripts && opts.trackAScripts.length > 0 ? { trackAScripts: opts.trackAScripts } : {}),
     })) as {
       marked: boolean;
       outputIndex: number;

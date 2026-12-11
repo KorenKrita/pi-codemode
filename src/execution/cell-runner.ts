@@ -28,6 +28,7 @@ import {
 } from "../catalog/index.ts";
 import {
   formatKeepHelperSignature,
+  buildTrackAInstallScripts,
   projectActiveKeepHelpers,
   validateKeepHelper,
   type KvBranchEntry,
@@ -1499,15 +1500,26 @@ export class CellRunner {
         if (assistantEntryId) {
           this.deps.batchLatch.latch(assistantEntryId, callKey, toolCallId);
         }
-        const mark = await this.deps.vm.markBarrierCross({ clearVm: !preserveVm, barrierHostReqId: callMeta?.hostReqId });
+        const rawTargetId = outcome.details?.targetId;
+        const targetId: string | null | undefined =
+          typeof rawTargetId === "string" || rawTargetId === null ? rawTargetId : undefined;
+        let trackAScripts: string[] | undefined;
+        if (!preserveVm && this.deps.getTargetKeepEntries) {
+          const targetKeepMap = projectActiveKeepHelpers(this.deps.getTargetKeepEntries(targetId));
+          if (targetKeepMap.size > 0) {
+            trackAScripts = buildTrackAInstallScripts(targetKeepMap, []).scripts.map((s) => s.script);
+          }
+        }
+        const mark = await this.deps.vm.markBarrierCross({
+          clearVm: !preserveVm,
+          barrierHostReqId: callMeta?.hostReqId,
+          ...(trackAScripts && trackAScripts.length > 0 ? { trackAScripts } : {}),
+        });
         // Barrier governs the new branch: clear any pre-barrier forget.all() rebuild request
         // (keep forgetUsed intact so post-cell auto-compaction can still shrink linear memory).
         forgetAllRequested = false;
         forgetAllIncludeKept = false;
         const resultValue = unwrapToolOutcome(outcome);
-        const rawTargetId = outcome.details?.targetId;
-        const targetId: string | null | undefined =
-          typeof rawTargetId === "string" || rawTargetId === null ? rawTargetId : undefined;
         const rawHandedOff = outcome.details?.handedOffPageIds;
         const handedOffPageIds = Array.isArray(rawHandedOff)
           ? rawHandedOff.filter((x): x is string => typeof x === "string")
@@ -2726,16 +2738,14 @@ export class CellRunner {
                 typeof outcome.details.truncation === "object" &&
                 (outcome.details.truncation as { truncated?: unknown }).truncated === true),
           );
-          const trackGrepReturn = <T>(val: T, truncatedOverride?: boolean): T => {
+          const trackGrepReturn = <T>(val: T, truncatedOverride?: boolean): unknown => {
             const isTrunc = truncatedOverride ?? grepUpstreamTruncated;
             if (typeof val === "string") {
               recordSearchOutput(grepSeg, val, isTrunc);
-            } else if (val && typeof val === "object") {
-              try {
-                recordSearchOutput(grepSeg, JSON.stringify(val, null, 2), isTrunc);
-              } catch {
-                // ignore non-serializable
-              }
+              return val;
+            }
+            if (val && typeof val === "object") {
+              return { __cm_search_meta__: true, value: val, truncated: isTrunc };
             }
             return val;
           };
@@ -2912,12 +2922,10 @@ export class CellRunner {
           );
           if (typeof finalized === "string") {
             recordSearchOutput(findSeg, finalized, findUpstreamTruncated);
-          } else if (finalized && typeof finalized === "object") {
-            try {
-              recordSearchOutput(findSeg, JSON.stringify(finalized, null, 2), findUpstreamTruncated);
-            } catch {
-              // ignore non-serializable
-            }
+            return finalized;
+          }
+          if (finalized && typeof finalized === "object") {
+            return { __cm_search_meta__: true, value: finalized, truncated: findUpstreamTruncated };
           }
           return finalized;
         }
@@ -3447,26 +3455,43 @@ export class CellRunner {
     // Barrier control crossed mid-cell: partition pre-barrier (old branch) vs post-barrier (new branch)
     // and isolate post-barrier errors so the host still commits the timeline crossing cleanly.
     const charBudget = computeCharBudget(cellExec.maxOutputTokens);
+    const resolveDirectSearchTruncated = (
+      outputs: readonly CellOutputEvent[],
+      returnTruncated?: boolean,
+    ): boolean | undefined => {
+      let sawFalse = false;
+      for (const o of outputs) {
+        if (o.upstreamTruncated === true) return true;
+        if (o.upstreamTruncated === false) sawFalse = true;
+      }
+      if (returnTruncated === true) return true;
+      if (returnTruncated === false) sawFalse = true;
+      return sawFalse ? false : undefined;
+    };
     const autoPageIfNeeded = (
       text: string,
       label: string,
       sourceCallId: string,
       seg: BarrierSegment = "pre",
       force = false,
+      directSearchTruncated?: boolean,
     ): { pageId?: string; pageHint?: string } => {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
       const segSearch = searchOutputsBySeg.get(seg);
       const exactSearch = segSearch ? [...segSearch].reverse().find((e) => e.text === text) : undefined;
-      const searchUpstreamClipped = exactSearch
-        ? exactSearch.truncated
-        : Boolean(
-            segSearch?.some(
-              (e) =>
-                e.truncated &&
-                text.includes(e.text) &&
-                !segSearch.some((c) => !c.truncated && c.text.includes(e.text) && text.includes(c.text)),
-            ),
-          );
+      const searchUpstreamClipped =
+        directSearchTruncated !== undefined
+          ? directSearchTruncated
+          : exactSearch
+            ? exactSearch.truncated
+            : Boolean(
+                segSearch?.some(
+                  (e) =>
+                    e.truncated &&
+                    text.includes(e.text) &&
+                    !segSearch.some((c) => !c.truncated && c.text.includes(e.text) && text.includes(c.text)),
+                ),
+              );
       const upstreamClipped =
         searchUpstreamClipped ||
         /bytes omitted|output truncated|some lines truncated|… \(truncated\)|\[\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\s+limit reached(?:\.|\]|\b)|\[\d+\s+(?:matches|results|entries)\s+limit reached(?:\.|\]|\b)/i.test(
@@ -3538,6 +3563,9 @@ export class CellRunner {
               fullText,
               input.description?.trim() ? `${input.description.trim()} (pre-barrier)` : "pre-barrier-output",
               toolCallId,
+              "pre",
+              false,
+              resolveDirectSearchTruncated(preOutputs),
             ),
         });
         preTruncated = preDelivered.truncated;
@@ -3603,6 +3631,8 @@ export class CellRunner {
                   input.description?.trim() ? `${input.description.trim()} (post-barrier)` : "post-barrier-output",
                   `${toolCallId}:post`,
                   "post",
+                  false,
+                  resolveDirectSearchTruncated(postOutputs),
                 ),
             });
             postBoundMeta = postTermDelivered;
@@ -3679,6 +3709,7 @@ export class CellRunner {
                   `${toolCallId}:post`,
                   "post",
                   force,
+                  resolveDirectSearchTruncated(postOutputs, postReturnSectionIndex >= 0 ? cellExec.returnUpstreamTruncated : undefined),
                 ),
             });
             postBoundMeta = postDelivered;
@@ -3820,7 +3851,15 @@ export class CellRunner {
             outputJsonSpans: extractTextJsonSpans(cellExec.outputs, 0),
             maxOutputTokens: cellExec.maxOutputTokens,
             keepTailOnFallback: false,
-            autoPage: (fullText) => autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId),
+            autoPage: (fullText) =>
+              autoPageIfNeeded(
+                fullText,
+                input.description?.trim() || "cell-output",
+                toolCallId,
+                "pre",
+                false,
+                resolveDirectSearchTruncated(cellExec.outputs),
+              ),
           });
           termTruncated = termDelivered.truncated;
           autoPageId = termDelivered.pageId;
@@ -3998,7 +4037,14 @@ export class CellRunner {
         maxOutputTokens: cellExec.maxOutputTokens,
         keepTailOnFallback: true,
         autoPage: (fullText, force) =>
-          autoPageIfNeeded(fullText, input.description?.trim() || "cell-output", toolCallId, "pre", force),
+          autoPageIfNeeded(
+            fullText,
+            input.description?.trim() || "cell-output",
+            toolCallId,
+            "pre",
+            force,
+            resolveDirectSearchTruncated(cellExec.outputs, returnSectionIndex >= 0 ? cellExec.returnUpstreamTruncated : undefined),
+          ),
       });
       autoPageId = delivered.pageId;
       deliveredText = delivered.text;

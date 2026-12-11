@@ -1560,6 +1560,65 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       const rFullRead = await ctrl.executeCodemodeCall("f2b", `return (await page("p2")).truncatedUpstream ?? false;`, undefined, makeCtx());
       expect(rFullRead.ok, rFullRead.text).toBe(true);
       expect(rFullRead.cellExec?.value).toBe(false);
+
+      // A16: identical path arrays from two find.paths calls (one full, one truncated) preserve per-value truncation regardless of return order
+      mkdirSync(join(dir, "schemas", "v1"), { recursive: true });
+      mkdirSync(join(dir, "schemas", "v2"), { recursive: true });
+      const makeSchemaCtx = (): ExtensionToolContext =>
+        ({
+          cwd: dir,
+          tools: [{ name: "find", description: "find", parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" }, limit: { type: "number" } } } }],
+          executeTool: async (_name: string, args: any) => {
+            if (args.path === "schemas/v2") {
+              return {
+                isError: false,
+                durationMs: 1,
+                result: { content: [{ type: "text", text: `${twelveNames}\n[12 results limit reached]` }], details: { resultLimitReached: 12 } },
+              };
+            }
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: twelveNames }], details: {} },
+            };
+          },
+          sessionManager: {
+            getSessionId: () => "sess-r2a22",
+            getLeafId: () => entries.at(-1)?.id ?? null,
+            getBranch: () => entries,
+            getEntries: () => entries,
+          },
+        }) as unknown as ExtensionToolContext;
+
+      entries.push({ id: "tr2b", type: "message", message: { role: "toolResult", toolCallId: "f2b", toolName: "codemode", details: {} } });
+      entries.push({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f3", name: "codemode" }] } });
+      const rV1 = await ctrl.executeCodemodeCall(
+        "f3",
+        `// @options: {"max_output_tokens": 80}\nconst v1 = await find.paths({ pattern: "*.txt", path: "schemas/v1", limit: 12 });\nconst v2 = await ffind.paths({ pattern: "*.txt", path: "schemas/v2", limit: 12 });\nif (JSON.stringify(v1) !== JSON.stringify(v2)) throw new Error("mismatch");\nreturn v1;`,
+        undefined,
+        makeSchemaCtx(),
+      );
+      expect(rV1.ok, rV1.text).toBe(true);
+      expect(rV1.text).toContain("full output paged as @p3");
+      entries.push({ id: "tr3", type: "message", message: { role: "toolResult", toolCallId: "f3", toolName: "codemode", details: { pageIds: ["p3"] } } });
+      entries.push({ id: "a3b", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f3b", name: "codemode" }] } });
+      const rV1Read = await ctrl.executeCodemodeCall("f3b", `return (await page("p3")).truncatedUpstream ?? false;`, undefined, makeSchemaCtx());
+      expect(rV1Read.cellExec?.value).toBe(false);
+
+      entries.push({ id: "tr3b", type: "message", message: { role: "toolResult", toolCallId: "f3b", toolName: "codemode", details: {} } });
+      entries.push({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f4", name: "codemode" }] } });
+      const rV2 = await ctrl.executeCodemodeCall(
+        "f4",
+        `// @options: {"max_output_tokens": 80}\nconst v2 = await ffind.paths({ pattern: "*.txt", path: "schemas/v2", limit: 12 });\nconst v1 = await find.paths({ pattern: "*.txt", path: "schemas/v1", limit: 12 });\nif (JSON.stringify(v1) !== JSON.stringify(v2)) throw new Error("mismatch");\nreturn v2;`,
+        undefined,
+        makeSchemaCtx(),
+      );
+      expect(rV2.ok, rV2.text).toBe(true);
+      expect(rV2.text).toContain("received output paged as @p4");
+      entries.push({ id: "tr4", type: "message", message: { role: "toolResult", toolCallId: "f4", toolName: "codemode", details: { pageIds: ["p4"] } } });
+      entries.push({ id: "a4b", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f4b", name: "codemode" }] } });
+      const rV2Read = await ctrl.executeCodemodeCall("f4b", `return (await page("p4")).truncatedUpstream ?? false;`, undefined, makeSchemaCtx());
+      expect(rV2Read.cellExec?.value).toBe(true);
     } finally {
       await ctrl.shutdown();
     }
@@ -1643,8 +1702,60 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
         },
       }) as unknown as ExtensionToolContext;
 
+    // Target history up to u0 already has kept helpers (stable, updateMe, eraseMe);
+    // departed branch adds departOnly before grafting back to u0 (A28).
     const c1 = new SessionController(makePi(), config, { keyStore: ks });
+    let targetAnchorId = "u0";
     try {
+      const a0 = appendRaw({
+        id: "a0",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c0", name: "codemode" }] },
+      });
+      const r0 = await c1.executeCodemodeCall(
+        "c0",
+        `await keep("stable", () => 11); await keep("updateMe", () => 12); await keep("eraseMe", () => 13); return stable();`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r0.ok, r0.text).toBe(true);
+      const tr0 = appendRaw({
+        id: "tr0",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "c0", toolName: "codemode", details: {} },
+      });
+      targetAnchorId = tr0.id;
+      await c1.handleTurnEnd([tr0.id], makeCtx(), a0.id);
+
+      const makeTargetCtx = (): ExtensionToolContext =>
+        ({
+          ...makeCtx(),
+          executeTool: async (name: string) => {
+            if (name === "acm_graft") {
+              return {
+                isError: false,
+                durationMs: 1,
+                result: { content: [{ type: "text", text: "staged" }], details: { targetId: targetAnchorId, preserveVm: false } },
+              };
+            }
+            return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } };
+          },
+        }) as unknown as ExtensionToolContext;
+
+      const aDep = appendRaw({
+        id: "aDep",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "cDep", name: "codemode" }] },
+      });
+      const rDep = await c1.executeCodemodeCall("cDep", `await keep("departOnly", () => 99); return departOnly();`, undefined, makeTargetCtx());
+      expect(rDep.ok, rDep.text).toBe(true);
+      const trDep = appendRaw({
+        id: "trDep",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "cDep", toolName: "codemode", details: {} },
+      });
+      await c1.handleTurnEnd([trDep.id], makeTargetCtx(), aDep.id);
+
       const a1 = appendRaw({
         id: "a1",
         type: "message",
@@ -1652,12 +1763,14 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       });
       const r1 = await c1.executeCodemodeCall(
         "c1",
-        `await acm.graft("u0", "departed", "summary");
+        `await acm.graft(${JSON.stringify(targetAnchorId)}, "departed", "summary");
+forget("eraseMe");
+await keep("updateMe", () => 22);
 await keep("triple", (n) => n * 3);
 const closureFn = (() => { const base = 600; return (x) => base + x; })();
 return [triple(7), closureFn(17)];`,
         undefined,
-        makeCtx(),
+        makeTargetCtx(),
       );
       expect(r1.ok, r1.text).toBe(true);
       expect(r1.postBarrier?.ok).toBe(true);
@@ -1668,7 +1781,7 @@ return [triple(7), closureFn(17)];`,
       });
       const summary = appendRaw({
         id: "sum1",
-        parentId: "u0",
+        parentId: targetAnchorId,
         type: "branch_summary",
         fromId: tr1.id,
         details: { preserveVm: false },
@@ -1679,12 +1792,13 @@ return [triple(7), closureFn(17)];`,
         type: "custom_message",
         customType: "acm:post_barrier",
       });
-      await c1.handleTurnEnd([tr1.id], makeCtx(), a1.id);
+      await c1.handleTurnEnd([tr1.id], makeTargetCtx(), a1.id);
     } finally {
       await c1.shutdown();
     }
 
-    // Cold reopen on the new grafted branch MUST restore both kept helper AND ephemeral closure
+    // Cold reopen on the new grafted branch MUST restore unmodified target helper (stable),
+    // updated/added helpers, ephemeral closure, and omit erased/departed helpers.
     const c2 = new SessionController(makePi(), config, { keyStore: ks });
     try {
       appendRaw({
@@ -1694,14 +1808,90 @@ return [triple(7), closureFn(17)];`,
       });
       const r2 = await c2.executeCodemodeCall(
         "c2",
-        `return [typeof triple === "function" ? triple(7) : null, typeof closureFn === "function" ? closureFn(17) : null];`,
+        `return {
+  triple: typeof triple === "function" ? triple(7) : null,
+  closure: typeof closureFn === "function" ? closureFn(17) : null,
+  stable: typeof stable === "function" ? stable() : null,
+  updated: typeof updateMe === "function" ? updateMe() : null,
+  erased: typeof eraseMe,
+  depart: typeof departOnly,
+};`,
         undefined,
         makeCtx(),
       );
       expect(r2.ok, r2.text).toBe(true);
-      expect(r2.cellExec?.value).toEqual([21, 617]);
+      expect(r2.cellExec?.value).toEqual({
+        triple: 21,
+        closure: 617,
+        stable: 11,
+        updated: 22,
+        erased: "undefined",
+        depart: "undefined",
+      });
     } finally {
       await c2.shutdown();
+    }
+  });
+
+  test("A22: memory pressure warning preserves key_store_unavailable checkpoint degradation notice in projected context", async () => {
+    const dir = makeTmp("cm3-a22-");
+    const entries: any[] = [];
+    let keyAttempts = 0;
+    const deniedKeyStore: KeyStore = {
+      backendName: "denied-keychain",
+      available: true,
+      async getOrCreateKey() {
+        keyAttempts++;
+        throw new Error("Keychain read denied");
+      },
+      async deleteKey() {},
+    };
+    const config = resolveCodemodeConfig({
+      codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const pi = {
+      appendEntry: () => {},
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const ctrl = new SessionController(pi, config, { keyStore: deniedKeyStore });
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [],
+        executeTool: async () => ({ isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } }),
+        sessionManager: {
+          getSessionId: () => "sess-a22",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+    try {
+      entries.push({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await ctrl.executeCodemodeCall("c1", `const base = 1; return base;`, undefined, makeCtx());
+      expect(r1.ok, r1.text).toBe(true);
+      const attemptsAfterFirst = keyAttempts;
+      expect(attemptsAfterFirst).toBe(1);
+
+      // Retain >64 MiB live buffer so memory hard-cap notice activates alongside key_store_unavailable degradation
+      entries.push({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      const r2 = await ctrl.executeCodemodeCall(
+        "c2",
+        `const frames = [new Uint8Array(35 * 1024 * 1024), new Uint8Array(35 * 1024 * 1024)]; return frames.length;`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(keyAttempts).toBe(attemptsAfterFirst);
+
+      const projected = ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }], makeCtx());
+      const projectedJson = JSON.stringify(projected);
+      expect(projectedJson).toContain("VM memory:");
+      expect(projectedJson).toContain("key_store_unavailable");
+      expect(projectedJson).toContain("live bindings will not survive restart");
+    } finally {
+      await ctrl.shutdown();
     }
   });
 });
