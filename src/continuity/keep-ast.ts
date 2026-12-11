@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parse } from "acorn";
-import { HOST_GLOBAL_NAME_SET, isReservedHostName } from "../source/index.ts";
+import { HOST_GLOBAL_NAME_SET, isReservedHostName } from "../source/reserved.ts";
 
 const BUILTINS = new Set([
   "globalThis", "Infinity", "NaN", "undefined", "parseInt", "parseFloat", "isNaN", "isFinite",
@@ -209,6 +209,240 @@ export function formatKeepHelperSignature(name: string, fnSource: string): strin
     // Fall back to first line on unparseable source
   }
   return firstLine.slice(0, 120);
+}
+
+export interface PureTopLevelOptions {
+  selfName?: string;
+  shadowedNames?: ReadonlySet<string>;
+  allowedGlobals?: ReadonlySet<string>;
+}
+
+/**
+ * Analyze a single FunctionDeclaration, FunctionExpression, or ArrowFunctionExpression AST
+ * node for Graph v2 portability (aligned with keep() purity rules: no free mutable/local
+ * captures, no direct eval, no outer this/arguments/new.target/super capture).
+ */
+export function analyzePureTopLevelFunction(
+  fnNode: Ast,
+  rawSource: string,
+  opts?: PureTopLevelOptions,
+): { ok: true; canonicalSource: string; usesSelf: boolean } | { ok: false; reason: string } {
+  if (
+    fnNode.type !== "FunctionDeclaration" &&
+    fnNode.type !== "FunctionExpression" &&
+    fnNode.type !== "ArrowFunctionExpression"
+  ) {
+    return { ok: false, reason: "not_a_function" };
+  }
+
+  const root = scope();
+  const references: Array<[string, Scope]> = [];
+  let impureReason: string | null = null;
+  let usesSelf = false;
+  const selfName = opts?.selfName && opts.selfName.length > 0 ? opts.selfName : undefined;
+  const isFnDecl = fnNode.type === "FunctionDeclaration";
+
+  function bind(node: Ast | null | undefined, target: Scope, expr: Scope, hasOwnThis: boolean, classDepth: number): void {
+    if (!node || impureReason) return;
+    switch (node.type) {
+      case "Identifier":
+        target.names.add(node.name as string);
+        break;
+      case "RestElement":
+        bind(node.argument as Ast, target, expr, hasOwnThis, classDepth);
+        break;
+      case "AssignmentPattern":
+        bind(node.left as Ast, target, expr, hasOwnThis, classDepth);
+        walk(node.right as Ast, expr, hasOwnThis, classDepth);
+        break;
+      case "ArrayPattern":
+        for (const el of node.elements as (Ast | null)[]) bind(el, target, expr, hasOwnThis, classDepth);
+        break;
+      case "ObjectPattern":
+        for (const prop of node.properties as Ast[]) {
+          if (prop.computed) walk(prop.key as Ast, expr, hasOwnThis, classDepth);
+          bind(prop.type === "RestElement" ? prop : (prop.value as Ast), target, expr, hasOwnThis, classDepth);
+        }
+        break;
+    }
+  }
+
+  function walk(node: Ast | null | undefined, current: Scope, hasOwnThis: boolean, classDepth: number): void {
+    if (!node || impureReason) return;
+    switch (node.type) {
+      case "Identifier":
+        references.push([node.name as string, current]);
+        return;
+      case "ThisExpression":
+        if (!hasOwnThis) impureReason = "captures_outer_this";
+        return;
+      case "Super":
+        if (classDepth <= 0) impureReason = "uses_super";
+        return;
+      case "MetaProperty": {
+        const metaName = (node.meta as Ast | undefined)?.name;
+        const propName = (node.property as Ast | undefined)?.name;
+        if (metaName === "new" && propName === "target") {
+          if (!hasOwnThis) impureReason = "captures_outer_new_target";
+        } else {
+          impureReason = "uses_meta_property";
+        }
+        return;
+      }
+      case "WithStatement":
+        impureReason = "uses_with";
+        return;
+      case "PrivateIdentifier":
+      case "BreakStatement":
+      case "ContinueStatement":
+        return;
+      case "LabeledStatement":
+        walk(node.body as Ast, current, hasOwnThis, classDepth);
+        return;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression": {
+        const isRoot = node === fnNode;
+        const nextHasOwnThis = node.type === "ArrowFunctionExpression" ? hasOwnThis : true;
+        const params = scope(current);
+        if (!isRoot && node.type === "FunctionDeclaration") {
+          bind(node.id as Ast, current, current, hasOwnThis, classDepth);
+        }
+        if (node.type === "FunctionExpression" || (node.type === "FunctionDeclaration" && !isRoot)) {
+          bind((node.id as Ast | null) ?? null, params, params, nextHasOwnThis, classDepth);
+        } else if (isRoot && isFnDecl && node.id) {
+          // For a root FunctionDeclaration, self-reference binds to the compiled NFE id itself.
+          bind(node.id as Ast, params, params, nextHasOwnThis, classDepth);
+        }
+        if (node.type !== "ArrowFunctionExpression") params.names.add("arguments");
+        for (const param of node.params as Ast[]) bind(param, params, params, nextHasOwnThis, classDepth);
+        walk(node.body as Ast, scope(params, true), nextHasOwnThis, classDepth);
+        return;
+      }
+      case "ClassDeclaration":
+      case "ClassExpression": {
+        const inner = scope(current);
+        if (node.type === "ClassDeclaration") bind(node.id as Ast, current, current, hasOwnThis, classDepth);
+        bind(node.id as Ast | null, inner, inner, hasOwnThis, classDepth);
+        walk(node.superClass as Ast, inner, hasOwnThis, classDepth);
+        walk(node.body as Ast, inner, true, classDepth + 1);
+        return;
+      }
+      case "BlockStatement":
+        current = scope(current);
+        break;
+      case "StaticBlock":
+        current = scope(current, true);
+        hasOwnThis = true;
+        break;
+      case "ForStatement":
+      case "ForInStatement":
+      case "ForOfStatement":
+        current = scope(current);
+        break;
+      case "SwitchStatement": {
+        walk(node.discriminant as Ast, current, hasOwnThis, classDepth);
+        const inner = scope(current);
+        for (const entry of node.cases as Ast[]) walk(entry, inner, hasOwnThis, classDepth);
+        return;
+      }
+      case "CatchClause": {
+        const inner = scope(current);
+        bind(node.param as Ast | null, inner, inner, hasOwnThis, classDepth);
+        walk(node.body as Ast, inner, hasOwnThis, classDepth);
+        return;
+      }
+      case "VariableDeclaration":
+        for (const decl of node.declarations as Ast[]) {
+          bind(decl.id as Ast, node.kind === "var" ? current.varScope : current, current, hasOwnThis, classDepth);
+          walk(decl.init as Ast, current, hasOwnThis, classDepth);
+        }
+        return;
+      case "MemberExpression":
+        walk(node.object as Ast, current, hasOwnThis, classDepth);
+        if (node.computed) walk(node.property as Ast, current, hasOwnThis, classDepth);
+        return;
+      case "Property":
+      case "PropertyDefinition":
+      case "MethodDefinition":
+        if (node.computed) walk(node.key as Ast, current, hasOwnThis, classDepth);
+        walk(node.value as Ast, current, hasOwnThis, classDepth);
+        return;
+    }
+    for (const value of Object.values(node)) {
+      if (impureReason) return;
+      if (value && typeof value === "object" && "type" in value) walk(value as Ast, current, hasOwnThis, classDepth);
+      if (Array.isArray(value)) {
+        for (const child of value) {
+          if (impureReason) return;
+          if (child && typeof child === "object" && "type" in child) walk(child as Ast, current, hasOwnThis, classDepth);
+        }
+      }
+    }
+  }
+
+  walk(fnNode, root, fnNode.type !== "ArrowFunctionExpression", 0);
+  if (impureReason) return { ok: false, reason: impureReason };
+
+  const shadowedNames = opts?.shadowedNames;
+  const allowedGlobals = opts?.allowedGlobals;
+  for (const [ref, at] of references) {
+    let binding: Scope | undefined = at;
+    while (binding && !binding.names.has(ref)) binding = binding.parent;
+    if (binding) continue;
+    if (selfName && ref === selfName) {
+      usesSelf = true;
+      continue;
+    }
+    if (shadowedNames?.has(ref)) {
+      return { ok: false, reason: `shadowed:${ref}` };
+    }
+    if (!BUILTINS.has(ref) && !HOST_GLOBAL_NAME_SET.has(ref) && !allowedGlobals?.has(ref)) {
+      return { ok: false, reason: `free:${ref}` };
+    }
+  }
+
+  return { ok: true, canonicalSource: rawSource.trim(), usesSelf };
+}
+
+/**
+ * Independently validate serialized pure function source before recompilation in a fresh VM.
+ */
+export function validatePureFunctionSource(
+  fnSource: string,
+  selfName?: string,
+  allowedGlobals?: ReadonlySet<string>,
+): { ok: true; canonicalSource: string; selfName: string } | { ok: false; error: string } {
+  const cleanSelf = typeof selfName === "string" && selfName.length > 0 ? selfName : "";
+  if (cleanSelf && !isKeepIdentifier(cleanSelf)) {
+    return { ok: false, error: `Invalid selfName identifier: ${cleanSelf}` };
+  }
+  const prefix = '"use strict"; (\n';
+  let fn: Ast;
+  try {
+    const body = parse(prefix + fnSource + "\n)", { ecmaVersion: "latest" }).body as unknown as Ast[];
+    const expression = body[1]?.expression as Ast | undefined;
+    if (
+      body.length !== 2 ||
+      body[1]?.type !== "ExpressionStatement" ||
+      !expression ||
+      (expression.type !== "FunctionExpression" && expression.type !== "ArrowFunctionExpression")
+    ) {
+      return { ok: false, error: "Pure function source must parse as a single function or arrow expression" };
+    }
+    fn = expression;
+  } catch (err) {
+    return { ok: false, error: `Invalid pure function source: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const canonicalSource = fnSource.slice(fn.start - prefix.length, fn.end - prefix.length);
+  const analysis = analyzePureTopLevelFunction(fn, canonicalSource, {
+    ...(cleanSelf ? { selfName: cleanSelf } : {}),
+    ...(allowedGlobals ? { allowedGlobals } : {}),
+  });
+  if (!analysis.ok) {
+    return { ok: false, error: `Pure function rejected (${analysis.reason})` };
+  }
+  return { ok: true, canonicalSource: analysis.canonicalSource, selfName: cleanSelf };
 }
 
 export function validateKeepHelper(

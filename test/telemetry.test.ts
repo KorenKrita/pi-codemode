@@ -947,7 +947,7 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
       // so shouldCompact triggers and compactVm fails with blockers=["blockerFn"].
       const r1 = await controller.executeCodemodeCall(
         "tc-alloc",
-        'const blockerFn = () => 1; let big = "x".repeat(20 * 1024 * 1024); return big.length;',
+        'let closureCounter = 0; const blockerFn = () => ++closureCounter; let big = "x".repeat(20 * 1024 * 1024); return big.length;',
         undefined,
         ctx,
       );

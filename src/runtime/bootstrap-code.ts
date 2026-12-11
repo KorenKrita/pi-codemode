@@ -284,6 +284,107 @@ export const PRELUDE_SOURCE = `
   const nativeObjectProto = Object.prototype;
   const mcpProxies = new WeakSet();
   const jobHandleMeta = new WeakMap();
+  const pureFnMeta = new WeakMap();
+  const nativeAsyncFnProto = Object.getPrototypeOf(async function () {});
+  const nativeGenFnProto = Object.getPrototypeOf(function* () {});
+  const nativeAsyncGenFnProto = Object.getPrototypeOf(async function* () {});
+  const recordPureFn = (fn, src, selfName, inferredName) => {
+    if (typeof fn !== "function" || typeof src !== "string" || !src) return fn;
+    try {
+      if (typeof inferredName === "string" && inferredName) {
+        const curName = nativeGetOwnPropertyDescriptor(fn, "name");
+        if (curName && "value" in curName && curName.value === "" && curName.configurable) {
+          nativeObjectDefineProperty(fn, "name", {
+            value: inferredName,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      const proto = nativeGetPrototypeOf(fn);
+      const nameDesc = nativeGetOwnPropertyDescriptor(fn, "name");
+      const lenDesc = nativeGetOwnPropertyDescriptor(fn, "length");
+      const protoDesc = nativeGetOwnPropertyDescriptor(fn, "prototype");
+      const hasProtoProp = Boolean(protoDesc);
+      const protoPropObj = hasProtoProp && protoDesc && "value" in protoDesc ? protoDesc.value : null;
+      const expectedProtoParent =
+        protoPropObj && typeof protoPropObj === "object" ? nativeGetPrototypeOf(protoPropObj) : null;
+      pureFnMeta.set(fn, {
+        src,
+        selfName: typeof selfName === "string" && selfName ? selfName : "",
+        proto,
+        name: nameDesc && "value" in nameDesc ? nameDesc.value : "",
+        nameW: Boolean(nameDesc?.writable),
+        nameE: Boolean(nameDesc?.enumerable),
+        nameC: Boolean(nameDesc?.configurable),
+        len: lenDesc && "value" in lenDesc ? lenDesc.value : 0,
+        lenW: Boolean(lenDesc?.writable),
+        lenE: Boolean(lenDesc?.enumerable),
+        lenC: Boolean(lenDesc?.configurable),
+        hasProtoProp,
+        protoPropW: Boolean(protoDesc?.writable),
+        protoPropE: Boolean(protoDesc?.enumerable),
+        protoPropC: Boolean(protoDesc?.configurable),
+        protoPropObj,
+        expectedProtoParent,
+      });
+    } catch {}
+    return fn;
+  };
+  const isPureFnIntact = (fn, fm) => {
+    if (nativeGetPrototypeOf(fn) !== fm.proto) return false;
+    if (!nativeObjectIsExtensible(fn)) return false;
+    const keys = nativeReflectOwnKeys(fn);
+    const expectedCount = fm.hasProtoProp ? 3 : 2;
+    if (keys.length !== expectedCount) return false;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k !== "length" && k !== "name" && !(fm.hasProtoProp && k === "prototype")) return false;
+    }
+    const lenDesc = nativeGetOwnPropertyDescriptor(fn, "length");
+    if (
+      !lenDesc || !("value" in lenDesc) ||
+      lenDesc.value !== fm.len ||
+      Boolean(lenDesc.writable) !== fm.lenW ||
+      Boolean(lenDesc.enumerable) !== fm.lenE ||
+      Boolean(lenDesc.configurable) !== fm.lenC
+    ) return false;
+    const nameDesc = nativeGetOwnPropertyDescriptor(fn, "name");
+    if (
+      !nameDesc || !("value" in nameDesc) ||
+      nameDesc.value !== fm.name ||
+      Boolean(nameDesc.writable) !== fm.nameW ||
+      Boolean(nameDesc.enumerable) !== fm.nameE ||
+      Boolean(nameDesc.configurable) !== fm.nameC
+    ) return false;
+    if (fm.hasProtoProp) {
+      const pDesc = nativeGetOwnPropertyDescriptor(fn, "prototype");
+      if (
+        !pDesc || !("value" in pDesc) ||
+        pDesc.value !== fm.protoPropObj ||
+        Boolean(pDesc.writable) !== fm.protoPropW ||
+        Boolean(pDesc.enumerable) !== fm.protoPropE ||
+        Boolean(pDesc.configurable) !== fm.protoPropC
+      ) return false;
+      const pObj = pDesc.value;
+      if (!pObj || typeof pObj !== "object") return false;
+      if (nativeGetPrototypeOf(pObj) !== fm.expectedProtoParent) return false;
+      if (!nativeObjectIsExtensible(pObj)) return false;
+      const pKeys = nativeReflectOwnKeys(pObj);
+      if (pKeys.length === 1) {
+        if (pKeys[0] !== "constructor") return false;
+        const cDesc = nativeGetOwnPropertyDescriptor(pObj, "constructor");
+        if (!cDesc || !("value" in cDesc) || cDesc.value !== fn || !cDesc.writable || cDesc.enumerable || !cDesc.configurable) {
+          return false;
+        }
+      } else if (pKeys.length !== 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  defineLocked(globalThis, "__cm_pure", recordPureFn, false);
   const nativeArrayProto = Array.prototype;
   const nativeDateProto = Date.prototype;
   const nativeRegExpProto = RegExp.prototype;
@@ -479,6 +580,9 @@ export const PRELUDE_SOURCE = `
       Number.prototype,
       Boolean.prototype,
       Function.prototype,
+      nativeAsyncFnProto,
+      nativeGenFnProto,
+      nativeAsyncGenFnProto,
       nativeMapProto,
       nativeSetProto,
       nativeRegExpProto,
@@ -627,6 +731,32 @@ export const PRELUDE_SOURCE = `
         const s = val.toString();
         if (!addBudget(s.length + 28)) return BUDGET_EXCEEDED;
         const o = nativeObjectCreate(null); o[PORTABLE_TAG] = "bigint"; o.v = s; return o;
+      }
+      if (t === "function") {
+        const fm = pureFnMeta.get(val);
+        if (!fm) return UNPORTABLE;
+        const existingFnId = objToId.get(val);
+        if (existingFnId !== undefined) {
+          if (!addBudget(26)) return BUDGET_EXCEEDED;
+          const r = nativeObjectCreate(null); r[PORTABLE_TAG] = "ref"; r.id = existingFnId; return r;
+        }
+        if (!isPureFnIntact(val, fm)) return UNPORTABLE;
+        if (!addBudget(utf8ByteLength(fm.src) + utf8ByteLength(fm.name) + utf8ByteLength(fm.selfName) + 48)) {
+          return BUDGET_EXCEEDED;
+        }
+        const fnId = nodes.length;
+        const fnNode = nativeObjectCreate(null);
+        fnNode.t = "fn";
+        fnNode.s = fm.src;
+        if (fm.name) fnNode.n = fm.name;
+        if (fm.selfName) fnNode.sn = fm.selfName;
+        nodes.push(fnNode);
+        objToId.set(val, fnId);
+        if (addedObjs) addedObjs.push(val);
+        const r = nativeObjectCreate(null);
+        r[PORTABLE_TAG] = "ref";
+        r.id = fnId;
+        return r;
       }
       if (t !== "object") return UNPORTABLE;
 
@@ -984,6 +1114,20 @@ export const PRELUDE_SOURCE = `
         case "job":
           decodedNodes[i] = {};
           break;
+        case "fn": {
+          if (typeof n.s !== "string" || !n.s || typeof globalThis.__cm_compile_pure !== "function") {
+            throw new Error("Cannot restore pure function node");
+          }
+          const fnName = typeof n.n === "string" ? n.n : "";
+          const fnSelf = typeof n.sn === "string" ? n.sn : "";
+          const compiled = globalThis.__cm_compile_pure(n.s, fnName, fnSelf);
+          if (typeof compiled !== "function") {
+            throw new Error("Pure function recompilation did not return a function");
+          }
+          recordPureFn(compiled, n.s, fnSelf, fnName);
+          decodedNodes[i] = compiled;
+          break;
+        }
         case "arr":
           decodedNodes[i] = new Array(n.v.length);
           break;

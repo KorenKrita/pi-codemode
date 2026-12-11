@@ -7,6 +7,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { Deferred, JSValueHandle, QuickJS as QuickJSType, QuickJSOptions } from "quickjs-wasi";
 import type { BindingKind, CellSourceMap } from "../source/index.ts";
+import { validatePureFunctionSource } from "../continuity/keep-ast.ts";
 import { PRELUDE_HASH, PRELUDE_SOURCE } from "./bootstrap-code.ts";
 import {
   CTRL_CANCEL_SEQ_SLOT,
@@ -226,6 +227,7 @@ let nextCellSeq = 1;
 let lastCellHadUnsettledHostCalls = false;
 let activeTerminalCallKeys = new Set<string>(["keep_save"]);
 let activeTerminalToolNames = new Set<string>();
+let activeAdapterGlobalNames = new Set<string>();
 
 function post(event: WorkerEvent): void {
   port!.postMessage(event);
@@ -497,6 +499,23 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     return targetVm.evalCode(`(${fnSource})`, `kept:${safeName}.js`, EvalFlags.TYPE_GLOBAL);
   };
 
+  const compilePureHandler = (srcHandle?: JSValueHandle, nameHandle?: JSValueHandle, selfNameHandle?: JSValueHandle) => {
+    const rawSrc = srcHandle ? targetVm.dump(srcHandle) : "";
+    const rawName = nameHandle ? targetVm.dump(nameHandle) : "";
+    const rawSelf = selfNameHandle ? targetVm.dump(selfNameHandle) : "";
+    const fnSource = typeof rawSrc === "string" ? rawSrc : "";
+    const safeName = typeof rawName === "string" && rawName ? rawName : "pure";
+    const selfName = typeof rawSelf === "string" ? rawSelf : "";
+    const validated = validatePureFunctionSource(fnSource, selfName, activeAdapterGlobalNames);
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+    const compiledCode = validated.selfName
+      ? `"use strict"; (() => { const ${validated.selfName} = (\n${validated.canonicalSource}\n); return ${validated.selfName}; })()`
+      : `"use strict"; (\n${validated.canonicalSource}\n)`;
+    return targetVm.evalCode(compiledCode, `pure:${safeName}.js`, EvalFlags.TYPE_GLOBAL);
+  };
+
   const taHasExtraKeysHandler = (valHandle?: JSValueHandle, lenHandle?: JSValueHandle) => {
     if (!valHandle || !lenHandle) return targetVm.true;
     const expectedLen = targetVm.dump(lenHandle);
@@ -543,22 +562,26 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     targetVm.registerHostCallback("__cm_host_call", hostCallHandler);
     targetVm.registerHostCallback("__cm_host_sync", hostSyncHandler);
     targetVm.registerHostCallback("__cm_compile_kept", compileKeptHandler);
+    targetVm.registerHostCallback("__cm_compile_pure", compilePureHandler);
     targetVm.registerHostCallback("__cm_ta_has_extra_keys", taHasExtraKeysHandler);
   } else {
     const hAsync = targetVm.newFunction("__cm_host_call", hostCallHandler);
     const hSync = targetVm.newFunction("__cm_host_sync", hostSyncHandler);
     const hKeep = targetVm.newFunction("__cm_compile_kept", compileKeptHandler);
+    const hPure = targetVm.newFunction("__cm_compile_pure", compilePureHandler);
     const hTaKeys = targetVm.newFunction("__cm_ta_has_extra_keys", taHasExtraKeysHandler);
     try {
       targetVm.setProp(targetVm.global, "__cm_host_call", hAsync);
       targetVm.setProp(targetVm.global, "__cm_host_sync", hSync);
       targetVm.setProp(targetVm.global, "__cm_compile_kept", hKeep);
+      targetVm.setProp(targetVm.global, "__cm_compile_pure", hPure);
       targetVm.setProp(targetVm.global, "__cm_ta_has_extra_keys", hTaKeys);
       targetVm
         .evalCode(`
           Object.defineProperty(globalThis, "__cm_host_call", { writable: false, configurable: false, enumerable: false });
           Object.defineProperty(globalThis, "__cm_host_sync", { writable: false, configurable: false, enumerable: false });
           Object.defineProperty(globalThis, "__cm_compile_kept", { writable: false, configurable: false, enumerable: false });
+          Object.defineProperty(globalThis, "__cm_compile_pure", { writable: false, configurable: false, enumerable: false });
           Object.defineProperty(globalThis, "__cm_ta_has_extra_keys", { writable: false, configurable: false, enumerable: false });
         `)
         .dispose();
@@ -566,6 +589,7 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
       hAsync.dispose();
       hSync.dispose();
       hKeep.dispose();
+      hPure.dispose();
       hTaKeys.dispose();
     }
   }
@@ -1203,6 +1227,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         peakAllocatedBytes = 0;
         currentMemoryLimitBytes = cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
         lastAdapterGlobalsSpecJson = null;
+        activeTerminalCallKeys = new Set(["keep_save"]);
+        activeTerminalToolNames = new Set();
+        activeAdapterGlobalNames = new Set();
         Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
@@ -1674,27 +1701,50 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         if (!vm) throw new Error("VM not initialized");
         lastAdapterGlobalsSpecJson = cmd.namesJson || "[]";
         try {
-          const parsedSpec = JSON.parse(lastAdapterGlobalsSpecJson) as {
-            terminalCallKeys?: unknown;
-            terminalToolNames?: unknown;
-          };
+          const parsedSpec = JSON.parse(lastAdapterGlobalsSpecJson) as
+            | string[]
+            | {
+                globals?: unknown;
+                namespaces?: Record<string, unknown>;
+                terminalCallKeys?: unknown;
+                terminalToolNames?: unknown;
+              };
           const nextKeys = new Set<string>(["keep_save"]);
-          if (Array.isArray(parsedSpec?.terminalCallKeys)) {
-            for (const k of parsedSpec.terminalCallKeys) {
-              if (typeof k === "string" && k) nextKeys.add(k);
-            }
-          }
           const nextTools = new Set<string>();
-          if (Array.isArray(parsedSpec?.terminalToolNames)) {
-            for (const t of parsedSpec.terminalToolNames) {
-              if (typeof t === "string" && t) nextTools.add(t);
+          const nextGlobals = new Set<string>();
+          if (Array.isArray(parsedSpec)) {
+            for (const g of parsedSpec) {
+              if (typeof g === "string" && g) nextGlobals.add(g);
+            }
+          } else if (parsedSpec && typeof parsedSpec === "object") {
+            if (Array.isArray(parsedSpec.globals)) {
+              for (const g of parsedSpec.globals) {
+                if (typeof g === "string" && g) nextGlobals.add(g);
+              }
+            }
+            if (parsedSpec.namespaces && typeof parsedSpec.namespaces === "object") {
+              for (const [nsName, methods] of Object.entries(parsedSpec.namespaces)) {
+                if (nsName && Array.isArray(methods) && methods.length > 0) nextGlobals.add(nsName);
+              }
+            }
+            if (Array.isArray(parsedSpec.terminalCallKeys)) {
+              for (const k of parsedSpec.terminalCallKeys) {
+                if (typeof k === "string" && k) nextKeys.add(k);
+              }
+            }
+            if (Array.isArray(parsedSpec.terminalToolNames)) {
+              for (const t of parsedSpec.terminalToolNames) {
+                if (typeof t === "string" && t) nextTools.add(t);
+              }
             }
           }
           activeTerminalCallKeys = nextKeys;
           activeTerminalToolNames = nextTools;
+          activeAdapterGlobalNames = nextGlobals;
         } catch {
           activeTerminalCallKeys = new Set(["keep_save"]);
           activeTerminalToolNames = new Set();
+          activeAdapterGlobalNames = new Set();
         }
         vm.evalCode(`globalThis.__cm_sync_adapter_globals(${JSON.stringify(lastAdapterGlobalsSpecJson)})`).dispose();
         respond(cmd.reqId, true, { ok: true });
@@ -1962,6 +2012,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         peakAllocatedBytes = 0;
         currentMemoryLimitBytes = cmd.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
         lastAdapterGlobalsSpecJson = null;
+        activeTerminalCallKeys = new Set(["keep_save"]);
+        activeTerminalToolNames = new Set();
+        activeAdapterGlobalNames = new Set();
         Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as acorn from "acorn";
+import { analyzePureTopLevelFunction } from "../continuity/keep-ast.ts";
 import { RAW_BLOCKS_HASH, stripPostludeRawBlocks } from "./raw-blocks.ts";
 import { HOST_GLOBAL_NAMES, isReservedHostName } from "./reserved.ts";
 
@@ -782,8 +783,8 @@ export function wrapCellSource(
   // Static resolver for unambiguous non-reassigned function bindings passed to keep(name, ident)
   // so cell-wrapper's __cm_s rewrites inside the binding do not taint purity validation (CM-059).
   const keepBindingRawSources = new Map<AcornNode, string>();
+  const mutatedNames = new Set<string>();
   {
-    const mutatedNames = new Set<string>();
     const markPatternMutated = (pat: AcornNode | null | undefined) => {
       const ids: AcornNode[] = [];
       collectPatternIdentifiers(pat, ids);
@@ -1684,6 +1685,123 @@ export function wrapCellSource(
     }
   }
 
+  // Identify pure top-level functions (aligned with keep() purity rules) so Graph v2
+  // compaction and portable export can safely recompile them in a fresh VM.
+  const pureFnDecls = new Map<AcornNode, { canonicalSource: string; name: string; selfName: string }>();
+  const pureExprNodes: Array<{ node: AcornNode; canonicalSource: string; inferredName: string; selfName: string }> = [];
+  {
+    const topDeclCounts = new Map<string, number>();
+    const bumpDecl = (name: string) => topDeclCounts.set(name, (topDeclCounts.get(name) ?? 0) + 1);
+    for (const stmt of userStmts) {
+      if (stmt.type === "FunctionDeclaration" && stmt.id && typeof (stmt.id as AcornNode).name === "string") {
+        bumpDecl(String((stmt.id as AcornNode).name));
+      } else if (stmt.type === "ClassDeclaration" && stmt.id && typeof (stmt.id as AcornNode).name === "string") {
+        bumpDecl(String((stmt.id as AcornNode).name));
+      } else if (stmt.type === "VariableDeclaration") {
+        for (const decl of (stmt.declarations as AcornNode[]) ?? []) {
+          const ids: AcornNode[] = [];
+          collectPatternIdentifiers(decl.id as AcornNode, ids);
+          for (const id of ids) if (typeof id.name === "string") bumpDecl(id.name);
+        }
+      }
+    }
+
+    const topShadowedNames = new Set<string>([
+      ...Object.keys(existingBindings),
+      ...topScopeDecls,
+    ]);
+    const allowedGlobals = opts.protectedGlobalNames;
+
+    const tryRecordPureExpr = (node: AcornNode | null | undefined, inferredName: string, allowSelfName?: string) => {
+      if (!node || (node.type !== "FunctionExpression" && node.type !== "ArrowFunctionExpression")) return;
+      const s = node.start - PARSE_PREFIX.length;
+      const e = Math.min(jsSource.length, node.end - PARSE_PREFIX.length);
+      if (s < 0 || e <= s) return;
+      const rawSrc = jsSource.slice(s, e);
+      const res = analyzePureTopLevelFunction(node, rawSrc, {
+        ...(allowSelfName ? { selfName: allowSelfName } : {}),
+        shadowedNames: topShadowedNames,
+        ...(allowedGlobals ? { allowedGlobals } : {}),
+      });
+      if (res.ok) {
+        pureExprNodes.push({
+          node,
+          canonicalSource: res.canonicalSource,
+          inferredName,
+          selfName: res.usesSelf && allowSelfName ? allowSelfName : "",
+        });
+      }
+    };
+
+    for (const stmt of userStmts) {
+      if (stmt.type === "FunctionDeclaration" && stmt.id && typeof (stmt.id as AcornNode).name === "string") {
+        const name = String((stmt.id as AcornNode).name);
+        if (!declaredMap.has(name) || topDeclCounts.get(name) !== 1 || mutatedNames.has(name)) continue;
+        const s = stmt.start - PARSE_PREFIX.length;
+        const e = Math.min(jsSource.length, stmt.end - PARSE_PREFIX.length);
+        if (s < 0 || e <= s) continue;
+        const rawSrc = jsSource.slice(s, e);
+        const res = analyzePureTopLevelFunction(stmt, rawSrc, {
+          selfName: name,
+          shadowedNames: topShadowedNames,
+          ...(allowedGlobals ? { allowedGlobals } : {}),
+        });
+        if (res.ok) {
+          pureFnDecls.set(stmt, { canonicalSource: res.canonicalSource, name, selfName: "" });
+        }
+      } else if (stmt.type === "VariableDeclaration") {
+        for (const decl of (stmt.declarations as AcornNode[]) ?? []) {
+          const idNode = decl.id as AcornNode | undefined;
+          const initNode = decl.init as AcornNode | null | undefined;
+          if (!idNode || idNode.type !== "Identifier" || typeof idNode.name !== "string" || !initNode) continue;
+          const name = idNode.name;
+          if (initNode.type === "FunctionExpression" || initNode.type === "ArrowFunctionExpression") {
+            const canSelf = declaredMap.has(name) && topDeclCounts.get(name) === 1 && !mutatedNames.has(name);
+            tryRecordPureExpr(initNode, name, canSelf ? name : undefined);
+          } else if (initNode.type === "ObjectExpression") {
+            for (const prop of (initNode.properties as AcornNode[]) ?? []) {
+              if (prop.type !== "Property" || prop.kind !== "init" || prop.method || prop.computed) continue;
+              const keyNode = prop.key as AcornNode | undefined;
+              const propName =
+                keyNode?.type === "Identifier" && typeof keyNode.name === "string"
+                  ? keyNode.name
+                  : keyNode?.type === "Literal" && typeof keyNode.value === "string"
+                    ? keyNode.value
+                    : "";
+              tryRecordPureExpr(prop.value as AcornNode | undefined, propName);
+            }
+          } else if (initNode.type === "ArrayExpression") {
+            for (const el of (initNode.elements as Array<AcornNode | null>) ?? []) {
+              if (el) tryRecordPureExpr(el, "");
+            }
+          }
+        }
+      } else if (stmt.type === "ExpressionStatement") {
+        const expr = stmt.expression as AcornNode | undefined;
+        if (
+          expr?.type === "AssignmentExpression" &&
+          expr.operator === "=" &&
+          (expr.left as AcornNode | undefined)?.type === "Identifier"
+        ) {
+          const leftName = String((expr.left as AcornNode).name);
+          tryRecordPureExpr(expr.right as AcornNode | undefined, leftName);
+        }
+      }
+    }
+
+    for (const item of pureExprNodes) {
+      const s = item.node.start - PARSE_PREFIX.length;
+      const e = Math.min(jsSource.length, item.node.end - PARSE_PREFIX.length);
+      bodyPatches.pushBefore(s, "__cm_pure((", s, false);
+      bodyPatches.pushAfter(
+        e,
+        `),${JSON.stringify(item.canonicalSource)},${JSON.stringify(item.selfName)},${JSON.stringify(item.inferredName)})`,
+        e,
+        false,
+      );
+    }
+  }
+
   let hasTailReturnRewrite = false;
   let tailReturnUserLine: number | null = null;
   let lastNonEmpty: AcornNode | null = null;
@@ -1798,14 +1916,23 @@ export function wrapCellSource(
     : "";
   const snapshotBody = `__cm_pre = new Map(); ${snapshotPreStmts.join(" ")} ${rehoistPostFns}`;
   const headerParams = barrierAware
-    ? "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_new_scope, __cm_tail_await, __cm_tail_return)"
-    : "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has)";
+    ? "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_pure, __cm_new_scope, __cm_tail_await, __cm_tail_return)"
+    : "(__cm_g, __cm_def, __cm_get, __cm_set, __cm_has, __cm_pure)";
   const headerArgs = barrierAware
-    ? "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_new_scope, globalThis.__cm_tail_await, globalThis.__cm_tail_return"
-    : "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has";
+    ? "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_pure || ((f) => f), globalThis.__cm_new_scope, globalThis.__cm_tail_await, globalThis.__cm_tail_return"
+    : "globalThis, Object.defineProperty, globalThis.__cm_get, globalThis.__cm_set, globalThis.__cm_has, globalThis.__cm_pure || ((f) => f)";
+  const nonRewrittenPureDeclStmts: string[] = [];
+  for (const [fnStmt, info] of pureFnDecls) {
+    if (!rewrittenFnStmtIndex.has(fnStmt)) {
+      nonRewrittenPureDeclStmts.push(
+        `__cm_pure(${info.name},${JSON.stringify(info.canonicalSource)},${JSON.stringify(info.selfName)},${JSON.stringify(info.name)});`,
+      );
+    }
+  }
   const headerParts = [
     `(${headerParams} => (async () => { "use strict"; let __cm_pre = null;`,
     ...importStmts,
+    ...nonRewrittenPureDeclStmts,
     `__cm_def(__cm_g, "__cellSnapshotPreBarrier", { value: () => { ${snapshotBody} }, configurable: true, writable: true, enumerable: false });`,
     `__cm_def(__cm_g, "__cellMutatedImports", { value: () => { ${dirtyImportsBody} }, configurable: true, writable: true, enumerable: false });`,
     `__cm_def(__cm_g, "__cellPublish", { value: () => { ${publishBody} }, configurable: true, writable: true, enumerable: false });`,
@@ -1829,7 +1956,11 @@ export function wrapCellSource(
     hoistedPrefix += renderedFn;
     genCursor += renderedFn.length;
 
-    const close = `);try{__cm_def(__f,"name",{value:${JSON.stringify(name)},configurable:true});}catch{}__cm_fn[${fnIdx}]=[${JSON.stringify(name)},__f];__cm_c.i(${JSON.stringify(name)},"function",__f);}\n`;
+    const pureInfo = pureFnDecls.get(fnStmt);
+    const pureMark = pureInfo
+      ? `__cm_pure(__f,${JSON.stringify(pureInfo.canonicalSource)},${JSON.stringify(pureInfo.selfName)},${JSON.stringify(pureInfo.name)});`
+      : "";
+    const close = `);try{__cm_def(__f,"name",{value:${JSON.stringify(name)},configurable:true});}catch{}${pureMark}__cm_fn[${fnIdx}]=[${JSON.stringify(name)},__f];__cm_c.i(${JSON.stringify(name)},"function",__f);}\n`;
     segments.push({ genStart: genCursor, genEnd: genCursor + close.length, origStart: fnEnd, origEnd: fnEnd });
     hoistedPrefix += close;
     genCursor += close.length;
@@ -1898,6 +2029,7 @@ export function computeCellWrapperHash(overrides?: Partial<CellWrapperHashInputs
       inspectTemplateLiteralEscapes.toString(),
       collectEscapeLintWarnings.toString(),
       tryStripTypeScriptBody.toString(),
+      analyzePureTopLevelFunction.toString(),
       wrapCellSource.toString(),
     ],
     ...overrides,

@@ -14,7 +14,7 @@ import {
 } from "../src/index.ts";
 import { buildTrackAInstallScripts, installTrackAIntoVm } from "../src/continuity/branch-helpers.ts";
 import { PersonalLibraryStore } from "../src/continuity/library.ts";
-import { validateKeepHelper } from "../src/continuity/keep-ast.ts";
+import { validateKeepHelper, validatePureFunctionSource } from "../src/continuity/keep-ast.ts";
 
 function makeMemKeyStore() {
   const memKey = randomBytes(32);
@@ -701,7 +701,8 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       const r1 = await ctrl.executeCodemodeCall(
         "b1",
         `let tmp = new Uint8Array(40 * 1024 * 1024); tmp[0] = 1; tmp = null;
-         const box = { payload: () => 9 };
+         let secret = 9;
+         const box = { payload: () => ++secret };
          return 1;`,
         undefined,
         ctx,
@@ -1222,5 +1223,155 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("pure top-level functions survive Graph v2 compaction (including repeated compaction and shared refs) while closures, shadowed globals, and mutated functions stay unportable", async () => {
+    const vm = new VmClient();
+    try {
+      const setup = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          function findLines(text, re) {
+            return text.split("\\n").filter((line) => re.test(line));
+          }
+          function fib(n) {
+            return n <= 1 ? n : fib(n - 1) + fib(n - 2);
+          }
+          const fact = (n) => (n <= 1 ? 1 : n * fact(n - 1));
+          const safeJson = (s) => {
+            try { return JSON.parse(s); } catch { return null; }
+          };
+          const aliasSafeJson = safeJson;
+          async function asyncDouble(n) {
+            return Promise.resolve(n * 2);
+          }
+          function* range(n) {
+            for (let i = 0; i < n; i++) yield i;
+          }
+          async function* asyncRange(n) {
+            for (let i = 0; i < n; i++) yield i;
+          }
+          const utils = {
+            stripHtml: (s) => s.replace(/<[^>]+>/g, ""),
+            clamp: function (x, lo, hi) { return Math.min(hi, Math.max(lo, x)); },
+          };
+          const fns = [(x) => x + 1, (x) => x * 3];
+          return "ok";
+        `,
+      });
+      expect(setup.ok, setup.error).toBe(true);
+      expect(setup.memoryStats.linearMemoryBytes).toBeGreaterThan(32 * 1024 * 1024);
+
+      // 1st compaction
+      const c1 = await vm.compactVm();
+      expect(c1.compacted, JSON.stringify(c1)).toBe(true);
+      expect(c1.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+
+      const check1 = await vm.runCell({
+        source: `
+          const asyncVals = [];
+          for await (const v of asyncRange(3)) asyncVals.push(v);
+          return {
+            lines: findLines("a\\nb1\\nc2\\nd", /\\d/),
+            fib7: fib(7),
+            fact5: fact(5),
+            jsonOk: safeJson('{"k":1}'),
+            jsonBad: safeJson("{bad"),
+            sharedRef: aliasSafeJson === safeJson,
+            names: [findLines.name, fib.name, fact.name, safeJson.name, utils.stripHtml.name, utils.clamp.name],
+            asyncDoubleVal: await asyncDouble(21),
+            rangeVals: [...range(4)],
+            asyncRangeVals: asyncVals,
+            stripped: utils.stripHtml("<b>hi</b>"),
+            clamped: utils.clamp(99, 0, 10),
+            fnsRes: fns[1](fns[0](4)),
+          };
+        `,
+      });
+      expect(check1.ok, check1.error).toBe(true);
+      expect(check1.value).toEqual({
+        lines: ["b1", "c2"],
+        fib7: 13,
+        fact5: 120,
+        jsonOk: { k: 1 },
+        jsonBad: null,
+        sharedRef: true,
+        names: ["findLines", "fib", "fact", "safeJson", "stripHtml", "clamp"],
+        asyncDoubleVal: 42,
+        rangeVals: [0, 1, 2, 3],
+        asyncRangeVals: [0, 1, 2],
+        stripped: "hi",
+        clamped: 10,
+        fnsRes: 15,
+      });
+
+      // 2nd compaction after re-bloating verifies re-recorded pureFnMeta survives repeatedly
+      const bloat2 = await vm.runCell({
+        source: `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 2; } return fact(6);`,
+      });
+      expect(bloat2.ok, bloat2.error).toBe(true);
+      expect(bloat2.value).toBe(720);
+
+      const c2 = await vm.compactVm();
+      expect(c2.compacted, JSON.stringify(c2)).toBe(true);
+      const check2 = await vm.runCell({ source: `return [fib(8), fact(4), aliasSafeJson === safeJson];` });
+      expect(check2.ok, check2.error).toBe(true);
+      expect(check2.value).toEqual([21, 24, true]);
+
+      // Adding an expando property on a pure function forces UNPORTABLE instead of dropping state
+      const mutate1 = await vm.runCell({
+        source: `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 3; } safeJson.tag = "mutated"; return safeJson.tag;`,
+      });
+      expect(mutate1.ok, mutate1.error).toBe(true);
+      const c3 = await vm.compactVm();
+      expect(c3.compacted).toBe(false);
+      expect(c3.reason).toBe("unportable");
+      expect(c3.blockers?.some((b) => b === "safeJson" || b === "aliasSafeJson")).toBe(true);
+
+      // Removing expando restores portability; mutating Function.prototype of a pure function rejects again
+      const mutate2 = await vm.runCell({
+        source: `delete safeJson.tag; findLines.prototype.extra = 1; return findLines.prototype.extra;`,
+      });
+      expect(mutate2.ok, mutate2.error).toBe(true);
+      const c4 = await vm.compactVm();
+      expect(c4.compacted).toBe(false);
+      expect(c4.reason).toBe("unportable");
+      expect(c4.blockers).toContain("findLines");
+    } finally {
+      await vm.dispose();
+    }
+
+    // Shadowed builtin/global and stateful closures must NOT be marked pure
+    const vm2 = new VmClient();
+    try {
+      const rShadow = await vm2.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          const Math = { abs: () => 999 };
+          const usesShadowedMath = (x) => Math.abs(x);
+          const outerThisArrow = () => this;
+          return usesShadowedMath(-5);
+        `,
+      });
+      expect(rShadow.ok, rShadow.error).toBe(true);
+      expect(rShadow.value).toBe(999);
+
+      const cShadow = await vm2.compactVm();
+      expect(cShadow.compacted).toBe(false);
+      expect(cShadow.reason).toBe("unportable");
+      expect(cShadow.blockers).toContain("usesShadowedMath");
+      expect(cShadow.blockers).toContain("outerThisArrow");
+    } finally {
+      await vm2.dispose();
+    }
+
+    // validatePureFunctionSource rejects injection, free captures, outer this, and invalid selfName
+    expect(validatePureFunctionSource("(x) => x + 1").ok).toBe(true);
+    expect(validatePureFunctionSource("(() => 1), (() => 2)").ok).toBe(false);
+    expect(validatePureFunctionSource("(x) => secret + x").ok).toBe(false);
+    expect(validatePureFunctionSource("() => this").ok).toBe(false);
+    expect(validatePureFunctionSource('(x) => eval("x")').ok).toBe(false);
+    expect(validatePureFunctionSource("(n) => n <= 1 ? 1 : n * fact(n - 1)", "fact").ok).toBe(true);
+    expect(validatePureFunctionSource("(x) => x", "123bad").ok).toBe(false);
   });
 });
