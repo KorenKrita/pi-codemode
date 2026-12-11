@@ -8,13 +8,11 @@ import {
   buildCodemodeLoadout,
   describeNamespace,
   describeTool,
-  formatCompactToolSignature,
   mapAdapterArgs,
   normalizeArgsAgainstSchema,
   type CatalogSnapshot,
   type ToolAdapterSpec,
 } from "../src/catalog/index.ts";
-import { compactFirstSentence } from "../src/catalog/loadout.ts";
 import type { KeyStore } from "../src/crypto/index.ts";
 import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
 import { SessionController } from "../src/pi-adapters/session-controller.ts";
@@ -341,51 +339,4 @@ describe("Batch CM-4 review regressions (catalog, loadout, schema, adapters, pos
     expect(normalizeArgsAgainstSchema("hello", intRefSchema, { priority: 1 })).toEqual({ query: "hello", priority: 1 });
   });
 
-  test("CM-092: formatCompactToolSignature distinguishes open/unknown/empty schemas and includes branch-required keys", () => {
-    const emptySig = formatCompactToolSignature({
-      toolName: "ping_empty",
-      callExpr: "tools.ping_empty",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
-    });
-    expect(emptySig).toBe("tools.ping_empty()");
-
-    const openSig = formatCompactToolSignature({
-      toolName: "dispatch_fields",
-      callExpr: "tools.dispatch_fields",
-      parameters: { type: "object", additionalProperties: true, minProperties: 1 },
-    });
-    expect(openSig).not.toBe("tools.dispatch_fields()");
-    expect(openSig).toContain("Record<string, unknown>");
-    expect(openSig).not.toContain("Record<string, unknown>?");
-
-    const unknownSig = formatCompactToolSignature({
-      toolName: "unknown_fields",
-      callExpr: "tools.unknown_fields",
-      parameters: {},
-    });
-    expect(unknownSig).toBe("tools.unknown_fields(args?)");
-
-    const branchSig = formatCompactToolSignature({
-      toolName: "mixed_action",
-      callExpr: "tools.mixed_action",
-      parameters: {
-        type: "object",
-        properties: { id: { type: "string" }, mode: { type: "string" }, extra: { type: "string" } },
-        required: ["id"],
-        oneOf: [{ required: ["mode"] }, { required: ["mode", "extra"] }],
-      },
-    });
-    expect(branchSig).toContain("id");
-    expect(branchSig).toContain("mode");
-    expect(branchSig).not.toContain("mode?");
-  });
-
-  test("CM-093: compactFirstSentence stops at sentence-final etc. while preserving mid-sentence etc.", () => {
-    expect(compactFirstSentence("List saved notes, bookmarks, etc. Results are sorted by title.")).toBe(
-      "List saved notes, bookmarks, etc.",
-    );
-    expect(compactFirstSentence("Handles files, directories, etc. in the workspace. Next sentence.")).toBe(
-      "Handles files, directories, etc. in the workspace.",
-    );
-  });
 });

@@ -1028,7 +1028,6 @@ function isPathErrored(fieldPath: string, erroredPaths: ReadonlySet<string>): bo
 interface FoldedPlaceholderMeta {
   value: string;
   path: string;
-  key: string;
 }
 
 const FOLDED_PLACEHOLDER_PREFIX = "__CM_FOLDED_STRING_";
@@ -1042,7 +1041,7 @@ function foldLongStringsForRepair(
   const placeholders = new Map<string, FoldedPlaceholderMeta>();
   let nextIdx = 0;
 
-  const walk = (value: unknown, path: string, key: string, depth: number): unknown => {
+  const walk = (value: unknown, path: string, depth: number): unknown => {
     if (depth > 12 || value === null || value === undefined) return value;
     if (typeof value === "string") {
       if (
@@ -1052,40 +1051,44 @@ function foldLongStringsForRepair(
       ) {
         let token = `${FOLDED_PLACEHOLDER_PREFIX}${nextIdx++}__`;
         while (rawArgsStr.includes(token)) token = `${FOLDED_PLACEHOLDER_PREFIX}${nextIdx++}__`;
-        placeholders.set(token, { value, path, key });
+        placeholders.set(token, { value, path });
         return token;
       }
       return value;
     }
     if (Array.isArray(value)) {
-      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), key, depth + 1));
+      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), depth + 1));
     }
     if (typeof value === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = walk(v, path ? `${path}.${k}` : k, k, depth + 1);
+        out[k] = walk(v, path ? `${path}.${k}` : k, depth + 1);
       }
       return out;
     }
     return value;
   };
 
-  return { foldedArgs: walk(rawArgs, "", "", 0), placeholders };
+  return { foldedArgs: walk(rawArgs, "", 0), placeholders };
 }
 
-function collectExistingValuePaths(value: unknown, path = "", out = new Set<string>(), depth = 0): Set<string> {
-  if (depth > 12 || value === null || value === undefined) return out;
-  if (path) out.add(path);
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      collectExistingValuePaths(value[i], path ? `${path}.${i}` : String(i), out, depth + 1);
+function hasValueAtPath(root: unknown, dotPath: string): boolean {
+  if (!dotPath) return false;
+  let cur: unknown = root;
+  for (const seg of dotPath.split(".")) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return false;
+    if (Array.isArray(cur)) {
+      if (!/^\d+$/.test(seg)) return false;
+      const idx = Number(seg);
+      if (idx < 0 || idx >= cur.length) return false;
+      cur = cur[idx];
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return false;
+      cur = (cur as Record<string, unknown>)[seg];
     }
-  } else if (typeof value === "object") {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      collectExistingValuePaths(v, path ? `${path}.${k}` : k, out, depth + 1);
-    }
+    if (cur === undefined) return false;
   }
-  return out;
+  return cur !== null && cur !== undefined;
 }
 
 function restoreFoldedStrings(
@@ -1097,12 +1100,10 @@ function restoreFoldedStrings(
   for (const meta of placeholders.values()) {
     foldedPaths.add(meta.path);
   }
-  const rawPaths = collectExistingValuePaths(rawArgs);
-  const candidatePaths = collectExistingValuePaths(rootValue);
   const usedTokens = new Set<string>();
   let failureReason: string | null = null;
 
-  const walk = (value: unknown, path: string, key: string, depth: number): unknown => {
+  const walk = (value: unknown, path: string, depth: number): unknown => {
     if (failureReason || depth > 12 || value === null || value === undefined) return value;
     if (typeof value === "string") {
       const meta = placeholders.get(value);
@@ -1116,11 +1117,11 @@ function restoreFoldedStrings(
             failureReason = `folded placeholder swapped into another folded field "${path}" (expected "${meta.path}")`;
             return value;
           }
-          if (candidatePaths.has(meta.path)) {
+          if (hasValueAtPath(rootValue, meta.path)) {
             failureReason = `folded placeholder moved away from existing field "${meta.path}" to "${path}"`;
             return value;
           }
-          if (rawPaths.has(path)) {
+          if (hasValueAtPath(rawArgs, path)) {
             failureReason = `folded placeholder moved into pre-existing field "${path}" (expected "${meta.path}")`;
             return value;
           }
@@ -1137,7 +1138,7 @@ function restoreFoldedStrings(
       return value;
     }
     if (Array.isArray(value)) {
-      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), key, depth + 1));
+      return value.map((item, i) => walk(item, path ? `${path}.${i}` : String(i), depth + 1));
     }
     if (typeof value === "object") {
       const out: Record<string, unknown> = {};
@@ -1148,7 +1149,7 @@ function restoreFoldedStrings(
             return out;
           }
         }
-        out[k] = walk(v, path ? `${path}.${k}` : k, k, depth + 1);
+        out[k] = walk(v, path ? `${path}.${k}` : k, depth + 1);
         if (failureReason) return out;
       }
       return out;
@@ -1156,7 +1157,7 @@ function restoreFoldedStrings(
     return value;
   };
 
-  const restored = walk(rootValue, "", "", 0);
+  const restored = walk(rootValue, "", 0);
   if (failureReason) return { ok: false, reason: failureReason };
   if (usedTokens.size !== placeholders.size) {
     return { ok: false, reason: "one or more folded placeholders were dropped during repair" };

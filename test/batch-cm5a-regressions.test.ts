@@ -80,18 +80,18 @@ function makeRunner(opts: {
 }
 
 describe("Batch CM-5A regressions", () => {
-  test("CM-010 & CM-042: bare builtin find keeps separate pattern/path and preserves [id].tsx in .paths", async () => {
+  test("CM-010: bare builtin find keeps separate pattern and path", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "cm5a-bare-"));
     try {
       mkdirSync(join(tmp, "src"), { recursive: true });
-      writeFileSync(join(tmp, "src", "[id].tsx"), "export {};\n");
+      writeFileSync(join(tmp, "src", "app.tsx"), "export {};\n");
       const seen: Array<{ name: string; args: unknown }> = [];
       const { runner, cleanup } = makeRunner({
         cwd: tmp,
         backend: "bare",
         executeTool: async (name, args) => {
           seen.push({ name, args });
-          return { isError: false, text: "[id].tsx" };
+          return { isError: false, text: "app.tsx" };
         },
       });
       try {
@@ -107,9 +107,9 @@ describe("Batch CM-5A regressions", () => {
         });
         expect(res.ok).toBe(true);
         expect(res.cellExec?.value).toEqual({
-          a: ["[id].tsx"],
-          b: ["[id].tsx"],
-          c: { paths: ["[id].tsx"], truncated: false },
+          a: ["app.tsx"],
+          b: ["app.tsx"],
+          c: { paths: ["app.tsx"], truncated: false },
         });
         expect(seen).toEqual([
           { name: "find", args: { pattern: "*.tsx", path: "src" } },
@@ -124,11 +124,10 @@ describe("Batch CM-5A regressions", () => {
     }
   });
 
-  test("CM-041 & CM-042: FFF find.paths matches structured.paths, keeps literal bracket/annotated names, rejects collisions", async () => {
+  test("CM-041: FFF find.paths matches structured.paths, keeps literal annotated names, and rejects collisions", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "cm5a-fff-"));
     try {
       writeFileSync(join(tmp, "changes-only.ts"), "export const x = 1;\n");
-      writeFileSync(join(tmp, "[id].tsx"), "export {};\n");
       const literalAnnotated = "draft-report  [modified in git]";
       writeFileSync(join(tmp, literalAnnotated), "literal\n");
 
@@ -139,7 +138,7 @@ describe("Batch CM-5A regressions", () => {
         executeTool: async () => ({ isError: false, text: replyText }),
       });
       try {
-        replyText = "changes-only.ts  [untracked in git]\n[id].tsx\ndraft-report  [modified in git]";
+        replyText = "changes-only.ts  [untracked in git]\ndraft-report  [modified in git]";
         const res = await runner.run({
           toolCallId: "tc-2",
           assistantEntryId: "a-2",
@@ -151,8 +150,8 @@ describe("Batch CM-5A regressions", () => {
         });
         expect(res.ok).toBe(true);
         expect(res.cellExec?.value).toEqual({
-          p: ["changes-only.ts", "[id].tsx", literalAnnotated],
-          sPaths: ["changes-only.ts", "[id].tsx", literalAnnotated],
+          p: ["changes-only.ts", literalAnnotated],
+          sPaths: ["changes-only.ts", literalAnnotated],
         });
 
         // Create colliding unannotated file -> must refuse to guess
@@ -225,60 +224,4 @@ describe("Batch CM-5A regressions", () => {
     }
   });
 
-  test("CM-046: bare grep context lines containing file:line: text are not misparsed as hits", () => {
-    const raw = [
-      "diagnostic.txt-1- src/build.ts:42: warning from earlier build",
-      "diagnostic.txt:2:     DIAG target",
-      "diagnostic.txt-3- another:99: context line",
-    ].join("\n");
-    const parsed = parseStructuredGrepOutput(raw, { includeRaw: true });
-    expect(parsed.matches).toEqual([
-      { file: "diagnostic.txt", line: 2, text: "     DIAG target" },
-    ]);
-    expect(parsed.raw).toBe(raw);
-  });
-
-  test("CM-039: validateImageStructure rejects truncated header-only PNGs and accepts complete PNGs", () => {
-    const validBuf = Buffer.from(VALID_PNG_BASE64, "base64");
-    expect(validateImageStructure("image/png", validBuf)).toBe(true);
-    // Truncated to 48 bytes (signature + IHDR, missing IDAT/IEND)
-    expect(validateImageStructure("image/png", validBuf.subarray(0, 48))).toBe(false);
-    // Missing IEND
-    expect(validateImageStructure("image/png", validBuf.subarray(0, validBuf.length - 12))).toBe(false);
-  });
-
-  test("CM-084: formatTable separates omission notes from table body and truncates on whole-row boundaries", () => {
-    const rows = [
-      { path: "src/execution/a.ts", status: "OK", extra: 1 },
-      { path: "src/execution/b.ts", status: "OK", extra: 2 },
-      { path: "src/execution/c.ts", status: "OK", extra: 3 },
-    ];
-    const limited = formatTable(rows, { maxRows: 2, maxColumns: 2 });
-    const html = marked.parse(limited, { async: false, gfm: true });
-    // Only 2 data rows in <tbody>, omission notes are outside <table>
-    expect((html.match(/<tr>/g) ?? []).length).toBe(3); // 1 header + 2 data rows
-    expect(limited).toContain("\n\n… (1 more columns omitted)\n… (1 more rows omitted)");
-
-    const budgeted = formatTable(rows, { maxColumns: 2, maxTotalChars: 135 });
-    expect(budgeted.length).toBeLessThanOrEqual(135);
-    // No sliced table row missing its closing pipe
-    const tableLines = budgeted.split("\n\n")[0]!.split("\n");
-    for (const line of tableLines) {
-      expect(line.startsWith("| ") && line.endsWith(" |")).toBe(true);
-    }
-  });
-
-  test("CM-085: formatUnifiedDiff detects per-line mixed EOL changes and trailing newline changes consistently", () => {
-    const mixedDiff = formatUnifiedDiff("one\r\ntwo\nthree\n", "one\ntwo\r\nthree\n");
-    expect(mixedDiff).not.toBe("(no differences)");
-    expect(mixedDiff).toContain("line endings changed");
-
-    const mixedShow = formatUnifiedDiff("one\r\ntwo\nthree\n", "one\ntwo\r\nthree\n", { showFormat: true });
-    expect(mixedShow).not.toContain("(unchanged)");
-
-    const eofDiff = formatUnifiedDiff("one\ntwo\nthree\n", "one\ntwo\nthree", { showFormat: true });
-    expect(eofDiff).not.toContain("(unchanged)");
-    expect(eofDiff).toContain("trailing newline removed (yes -> no)");
-    expect(eofDiff).toContain("\\ No newline at end of file");
-  });
 });

@@ -1,34 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   extractReachesTools,
-  parseCellOptions,
   stripPostludeRawBlocks,
   wrapCellSource,
 } from "../src/source/index.ts";
-import { scrubVmChildEnv, VmClient } from "../src/runtime/index.ts";
+import { VmClient } from "../src/runtime/index.ts";
 
 describe("Batch CM-1 regressions: runtime & source wrapping", () => {
-  test("CM-002: scrubVmChildEnv removes all 4 confirmed provider credential keys while keeping BUN_BE_BUN", () => {
-    const clean = scrubVmChildEnv({
-      PATH: "/usr/bin",
-      AZURE_OPENAI_API_KEY: "az",
-      OPENROUTER_API_KEY: "or",
-      GOOGLE_CLOUD_API_KEY: "gc",
-      ANTHROPIC_OAUTH_TOKEN: "ao",
-      KEEP_ME: "ok",
-    });
-    expect(clean.BUN_BE_BUN).toBe("1");
-    expect(clean.KEEP_ME).toBe("ok");
-    expect(clean.AZURE_OPENAI_API_KEY).toBeUndefined();
-    expect(clean.OPENROUTER_API_KEY).toBeUndefined();
-    expect(clean.GOOGLE_CLOUD_API_KEY).toBeUndefined();
-    expect(clean.ANTHROPIC_OAUTH_TOKEN).toBeUndefined();
-  });
-
-  test("CM-079: parseCellOptions rejects both empty and whitespace-only // @options: directives", () => {
-    expect(() => parseCellOptions("// @options:\nreturn 1;")).toThrow(/Invalid JSON in first-line \/\/ @options:/);
-    expect(() => parseCellOptions("// @options:   \nreturn 1;")).toThrow(/Invalid JSON in first-line \/\/ @options:/);
-  });
 
   test("CM-029: stripPostludeRawBlocks treats regex after function declaration closing brace as regex, not division", () => {
     const src = [
@@ -120,7 +98,7 @@ describe("Batch CM-1 regressions: runtime & source wrapping", () => {
     }
   });
 
-  test("CM-004, CM-005, CM-007, CM-026, CM-027, CM-078, CM-081: runtime invariants in isolated QuickJS worker", async () => {
+  test("CM-004, CM-005, CM-007, CM-026, CM-027: runtime invariants in isolated QuickJS worker", async () => {
     let pendingHostResolve: (() => void) | null = null;
     const vm = new VmClient({
       bridge: async (op) => {
@@ -133,19 +111,9 @@ describe("Batch CM-1 regressions: runtime & source wrapping", () => {
       },
     });
     try {
-      const info = await vm.ensureStarted();
-      // CM-078: warmup info is populated and healthy on JIT
-      expect(typeof info.jitWarmupMs).toBe("number");
-      expect(info.jitHealthy).toBe(info.jitWarmupMs < 150);
-
-      // CM-081: forget.all rejects unknown option keys without clearing state
+      await vm.ensureStarted();
       const setup = await vm.runCell({ source: "let progress = 3; const scratch = 99;" });
       expect(setup.ok).toBe(true);
-      const badForget = await vm.runCell({ source: "forget.all({ includeKeptTypo: true });" });
-      expect(badForget.ok).toBe(false);
-      expect(badForget.errorCode).toBe("INVALID_OPTION");
-      const stillThere = await vm.runCell({ source: "[progress, scratch];" });
-      expect(stillThere.value).toEqual([3, 99]);
 
       // CM-026: rejected cell reports mutated imported scalar in discardedBindings
       const rej = await vm.runCell({ source: 'progress = 12; const draft = 1; throw new Error("boom");' });

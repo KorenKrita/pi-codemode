@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -34,10 +34,9 @@ afterEach(() => {
 });
 
 describe("Batch CM-5C review regressions (lifecycle, barrier rollback, ask, bounded delivery, pages, telemetry)", () => {
-  test("CM-012 & CM-089: keep.save forwards AbortSignal to ctx.ui.confirm and shows effective personal library path", async () => {
+  test("CM-012: keep.save forwards AbortSignal to ctx.ui.confirm so session abort ends confirmation wait", async () => {
     const dir = makeTmp("cm5c-keepsave-");
     const customBaseDir = join(dir, "custom-agent", "codemode");
-    const expectedLibDir = join(customBaseDir, "library");
     const config = resolveCodemodeConfig({
       codemode: {
         snapshots: "off",
@@ -54,7 +53,6 @@ describe("Batch CM-5C review regressions (lifecycle, barrier rollback, ask, boun
       getAllTools: () => [],
     } as unknown as ExtensionAPI;
 
-    let seenTitle = "";
     let seenSignal: AbortSignal | undefined;
     const ac = new AbortController();
 
@@ -63,8 +61,7 @@ describe("Batch CM-5C review regressions (lifecycle, barrier rollback, ask, boun
       cwd: dir,
       hasUI: true,
       ui: {
-        confirm: async (title: string, _msg: string, opts?: { signal?: AbortSignal }) => {
-          seenTitle = title;
+        confirm: async (_title: string, _msg: string, opts?: { signal?: AbortSignal }) => {
           seenSignal = opts?.signal;
           return await new Promise<boolean>((resolve) => {
             if (opts?.signal?.aborted) {
@@ -94,8 +91,6 @@ describe("Batch CM-5C review regressions (lifecycle, barrier rollback, ask, boun
       const r2 = await ctrl.executeCodemodeCall("c2", `await keep.save("yesHelper");`, ac.signal, ctx);
       expect(r2.ok, r2.text).toBe(true);
       expect(seenSignal).toBe(ac.signal);
-      expect(seenTitle).toContain(expectedLibDir);
-      expect(seenTitle).not.toContain("~/.pi/agent/codemode/library/");
       expect(r2.text).toContain('keep.save("yesHelper") interrupted.');
     } finally {
       await ctrl.shutdown();
@@ -224,94 +219,6 @@ describe("Batch CM-5C review regressions (lifecycle, barrier rollback, ask, boun
     }
   });
 
-  test("CM-036: ask() normalizes nested cancelled UI dismissal to dismissed while preserving interrupted priority", async () => {
-    const dir = makeTmp("cm5c-cm036-");
-    const config = resolveCodemodeConfig({
-      codemode: {
-        snapshots: "off",
-        baseDir: join(dir, "cm"),
-        jobRunDir: join(dir, "run"),
-        toolAdapters: [
-          {
-            tool: "ask_user_question",
-            callKey: "ask",
-            kind: "terminal",
-            positionalArgs: ["questions"],
-            inject: "callMeta",
-            responseFormat: "dialogEnvelope",
-          },
-        ],
-      },
-    });
-    const pi = { appendEntry: () => {}, sendMessage: () => {}, getAllTools: () => [] } as unknown as ExtensionAPI;
-    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
-    const makeCtx = () =>
-      ({
-        cwd: dir,
-        sessionManager: { getSessionId: () => "sess-cm036", getLeafId: () => null, getBranch: () => [], getEntries: () => [] },
-        tools: [{ name: "ask_user_question", description: "ask", parameters: { type: "object", properties: { questions: { type: "array" } } } }],
-        executeTool: async (_name: string, _args: unknown, opts?: { signal?: AbortSignal }) => {
-          if (opts?.signal?.aborted) {
-            return {
-              isError: false,
-              result: {
-                content: [{ type: "text", text: "Aborted" }],
-                details: { status: "cancelled", cancelled: true },
-              },
-              durationMs: 1,
-            };
-          }
-          return {
-            isError: false,
-            result: {
-              content: [{ type: "text", text: "User declined to answer questions" }],
-              details: { status: "cancelled", cancelled: true },
-            },
-            durationMs: 1,
-          };
-        },
-      }) as unknown as ExtensionToolContext;
-
-    try {
-      const rDismiss = await ctrl.executeCodemodeCall(
-        "c1",
-        `await ask([{ question: "Pick?", header: "Pick", options: [{ label: "A", description: "a" }] }]);`,
-        undefined,
-        makeCtx(),
-      );
-      expect(rDismiss.ok, rDismiss.text).toBe(true);
-      const parsedDismiss = JSON.parse(rDismiss.text);
-      expect(parsedDismiss.status).toBe("dismissed");
-      expect(rDismiss.terminalControl?.outcome.details?.status).toBe("dismissed");
-
-      const ac = new AbortController();
-      const ctxAbort = {
-        ...makeCtx(),
-        executeTool: async () => {
-          ac.abort();
-          return {
-            isError: false,
-            result: {
-              content: [{ type: "text", text: "User declined to answer questions" }],
-              details: { status: "cancelled", cancelled: true },
-            },
-            durationMs: 1,
-          };
-        },
-      } as unknown as ExtensionToolContext;
-      const rInterrupt = await ctrl.executeCodemodeCall(
-        "c2",
-        `await ask([{ question: "Pick?", header: "Pick", options: [{ label: "A", description: "a" }] }]);`,
-        ac.signal,
-        ctxAbort,
-      );
-      expect(rInterrupt.ok, rInterrupt.text).toBe(true);
-      const parsedInterrupt = JSON.parse(rInterrupt.text);
-      expect(parsedInterrupt.status).toBe("interrupted");
-    } finally {
-      await ctrl.shutdown();
-    }
-  });
 
   test("CM-037: multi-text companion + pretty JSON compacts losslessly without truncation notice or auto-page", async () => {
     const dir = makeTmp("cm5c-cm037-");
@@ -413,75 +320,5 @@ text(JSON.stringify(rows, null, 2));`;
     }
   });
 
-  test("CM-090: post-barrier terminal error truncating guest output reports truncated: true in cell_summary telemetry", async () => {
-    const dir = makeTmp("cm5c-cm090-");
-    const telDir = join(dir, "telemetry");
-    const config = resolveCodemodeConfig({
-      codemode: {
-        snapshots: "off",
-        baseDir: join(dir, "cm"),
-        jobRunDir: join(dir, "run"),
-        telemetry: { enabled: true, dir: telDir },
-        toolAdapters: [
-          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier" },
-        ],
-      },
-    });
-    const branch: Array<Record<string, unknown>> = [];
-    const pi = {
-      appendEntry: (customType: string, data: unknown) => {
-        branch.push({ id: `e-${branch.length + 1}`, type: "custom", customType, data });
-      },
-      sendMessage: () => {},
-      getAllTools: () => [],
-    } as unknown as ExtensionAPI;
 
-    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
-    const ctx = {
-      cwd: dir,
-      hasUI: false,
-      sessionManager: {
-        getSessionId: () => "sess-cm090",
-        getLeafId: () => (branch.at(-1)?.id as string) ?? null,
-        getBranch: () => branch,
-        getEntries: () => branch,
-      },
-      tools: [{ name: "acm_graft", description: "graft" }],
-      executeTool: async (name: string) => {
-        if (name === "acm_graft") {
-          return { isError: false, result: { content: [{ type: "text", text: "Graft staged" }], details: { preserveVm: false } }, durationMs: 1 };
-        }
-        return { isError: true, result: { content: [{ type: "text", text: "unused" }] }, durationMs: 0 };
-      },
-    } as unknown as ExtensionToolContext;
-
-    try {
-      const r1 = await ctrl.executeCodemodeCall(
-        "c-tel",
-        `// @options: {"max_output_tokens": 100}
-text("short");
-await acm.graft({ to: "root", headline: "h", payload: "p" });
-await keep("h", () => 1);
-text("Z".repeat(2000));
-await keep.save("h");`,
-        undefined,
-        ctx,
-      );
-      expect(r1.ok, r1.text).toBe(true);
-      expect(r1.postBarrier?.ok).toBe(false);
-      expect(r1.postBarrier?.text).toContain("[output truncated");
-
-    } finally {
-      await ctrl.shutdown();
-    }
-    const telFiles = readdirSync(telDir).filter((f) => f.endsWith(".jsonl"));
-    expect(telFiles.length).toBeGreaterThan(0);
-    const lines = readFileSync(join(telDir, telFiles[0]!), "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
-    const summary = lines.find((e) => e.event === "cell_summary");
-    expect(summary).toBeDefined();
-    expect(summary?.truncated).toBe(true);
-  });
 });

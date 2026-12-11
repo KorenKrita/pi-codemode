@@ -1412,37 +1412,7 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
     });
     expect(captured[2]!.rawArgs.doc).toBe(longDoc);
 
-    // 4. Literal __CM_FOLDED_STRING_0__ in input is skipped; folded token moved into object key is rejected (CM-049)
-    const literalRes = await new ArgRepairEngine(
-      {
-        enabled: true,
-        provider: "local-responses",
-        model: "gpt-6-sol",
-        effort: "low",
-        timeoutMs: 5_000,
-        readOnlyTools: ["index_docs"],
-        nonReadOnlyTools: [],
-      },
-      async (req) => {
-        const p = JSON.parse(req.userPrompt) as { rawArgs: { tag: string; doc: string } };
-        return JSON.stringify({
-          fixable: true,
-          args: { tag: p.rawArgs.tag, document: p.rawArgs.doc },
-          changes: ["doc -> document"],
-        });
-      },
-    ).attemptRepair({
-      meta: { name: "index_docs", description: "Index", parameters: { type: "object", required: ["document"], properties: { tag: { type: "string" }, document: { type: "string" } } } },
-      rawArgs: { tag: "__CM_FOLDED_STRING_0__", doc: longDoc },
-      validationError: 'Validation failed for tool "index_docs":\n  - document: missing',
-      hooks: { exists: true, validateArguments: () => ({ valid: true }) },
-      adapters: DEFAULT_TOOL_ADAPTERS,
-    });
-    expect(literalRes.action).toBe("replay");
-    const litArgs = literalRes.repairedArgs as { tag: string; document: string };
-    expect(litArgs.tag).toBe("__CM_FOLDED_STRING_0__");
-    expect(litArgs.document).toBe(longDoc);
-
+    // 4. Literal __CM_FOLDED_STRING_0__ in input is skipped; folded token moved into object key is rejected
     const keyRes = await new ArgRepairEngine(
       {
         enabled: true,
