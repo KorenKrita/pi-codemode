@@ -994,24 +994,21 @@ export class SessionController {
           for (const entry of pending.keepEntries) {
             this.pi.appendEntry(KEEP_BRANCH_ENTRY_TYPE, entry);
           }
-          if (this.sessionManagerRef?.getBranch) {
-            this.latestBranchEntries = this.sessionManagerRef.getBranch();
-          }
-          if (this.activeContextHash.context) {
-            const updatedKeepMap = projectActiveKeepHelpers(this.extractKeepEntries(this.latestBranchEntries));
-            this.activeContextHash.context = {
-              ...this.activeContextHash.context,
-              branchHelpersHash: computeBranchHelpersHash(updatedKeepMap),
-            };
-          }
         }
         if (pending.kvEntries?.length) {
           for (const entry of pending.kvEntries) {
             this.pi.appendEntry(KV_BRANCH_ENTRY_TYPE, entry);
           }
-          if (this.sessionManagerRef?.getBranch) {
-            this.latestBranchEntries = this.sessionManagerRef.getBranch();
-          }
+        }
+        if (this.sessionManagerRef?.getBranch) {
+          this.latestBranchEntries = this.sessionManagerRef.getBranch();
+        }
+        if (this.activeContextHash.context) {
+          const updatedKeepMap = projectActiveKeepHelpers(this.extractKeepEntries(this.latestBranchEntries));
+          this.activeContextHash.context = {
+            ...this.activeContextHash.context,
+            branchHelpersHash: computeBranchHelpersHash(updatedKeepMap),
+          };
         }
       }
       if (!pending.prepared) continue;
@@ -1781,12 +1778,26 @@ export class SessionController {
 
       if (vars !== null && postVm.isRunning) {
         this.cachedVarsInventoryLine = formatVarsInventoryLine(vars);
+        let checkpointContext = this.activeContextHash.context;
+        if (result.barrierCrossed && !result.forgetAllRequested) {
+          const targetBaseKeep =
+            result.barrierCrossed.targetId !== undefined
+              ? result.barrierCrossed.targetId === null
+                ? []
+                : this.extractKeepEntries(this.sessionManagerRef?.getBranch?.(result.barrierCrossed.targetId) ?? [])
+              : this.extractKeepEntries(this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries);
+          const postKeepMap = projectActiveKeepHelpers([...targetBaseKeep, ...(postBarrierKeepEntries ?? [])]);
+          checkpointContext = {
+            ...checkpointContext,
+            branchHelpersHash: computeBranchHelpersHash(postKeepMap),
+          };
+        }
         const prep = await this.coordinator.prepareCheckpoint({
           vm: postVm,
           sessionId: this.sessionId,
           cellCallId: toolCallId,
           invocationNonce: randomUUID(),
-          context: this.activeContextHash.context,
+          context: checkpointContext,
           memoryStats: result.cellExec.memoryStats,
           vars,
           bridgeSealed: !result.cellExec.hasUnsettledHostCalls,

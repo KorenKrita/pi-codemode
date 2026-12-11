@@ -1564,4 +1564,144 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       await ctrl.shutdown();
     }
   });
+
+  test("R2-A16: cold reopen after acm.graft continuation changing both kept helper and ephemeral closure restores full heap", async () => {
+    const dir = makeTmp("cm3-r2a16-");
+    const ks = makeKeyStore();
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "on",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier", positionalArgs: ["to", "headline", "payload"] },
+        ],
+      },
+    });
+
+    type Entry = {
+      id: string;
+      parentId: string | null;
+      type: string;
+      customType?: string;
+      fromId?: string;
+      data?: unknown;
+      details?: Record<string, unknown>;
+      message?: Record<string, unknown>;
+    };
+    const allEntries: Entry[] = [];
+    const byId = new Map<string, Entry>();
+    let leafId: string | null = null;
+    const appendRaw = (entry: Omit<Entry, "parentId"> & { parentId?: string | null }) => {
+      const full: Entry = { ...entry, parentId: entry.parentId !== undefined ? entry.parentId : leafId };
+      allEntries.push(full);
+      byId.set(full.id, full);
+      leafId = full.id;
+      return full;
+    };
+    const getBranch = (fromId?: string): Entry[] => {
+      const out: Entry[] = [];
+      let cur = fromId !== undefined ? fromId : leafId;
+      while (cur) {
+        const e = byId.get(cur);
+        if (!e) break;
+        out.push(e);
+        cur = e.parentId;
+      }
+      return out.reverse();
+    };
+    appendRaw({ id: "u0", parentId: null, type: "message", message: { role: "user", content: "start" } });
+
+    const makePi = () =>
+      ({
+        appendEntry: (customType: string, data: unknown) => {
+          appendRaw({ id: `ce-${allEntries.length + 1}`, type: "custom", customType, data });
+        },
+        sendMessage: () => {},
+        getAllTools: () => [],
+      }) as unknown as ExtensionAPI;
+
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [{ name: "acm_graft", description: "barrier", parameters: { type: "object", properties: {} } }],
+        executeTool: async (name: string) => {
+          if (name === "acm_graft") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: "staged" }], details: { targetId: "u0", preserveVm: false } },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } };
+        },
+        sessionManager: {
+          getSessionId: () => "sess-r2a16",
+          getLeafId: () => leafId,
+          getBranch,
+          getEntries: () => allEntries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const c1 = new SessionController(makePi(), config, { keyStore: ks });
+    try {
+      const a1 = appendRaw({
+        id: "a1",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] },
+      });
+      const r1 = await c1.executeCodemodeCall(
+        "c1",
+        `await acm.graft("u0", "departed", "summary");
+await keep("triple", (n) => n * 3);
+const closureFn = (() => { const base = 600; return (x) => base + x; })();
+return [triple(7), closureFn(17)];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.postBarrier?.ok).toBe(true);
+      const tr1 = appendRaw({
+        id: "tr1",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", details: { postBarrier: r1.postBarrier } },
+      });
+      const summary = appendRaw({
+        id: "sum1",
+        parentId: "u0",
+        type: "branch_summary",
+        fromId: tr1.id,
+        details: { preserveVm: false },
+      });
+      appendRaw({
+        id: "post1",
+        parentId: summary.id,
+        type: "custom_message",
+        customType: "acm:post_barrier",
+      });
+      await c1.handleTurnEnd([tr1.id], makeCtx(), a1.id);
+    } finally {
+      await c1.shutdown();
+    }
+
+    // Cold reopen on the new grafted branch MUST restore both kept helper AND ephemeral closure
+    const c2 = new SessionController(makePi(), config, { keyStore: ks });
+    try {
+      appendRaw({
+        id: "a2",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] },
+      });
+      const r2 = await c2.executeCodemodeCall(
+        "c2",
+        `return [typeof triple === "function" ? triple(7) : null, typeof closureFn === "function" ? closureFn(17) : null];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.cellExec?.value).toEqual([21, 617]);
+    } finally {
+      await c2.shutdown();
+    }
+  });
 });
