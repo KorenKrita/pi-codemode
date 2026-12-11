@@ -116,6 +116,7 @@ const GLOBAL_CAP_BYTES = 1024 ** 3;
 const MAX_PER_SESSION = 3;
 const DIGEST_BYTES = 32;
 const STAGED_NAME = /^[a-zA-Z0-9_-]{1,128}\.enc$/;
+const TEMP_NAME = /^\.tmp-[a-zA-Z0-9._-]{1,128}$/;
 const COMMITTED_NAME = /^[a-f0-9]{64}-[a-f0-9]{64}\.enc$/;
 
 function json(value: unknown): string {
@@ -552,13 +553,13 @@ export class SnapshotStore {
       return fail(reason);
   }
 
-  private async files(dir: string) {
+  private async files(dir: string, includeTemp = false) {
     const entries = await readdir(join(this.baseDir, dir), { withFileTypes: true }).catch((err: unknown) => {
       if (isMissing(err)) return [];
       throw err;
     });
     const pattern = dir === "staged" || dir === join("portable", "staged") ? STAGED_NAME : COMMITTED_NAME;
-    return (await Promise.all(entries.filter((entry) => entry.isFile() && pattern.test(entry.name)).map(async (entry) => {
+    return (await Promise.all(entries.filter((entry) => entry.isFile() && (pattern.test(entry.name) || (includeTemp && TEMP_NAME.test(entry.name)))).map(async (entry) => {
       const path = join(this.baseDir, dir, entry.name);
       const stats = await stat(path).catch((err: unknown) => { if (!isMissing(err)) throw err; });
       return stats && { name: entry.name, path, ino: stats.ino, ctime: stats.ctimeMs, mtime: stats.mtimeMs, size: stats.size, dir };
@@ -623,10 +624,10 @@ export class SnapshotStore {
     const referencedDataOnly = new Set(liveMappings.filter(({ mapping }) => mapping.dataOnly)
       .map(({ mapping }) => this.blobName(mapping.sessionId, mapping.blobNonce)));
     const [staged, blobs, records, pStaged, pBlobs] = await Promise.all([
-      this.files("staged"),
+      this.files("staged", true),
       this.files("blobs"),
-      this.files("mappings"),
-      this.files(join("portable", "staged")),
+      this.files("mappings", true),
+      this.files(join("portable", "staged"), true),
       this.files(join("portable", "blobs")),
     ]);
     const dataOnlyBlobs = pBlobs.filter((f) => referencedDataOnly.has(f.name));
@@ -667,6 +668,7 @@ export class SnapshotStore {
     }
     const images = [...staged, ...pStaged, ...blobs, ...dataOnlyBlobs].sort((a, b) =>
       Number(b.path === preferredImage) - Number(a.path === preferredImage) ||
+      Number(TEMP_NAME.test(a.name)) - Number(TEMP_NAME.test(b.name)) ||
       Number(leafLatestBlobs.has(b.name)) - Number(leafLatestBlobs.has(a.name)) ||
       b.mtime - a.mtime);
     const keptBinaryBlobs = new Set<string>();
