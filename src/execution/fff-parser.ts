@@ -275,16 +275,71 @@ export function filterPlainTextGrepOutput(
 export function formatFilteredGrepText(
   matches: Array<{ file: string; line: number; text: string }>,
   cursor?: string,
+  opts?: { context?: number; getFileLines?: (file: string) => string[] | null },
 ): string {
+  const ctx = opts?.context && opts.context > 0 ? Math.floor(opts.context) : 0;
+  const getFileLines = opts?.getFileLines;
   const out: string[] = [];
-  let curFile = "";
-  for (const m of matches) {
-    if (m.file !== curFile) {
-      if (out.length > 0) out.push("");
-      curFile = m.file;
-      out.push(curFile);
+  if (ctx > 0 && getFileLines) {
+    const groups: Array<{ file: string; items: Array<{ line: number; text: string }> }> = [];
+    const byFile = new Map<string, Array<{ line: number; text: string }>>();
+    for (const m of matches) {
+      let list = byFile.get(m.file);
+      if (!list) {
+        list = [];
+        byFile.set(m.file, list);
+        groups.push({ file: m.file, items: list });
+      }
+      list.push({ line: m.line, text: m.text });
     }
-    out.push(` ${m.line}: ${m.text}`);
+    for (const g of groups) {
+      if (out.length > 0) out.push("");
+      out.push(g.file);
+      const fileLines = getFileLines(g.file);
+      if (!fileLines || fileLines.length === 0) {
+        for (const item of g.items) out.push(` ${item.line}: ${item.text}`);
+        continue;
+      }
+      const hitByLine = new Map<number, string>();
+      const ranges: Array<[number, number]> = [];
+      for (const item of g.items) {
+        hitByLine.set(item.line, item.text);
+        const start = Math.max(1, item.line - ctx);
+        const end = Math.min(fileLines.length, item.line + ctx);
+        ranges.push([start, end]);
+      }
+      ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const merged: Array<[number, number]> = [];
+      for (const r of ranges) {
+        const last = merged[merged.length - 1];
+        if (last && r[0] <= last[1] + 1) {
+          if (r[1] > last[1]) last[1] = r[1];
+        } else {
+          merged.push([r[0], r[1]]);
+        }
+      }
+      for (let i = 0; i < merged.length; i++) {
+        if (i > 0) out.push("--");
+        const [start, end] = merged[i]!;
+        for (let ln = start; ln <= end; ln++) {
+          if (hitByLine.has(ln)) {
+            out.push(` ${ln}: ${fileLines[ln - 1] ?? hitByLine.get(ln)!}`);
+          } else {
+            out.push(` ${ln}- ${fileLines[ln - 1] ?? ""}`);
+          }
+        }
+      }
+    }
+  } else {
+    let curFile = "";
+    for (const m of matches) {
+      if (m.file !== curFile) {
+        if (out.length > 0) out.push("");
+        curFile = m.file;
+        out.push(curFile);
+      }
+      out.push(` ${m.line}: ${m.text}`);
+    }
   }
   if (cursor) {
     out.push("", `Continue with cursor="${cursor}"`);

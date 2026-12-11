@@ -469,3 +469,19 @@ posix("getOutputLogPath refreshes live ownerBranchId after adopt by another mana
     await peer.kill(job.jobId, "B").catch(() => {});
   }
 });
+
+posix("long runDir falls back to a short /tmp control socket path under 100 bytes and runs jobs", async () => {
+  const deepRunDir = join(runDir, "a".repeat(35), "b".repeat(35), "c".repeat(35));
+  mkdirSync(deepRunDir, { recursive: true });
+  const sock = resolveControlEndpoint(deepRunDir, "deadbeef");
+  expect(Buffer.byteLength(sock)).toBeLessThan(100);
+  expect(sock.startsWith("/tmp/pi-cm-")).toBe(true);
+
+  const deepMgr = new JobManager({ runDir: deepRunDir });
+  try {
+    const job = await deepMgr.launch({ command: "printf 'deep-ok\\n'", cwd: runDir, branchId: "A", waitForMs: 3000 });
+    expect(job.initial).toMatchObject({ outcome: "finished", status: "exited", receipt: { exitCode: 0 }, tail: "deep-ok\n" });
+  } finally {
+    await deepMgr.disposeAllAttached();
+  }
+});

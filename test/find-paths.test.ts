@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AssistantBatchLatch, CellRunner, type NestedToolExecutor } from "../src/execution/index.ts";
+import { formatFilteredGrepText } from "../src/execution/fff-parser.ts";
 import { UndoStore } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
@@ -281,4 +282,82 @@ test("A4 regression: find.paths() and ffind.paths() project path arrays from str
     fromFiles: ["lib/x.ts"],
     fromMetaOnly: ["docs/readme.md"],
   });
+});
+
+test("find.paths() and structured find preserve filenames starting with Showing or Truncated", async () => {
+  const value = await runSearchCell(
+    `
+      const s = await find("notes", { structured: true });
+      const p = await find.paths("notes");
+      return { s, p };
+    `,
+    async () => ({
+      isError: false,
+      text: "Showing notes.txt\nTruncated log.txt\nShowing 2 results\nTruncated output",
+    }),
+  );
+  expect(value).toEqual({
+    s: { paths: ["Showing notes.txt", "Truncated log.txt"], truncated: true },
+    p: ["Showing notes.txt", "Truncated log.txt"],
+  });
+});
+
+test("formatFilteredGrepText preserves requested context lines and group separators", () => {
+  const lines = ["line1", "line2", "hitA", "line4", "line5", "line6", "hitB", "line8"];
+  const text = formatFilteredGrepText(
+    [
+      { file: "a.ts", line: 3, text: "hitA" },
+      { file: "a.ts", line: 7, text: "hitB" },
+    ],
+    undefined,
+    { context: 1, getFileLines: () => lines },
+  );
+  expect(text).toBe(
+    "a.ts\n 2- line2\n 3: hitA\n 4- line4\n--\n 6- line6\n 7: hitB\n 8- line8",
+  );
+});
+
+test("builtin grep @-prefixed path normalizes NBSP when hydrating structured matches", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-cm-nbsp-grep-"));
+  const vm = new VmClient();
+  try {
+    await writeFile(join(cwd, "my file.ts"), "    const hit = 42;\n");
+    const runner = new CellRunner({
+      sessionId: "sess-nbsp",
+      branchId: "main",
+      cwd,
+      vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(cwd, "run") }),
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => ({
+        callable: [{ name: "grep", description: "Builtin grep" }],
+        getExposure: () => "deferred",
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: () => ({ description: "Builtin grep", parameters: { type: "object", properties: { pattern: {}, path: {} } } }),
+        getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        executeTool: async (name) => {
+          if (name === "grep") return { isError: false, text: "my file.ts:1:const hit = 42;" };
+          return { isError: true, text: "unknown" };
+        },
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+    const res = await runner.run({
+      toolCallId: "tc-nbsp",
+      assistantEntryId: "a-nbsp",
+      source: `return await grep("hit", { path: "@my\\u00A0file.ts", structured: true });`,
+    });
+    expect(res.ok).toBe(true);
+    const out = res.cellExec?.value as { matches: Array<{ file: string; line: number; text: string }> };
+    expect(out.matches).toEqual([{ file: "my file.ts", line: 1, text: "    const hit = 42;" }]);
+  } finally {
+    await vm.dispose();
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

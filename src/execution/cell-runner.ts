@@ -919,6 +919,7 @@ export class CellRunner {
         segmentOverride?: BarrierSegment;
         location?: { filename: string; line: number; column: number };
         onEffectId?: (id: string) => void;
+        skipContinuationConsume?: boolean;
       },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
@@ -1009,8 +1010,10 @@ export class CellRunner {
           jobId,
           ...(detectedTrunc ? { truncation: detectedTrunc.info } : {}),
         });
-        recordTruncationContinuation(effectId, toolName, initiatedSeg, normalizedArgs, detectedTrunc);
-        consumeMatchingContinuations(effectId, toolName, initiatedSeg, normalizedArgs);
+        if (!runOpts?.skipContinuationConsume) {
+          recordTruncationContinuation(effectId, toolName, initiatedSeg, normalizedArgs, detectedTrunc);
+          consumeMatchingContinuations(effectId, toolName, initiatedSeg, normalizedArgs);
+        }
         const rawExitCode =
           exitCode !== undefined ? exitCode : sc?.exitCode === null ? null : undefined;
         await recordSucceededFact(toolName, normalizedArgs, outcome, okStatus, rawExitCode, runOpts, initiatedSeg);
@@ -2053,7 +2056,8 @@ export class CellRunner {
         case "read": {
           const filePath = String(args[0] ?? "");
           const rawOpts = (args[1] as Record<string, unknown> | undefined) ?? {};
-          const { lineNumbers, attach, includeData, offset, limit, asLines } = rawOpts;
+          const { lineNumbers, attach, includeData, offset, limit, asLines, emptyRange } = rawOpts;
+          const isEmptyRange = emptyRange === true;
           const nestedOpts: Record<string, unknown> = {
             ...(offset !== undefined ? { offset } : {}),
             ...(limit !== undefined ? { limit } : {}),
@@ -2077,7 +2081,7 @@ export class CellRunner {
               { path: filePath, ...nestedOpts },
               undefined,
               undefined,
-              { suppressImageAttach: !shouldAttach, ledgerDetailOverride },
+              { suppressImageAttach: !shouldAttach, ledgerDetailOverride, ...(isEmptyRange ? { skipContinuationConsume: true } : {}) },
             );
           } catch (err) {
             if (err instanceof Error) {
@@ -3275,8 +3279,23 @@ export class CellRunner {
               const hasSplitCollision = [...collisions.entries()].some(
                 ([rawName, strippedName]) => globRe.test(rawName) !== globRe.test(strippedName),
               );
+              const requestedContext = Math.max(0, Math.min(20, Math.floor(Number(raw.context ?? 0))));
+              if (hasSplitCollision && requestedContext > 0) {
+                for (const m of parsed.matches) {
+                  if (!lineCache.has(m.file)) {
+                    try {
+                      lineCache.set(m.file, (await readSearchText(resolvePath(m.file))).split(/\r?\n/));
+                    } catch {
+                      lineCache.set(m.file, null);
+                    }
+                  }
+                }
+              }
               const filteredPlainText = hasSplitCollision
-                ? formatFilteredGrepText(parsed.matches, parsed.cursor)
+                ? formatFilteredGrepText(parsed.matches, parsed.cursor, {
+                    context: requestedContext,
+                    getFileLines: (f) => lineCache.get(f) ?? null,
+                  })
                 : filterPlainTextGrepOutput(outcome.text, globRe, {
                     fffCwd: isFff ? this.deps.cwd : undefined,
                     cursor: parsed.cursor,
@@ -3291,7 +3310,9 @@ export class CellRunner {
               let builtinSearchBase: string | undefined;
               let builtinExactFile: string | undefined;
               if (!isFff && !external) {
-                const trimmedTarget = typeof raw.path === "string" ? raw.path.trim().replace(/^@/, "") : "";
+                const trimmedTarget = typeof raw.path === "string"
+                  ? raw.path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").trim().replace(/^@/, "")
+                  : "";
                 const searchTarget = trimmedTarget ? resolvePath(trimmedTarget) : this.deps.cwd;
                 try {
                   if ((await stat(searchTarget)).isDirectory()) {
@@ -5071,7 +5092,7 @@ function parseStructuredFindOutput(
       }
       if (
         /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)[^\]]*\]$/i.test(trimmed) ||
-        /^(?:Showing|Truncated)\s/i.test(trimmed)
+        /^(?:Showing\s+(?:\d+\s+\S+|(?:first|top)\s+\d+\b)|Truncated\s+(?:output|to\s+\d+|at\s+\d+|after\s+\d+|by\s+\d+|results?)\b)(?!.*[/\\])/i.test(trimmed)
       ) {
         const cappedMatch = /\bOutput capped at (\d+)\/(\d+)\b/i.exec(trimmed);
         if (

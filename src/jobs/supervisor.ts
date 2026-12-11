@@ -1,8 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   checkSurviveSupport, DEFAULT_HOT_WAKE_GRACE_MS, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES,
@@ -337,6 +337,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
     if (child) void finish("supervisor_error");
     else process.stdin.destroy();
   });
+  if (!windows) mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
   server.listen(socketPath, () => {
     if (!windows) chmodSync(socketPath, 0o700);
     if (parentClosed) {

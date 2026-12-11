@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 
 export type JobStatus = "starting" | "running" | "exited" | "killed" | "unknown";
@@ -207,8 +207,12 @@ export interface ExitReceipt extends JobMetadata {
 export function resolveControlEndpoint(runDir: string, jobId: string): string {
   if (process.platform === "win32") return `\\\\.\\pipe\\pi-cm-${jobId}`;
   const socketPath = join(runDir, `${jobId.slice(0, 8)}.sock`);
-  if (Buffer.byteLength(socketPath) >= 100) throw new Error("Job socket path must be shorter than 100 bytes");
-  return socketPath;
+  if (Buffer.byteLength(socketPath) < 100) return socketPath;
+  const hash = createHash("sha256").update(resolve(runDir)).digest("hex").slice(0, 12);
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "u";
+  const fallback = join("/tmp", `pi-cm-${uid}-${hash}`, `${jobId.slice(0, 8)}.sock`);
+  if (Buffer.byteLength(fallback) >= 100) throw new Error("Job socket path must be shorter than 100 bytes");
+  return fallback;
 }
 
 export function checkSurviveSupport({ platform, cgroupContent, allowUnsafeLinuxSurvive }: {

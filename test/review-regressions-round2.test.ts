@@ -2280,4 +2280,94 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("VmClient handles child spawn error cleanly without crashing process", async () => {
+    const vm = new VmClient({ execPath: "/nonexistent/pi-codemode-missing-binary-xyz" });
+    try {
+      await expect(vm.ensureStarted()).rejects.toThrow(/vm-host (?:spawn error|IPC channel is not connected)|ENOENT/i);
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("read.lines reversed empty range does not consume prior truncated read continuation", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "pi-cm-empty-lines-"));
+    try {
+      const logPath = join(tmpDir, "output.log");
+      writeFileSync(logPath, "only-one-line\n");
+      const vm = new VmClient();
+      const jobs = new JobManager({ runDir: join(tmpDir, "run") });
+      try {
+        const runner = new CellRunner({
+          sessionId: "sess-empty-lines",
+          branchId: "main",
+          cwd: tmpDir,
+          vm,
+          undoStore: new UndoStore({ storageMode: "memory" }),
+          jobManager: jobs,
+          batchLatch: new AssistantBatchLatch(),
+          sessionKvStore: new Map(),
+          getCatalogSnapshot: () => ({
+            callable: [
+              { name: "bash", description: "Run shell." },
+              { name: "read", description: "Read file." },
+            ],
+            getExposure: () => "deferred",
+          }),
+          getActiveKeepHelpers: () => new Map(),
+          appendKeepEntry: () => {},
+          nestedTools: {
+            isOwnFileOverrideActive: () => true,
+            getToolSchema: () => undefined,
+            getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+            executeTool: async (name, args) => {
+              if (name === "bash") {
+                return {
+                  isError: false,
+                  text: `[Showing last 10 bytes. Full output: ${logPath}]`,
+                  details: { truncation: { truncated: true, outputPath: logPath } },
+                  structuredContent: {
+                    exitCode: 0,
+                    output: "only-one-line",
+                    truncated: true,
+                    outputLogPath: logPath,
+                  },
+                };
+              }
+              if (name === "read") {
+                const a = args as { path: string };
+                const text = readFileSync(a.path, "utf8");
+                return {
+                  isError: false,
+                  text,
+                  structuredContent: { content: "only-one-line", selectedLineCount: 1 },
+                };
+              }
+              return { isError: true, text: "unknown" };
+            },
+          },
+          onTerminalControl: async () => ({ text: "ok" }),
+        });
+        const res = await runner.run({
+          toolCallId: "tc-empty-lines",
+          assistantEntryId: "a-empty-lines",
+          source: `
+            await $("echo hi");
+            const empty = await read.lines(${JSON.stringify(logPath)}, 1, 0);
+            return empty;
+          `,
+        });
+        expect(res.ok).toBe(true);
+        expect(res.cellExec?.value).toEqual([]);
+        // The reversed empty-range read must NOT clear the pending truncation on the bash effect.
+        expect(res.text).toContain("truncated");
+      } finally {
+        await jobs.disposeAllAttached();
+        await vm.dispose();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

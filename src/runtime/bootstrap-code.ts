@@ -2388,7 +2388,7 @@ export const PRELUDE_SOURCE = `
           }
           if (endLine < optsOrStart) {
             emptyRange = true;
-            readOpts = { offset: optsOrStart, limit: 1, attach: false };
+            readOpts = { offset: optsOrStart, limit: 1, attach: false, emptyRange: true };
           } else {
             readOpts = { offset: optsOrStart, limit: endLine - optsOrStart + 1, attach: false };
           }
@@ -2683,7 +2683,7 @@ export const PRELUDE_SOURCE = `
       .filter((line) =>
         line.length > 0 &&
         !/^\\[(?:\\d+\\s+(?:more match|results?\\s+limit\\s+reached)|[0-9.]+(?:B|KB|MB|GB)\\s+limit\\s+reached|Query "|Showing\\s|Truncated\\s|Continue with cursor=)[^\\]]*\\]$/i.test(line) &&
-        !/^(?:Showing|Truncated)\\s/i.test(line) &&
+        !/^(?:Showing\\s+(?:\\d+\\s+\\S+|(?:first|top)\\s+\\d+\\b)|Truncated\\s+(?:output|to\\s+\\d+|at\\s+\\d+|after\\s+\\d+|by\\s+\\d+|results?)\\b)(?!.*[/\\\\])/i.test(line) &&
         !/^(?:Continue with )?cursor="[^"]+"$/i.test(line)
       );
   };

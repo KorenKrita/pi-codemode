@@ -198,6 +198,18 @@ export class VmClient {
       this.handleChildMessage(child, msg);
     });
 
+    child.on("error", (err: Error) => {
+      const reason = `vm-host spawn error: ${err?.message ?? String(err)}`;
+      if (this.child === child) {
+        this.child = null;
+        this.initInfo = null;
+        this.cachedMeta = null;
+        this.lastAllToolsJson = null;
+        this.lastAdapterGlobalsJson = null;
+      }
+      this.rejectPendingForChild(child, reason);
+    });
+
     child.on("exit", (code, signal) => {
       const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
       if (this.child === child) {
