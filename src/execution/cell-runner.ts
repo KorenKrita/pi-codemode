@@ -383,12 +383,12 @@ export class CellRunner {
       targetId?: string | null;
       handedOffPageIds?: readonly string[];
     }
-    const grepOutputsBySeg = new Map<BarrierSegment, Array<{ text: string; truncated: boolean }>>();
-    const recordGrepOutput = (seg: BarrierSegment, text: string, truncated: boolean): void => {
+    const searchOutputsBySeg = new Map<BarrierSegment, Array<{ text: string; truncated: boolean }>>();
+    const recordSearchOutput = (seg: BarrierSegment, text: string, truncated: boolean): void => {
       if (!text.trim()) return;
-      const list = grepOutputsBySeg.get(seg);
+      const list = searchOutputsBySeg.get(seg);
       if (list) list.push({ text, truncated });
-      else grepOutputsBySeg.set(seg, [{ text, truncated }]);
+      else searchOutputsBySeg.set(seg, [{ text, truncated }]);
     };
     let barrierState: ActiveBarrierState | null = null;
     let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
@@ -2719,7 +2719,8 @@ export class CellRunner {
           }
           // Local paging tokens are not meaningful to FFF's index cursor cache.
           if (localCursor) delete raw.cursor;
-          const outcome = await runNestedToolAtCall("grep", "grep", raw);
+          const grepSeg = currentSegment();
+          const outcome = await runNestedToolAtCall("grep", "grep", raw, undefined, undefined, { segmentOverride: grepSeg });
           const grepUpstreamTruncated = Boolean(
             outcome.details?.linesTruncated === true ||
               outcome.details?.matchLimitReached !== undefined ||
@@ -2727,13 +2728,13 @@ export class CellRunner {
                 typeof outcome.details.truncation === "object" &&
                 (outcome.details.truncation as { truncated?: unknown }).truncated === true),
           );
-          const grepSeg = currentSegment();
-          const trackGrepReturn = <T>(val: T): T => {
+          const trackGrepReturn = <T>(val: T, truncatedOverride?: boolean): T => {
+            const isTrunc = truncatedOverride ?? grepUpstreamTruncated;
             if (typeof val === "string") {
-              recordGrepOutput(grepSeg, val, grepUpstreamTruncated);
+              recordSearchOutput(grepSeg, val, isTrunc);
             } else if (val && typeof val === "object") {
               try {
-                recordGrepOutput(grepSeg, JSON.stringify(val, null, 2), grepUpstreamTruncated);
+                recordSearchOutput(grepSeg, JSON.stringify(val, null, 2), isTrunc);
               } catch {
                 // ignore non-serializable
               }
@@ -2897,8 +2898,30 @@ export class CellRunner {
               throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: op });
             }
           }
-          const outcome = await runNestedToolAtCall(target, op, raw);
-          return finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
+          const findSeg = currentSegment();
+          const outcome = await runNestedToolAtCall(target, op, raw, undefined, undefined, { segmentOverride: findSeg });
+          const finalized = await finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
+          const findDetailsTrunc = outcome.details?.truncation as { truncated?: unknown } | undefined;
+          const findUpstreamTruncated = Boolean(
+            outcome.details?.resultLimitReached !== undefined ||
+              outcome.details?.truncated === true ||
+              findDetailsTrunc?.truncated === true ||
+              (wantStructured &&
+                finalized &&
+                typeof finalized === "object" &&
+                (finalized as { truncated?: unknown }).truncated === true) ||
+              (wantPaths && parseStructuredFindOutput(outcome.text, false, outcome.details).truncated),
+          );
+          if (typeof finalized === "string") {
+            recordSearchOutput(findSeg, finalized, findUpstreamTruncated);
+          } else if (finalized && typeof finalized === "object") {
+            try {
+              recordSearchOutput(findSeg, JSON.stringify(finalized, null, 2), findUpstreamTruncated);
+            } catch {
+              // ignore non-serializable
+            }
+          }
+          return finalized;
         }
 
         case "image": {
@@ -3434,20 +3457,20 @@ export class CellRunner {
       force = false,
     ): { pageId?: string; pageHint?: string } => {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
-      const segGrep = grepOutputsBySeg.get(seg);
-      const exactGrep = segGrep ? [...segGrep].reverse().find((e) => e.text === text) : undefined;
-      const grepUpstreamClipped = exactGrep
-        ? exactGrep.truncated
+      const segSearch = searchOutputsBySeg.get(seg);
+      const exactSearch = segSearch ? [...segSearch].reverse().find((e) => e.text === text) : undefined;
+      const searchUpstreamClipped = exactSearch
+        ? exactSearch.truncated
         : Boolean(
-            segGrep?.some(
+            segSearch?.some(
               (e) =>
                 e.truncated &&
                 text.includes(e.text) &&
-                !segGrep.some((c) => !c.truncated && c.text.includes(e.text) && text.includes(c.text)),
+                !segSearch.some((c) => !c.truncated && c.text.includes(e.text) && text.includes(c.text)),
             ),
           );
       const upstreamClipped =
-        grepUpstreamClipped ||
+        searchUpstreamClipped ||
         /bytes omitted|output truncated|some lines truncated|… \(truncated\)|\[\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\s+limit reached(?:\.|\]|\b)|\[\d+\s+(?:matches|results|entries)\s+limit reached(?:\.|\]|\b)/i.test(
           text,
         );

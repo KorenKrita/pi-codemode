@@ -1478,4 +1478,90 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       await ctrl2.shutdown();
     }
   });
+
+  test("R2-A22: auto-paging propagates upstream truncation for structured and paths find results", async () => {
+    const dir = makeTmp("cm3-r2a22-");
+    const config = resolveCodemodeConfig({
+      codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const entries: any[] = [];
+    const pi = {
+      appendEntry: () => {},
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+
+    const twelveNames = Array.from({ length: 12 }, (_, i) => `names/sample-${String(i + 1).padStart(2, "0")}-${"x".repeat(32)}.txt`).join("\n");
+    const fullNames = Array.from({ length: 28 }, (_, i) => `names/sample-${String(i + 1).padStart(2, "0")}-${"x".repeat(32)}.txt`).join("\n");
+
+    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [{ name: "find", description: "find", parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" }, limit: { type: "number" } } } }],
+        executeTool: async (_name: string, args: any) => {
+          if (args.limit === 12) {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: {
+                content: [{ type: "text", text: `${twelveNames}\n[12 results limit reached]` }],
+                details: { resultLimitReached: 12 },
+              },
+            };
+          }
+          return {
+            isError: false,
+            durationMs: 1,
+            result: {
+              content: [{ type: "text", text: fullNames }],
+              details: {},
+            },
+          };
+        },
+        sessionManager: {
+          getSessionId: () => "sess-r2a22",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    try {
+      entries.push({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f1", name: "codemode" }] } });
+      const rTrunc = await ctrl.executeCodemodeCall(
+        "f1",
+        `// @options: {"max_output_tokens": 80}\nreturn await find({ pattern: "sample-*.txt", limit: 12, structured: true });`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rTrunc.ok, rTrunc.text).toBe(true);
+      expect(rTrunc.text).toContain("received output paged as @p1");
+      expect(rTrunc.text).not.toContain("full output paged as");
+      entries.push({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "f1", toolName: "codemode", details: { pageIds: ["p1"] } } });
+      entries.push({ id: "a1b", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f1b", name: "codemode" }] } });
+      const rTruncRead = await ctrl.executeCodemodeCall("f1b", `return (await page("p1")).truncatedUpstream ?? false;`, undefined, makeCtx());
+      expect(rTruncRead.ok, rTruncRead.text).toBe(true);
+      expect(rTruncRead.cellExec?.value).toBe(true);
+
+      // Non-truncated structured find after truncated probe stays full output
+      entries.push({ id: "tr1b", type: "message", message: { role: "toolResult", toolCallId: "f1b", toolName: "codemode", details: {} } });
+      entries.push({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f2", name: "codemode" }] } });
+      const rFull = await ctrl.executeCodemodeCall(
+        "f2",
+        `// @options: {"max_output_tokens": 120}\nawait find({ pattern: "sample-*.txt", limit: 12, structured: true });\nreturn await find({ pattern: "sample-*.txt", limit: 50, structured: true });`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rFull.ok, rFull.text).toBe(true);
+      expect(rFull.text).toContain("full output paged as @p2");
+      entries.push({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "f2", toolName: "codemode", details: { pageIds: ["p2"] } } });
+      entries.push({ id: "a2b", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "f2b", name: "codemode" }] } });
+      const rFullRead = await ctrl.executeCodemodeCall("f2b", `return (await page("p2")).truncatedUpstream ?? false;`, undefined, makeCtx());
+      expect(rFullRead.ok, rFullRead.text).toBe(true);
+      expect(rFullRead.cellExec?.value).toBe(false);
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
 });
