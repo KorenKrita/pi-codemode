@@ -2551,7 +2551,7 @@ export const PRELUDE_SOURCE = `
               if (!includeKept && typeof k === "string" && nativeObjectHasOwn(keptGlobals, k)) continue;
               const desc = nativeGetOwnPropertyDescriptor(globalThis, k);
               if (desc && desc.configurable === false) {
-                throw new TypeError("forget.all() cannot synchronously delete non-configurable globalThis property: " + String(k));
+                continue;
               }
               globalsToDelete.push(k);
             }

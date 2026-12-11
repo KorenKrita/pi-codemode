@@ -1327,4 +1327,72 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       await ctrl.shutdown();
     }
   });
+
+  test("CM-062: forget.all() skips non-configurable self-created globals and removes them via post-cell VM recycle", async () => {
+    const dir = makeTmp("cm3-cm062-");
+    const config = resolveCodemodeConfig({
+      codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const entries: any[] = [];
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => {
+        entries.push({ id: `e-${entries.length + 1}`, type: "custom", customType, data });
+      },
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [],
+        executeTool: async () => ({ isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } }),
+        sessionManager: {
+          getSessionId: () => "sess-cm062",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+    try {
+      const rSetup = await ctrl.executeCodemodeCall(
+        "c1",
+        `const tempVal = 42;\nawait keep("doubler", (n) => n * 2);\nawait store("saved", 84);\nObject.defineProperty(globalThis, "reportVersion", { value: "v1" });\nreturn "before-clear";`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rSetup.ok, rSetup.text).toBe(true);
+
+      const rClear = await ctrl.executeCodemodeCall("c2", `return forget.all();`, undefined, makeCtx());
+      expect(rClear.ok, rClear.text).toBe(true);
+
+      const rProbe1 = await ctrl.executeCodemodeCall(
+        "c3",
+        `return [typeof tempVal, globalThis.reportVersion ?? null, _ ?? null, doubler(9), await load("saved")];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rProbe1.ok, rProbe1.text).toBe(true);
+      expect(rProbe1.cellExec?.value).toEqual(["undefined", null, null, 18, 84]);
+
+      const rClearKept = await ctrl.executeCodemodeCall(
+        "c4",
+        `Object.defineProperty(globalThis, "reportVersion2", { value: "v2" });\nreturn forget.all({ includeKept: true });`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rClearKept.ok, rClearKept.text).toBe(true);
+
+      const rProbe2 = await ctrl.executeCodemodeCall(
+        "c5",
+        `return [globalThis.reportVersion2 ?? null, typeof doubler, await load("saved")];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rProbe2.ok, rProbe2.text).toBe(true);
+      expect(rProbe2.cellExec?.value).toEqual([null, "undefined", 84]);
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
 });
