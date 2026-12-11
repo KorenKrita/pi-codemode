@@ -782,7 +782,7 @@ export class VmClient {
             const errorProps: Record<string, unknown> = {};
             if (err && typeof err === "object") {
               const rec = err as Record<string, unknown>;
-              for (const key of ["code", "exitCode", "jobId", "status", "state", "killedBy", "signal", "toolName", "expectedHash", "actualHash", "truncated", "logWrapped", "outputBytes", "outputLogPath"] as const) {
+              for (const key of ["code", "exitCode", "jobId", "status", "state", "killedBy", "signal", "toolName", "expectedHash", "actualHash", "truncated", "logWrapped", "outputBytes", "outputLogPath", "suggestions"] as const) {
                 if (rec[key] !== undefined) errorProps[key] = rec[key];
               }
               if (typeof rec.output === "string") {

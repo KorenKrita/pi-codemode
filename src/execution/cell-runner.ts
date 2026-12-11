@@ -19,6 +19,7 @@ import {
   normalizeArgsAgainstSchema,
   formatJsonSchemaAsTs,
   help,
+  inferMcpNamespace,
   scriptToolName,
   resolveMcpServerTools,
   searchTools,
@@ -60,6 +61,7 @@ import {
 } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { CellOptionsError, CellWrapError, RawBlockError } from "../source/index.ts";
+import { rankSuggestions, suggestSiblingPaths, suggestUnknownArgKeys } from "./suggestions.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import {
   formatFilteredGrepText,
@@ -1093,26 +1095,55 @@ export class CellRunner {
           elapsedMs: immEntry?.elapsedMs ?? 0,
         });
         if (cls.status === "failed") {
-          if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
-            const wrappedSig = help(toolName, liveCatalog());
-            throw makeStructuredOutcomeError(
+          if (!hooks.exists) {
+            const snap = liveCatalog();
+            const candidates: string[] = [];
+            for (const t of snap.callable) {
+              candidates.push(t.name);
+              const sn = scriptToolName(t.name);
+              if (sn !== t.name) candidates.push(sn);
+            }
+            const suggestions = rankSuggestions(toolName, candidates, { limit: 5 });
+            const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
+            const err = makeStructuredOutcomeError(
               toolName,
               outcome,
-              `${outcome.text}\n\nExpected signature:\n${wrappedSig}`,
+              `${outcome.text}${didYouMean}`,
               immediateCode,
               preferImmediateCode,
             );
+            if (suggestions.length > 0) Object.assign(err, { suggestions });
+            throw err;
+          }
+          if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
+            const wrappedSig = help(toolName, liveCatalog());
+            const schema = this.deps.nestedTools.getToolSchema(toolName);
+            const argSug = schema?.parameters ? suggestUnknownArgKeys(validationArgsSnapshot, schema.parameters) : { suggestions: [] };
+            const argLine = argSug.detail ? `\n${argSug.detail}` : "";
+            const err = makeStructuredOutcomeError(
+              toolName,
+              outcome,
+              `${outcome.text}${argLine}\n\nExpected signature:\n${wrappedSig}`,
+              immediateCode,
+              preferImmediateCode,
+            );
+            if (argSug.suggestions.length > 0) Object.assign(err, { suggestions: argSug.suggestions });
+            throw err;
           }
           const schema = this.deps.nestedTools.getToolSchema(toolName);
           if (schema) {
+            const argSug = suggestUnknownArgKeys(validationArgsSnapshot, schema.parameters);
+            const argLine = argSug.detail ? `\n${argSug.detail}` : "";
             const decl = formatJsonSchemaAsTs(toolName, schema.description, schema.parameters, schema.outputSchema);
-            throw makeStructuredOutcomeError(
+            const err = makeStructuredOutcomeError(
               toolName,
               outcome,
-              `${outcome.text}${suggestBlock}\n\nExpected signature:\n${decl}`,
+              `${outcome.text}${argLine}${suggestBlock}\n\nExpected signature:\n${decl}`,
               immediateCode,
               preferImmediateCode,
             );
+            if (argSug.suggestions.length > 0) Object.assign(err, { suggestions: argSug.suggestions });
+            throw err;
           }
         }
         throw makeStructuredOutcomeError(toolName, outcome, `${outcome.text}${suggestBlock}`, immediateCode, preferImmediateCode);
@@ -1721,9 +1752,22 @@ export class CellRunner {
             (n) => snap.getNamespace?.(n),
           );
           if (!resolved) {
+            const liveNamespaces = new Set<string>();
+            for (const t of snap.callable) {
+              const info = inferMcpNamespace(t.name, snap.getNamespace?.(t.name));
+              if (!info) continue;
+              const rawName = typeof info === "string" ? info : info.name;
+              const short = rawName.replace(/^mcp__/, "");
+              if (short) liveNamespaces.add(short);
+              if (typeof info !== "string" && info.aliases) {
+                for (const a of info.aliases) if (a) liveNamespaces.add(a);
+              }
+            }
+            const suggestions = rankSuggestions(serverName, liveNamespaces, { limit: 5 });
+            const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
             throw Object.assign(
-              new Error(`MCP server "${serverName}" not found in live callable catalog (call describeNamespace() to list live namespaces)`),
-              { code: "MCP_NOT_FOUND", toolName: "mcp" },
+              new Error(`MCP server "${serverName}" not found in live callable catalog.${didYouMean} (call describeNamespace() to list live namespaces)`),
+              { code: "MCP_NOT_FOUND", toolName: "mcp", ...(suggestions.length > 0 ? { suggestions } : {}) },
             );
           }
           return resolved.$tools();
@@ -1742,22 +1786,37 @@ export class CellRunner {
             (n) => snap.getNamespace?.(n),
           );
           if (!resolved) {
+            const liveNamespaces = new Set<string>();
+            for (const t of snap.callable) {
+              const info = inferMcpNamespace(t.name, snap.getNamespace?.(t.name));
+              if (!info) continue;
+              const rawName = typeof info === "string" ? info : info.name;
+              const short = rawName.replace(/^mcp__/, "");
+              if (short) liveNamespaces.add(short);
+              if (typeof info !== "string" && info.aliases) {
+                for (const a of info.aliases) if (a) liveNamespaces.add(a);
+              }
+            }
+            const suggestions = rankSuggestions(serverName, liveNamespaces, { limit: 5 });
+            const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
             throw Object.assign(
-              new Error(`MCP server "${serverName}" not found in live callable catalog (call describeNamespace() to list live namespaces)`),
-              { code: "MCP_NOT_FOUND", toolName: "mcp" },
+              new Error(`MCP server "${serverName}" not found in live callable catalog.${didYouMean} (call describeNamespace() to list live namespaces)`),
+              { code: "MCP_NOT_FOUND", toolName: "mcp", ...(suggestions.length > 0 ? { suggestions } : {}) },
             );
           }
           const tool = exactOnly ? resolved.$call(methodName) : resolved.resolveMethod(methodName);
           // resolved above with exactOnly handling
           if (!tool) {
             const available = resolved.$tools();
+            const suggestions = rankSuggestions(methodName, available, { limit: 5 });
+            const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
             const hint =
               available.length > 0
                 ? ` Available methods: ${available.slice(0, 30).join(", ")}${available.length > 30 ? ` (+${available.length - 30} more)` : ""}`
                 : "";
             throw Object.assign(
-              new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${hint}`),
-              { code: "MCP_TOOL_NOT_FOUND", toolName: "mcp" },
+              new Error(`Tool "${methodName}" not found on MCP server "${serverName}".${didYouMean}${hint}`),
+              { code: "MCP_TOOL_NOT_FOUND", toolName: "mcp", ...(suggestions.length > 0 ? { suggestions } : {}) },
             );
           }
           const outcome = await runNestedToolAtCall(tool.name, "mcp_call", toolArgs, undefined, extraOpts);
@@ -1795,16 +1854,24 @@ export class CellRunner {
               { suppressImageAttach: !shouldAttach, ledgerDetailOverride },
             );
           } catch (err) {
-            if (
-              err instanceof Error &&
-              (err as { code?: string }).code === "EISDIR" &&
-              !liveCatalog().callable.some((t) => t.name === "find") &&
-              err.message.includes("use find() or find.paths()")
-            ) {
-              err.message = err.message.replace(
-                "use find() or find.paths() to list files",
-                "use $ to list files",
-              );
+            if (err instanceof Error) {
+              const code = (err as { code?: string }).code;
+              if (
+                code === "EISDIR" &&
+                !liveCatalog().callable.some((t) => t.name === "find") &&
+                err.message.includes("use find() or find.paths()")
+              ) {
+                err.message = err.message.replace(
+                  "use find() or find.paths() to list files",
+                  "use $ to list files",
+                );
+              } else if (code === "ENOENT") {
+                const suggestions = suggestSiblingPaths(filePath, this.deps.cwd, 5);
+                if (suggestions.length > 0) {
+                  err.message = `${err.message} (did you mean: ${suggestions.join(", ")}?)`;
+                  Object.assign(err, { suggestions });
+                }
+              }
             }
             throw err;
           }
@@ -1937,7 +2004,7 @@ export class CellRunner {
             throw err;
           }
           if (outcome.isError) {
-            const detail = outcome.text || `read.hex("${filePath}") failed`;
+            let detail = outcome.text || `read.hex("${filePath}") failed`;
             ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
             const errProps: Record<string, unknown> = { toolName: "read.hex" };
             const dCode = outcome.details?.code ?? outcome.structuredContent?.code;
@@ -1945,6 +2012,13 @@ export class CellRunner {
               ? dCode
               : classifyFileToolErrorCode(detail, { strict: true });
             if (inferredCode) errProps.code = inferredCode;
+            if (inferredCode === "ENOENT") {
+              const suggestions = suggestSiblingPaths(filePath, this.deps.cwd, 5);
+              if (suggestions.length > 0) {
+                detail = `${detail} (did you mean: ${suggestions.join(", ")}?)`;
+                errProps.suggestions = suggestions;
+              }
+            }
             throw Object.assign(new Error(detail), errProps);
           }
           if (!outcome.structuredContent || typeof outcome.structuredContent.hex !== "string") {
@@ -2014,7 +2088,16 @@ export class CellRunner {
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
           const { pre } = await readPreimageOrFail(filePath, "edit", op, initiatedSeg);
           if (!pre.exists || pre.bytes === null) {
-            throw failLedger("edit", op, `Cannot edit "${filePath}": file does not exist`, "ENOENT", undefined, initiatedSeg);
+            const suggestions = suggestSiblingPaths(filePath, this.deps.cwd, 5);
+            const suffix = suggestions.length > 0 ? ` (did you mean: ${suggestions.join(", ")}?)` : "";
+            throw failLedger(
+              "edit",
+              op,
+              `Cannot edit "${filePath}": file does not exist${suffix}`,
+              "ENOENT",
+              suggestions.length > 0 ? { suggestions } : undefined,
+              initiatedSeg,
+            );
           }
           let original: string;
           try {

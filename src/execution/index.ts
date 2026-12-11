@@ -87,3 +87,4 @@ export {
   type TerminalControlOutcome,
   type TerminalControlRequest,
 } from "./cell-runner.ts";
+export { rankSuggestions, suggestSiblingPaths, suggestUnknownArgKeys } from "./suggestions.ts";

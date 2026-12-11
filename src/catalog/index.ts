@@ -36,6 +36,7 @@ export {
 export {
   McpAmbiguousMethodError,
   McpAmbiguousServerError,
+  inferMcpNamespace,
   resolveMcpServerTools,
   type McpServerResolution,
 } from "./mcp-resolver.ts";
