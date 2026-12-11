@@ -2172,6 +2172,56 @@ return [triple(7), closureFn(17)];`,
         `const hit = await grep("handling request", { path: "services.log", structured: true, literal: true, limit: 12, includeRaw: false }); text(hit); return;`,
         true,
       );
+
+      // A8: non-truncated grep whose matched source text contains "output truncated" / "bytes omitted" stays full output
+      const literalNoise = Array.from({ length: 40 }, (_, i) => `src/noise.ts\n ${i + 1}: // output truncated and 123 bytes omitted in fixture`).join("\n");
+      const noiseCtx = (): ExtensionToolContext =>
+        ({
+          cwd: dir,
+          tools: [
+            {
+              name: "grep",
+              description: "fff grep",
+              parameters: {
+                type: "object",
+                properties: {
+                  pattern: { type: "string" },
+                  path: { type: "string" },
+                  regex: { type: "boolean" },
+                  caseSensitive: { type: "boolean" },
+                },
+              },
+            },
+          ],
+          executeTool: async () => ({
+            isError: false,
+            durationMs: 1,
+            result: { content: [{ type: "text", text: literalNoise }], details: {} },
+          }),
+          sessionManager: {
+            getSessionId: () => "sess-r3-a10",
+            getLeafId: () => entries.at(-1)?.id ?? null,
+            getBranch: () => entries,
+            getEntries: () => entries,
+          },
+        }) as unknown as ExtensionToolContext;
+
+      const checkNoise = async (id: string, code: string, expectTrunc: boolean) => {
+        entries.push({ id: `a-${id}`, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "codemode" }] } });
+        const res = await ctrl.executeCodemodeCall(id, `// @options: {"max_output_tokens": 50}\n${code}`, undefined, noiseCtx());
+        expect(res.ok, res.text).toBe(true);
+        expect(res.pageId, res.text).toBeTruthy();
+        expect(res.text).toContain(expectTrunc ? "received output paged as @" : "full output paged as @");
+        entries.push({ id: `tr-${id}`, type: "message", message: { role: "toolResult", toolCallId: id, toolName: "codemode", details: { pageIds: [res.pageId!] } } });
+        const chk = `${id}-chk`;
+        entries.push({ id: `a-${chk}`, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: chk, name: "codemode" }] } });
+        const meta = await ctrl.executeCodemodeCall(chk, `return (await page(${JSON.stringify(res.pageId)})).truncatedUpstream ?? false;`, undefined, noiseCtx());
+        expect(meta.cellExec?.value).toBe(expectTrunc);
+      };
+
+      await checkNoise("a8-plain", `return await grep("output truncated", { structured: false });`, false);
+      await checkNoise("a8-struct", `return await grep("output truncated", { structured: true });`, false);
+      await checkNoise("a8-mixed", `const g = await grep("output truncated", { structured: true }); text(g); return "other output: 500 bytes omitted " + "x".repeat(400);`, true);
     } finally {
       await ctrl.shutdown();
     }

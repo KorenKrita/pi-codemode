@@ -48,6 +48,194 @@ export function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: stri
   return out.join("\n");
 }
 
+export function detectFffGrepPerFileCapNotice(raw: string): string | undefined {
+  const lines = raw.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // Skip matched source code lines (ripgrep, hashline, FFF) before checking notices.
+    if (/^([^:\s][^:]*?):(\d+):/.test(line) || /^([^:\s][^:]*?)-(\d+)-(?: |$)/.test(line)) continue;
+    if (/^\s*\d+[:\-]│/.test(line) || isFffHitOrContextLine(line)) continue;
+    if (isFffBracketNotice(trimmed, lines[idx + 1]) && /matches-per-file cap/i.test(trimmed)) {
+      const capNum = /(\d+)-matches-per-file cap/i.exec(trimmed);
+      return capNum ? `${capNum[1]}-matches-per-file cap reached` : "matches-per-file cap reached";
+    }
+  }
+  return undefined;
+}
+
+export function filterPlainTextGrepOutput(
+  raw: string,
+  globRe: RegExp,
+  opts: { fffCwd?: string; cursor?: string } = {},
+): string {
+  const lines = raw.split(/\r?\n/);
+  let inSuggestionSection = false;
+  const pendingSuggestionBanner: string[] = [];
+  let currentSection: { matched: boolean; lines: string[]; isSuggestion: boolean } | null = null;
+  const keptMatchSections: string[][] = [];
+  const keptSuggestionSections: string[][] = [];
+  const flatKeptLines: string[] = [];
+  let pendingFlatSeparator = false;
+  let lastFlatKept = false;
+  const notices: string[] = [];
+
+  const flushSection = () => {
+    if (!currentSection) return;
+    if (currentSection.matched) {
+      const trimmedLines = [...currentSection.lines];
+      while (trimmedLines.length > 0 && trimmedLines[trimmedLines.length - 1]!.trim() === "") {
+        trimmedLines.pop();
+      }
+      if (trimmedLines.length > 0) {
+        if (currentSection.isSuggestion) keptSuggestionSections.push(trimmedLines);
+        else keptMatchSections.push(trimmedLines);
+      }
+    }
+    currentSection = null;
+  };
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      if (currentSection) {
+        if (isFffHitOrContextLine(lines[idx + 1])) {
+          if (currentSection.matched) currentSection.lines.push(line);
+        } else {
+          flushSection();
+        }
+      }
+      continue;
+    }
+
+    if (trimmed === "No matches found") continue;
+
+    if (
+      !isFffHitOrContextLine(lines[idx + 1]) &&
+      /^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)
+    ) {
+      flushSection();
+      inSuggestionSection = true;
+      pendingSuggestionBanner.push(line);
+      continue;
+    }
+
+    // Flat ripgrep / Pi builtin hit and context lines
+    const rgHit = /^([^:\s][^:]*?):(\d+):(.*)$/.exec(line);
+    const rgCtx = /^([^:\s][^:]*?)-(\d+)-(?: |$)/.exec(line);
+    if (!currentSection && (rgHit || rgCtx)) {
+      const file = rgCtx && (!rgHit || rgCtx[1]!.length < rgHit[1]!.length) ? rgCtx[1]! : rgHit![1]!;
+      if (globRe.test(file)) {
+        if (pendingFlatSeparator && flatKeptLines.length > 0) {
+          flatKeptLines.push("--");
+        }
+        pendingFlatSeparator = false;
+        lastFlatKept = true;
+        flatKeptLines.push(line);
+      } else {
+        lastFlatKept = false;
+      }
+      continue;
+    }
+
+    if (!currentSection && trimmed === "--") {
+      if (lastFlatKept) pendingFlatSeparator = true;
+      continue;
+    }
+
+    const standaloneCursor = /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.exec(trimmed);
+    if (standaloneCursor) {
+      flushSection();
+      notices.push(line);
+      continue;
+    }
+
+    if (isFffBracketNotice(trimmed, lines[idx + 1])) {
+      flushSection();
+      if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) {
+        inSuggestionSection = true;
+        pendingSuggestionBanner.push(line);
+      } else {
+        const fileCapMatch = /^\[(.+?)\s+reached the \d+-matches-per-file cap/i.exec(trimmed);
+        if (!fileCapMatch || globRe.test(fileCapMatch[1]!)) {
+          notices.push(line);
+        }
+      }
+      continue;
+    }
+
+    const hashHeader = /^===\s+(.+?)\s+===$/.exec(trimmed);
+    if (hashHeader) {
+      flushSection();
+      currentSection = {
+        matched: globRe.test(hashHeader[1]!),
+        lines: [line],
+        isSuggestion: inSuggestionSection,
+      };
+      continue;
+    }
+
+    if (currentSection && (/^\s*\d+[:\-]│/.test(line) || isFffHitOrContextLine(line) || trimmed === "--")) {
+      if (currentSection.matched) currentSection.lines.push(line);
+      continue;
+    }
+
+    if (!line.startsWith(" ") && !line.startsWith("\t")) {
+      let cleaned = line;
+      if (opts.fffCwd !== undefined) {
+        const unannotated = stripFffAnnotation(line);
+        if (unannotated !== line && !concreteSearchFile(line, opts.fffCwd)) {
+          cleaned = unannotated;
+        }
+      } else {
+        cleaned = trimmed.replace(/\s+\[(?:VERY )?often touched file\]$/, "");
+      }
+      if (cleaned && !cleaned.includes(": ")) {
+        flushSection();
+        currentSection = {
+          matched: globRe.test(cleaned),
+          lines: [line],
+          isSuggestion: inSuggestionSection,
+        };
+        continue;
+      }
+    }
+
+    if (currentSection?.matched) {
+      currentSection.lines.push(line);
+    }
+  }
+  flushSection();
+
+  const blocks: string[] = [];
+  if (flatKeptLines.length > 0) {
+    blocks.push(flatKeptLines.join("\n"));
+  }
+  for (const sec of keptMatchSections) {
+    blocks.push(sec.join("\n"));
+  }
+  if (keptSuggestionSections.length > 0) {
+    if (pendingSuggestionBanner.length > 0) {
+      blocks.push(pendingSuggestionBanner.join("\n"));
+    }
+    for (const sec of keptSuggestionSections) {
+      blocks.push(sec.join("\n"));
+    }
+  }
+  if (blocks.length === 0) {
+    return "No matches found";
+  }
+  if (notices.length > 0) {
+    blocks.push(notices.join("\n"));
+  } else if (opts.cursor) {
+    blocks.push(`Continue with cursor="${opts.cursor}"`);
+  }
+  return blocks.join("\n\n");
+}
+
 export function formatFilteredGrepText(
   matches: Array<{ file: string; line: number; text: string }>,
   cursor?: string,

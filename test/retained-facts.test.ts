@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createGrepToolDefinition } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -914,6 +914,225 @@ return "post-ok";`,
       });
       expect(rOmitted.ok, rOmitted.text).toBe(true);
       expect(rOmitted.text).toBe("omitted");
+
+      // R2 A6 / A16: mismatched lineNumbers must NOT consume acm_read compositeNext continuation
+      const rLineNumMismatch = await runner.run({
+        toolCallId: "a16-ln-mismatch",
+        assistantEntryId: "a15-4",
+        source: `const a = await acm.read("L6", { maxChars: 6 }); await acm.read(a.ref, { ...a.next, lineNumbers: true }); return "ln-mismatch";`,
+      });
+      expect(rLineNumMismatch.ok, rLineNumMismatch.text).toBe(true);
+      expect(rLineNumMismatch.text).toContain("Effect ledger (retained facts):");
+      expect(rLineNumMismatch.text).toContain('"charOffset":6');
+
+      const rLineNumFalse = await runner.run({
+        toolCallId: "a16-ln-false",
+        assistantEntryId: "a15-5",
+        source: `const a = await acm.read("L6", { maxChars: 6 }); await acm.read(a.ref, { ...a.next, lineNumbers: false }); return "ln-false";`,
+      });
+      expect(rLineNumFalse.ok, rLineNumFalse.text).toBe(true);
+      expect(rLineNumFalse.text).toBe("ln-false");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("A25 / A7 / A16 regressions: partial bash log read, FFF per-file cap + cursor, and page() truncation ledger tracking", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-debt-fixes-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "rcpt") });
+    const pageStore = new PageStore(join(dir, "pages"));
+    const bashLogPath = join(dir, "huge.output.log");
+    await writeFile(bashLogPath, Array.from({ length: 20 }, (_, i) => `log-line-${i + 1}`).join("\n") + "\n");
+
+    try {
+      const fffGrepSchema = {
+        description: "fff grep",
+        parameters: {
+          type: "object",
+          properties: {
+            pattern: { type: "string" },
+            path: { type: "string" },
+            cursor: { type: "string" },
+            regex: { type: "boolean" },
+            caseSensitive: { type: "boolean" },
+          },
+        },
+      };
+      const runner = new CellRunner({
+        sessionId: "sess-debt-fixes",
+        branchId: "br-debt-fixes",
+        cwd: dir,
+        vm,
+        jobManager,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        pageStore,
+        getVisiblePageContext: () => ({ visibleEntryIds: null, hiddenIds: new Set() }),
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "bash", description: "bash", source: "builtin" },
+            { name: "read", description: "read", source: "builtin" },
+            { name: "grep", description: "grep", source: "builtin" },
+          ],
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          async executeTool(name, args): Promise<NestedToolOutcome> {
+            const a = (args ?? {}) as Record<string, unknown>;
+            if (name === "bash") {
+              return {
+                isError: false,
+                text: "head...tail",
+                structuredContent: {
+                  exitCode: 0,
+                  output: "head...tail",
+                  truncated: true,
+                  outputBytes: 90000,
+                  outputLogPath: bashLogPath,
+                  logWrapped: false,
+                },
+              };
+            }
+            if (name === "read") {
+              const all = (await readFile(bashLogPath, "utf8")).split(/\r?\n/);
+              const off = typeof a.offset === "number" ? a.offset : undefined;
+              const lim = typeof a.limit === "number" ? a.limit : undefined;
+              if (off !== undefined || lim !== undefined) {
+                const start = Math.max(0, (off ?? 1) - 1);
+                const end = lim !== undefined ? start + lim : all.length;
+                const sliced = all.slice(start, end);
+                const text = sliced.join("\n");
+                return {
+                  isError: false,
+                  text,
+                  structuredContent: {
+                    content: text,
+                    path: bashLogPath,
+                    hash: "h1",
+                    lineCount: all.length,
+                    selectedLineCount: sliced.length,
+                  },
+                };
+              }
+              const full = await readFile(bashLogPath, "utf8");
+              return {
+                isError: false,
+                text: full,
+                structuredContent: { content: full, path: bashLogPath, hash: "h1", lineCount: all.length },
+              };
+            }
+            if (name === "grep") {
+              if (a.cursor === "dir-c1") {
+                return { isError: false, text: "dir/second.ts\n 1: DENSE_BOTH" };
+              }
+              return {
+                isError: false,
+                text: [
+                  "dir/first.ts",
+                  " 1: DENSE_BOTH",
+                  "",
+                  "[dir/first.ts reached the 200-matches-per-file cap; grep with path set to that file (or use rg) for the rest]",
+                  'Continue with cursor="dir-c1"',
+                ].join("\n"),
+              };
+            }
+            return { isError: true, text: `unknown tool ${name}` };
+          },
+          getValidationHooks: (name) => ({ exists: ["bash", "read", "grep"].includes(name), validateArguments: () => ({ valid: true }) }),
+          getToolSchema: (name) => (name === "grep" ? fffGrepSchema : undefined),
+          isOwnFileOverrideActive: () => true,
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      // A25: partial read(outputLogPath, { offset, limit }) must NOT consume bash truncation
+      const rPartialLimit = await runner.run({
+        toolCallId: "a25-limit",
+        assistantEntryId: "d1",
+        source: `const out = await $("echo huge"); await read(out.outputLogPath, { offset: 1, limit: 3 }); return "partial-limit";`,
+      });
+      expect(rPartialLimit.ok, rPartialLimit.text).toBe(true);
+      expect(rPartialLimit.text).toContain("Effect ledger (retained facts):");
+      expect(rPartialLimit.text).toContain("full log:");
+
+      const rPartialOffset = await runner.run({
+        toolCallId: "a25-offset",
+        assistantEntryId: "d2",
+        source: `const out = await $("echo huge"); await read(out.outputLogPath, { offset: 5 }); return "partial-offset";`,
+      });
+      expect(rPartialOffset.ok, rPartialOffset.text).toBe(true);
+      expect(rPartialOffset.text).toContain("Effect ledger (retained facts):");
+      expect(rPartialOffset.text).toContain("full log:");
+
+      const rFullRead = await runner.run({
+        toolCallId: "a25-full",
+        assistantEntryId: "d3",
+        source: `const out = await $("echo huge"); await read(out.outputLogPath); return "full-read";`,
+      });
+      expect(rFullRead.ok, rFullRead.text).toBe(true);
+      expect(rFullRead.text).toBe("full-read");
+
+      // A7: FFF directory grep with BOTH 200-matches-per-file cap AND directory cursor retains per-file cap after cursor follow
+      const rDualCap = await runner.run({
+        toolCallId: "a7-dual",
+        assistantEntryId: "d4",
+        source: `const p1 = await grep("DENSE_BOTH", { path: "dir" }); const p2 = await grep("DENSE_BOTH", { path: "dir", cursor: p1.cursor }); return p2.matches.length;`,
+      });
+      expect(rDualCap.ok, rDualCap.text).toBe(true);
+      expect(rDualCap.text).toContain("Effect ledger (retained facts):");
+      expect(rDualCap.text).toContain("200-matches-per-file cap reached");
+      expect(rDualCap.text).not.toContain('cursor="dir-c1"');
+
+      // A16: page() truncation registers on ledger and consumes on matching continuation or full/json read
+      const pText = pageStore.put("line1\nline2\nline3\nline4", { label: "lines", sourceCallId: "seed-1" });
+      const pJson = pageStore.put(JSON.stringify({ a: 1, b: "x".repeat(200) }), { label: "json", sourceCallId: "seed-2" });
+
+      const rPageUnconsumed = await runner.run({
+        toolCallId: "a16-unconsumed",
+        assistantEntryId: "d5",
+        source: `const r = await page(${JSON.stringify(pText.id)}, { limit: 2 }); return r.returnedLines;`,
+      });
+      expect(rPageUnconsumed.ok, rPageUnconsumed.text).toBe(true);
+      expect(rPageUnconsumed.text).toContain("Effect ledger (retained facts):");
+      expect(rPageUnconsumed.text).toContain("page[page_read]");
+      expect(rPageUnconsumed.text).toContain('"offset":3');
+
+      const rPageFollowed = await runner.run({
+        toolCallId: "a16-followed",
+        assistantEntryId: "d6",
+        source: `const a = await page(${JSON.stringify(pText.id)}, { limit: 2 }); const b = await page(${JSON.stringify(pText.id)}, a.next); return b.returnedLines;`,
+      });
+      expect(rPageFollowed.ok, rPageFollowed.text).toBe(true);
+      expect(rPageFollowed.text).toBe("2");
+
+      const rPageMismatchLn = await runner.run({
+        toolCallId: "a16-ln",
+        assistantEntryId: "d7",
+        source: `const a = await page(${JSON.stringify(pText.id)}, { maxChars: 8 }); await page(${JSON.stringify(pText.id)}, { ...a.next, lineNumbers: true }); return "ln";`,
+      });
+      expect(rPageMismatchLn.ok, rPageMismatchLn.text).toBe(true);
+      expect(rPageMismatchLn.text).toContain("Effect ledger (retained facts):");
+
+      const rPageFullConsumes = await runner.run({
+        toolCallId: "a16-full",
+        assistantEntryId: "d8",
+        source: `await page(${JSON.stringify(pText.id)}, { grep: "line", limit: 1 }); await page(${JSON.stringify(pText.id)}); return "full";`,
+      });
+      expect(rPageFullConsumes.ok, rPageFullConsumes.text).toBe(true);
+      expect(rPageFullConsumes.text).toBe("full");
+
+      const rPageJsonConsumes = await runner.run({
+        toolCallId: "a16-json",
+        assistantEntryId: "d9",
+        source: `await page(${JSON.stringify(pJson.id)}, { maxChars: 20 }); const j = await page(${JSON.stringify(pJson.id)}, { json: true }); return j.json.a;`,
+      });
+      expect(rPageJsonConsumes.ok, rPageJsonConsumes.text).toBe(true);
+      expect(rPageJsonConsumes.text).toBe("1");
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

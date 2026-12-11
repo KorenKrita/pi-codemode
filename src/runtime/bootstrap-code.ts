@@ -2377,6 +2377,10 @@ export const PRELUDE_SOURCE = `
 
   const parseFindPaths = (rawOut) => {
     if (Array.isArray(rawOut)) return rawOut;
+    if (rawOut && typeof rawOut === "object") {
+      if (Array.isArray(rawOut.paths)) return rawOut.paths.map(String);
+      if (Array.isArray(rawOut.files)) return rawOut.files.map(String);
+    }
     if (rawOut === "No files found matching pattern") return [];
     return String(rawOut)
       .split(/\\r?\\n/)

@@ -244,3 +244,41 @@ test("structured find and find.paths handle Pi builtin limit notices without dro
     bracketFile: { paths: ["[1 results limit reached].md"], truncated: false },
   });
 });
+
+test("A4 regression: find.paths() and ffind.paths() project path arrays from structuredContent backends", async () => {
+  const value = await runSearchCell(
+    `
+      const fromPaths = await find.paths({ pattern: "p" });
+      const fromFiles = await ffind.paths({ pattern: "f" });
+      const fromMetaOnly = await find.paths({ pattern: "m" });
+      return { fromPaths, fromFiles, fromMetaOnly };
+    `,
+    async (_name, rawArgs) => {
+      const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Record<string, unknown>;
+      if (args.pattern === "p") {
+        return {
+          isError: false,
+          text: "src/a.ts\nsrc/b.ts",
+          structuredContent: { paths: ["src/a.ts", "src/b.ts"], truncated: false },
+        };
+      }
+      if (args.pattern === "f") {
+        return {
+          isError: false,
+          text: "lib/x.ts",
+          structuredContent: { files: ["lib/x.ts"], truncated: false },
+        };
+      }
+      return {
+        isError: false,
+        text: "docs/readme.md",
+        structuredContent: { truncated: false },
+      };
+    },
+  );
+  expect(value).toEqual({
+    fromPaths: ["src/a.ts", "src/b.ts"],
+    fromFiles: ["lib/x.ts"],
+    fromMetaOnly: ["docs/readme.md"],
+  });
+});

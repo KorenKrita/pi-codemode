@@ -533,5 +533,60 @@ test("A1 regression: Pi builtin structured grep hydrates indentation from search
     expect(fileRes.matches).toEqual([
       { file: "same.ts", line: 2, text: "    const needleKey = 1;" },
     ]);
+
+    // R2 A1: leading '@' on raw.path matches Pi builtin path-utils stripping
+    const atDirRes = value(await f.cell(
+      `await grep("needleKey", { path: "@sub", glob: "*.ts" })`,
+    )) as { matches: Array<{ file: string; line: number; text: string }> };
+    expect(atDirRes.matches).toEqual([
+      { file: "same.ts", line: 2, text: "    const needleKey = 1;" },
+    ]);
+
+    const atFileRes = value(await f.cell(
+      `await grep("needleKey", { path: "@sub/same.ts" })`,
+    )) as { matches: Array<{ file: string; line: number; text: string }> };
+    expect(atFileRes.matches).toEqual([
+      { file: "same.ts", line: 2, text: "    const needleKey = 1;" },
+    ]);
+  });
+});
+
+test("A5 regression: bridgedGlob plain-text grep preserves context lines for matching files", async () => {
+  await fixture(async (f) => {
+    f.backend = "fff";
+    await mkdir(join(f.cwd, "src"), { recursive: true });
+    await writeFile(join(f.cwd, "src", "keep.ts"), "const before = 1;\nconst targetHit = 2;\nconst after = 3;\n");
+    await writeFile(join(f.cwd, "src", "drop.md"), "before md\ntargetHit md\nafter md\n");
+
+    f.reply = (name) =>
+      name === "grep"
+        ? {
+            isError: false,
+            text: [
+              "src/keep.ts",
+              " 1- const before = 1;",
+              " 2: const targetHit = 2;",
+              " 3- const after = 3;",
+              "",
+              "src/drop.md",
+              " 1- before md",
+              " 2: targetHit md",
+              " 3- after md",
+              "",
+              'Continue with cursor="c-ctx"',
+            ].join("\n"),
+          }
+        : undefined;
+
+    const plain = value(
+      await f.cell(`await grep("targetHit", { path: "src", glob: "*.ts", context: 1, structured: false })`),
+    ) as string;
+    expect(plain).toContain("src/keep.ts");
+    expect(plain).toContain(" 1- const before = 1;");
+    expect(plain).toContain(" 2: const targetHit = 2;");
+    expect(plain).toContain(" 3- const after = 3;");
+    expect(plain).not.toContain("src/drop.md");
+    expect(plain).not.toContain("before md");
+    expect(plain).toContain('Continue with cursor="c-ctx"');
   });
 });
