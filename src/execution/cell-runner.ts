@@ -2235,8 +2235,6 @@ export class CellRunner {
             }
             throw err;
           }
-          let currentIsSymlink = false;
-          try { currentIsSymlink = lstatSync(abs).isSymbolicLink(); } catch {}
           let undoToken: string;
           try {
             undoToken = await this.deps.undoStore.prepareUndo({

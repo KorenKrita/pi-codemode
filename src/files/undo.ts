@@ -10,7 +10,7 @@ import {
   writePrivateFileAtomic,
   type KeyStore,
 } from "../crypto/index.ts";
-import { resolvePathSymlinkSafe } from "./queue.ts";
+import { resolveCanonicalQueueKey, resolvePathSymlinkSafe } from "./queue.ts";
 import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
 
 const MAX_ENTRIES = 100;
@@ -24,6 +24,7 @@ export interface UndoMutation {
   branchId: string;
   toolCallId?: string;
   filePath: string;
+  targetPath?: string;
   preHash: string;
   postHash: string;
   preBytes: Buffer | null;
@@ -38,6 +39,7 @@ export interface UndoEntry extends Omit<UndoMutation, "preBytes"> {
 
 export interface UndoTarget {
   filePath: string;
+  targetPath?: string;
   expectedHash: string;
   targetBytes: Buffer | null;
   targetHash: string;
@@ -176,7 +178,7 @@ export class UndoStore {
   private async storeMutation(mutation: UndoMutation, commit?: () => Promise<void>): Promise<UndoEntry> {
     this.assertCanRecord(mutation.preBytes);
     const byteLength = mutation.preBytes?.byteLength ?? 0;
-    const { branchId, toolCallId, filePath, preHash, postHash, op } = mutation;
+    const { branchId, toolCallId, filePath, targetPath, preHash, postHash, op } = mutation;
     const createdAt = mutation.createdAt ?? new Date().toISOString();
     const preBytes = mutation.preBytes === null ? null : Buffer.from(mutation.preBytes);
     if ((preBytes === null ? ABSENT_PREIMAGE : computeContentHash(preBytes)) !== preHash) {
@@ -189,6 +191,7 @@ export class UndoStore {
         branchId,
         ...(toolCallId ? { toolCallId } : {}),
         filePath: path,
+        ...(targetPath ? { targetPath } : {}),
         preHash,
         postHash,
         byteLength,
@@ -325,11 +328,13 @@ export class UndoStore {
     branchAncestorIds?: ReadonlySet<string>;
     branchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
     filePath: string;
+    currentTargetPath?: string;
     steps: number;
     currentHash: string;
   }): Promise<string> {
     const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash } = opts;
     const filePath = await resolvePathSymlinkSafe(opts.filePath);
+    const currentTargetPath = opts.currentTargetPath ?? await resolveCanonicalQueueKey(filePath);
     if (!Number.isSafeInteger(steps) || steps < 1) return Promise.reject(Object.assign(new Error("Undo steps must be a positive integer"), { code: "EINVAL", toolName: "undo" }));
     return this.run(async () => {
       const chain = [...this.entries.values()]
@@ -344,15 +349,29 @@ export class UndoStore {
         .slice(-steps);
       if (chain.length !== steps) throw Object.assign(new Error("Not enough undo history for this branch and file"), { code: "UNDO_NO_HISTORY", toolName: "undo" });
       let expected = currentHash;
+      let boundTargetPath: string | undefined;
       for (let i = chain.length - 1; i >= 0; i--) {
         const { meta } = chain[i]!;
+        if (meta.targetPath !== undefined) {
+          if (meta.targetPath !== currentTargetPath) {
+            throw Object.assign(
+              new Error("Undo target mismatch; symlink or parent path resolved to a different target"),
+              { code: "HASH_MISMATCH", toolName: "undo" },
+            );
+          }
+          boundTargetPath = meta.targetPath;
+        }
         if (meta.postHash !== expected) throw Object.assign(new Error("Undo hash chain mismatch; the file changed outside this history"), { code: "HASH_MISMATCH", toolName: "undo" });
         expected = meta.preHash;
       }
       const target = chain[0]!;
       const targetBytes = this.disk ? (await this.readEntry(target.meta.id)).preBytes! : target.preBytes!;
       return this.vault.issue(sessionId, {
-        filePath, expectedHash: currentHash, targetBytes, targetHash: target.meta.preHash,
+        filePath,
+        ...(boundTargetPath ? { targetPath: boundTargetPath } : {}),
+        expectedHash: currentHash,
+        targetBytes,
+        targetHash: target.meta.preHash,
         undoEntryIds: chain.map(({ meta }) => meta.id),
       });
     });

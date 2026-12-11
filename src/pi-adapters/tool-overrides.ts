@@ -369,6 +369,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
             filePath: absPath,
             bytes: target.targetBytes,
             expectedHash,
+            ...(target.targetPath ? { expectedTargetPath: target.targetPath } : {}),
             queue: refs.fileQueue,
             parentQueueAdapter: withFileMutationQueue,
             beforeCommit: async () => {
@@ -421,12 +422,13 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        aroundCommit: async (commitRes, commit) => {
+        aroundCommit: async (commitRes, commit, targetPath) => {
           if (commitRes.preHash === commitRes.postHash) return commit();
           return undoStore.recordMutationAround({
             branchId,
             toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
             filePath: absPath,
+            targetPath,
             preHash: commitRes.preHash,
             postHash: commitRes.postHash,
             preBytes: commitRes.preBytes,
@@ -508,12 +510,13 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         expectedHash,
         queue: refs.fileQueue,
         parentQueueAdapter: withFileMutationQueue,
-        aroundCommit: async (commitRes, commit) => {
+        aroundCommit: async (commitRes, commit, targetPath) => {
           if (commitRes.preHash === commitRes.postHash) return commit();
           return undoStore.recordMutationAround({
             branchId,
             toolCallId: refs.getActiveOuterCallId?.() ?? _toolCallId,
             filePath: absPath,
+            targetPath,
             preHash: commitRes.preHash,
             postHash: commitRes.postHash,
             preBytes: commitRes.preBytes,

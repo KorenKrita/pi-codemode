@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { FileMutationQueue, resolvePathSymlinkSafe } from "./queue.ts";
+import { FileMutationQueue, resolveCanonicalQueueKey, resolvePathSymlinkSafe } from "./queue.ts";
 
 export const ABSENT_PREIMAGE = "absent";
 
@@ -37,12 +37,13 @@ export async function writeIfLocal(opts: {
   filePath: string;
   bytes: Buffer | null;
   expectedHash: string;
+  expectedTargetPath?: string;
   queue?: FileMutationQueue;
   parentQueueAdapter?: <T>(path: string, fn: () => Promise<T>) => Promise<T>;
   beforeCommit?: (preBytes: Buffer | null) => void | Promise<void>;
   afterCommit?: (result: WriteResult) => void | Promise<void>;
   // Called under the file queue; must call commit exactly once after successful preparation.
-  aroundCommit?: (result: WriteResult, commit: () => Promise<void>) => Promise<void>;
+  aroundCommit?: (result: WriteResult, commit: () => Promise<void>, targetPath: string) => Promise<void>;
 }): Promise<WriteResult> {
   const { queue = defaultQueue, parentQueueAdapter, beforeCommit, afterCommit, aroundCommit } = opts;
   const trimmedExpected = opts.expectedHash.trim();
@@ -72,16 +73,26 @@ export async function writeIfLocal(opts: {
     if (submittedRealPath !== undefined && existingPath !== submittedRealPath) {
       throw new WriteIfError("HASH_MISMATCH", `Path resolved to a different target while queued: ${filePath}`);
     }
+    const resolvedTargetPath = await resolveCanonicalQueueKey(filePath);
+    if (opts.expectedTargetPath !== undefined && resolvedTargetPath !== opts.expectedTargetPath) {
+      throw new WriteIfError("HASH_MISMATCH", `Path resolved to a different target: ${filePath}`);
+    }
     // Replace the referent, not the symlink used to reach it.
     const target = existingPath ?? filePath;
     const verifyReferent = async () => {
-      if (existingPath === undefined) return;
-      const latest = await realpath(filePath).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== "ENOENT") throw err;
-        return undefined;
-      });
-      if (latest !== existingPath) {
-        throw new WriteIfError("HASH_MISMATCH", `Path resolved to a different target during mutation: ${filePath}`);
+      if (existingPath !== undefined) {
+        const latest = await realpath(filePath).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== "ENOENT") throw err;
+          return undefined;
+        });
+        if (latest !== existingPath) {
+          throw new WriteIfError("HASH_MISMATCH", `Path resolved to a different target during mutation: ${filePath}`);
+        }
+      } else if (opts.expectedTargetPath !== undefined) {
+        const latestTarget = await resolveCanonicalQueueKey(filePath);
+        if (latestTarget !== opts.expectedTargetPath) {
+          throw new WriteIfError("HASH_MISMATCH", `Path resolved to a different target during mutation: ${filePath}`);
+        }
       }
     };
     const mutate = async () => {
@@ -94,7 +105,11 @@ export async function writeIfLocal(opts: {
       const pre = creating ? { bytes: null, hash: ABSENT_PREIMAGE } : await readLocalFileWithHash(target);
       if (pre.hash !== expectedHash) throw mismatch(pre.hash);
       if (beforeCommit) await beforeCommit(pre.bytes);
-      const result = { preHash: pre.hash, postHash: bytes === null ? ABSENT_PREIMAGE : computeContentHash(bytes), preBytes: pre.bytes };
+      const result: WriteResult = {
+        preHash: pre.hash,
+        postHash: bytes === null ? ABSENT_PREIMAGE : computeContentHash(bytes),
+        preBytes: pre.bytes,
+      };
       let committed = false;
       let tmp: string | undefined;
       const publish = async () => {
@@ -137,7 +152,7 @@ export async function writeIfLocal(opts: {
               await handle.close();
             }
           }
-          if (aroundCommit) await aroundCommit(result, publish);
+          if (aroundCommit) await aroundCommit(result, publish, resolvedTargetPath);
           else await publish();
           if (afterCommit) await afterCommit(result);
         } finally {
