@@ -596,7 +596,7 @@ export class CellRunner {
       outcome: NestedToolOutcome,
       okStatus: "ok" | "detached" | "killed",
       exitCode: number | null | undefined,
-      runOpts: { quiet?: boolean } | undefined,
+      runOpts: { quiet?: boolean; skipContinuationConsume?: boolean } | undefined,
       seg: BarrierSegment,
     ): Promise<void> => {
       const argRec =
@@ -661,6 +661,7 @@ export class CellRunner {
         const readSelectedLines =
           typeof outcome.structuredContent?.selectedLineCount === "number" ? outcome.structuredContent.selectedLineCount : undefined;
         const readCoversFullFile =
+          !runOpts?.skipContinuationConsume &&
           argRec?.hex !== true &&
           !readOutcomeTruncated &&
           (readOffsetNum === undefined || readOffsetNum <= 1) &&
@@ -3310,10 +3311,10 @@ export class CellRunner {
               let builtinSearchBase: string | undefined;
               let builtinExactFile: string | undefined;
               if (!isFff && !external) {
-                const trimmedTarget = typeof raw.path === "string"
-                  ? raw.path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").trim().replace(/^@/, "")
+                const normalizedTarget = typeof raw.path === "string"
+                  ? raw.path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "")
                   : "";
-                const searchTarget = trimmedTarget ? resolvePath(trimmedTarget) : this.deps.cwd;
+                const searchTarget = normalizedTarget.trim() ? resolvePath(normalizedTarget) : this.deps.cwd;
                 try {
                   if ((await stat(searchTarget)).isDirectory()) {
                     builtinSearchBase = searchTarget;

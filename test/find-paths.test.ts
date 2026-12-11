@@ -361,3 +361,66 @@ test("builtin grep @-prefixed path normalizes NBSP when hydrating structured mat
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("FFF split-collision plain-text grep with context preserves FFF match preview", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-cm-fff-preview-"));
+  const vm = new VmClient();
+  try {
+    const longHit = `\tbridge_marker ${"x".repeat(520)} END_OF_LONG_SOURCE`;
+    const preview = `${longHit.trim().slice(0, 500)}...`;
+    await writeFile(join(cwd, "real.ts"), `before line\n${longHit}\nafter line\n`);
+    await writeFile(join(cwd, "real.ts  [modified in git]"), "other before\nbridge_marker decoy\nother after\n");
+    const runner = new CellRunner({
+      sessionId: "sess-fff-preview",
+      branchId: "main",
+      cwd,
+      vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(cwd, "run") }),
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "grep", description: "FFF grep" },
+          { name: "read", description: "Read file" },
+        ],
+        getExposure: () => "deferred",
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: (name) =>
+          name === "grep"
+            ? { description: "FFF grep", parameters: { type: "object", properties: { pattern: {}, path: {}, cursor: {}, exclude: {}, context: {}, regex: {}, caseSensitive: {} } } }
+            : { description: "Read file", parameters: { type: "object", properties: { path: {} } } },
+        getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        executeTool: async (name, args) => {
+          if (name === "grep") {
+            return {
+              isError: false,
+              text: `real.ts  [modified in git]\n 2: ${preview}\n 2: bridge_marker decoy`,
+            };
+          }
+          if (name === "read") {
+            const p = (args as { path: string }).path;
+            const content = await Bun.file(p).text();
+            return { isError: false, text: content, structuredContent: { content } };
+          }
+          return { isError: true, text: "unknown" };
+        },
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+    const res = await runner.run({
+      toolCallId: "tc-fff-preview",
+      assistantEntryId: "a-fff-preview",
+      source: `return await grep("bridge_marker", { glob: "*.ts", structured: false, context: 1 });`,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.cellExec?.value).toBe(`real.ts\n 1- before line\n 2: ${preview}\n 3- after line`);
+  } finally {
+    await vm.dispose();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

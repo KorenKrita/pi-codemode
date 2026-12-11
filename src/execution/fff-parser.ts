@@ -296,7 +296,11 @@ export function formatFilteredGrepText(
       if (out.length > 0) out.push("");
       out.push(g.file);
       const fileLines = getFileLines(g.file);
-      if (!fileLines || fileLines.length === 0) {
+      const lineCount =
+        fileLines && fileLines.length > 0 && fileLines[fileLines.length - 1] === ""
+          ? fileLines.length - 1
+          : (fileLines?.length ?? 0);
+      if (!fileLines || lineCount === 0) {
         for (const item of g.items) out.push(` ${item.line}: ${item.text}`);
         continue;
       }
@@ -305,7 +309,7 @@ export function formatFilteredGrepText(
       for (const item of g.items) {
         hitByLine.set(item.line, item.text);
         const start = Math.max(1, item.line - ctx);
-        const end = Math.min(fileLines.length, item.line + ctx);
+        const end = Math.min(Math.max(lineCount, item.line), item.line + ctx);
         ranges.push([start, end]);
       }
       ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -323,7 +327,7 @@ export function formatFilteredGrepText(
         const [start, end] = merged[i]!;
         for (let ln = start; ln <= end; ln++) {
           if (hitByLine.has(ln)) {
-            out.push(` ${ln}: ${fileLines[ln - 1] ?? hitByLine.get(ln)!}`);
+            out.push(` ${ln}: ${hitByLine.get(ln)!}`);
           } else {
             out.push(` ${ln}- ${fileLines[ln - 1] ?? ""}`);
           }
