@@ -1117,7 +1117,7 @@ describe("generic kind: barrier tool adapter", () => {
       nestedTools: {
         isOwnFileOverrideActive: (name) => name === "write" || name === "edit",
         getToolSchema: () => undefined,
-        getValidationHooks: (name) => ({ exists: name === "acm_graft" || name === "write" || name === "edit" }),
+        getValidationHooks: (name) => ({ exists: name === "acm_graft" || name === "write" || name === "edit", validateArguments: () => ({ valid: true }) }),
         executeTool: async (name, args) => {
           const rec = (args ?? {}) as Record<string, unknown>;
           if (name === "acm_graft") {
