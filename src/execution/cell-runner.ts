@@ -28,6 +28,7 @@ import {
 } from "../catalog/index.ts";
 import {
   formatKeepHelperSignature,
+  projectActiveKeepHelpers,
   validateKeepHelper,
   type KvBranchEntry,
   type ActiveKeepHelper,
@@ -175,6 +176,7 @@ export interface CellRunnerDeps {
   }) => { visibleEntryIds: ReadonlySet<string> | null; hiddenIds: ReadonlySet<string>; handedOffPageIds?: ReadonlySet<string> };
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
+  getTargetKeepEntries?: (targetId: string | null | undefined) => readonly KeepBranchEntry[];
   getNextKeepRevision?: (name: string) => number;
   appendKeepEntry: (entry: KeepBranchEntry) => void;
   toolAdapters?: readonly ToolAdapterSpec[];
@@ -226,7 +228,7 @@ export interface RunCodemodeCellResult {
   ledger: EffectLedgerEntry[];
   outputs: CellOutputEvent[];
   terminalControl?: { kind: TerminalControlKind; outcome: TerminalControlOutcome };
-  barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean };
+  barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean; targetId?: string | null };
   postBarrier?: BarrierPostResult;
   postBarrierKeepEntries?: KeepBranchEntry[];
   postBarrierKvEntries?: KvBranchEntry[];
@@ -408,8 +410,38 @@ export class CellRunner {
     let forgetAllRequested = false;
     let forgetAllIncludeKept = false;
     const postBarrierKeepEntries: KeepBranchEntry[] = [];
-    const postBarrierDeletedKept = new Set<string>();
-    const postBarrierAddedKept = new Map<string, ActiveKeepHelper>();
+    const getEffectivePostBarrierKeepEntries = (): KeepBranchEntry[] => {
+      const baseEntries: readonly KeepBranchEntry[] = this.deps.getTargetKeepEntries
+        ? this.deps.getTargetKeepEntries(barrierState?.targetId)
+        : [...this.deps.getActiveKeepHelpers().values()].map((h) => ({
+            type: "keep_set" as const,
+            name: h.name,
+            source: h.source,
+            sha256: h.sha256,
+            revision: h.revision,
+            createdAt: "",
+          }));
+      return [...baseEntries, ...postBarrierKeepEntries];
+    };
+    const getCurrentActiveKeepHelpers = (): ReadonlyMap<string, ActiveKeepHelper> =>
+      currentSegment() === "post"
+        ? projectActiveKeepHelpers(getEffectivePostBarrierKeepEntries())
+        : this.deps.getActiveKeepHelpers();
+    const getNextKeepRev = (name: string, prevRev = 0): number => {
+      if (currentSegment() === "post") {
+        let maxRev = prevRev;
+        for (const e of getEffectivePostBarrierKeepEntries()) {
+          if (e.name === name && e.revision > maxRev) maxRev = e.revision;
+        }
+        if (barrierState?.targetId === undefined && this.deps.getNextKeepRevision) {
+          maxRev = Math.max(maxRev, this.deps.getNextKeepRevision(name) - 1);
+        }
+        return maxRev + 1;
+      }
+      return this.deps.getNextKeepRevision
+        ? Math.max(this.deps.getNextKeepRevision(name), prevRev + 1)
+        : prevRev + 1;
+    };
 
     const resolvePath = (p: string): string => resolve(this.deps.cwd, expandHomePath(p));
     const factFiles: Array<{ value: string; seg: BarrierSegment }> = [];
@@ -1340,7 +1372,7 @@ export class CellRunner {
 
     const buildKeptHelperInfos = (): KeptHelperInfo[] => {
       const out: KeptHelperInfo[] = [];
-      for (const h of this.deps.getActiveKeepHelpers().values()) {
+      for (const h of getCurrentActiveKeepHelpers().values()) {
         out.push({ name: h.name, signature: formatKeepHelperSignature(h.name, h.source) });
       }
       return out;
@@ -2988,7 +3020,8 @@ export class CellRunner {
           checkAdmission("keep", "keep");
           const name = String(args[0] ?? "");
           const fnSource = String(args[1] ?? "");
-          const existingNames = new Set(this.deps.getActiveKeepHelpers().keys());
+          const activeKeep = getCurrentActiveKeepHelpers();
+          const existingNames = new Set(activeKeep.keys());
           const shadows = this.deps.vm.getCurrentKeepCallShadows();
           const bucket = shadows.byName[name] ?? shadows.fallback;
           // Any local or top-level declaration in this cell (other than the helper's own name)
@@ -3004,10 +3037,8 @@ export class CellRunner {
           if (!validation.ok) {
             throw Object.assign(new Error(validation.error), { code: "KEEP_INVALID", toolName: "keep" });
           }
-          const prev = postBarrierAddedKept.get(name) ?? (postBarrierDeletedKept.has(name) ? undefined : this.deps.getActiveKeepHelpers().get(name));
-          const nextRev = this.deps.getNextKeepRevision
-            ? Math.max(this.deps.getNextKeepRevision(name), (prev?.revision ?? 0) + 1)
-            : (prev?.revision ?? 0) + 1;
+          const prev = activeKeep.get(name);
+          const nextRev = getNextKeepRev(name, prev?.revision ?? 0);
           const eff = ledger.start({ toolName: "keep", op: "keep", ...(callLoc ? { location: callLoc } : {}) });
           const keepEntry: KeepBranchEntry = {
             type: "keep_set",
@@ -3019,13 +3050,6 @@ export class CellRunner {
           };
           if (currentSegment() === "post") {
             postBarrierKeepEntries.push(keepEntry);
-            postBarrierDeletedKept.delete(name);
-            postBarrierAddedKept.set(name, {
-              name,
-              source: validation.canonicalSource,
-              sha256: validation.sha256,
-              revision: nextRev,
-            });
           } else {
             this.deps.appendKeepEntry(keepEntry);
           }
@@ -3139,9 +3163,7 @@ export class CellRunner {
       const inPost = currentSegment() === "post";
       const recordKeepDelete = (targetName: string, prevRev: number): void => {
         const eff = ledger.start({ toolName: "forget", op: "forget" });
-        const nextRev = this.deps.getNextKeepRevision
-          ? Math.max(this.deps.getNextKeepRevision(targetName), prevRev + 1)
-          : prevRev + 1;
+        const nextRev = getNextKeepRev(targetName, prevRev);
         const delEntry: KeepBranchEntry = {
           type: "keep_delete",
           name: targetName,
@@ -3150,8 +3172,6 @@ export class CellRunner {
         };
         if (inPost) {
           postBarrierKeepEntries.push(delEntry);
-          postBarrierAddedKept.delete(targetName);
-          postBarrierDeletedKept.add(targetName);
         } else {
           this.deps.appendKeepEntry(delEntry);
         }
@@ -3161,20 +3181,13 @@ export class CellRunner {
         forgetAllRequested = true;
         forgetAllIncludeKept = Boolean(includeKept);
         if (includeKept) {
-          const remaining = new Map<string, ActiveKeepHelper>();
-          for (const [k, v] of this.deps.getActiveKeepHelpers()) {
-            if (!postBarrierDeletedKept.has(k)) remaining.set(k, v);
-          }
-          for (const [k, v] of postBarrierAddedKept) remaining.set(k, v);
-          for (const existing of remaining.values()) {
+          for (const existing of getCurrentActiveKeepHelpers().values()) {
             recordKeepDelete(existing.name, existing.revision);
           }
         }
         return;
       }
-      const existing =
-        postBarrierAddedKept.get(name) ??
-        (postBarrierDeletedKept.has(name) ? undefined : this.deps.getActiveKeepHelpers().get(name));
+      const existing = getCurrentActiveKeepHelpers().get(name);
       if (existing) {
         recordKeepDelete(name, existing.revision);
       }
@@ -3657,7 +3670,12 @@ export class CellRunner {
         ledger: preLedgerEntries,
         outputs: preOutputs,
         ...(terminalControlResult ? { terminalControl: terminalControlResult } : {}),
-        barrierCrossed: { tool: b.tool, callKey: b.callKey, preserveVm: b.preserveVm },
+        barrierCrossed: {
+          tool: b.tool,
+          callKey: b.callKey,
+          preserveVm: b.preserveVm,
+          ...(b.targetId !== undefined ? { targetId: b.targetId } : {}),
+        },
         postBarrier,
         ...(postBarrierKeepEntries.length > 0 ? { postBarrierKeepEntries } : {}),
         ...(postBarrierKvEntries.length > 0 ? { postBarrierKvEntries } : {}),

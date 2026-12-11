@@ -191,6 +191,7 @@ export class SessionController {
     previousBranchHelpersHash: string | undefined;
   } | null = null;
   private extraKeepEntriesOverride: KeepBranchEntry[] | null = null;
+  private baseKeepEntriesOverride: KeepBranchEntry[] | null = null;
   private sessionKvStore!: BranchKvStore;
   private pageStore!: PageStore;
   private vmBranchLeafId: string | null = null;
@@ -865,7 +866,14 @@ export class SessionController {
     while (curId && !visited.has(curId)) {
       visited.add(curId);
       const entry = allById.get(curId);
-      if (!entry?.message || entry.message.role !== "toolResult") break;
+      if (!entry) break;
+      // Non-model-visible boundary drafts (custom / context_edit) may be flushed
+      // between the batch's toolResult entries and ACM's branch_summary; walk past them.
+      if (entry.type === "custom" || entry.type === "context_edit") {
+        curId = entry.parentId ?? undefined;
+        continue;
+      }
+      if (!entry.message || entry.message.role !== "toolResult") break;
       const details = entry.message.details;
       if (details && typeof details === "object" && "postBarrier" in details && details.postBarrier) {
         return entry;
@@ -1047,12 +1055,13 @@ export class SessionController {
       const entry = entries[i]!;
       if (entry.type === "branch_summary") {
         const meta = entry.details as BranchPreservationMeta | undefined;
-        // An explicit clear boundary (preserveVm !== true) truncates any ancestor checkpoints
-        // before it so hot reinit / cold recovery cannot resurrect a cleared heap (CM-019).
-        if (meta?.preserveVm !== true) {
+        const barrierCallId = this.findBarrierSourceCallId(entry.fromId, allById);
+        // Only clear ancestor checkpoints across a branch_summary with explicit VM-clearing
+        // semantics (preserveVm === false, or a barrier crossing without preserveVm: true).
+        // Ordinary Pi /tree branch summaries carry no preserveVm flag and must keep target checkpoints.
+        if (meta?.preserveVm === false || (barrierCallId !== null && meta?.preserveVm !== true)) {
           refs.length = 0;
         }
-        const barrierCallId = this.findBarrierSourceCallId(entry.fromId, allById);
         if (barrierCallId && !seenCallIds.has(barrierCallId)) {
           const next = entries[i + 1];
           const anchorId =
@@ -1213,7 +1222,7 @@ export class SessionController {
       ? this.latestBranchEntries
       : this.resolveColdContinuityBranch(this.latestBranchEntries, opts.inFlightCall);
     const crossedBranch = continuityBranch !== this.latestBranchEntries;
-    const baseKeepEntries = this.extractKeepEntries(this.latestBranchEntries);
+    const baseKeepEntries = this.baseKeepEntriesOverride ?? this.extractKeepEntries(this.latestBranchEntries);
     const activeKeepEntries = this.extraKeepEntriesOverride
       ? [...baseKeepEntries, ...this.extraKeepEntriesOverride]
       : baseKeepEntries;
@@ -1534,6 +1543,14 @@ export class SessionController {
       },
       getCatalogSnapshot,
       getActiveKeepHelpers: () => activeKeepMap,
+      getTargetKeepEntries: (targetId) => {
+        if (targetId === undefined) {
+          return this.extractKeepEntries(this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries);
+        }
+        if (targetId === null) return [];
+        const targetBranch = this.sessionManagerRef?.getBranch?.(targetId) ?? [];
+        return this.extractKeepEntries(targetBranch);
+      },
       getNextKeepRevision: (name) => (maxKeepRevByName.get(name) ?? 0) + 1,
       appendKeepEntry: (entry) => {
         this.pi.appendEntry(KEEP_BRANCH_ENTRY_TYPE, entry);
@@ -1623,7 +1640,13 @@ export class SessionController {
 
     let postVm: VmClient | null = vm;
     if (result.forgetAllRequested) {
-      const cleanStats = await this.recycleVm(ctx, toolCallId, result.postBarrierKeepEntries);
+      const barrierTargetKeepBase =
+        result.barrierCrossed && result.barrierCrossed.targetId !== undefined
+          ? result.barrierCrossed.targetId === null
+            ? []
+            : this.extractKeepEntries(this.sessionManagerRef?.getBranch?.(result.barrierCrossed.targetId) ?? [])
+          : undefined;
+      const cleanStats = await this.recycleVm(ctx, toolCallId, result.postBarrierKeepEntries, barrierTargetKeepBase);
       this.latestCellCallId = toolCallId;
       postVm = this.vm;
       if (result.cellExec) {
@@ -2502,6 +2525,7 @@ export class SessionController {
     ctx: ExtensionContext,
     toolCallId?: string,
     extraKeepEntries?: KeepBranchEntry[],
+    baseKeepEntries?: KeepBranchEntry[],
   ): Promise<VmMemoryStats | undefined> {
     this.vmGeneration++;
     this.latestCellCallId = null;
@@ -2522,7 +2546,9 @@ export class SessionController {
     );
     let initStats: VmMemoryStats | undefined;
     const prevOverride = this.extraKeepEntriesOverride;
+    const prevBaseOverride = this.baseKeepEntriesOverride;
     this.extraKeepEntriesOverride = extraKeepEntries && extraKeepEntries.length > 0 ? extraKeepEntries : null;
+    this.baseKeepEntriesOverride = baseKeepEntries !== undefined ? baseKeepEntries : null;
     try {
       await this.ensureVmInitialized(ctx, {
         skipSnapshotRestore: true,
@@ -2533,6 +2559,7 @@ export class SessionController {
       });
     } finally {
       this.extraKeepEntriesOverride = prevOverride;
+      this.baseKeepEntriesOverride = prevBaseOverride;
     }
     return initStats;
   }
