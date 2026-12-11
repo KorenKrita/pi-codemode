@@ -1287,7 +1287,7 @@ describe("generic kind: barrier tool adapter", () => {
     }
   });
 
-  test("post-barrier jobs migrate ownership, hot wakeups, and T3 cold-wake to the committed new branch while preserving pre-barrier isolation", async () => {
+  test("barrier graft hands off active pre-barrier and post-barrier jobs while keeping finished history and /tree branches isolated", async () => {
     if (process.platform === "win32") return;
     const dir = makeTempDir("pi-cm-barrier-jobs-");
     const mockT3Bin = join(dir, "mock-t3.sh");
@@ -1411,6 +1411,22 @@ describe("generic kind: barrier tool adapter", () => {
         recordBranch(pbId, activeBranch);
       };
 
+      const commitGraftToTarget = (targetId: string, fromId: string, bsId: string, pbId: string) => {
+        const targetPrefix = [...(branchesById.get(targetId) ?? [])];
+        const bs = { id: bsId, type: "branch_summary", parentId: targetId, fromId, summary: "grafted", details: { kind: "acm_graft", preserveVm: false } };
+        const pb = { id: pbId, type: "custom_message", customType: "acm:post_barrier", parentId: bsId, content: "post" };
+        allEntries.push(bs, pb);
+        recordBranch(bsId, [...targetPrefix, bs]);
+        activeBranch = [...targetPrefix, bs, pb];
+        recordBranch(pbId, activeBranch);
+      };
+
+      const switchTreeBranch = (leafId: string) => {
+        const target = branchesById.get(leafId);
+        if (!target) throw new Error(`unknown branch leaf ${leafId}`);
+        activeBranch = [...target];
+      };
+
       return {
         controller,
         codemode: tools.get("codemode")!,
@@ -1419,6 +1435,8 @@ describe("generic kind: barrier tool adapter", () => {
         emit,
         pushEntry,
         commitGraftToRoot,
+        commitGraftToTarget,
+        switchTreeBranch,
         getBranchId: () => (activeBranch.at(-1)?.id as string | undefined) ?? "root",
       };
     };
@@ -1431,11 +1449,30 @@ describe("generic kind: barrier tool adapter", () => {
       expect(pred()).toBe(true);
     };
 
-    // --- Part 1: Hot wakeups + running job control + pre-barrier isolation (Order A: pi-codemode turn_end before pi-context commit) ---
+    // --- Part 1: Hot wakeups + running pre/post job handoff + finished pre-job isolation (Order A: pi-codemode turn_end before pi-context commit) ---
     const hot = makeExtHarness({ t3ColdWake: false });
     try {
       await hot.emit("session_start", { reason: "new" });
       hot.pushEntry({ id: "u1", type: "message", message: { role: "user", content: [] } });
+      hot.pushEntry({ id: "a0", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c0", name: "codemode" }] } });
+      const r0 = await hot.codemode.execute(
+        "c0",
+        {
+          code: `
+            const prevWake = await $("sleep 0.5 && echo PREV_TURN_PRE_WAKE").background({ wake: true });
+            const prevDone = await $("echo PREV_DONE");
+            return { prevWakeId: prevWake.jobId, prevDoneId: prevDone.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        hot.makeCtx(),
+      );
+      expect(r0.isError, r0.content[0].text).toBe(false);
+      const prevIds = JSON.parse(r0.content[0].text.split("\n\nEffect ledger:")[0]) as { prevWakeId: string; prevDoneId: string };
+      hot.pushEntry({ id: "tr0", type: "message", message: { role: "toolResult", toolCallId: "c0", toolName: "codemode", details: r0.details } });
+      await hot.emit("turn_end", { toolResultEntryIds: ["tr0"], messageEntryId: "a0", outcome: "completed", toolResults: [{ isError: false }] });
+
       hot.pushEntry({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
 
       const r1 = await hot.codemode.execute(
@@ -1443,8 +1480,9 @@ describe("generic kind: barrier tool adapter", () => {
         {
           code: `
             return await (async () => {
-              const pre = await $("sleep 5").background({ wake: false });
-              text("PRE_JOB=" + pre.jobId);
+              const pre = await $("echo PRE_LIVE && sleep 5").background({ wake: false });
+              const preInCellWake = await $("sleep 0.08 && echo PRE_IN_CELL_WAKE").background({ wake: true });
+              text("PRE_JOB=" + pre.jobId + " PRE_IN_CELL=" + preInCellWake.jobId);
               const preSpanP = $("echo PRE_SPAN && sleep 5").waitFor(300).then((r) => r);
               await sleep(40);
               await acm.graft("root", "switch branch");
@@ -1459,7 +1497,7 @@ describe("generic kind: barrier tool adapter", () => {
               const postCtrl = await $("echo POST_LIVE && sleep 5").background({ wake: false });
               const postWake = await $("sleep 0.35 && echo POST_HOT_WAKE").background({ wake: true });
               const postFastWake = await $("echo POST_FAST_WAKE").background({ wake: true });
-              await sleep(120);
+              await sleep(160);
               return { preSpanId: preSpan.jobId, postRawId: postRaw.jobId, postFailId, postCtrlId: postCtrl.jobId, postWakeId: postWake.jobId, postFastWakeId: postFastWake.jobId };
             })();
           `,
@@ -1470,7 +1508,7 @@ describe("generic kind: barrier tool adapter", () => {
       );
       expect(r1.isError).toBe(false);
       expect(r1.details.postBarrier.ok, r1.details.postBarrier.text).toBe(true);
-      const preMatch = /PRE_JOB=([a-f0-9]+)/.exec(r1.content[0].text as string);
+      const preMatch = /PRE_JOB=([a-f0-9]+)\s+PRE_IN_CELL=([a-f0-9]+)/.exec(r1.content[0].text as string);
       expect(preMatch).not.toBeNull();
       const postText = r1.details.postBarrier.text as string;
       const postIds = JSON.parse(postText.split("\n\n")[0]!) as {
@@ -1481,33 +1519,52 @@ describe("generic kind: barrier tool adapter", () => {
         postWakeId: string;
         postFastWakeId: string;
       };
-      const ids = { preId: preMatch![1]!, ...postIds };
+      const ids = {
+        prevWakeId: prevIds.prevWakeId,
+        prevDoneId: prevIds.prevDoneId,
+        preId: preMatch![1]!,
+        preInCellWakeId: preMatch![2]!,
+        ...postIds,
+      };
+
+      // Regression check: barrier cell must NOT flush wakeups before the graft commits
+      expect(hot.sentMessages.some((m) => m.msg.details?.jobId === ids.preInCellWakeId)).toBe(false);
+      expect(hot.sentMessages.some((m) => m.msg.details?.jobId === ids.postFastWakeId)).toBe(false);
 
       // Append toolResult on departed branch, run pi-codemode turn_end BEFORE pi-context commits branch_summary (Order A)
       hot.pushEntry({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", details: r1.details } });
       await hot.emit("turn_end", { toolResultEntryIds: ["tr1"], messageEntryId: "a1", outcome: "completed", toolResults: [{ isError: false }] });
+      expect(hot.sentMessages.some((m) => m.msg.details?.jobId === ids.preInCellWakeId)).toBe(false);
 
       // Now pi-context commits branch_summary + acm:post_barrier onto root, then agent settles
       hot.commitGraftToRoot("tr1", "bs1", "pb1");
       await hot.emit("agent_settled", {});
 
-      // Wait for postWake (350ms) and postFastWake to both deliver hot wakeups on the new branch
+      // Wait for pre-barrier (earlier turn + in-cell) and post-barrier wakeups to all deliver on the new branch
+      await waitUntil(() => hot.sentMessages.some((m) => m.msg.details?.jobId === ids.preInCellWakeId));
+      await waitUntil(() => hot.sentMessages.some((m) => m.msg.details?.jobId === ids.prevWakeId));
       await waitUntil(() => hot.sentMessages.some((m) => m.msg.details?.jobId === ids.postWakeId));
       await waitUntil(() => hot.sentMessages.some((m) => m.msg.details?.jobId === ids.postFastWakeId));
+      expect(hot.sentMessages.filter((m) => m.msg.details?.jobId === ids.preInCellWakeId).length).toBe(1);
+      expect(hot.sentMessages.find((m) => m.msg.details?.jobId === ids.preInCellWakeId)?.msg.content).toContain("PRE_IN_CELL_WAKE");
+      expect(hot.sentMessages.find((m) => m.msg.details?.jobId === ids.prevWakeId)?.msg.content).toContain("PREV_TURN_PRE_WAKE");
       expect(hot.sentMessages.find((m) => m.msg.details?.jobId === ids.postWakeId)?.msg.content).toContain("POST_HOT_WAKE");
       expect(hot.sentMessages.find((m) => m.msg.details?.jobId === ids.postFastWakeId)?.msg.content).toContain("POST_FAST_WAKE");
 
-      // Next cell on new branch: postCtrl must be reachable, tail-readable, and killable; pre-barrier job must stay isolated
+      // Next cell on new branch: running pre/post jobs are handed off & controllable; already-finished historical job stays on departed branch
       hot.pushEntry({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
       const r2 = await hot.codemode.execute(
         "c2",
         {
           code: `
+            const prevDoneSnap = await job(${JSON.stringify(ids.prevDoneId)}).status();
+            let prevDoneTailErr = "";
+            try { await job(${JSON.stringify(ids.prevDoneId)}).tail(); } catch (e) { prevDoneTailErr = e.message; }
             const preSnap = await job(${JSON.stringify(ids.preId)}).status();
-            let preTailErr = "";
-            try { await job(${JSON.stringify(ids.preId)}).tail(); } catch (e) { preTailErr = e.message; }
-            let preSpanTailErr = "";
-            try { await job(${JSON.stringify(ids.preSpanId)}).tail(); } catch (e) { preSpanTailErr = e.message; }
+            const preTail = await job(${JSON.stringify(ids.preId)}).tail();
+            const preKill = await job(${JSON.stringify(ids.preId)}).kill();
+            const preSpanTail = await job(${JSON.stringify(ids.preSpanId)}).tail();
+            const preSpanKill = await job(${JSON.stringify(ids.preSpanId)}).kill();
             const postRawTail = await job(${JSON.stringify(ids.postRawId)}).tail();
             const postRawKill = await job(${JSON.stringify(ids.postRawId)}).kill();
             const postFailTail = await job(${JSON.stringify(ids.postFailId)}).tail();
@@ -1515,9 +1572,14 @@ describe("generic kind: barrier tool adapter", () => {
             const postTail = await job(${JSON.stringify(ids.postCtrlId)}).tail();
             const postKill = await job(${JSON.stringify(ids.postCtrlId)}).kill();
             return {
+              prevDoneSummary: prevDoneSnap.commandSummary,
+              prevDoneTailErr,
               preSummary: preSnap.commandSummary,
-              preTailErr,
-              preSpanTailErr,
+              preReachable: preSnap.reachable,
+              preTail,
+              preKilled: preKill.killed,
+              preSpanTail,
+              preSpanKilled: preSpanKill.killed,
               postRawTail,
               postRawKilled: postRawKill.killed,
               postFailTail,
@@ -1534,9 +1596,14 @@ describe("generic kind: barrier tool adapter", () => {
       );
       expect(r2.isError, r2.content[0].text).toBe(false);
       const parsed2 = JSON.parse(r2.content[0].text.split("\n\nEffect ledger:")[0]);
-      expect(parsed2.preSummary).toBe("Shell command");
-      expect(parsed2.preTailErr).toContain("another branch");
-      expect(parsed2.preSpanTailErr).toContain("another branch");
+      expect(parsed2.prevDoneSummary).toBe("Shell command");
+      expect(parsed2.prevDoneTailErr).toContain("another branch");
+      expect(parsed2.preSummary).toContain("PRE_LIVE");
+      expect(parsed2.preReachable).toBe(true);
+      expect(parsed2.preTail).toContain("PRE_LIVE");
+      expect(parsed2.preKilled).toBe(true);
+      expect(parsed2.preSpanTail).toContain("PRE_SPAN");
+      expect(parsed2.preSpanKilled).toBe(true);
       expect(parsed2.postRawTail).toContain("POST_RAW");
       expect(parsed2.postRawKilled).toBe(true);
       expect(parsed2.postFailTail).toContain("POST_FAIL");
@@ -1555,14 +1622,14 @@ describe("generic kind: barrier tool adapter", () => {
         return null;
       };
 
-      // Verify exit.json for postCtrl has ownerBranchId === "pb1" (NOT departed "a1")
-      const exitPath = findExitPath(join(dir, "cm-hot"), ids.postCtrlId);
-      expect(exitPath).not.toBeNull();
-      expect(JSON.parse(readFileSync(exitPath!, "utf8")).ownerBranchId).toBe("pb1");
-
-      // Clean up pre-barrier jobs on departed branch
-      await hot.controller.getJobManager().kill(ids.preId, "a1").catch(() => {});
-      await hot.controller.getJobManager().kill(ids.preSpanId, "a1").catch(() => {});
+      // Verify exit.json for handed-off pre-barrier and post-barrier jobs have ownerBranchId === "pb1"
+      for (const migratedId of [ids.preId, ids.preInCellWakeId, ids.prevWakeId, ids.postCtrlId]) {
+        const p = findExitPath(join(dir, "cm-hot"), migratedId);
+        expect(p).not.toBeNull();
+        expect(JSON.parse(readFileSync(p!, "utf8")).ownerBranchId).toBe("pb1");
+      }
+      const preExit = JSON.parse(readFileSync(findExitPath(join(dir, "cm-hot"), ids.preId)!, "utf8"));
+      expect(preExit.adoptions.some((a: { note?: string; toBranchId: string }) => a.toBranchId === "pb1" && a.note === "barrier handoff")).toBe(true);
     } finally {
       await hot.controller.shutdown();
     }
@@ -1600,14 +1667,17 @@ describe("generic kind: barrier tool adapter", () => {
       await waitUntil(() => deferred.sentMessages.some((m) => m.msg.details?.jobId === defJobId));
       expect(deferred.sentMessages.find((m) => m.msg.details?.jobId === defJobId)?.msg.content).toContain("DEFERRED_HOT_WAKE");
 
-      // Rollback case: sibling tool error prevents barrier commit -> job stays owned by current branch ("da2")
+      // Rollback case: sibling tool error prevents barrier commit -> jobs stay owned by current branch ("da2") and deferred wakeups flush on old branch
       deferred.pushEntry({ id: "da2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "dc2", name: "codemode" }] } });
       const rd2 = await deferred.codemode.execute(
         "dc2",
         {
           code: `
+            const preRbWake = await $("sleep 0.05 && echo ROLLBACK_PRE_WAKE").background({ wake: true });
+            text("RB_PRE=" + preRbWake.jobId);
             await acm.graft("root", "will not commit");
             const j = await $("echo STAY_ON_OLD").background({ wake: false });
+            await sleep(140);
             return { jobId: j.jobId };
           `,
         },
@@ -1615,9 +1685,13 @@ describe("generic kind: barrier tool adapter", () => {
         undefined,
         deferred.makeCtx(),
       );
+      const rbPreId = /RB_PRE=([a-f0-9]+)/.exec(rd2.content[0].text as string)![1]!;
       const { jobId: stayedId } = JSON.parse((rd2.details.postBarrier.text as string).split("\n\nEffect ledger:")[0]!) as { jobId: string };
+      expect(deferred.sentMessages.some((m) => m.msg.details?.jobId === rbPreId)).toBe(false);
       deferred.pushEntry({ id: "dtr2", type: "message", message: { role: "toolResult", toolCallId: "dc2", toolName: "codemode", details: rd2.details } });
       await deferred.emit("turn_end", { toolResultEntryIds: ["dtr2"], messageEntryId: "da2", outcome: "completed", toolResults: [{ isError: true }] });
+      await waitUntil(() => deferred.sentMessages.some((m) => m.msg.details?.jobId === rbPreId));
+      expect(deferred.sentMessages.find((m) => m.msg.details?.jobId === rbPreId)?.msg.content).toContain("ROLLBACK_PRE_WAKE");
       const stayedSnap = await deferred.controller.getJobManager().status(stayedId, "da2", new Set(["root", "dbs1", "dpb1", "da2"]));
       expect(stayedSnap.commandSummary).toContain("STAY_ON_OLD");
     } finally {
@@ -1645,6 +1719,9 @@ describe("generic kind: barrier tool adapter", () => {
         "cc1",
         {
           code: `
+            const preFast = await $("sleep 0.1 && echo PRE_COLD_FAST_RACE").background({ wake: true });
+            const preSlow = await $("sleep 0.45 && echo PRE_COLD_AFTER_SETTLE").background({ wake: true });
+            text("PRE_FAST=" + preFast.jobId + " PRE_SLOW=" + preSlow.jobId);
             await acm.graft("root", "cold wake graft");
             const fast = await $("sleep 0.08 && echo COLD_FAST_RACE").background({ wake: true });
             const slow = await $("sleep 0.4 && echo COLD_AFTER_SETTLE").background({ wake: true });
@@ -1656,9 +1733,14 @@ describe("generic kind: barrier tool adapter", () => {
         cold.makeCtx(),
       );
       expect(rc1.isError).toBe(false);
-      const coldIds = JSON.parse((rc1.details.postBarrier.text as string).split("\n\nEffect ledger:")[0]!) as {
-        fastId: string;
-        slowId: string;
+      const preColdMatch = /PRE_FAST=([a-f0-9]+)\s+PRE_SLOW=([a-f0-9]+)/.exec(rc1.content[0].text as string)!;
+      const coldIds = {
+        preFastId: preColdMatch[1]!,
+        preSlowId: preColdMatch[2]!,
+        ...(JSON.parse((rc1.details.postBarrier.text as string).split("\n\nEffect ledger:")[0]!) as {
+          fastId: string;
+          slowId: string;
+        }),
       };
 
       // Order A: pi-codemode turn_end first, then pi-context commits graft
@@ -1666,8 +1748,9 @@ describe("generic kind: barrier tool adapter", () => {
       await cold.emit("turn_end", { toolResultEntryIds: ["ctr1"], messageEntryId: "ca1", outcome: "completed", toolResults: [{ isError: false }] });
       cold.commitGraftToRoot("ctr1", "cbs1", "cpb1");
 
-      // Wait for fast job's exit.json BEFORE agent_settled runs, then simulate T3 delivering cold-wake RPC input immediately
+      // Wait for fast pre/post jobs' exit.json BEFORE agent_settled runs, then simulate T3 delivering cold-wake RPC input immediately
       await waitUntil(() => findColdExitPath(coldIds.fastId) !== null);
+      await waitUntil(() => findColdExitPath(coldIds.preFastId) !== null);
       const [fastInputRes] = await cold.emit("input", {
         text: `[pi-codemode:job-done] job=${coldIds.fastId} status=exited exit_code=0 elapsed=0s`,
         source: "rpc",
@@ -1675,11 +1758,19 @@ describe("generic kind: barrier tool adapter", () => {
       expect(fastInputRes).toEqual({ action: "handled" });
       expect(cold.sentMessages.some((m) => m.msg.details?.jobId === coldIds.fastId && m.msg.content.includes("COLD_FAST_RACE"))).toBe(true);
 
-      // Now agent settles (migrating slow running job's supervisor + handoff.json to cpb1)
+      const [preFastInputRes] = await cold.emit("input", {
+        text: `[pi-codemode:job-done] job=${coldIds.preFastId} status=exited exit_code=0 elapsed=0s`,
+        source: "rpc",
+      });
+      expect(preFastInputRes).toEqual({ action: "handled" });
+      expect(cold.sentMessages.some((m) => m.msg.details?.jobId === coldIds.preFastId && m.msg.content.includes("PRE_COLD_FAST_RACE"))).toBe(true);
+
+      // Now agent settles (migrating slow running pre & post jobs' supervisor + handoff.json to cpb1)
       await cold.emit("agent_settled", {});
       await waitUntil(() => findColdExitPath(coldIds.slowId) !== null);
-      const slowExitPath = findColdExitPath(coldIds.slowId)!;
-      expect(JSON.parse(readFileSync(slowExitPath, "utf8")).ownerBranchId).toBe("cpb1");
+      await waitUntil(() => findColdExitPath(coldIds.preSlowId) !== null);
+      expect(JSON.parse(readFileSync(findColdExitPath(coldIds.slowId)!, "utf8")).ownerBranchId).toBe("cpb1");
+      expect(JSON.parse(readFileSync(findColdExitPath(coldIds.preSlowId)!, "utf8")).ownerBranchId).toBe("cpb1");
 
       const [slowInputRes] = await cold.emit("input", {
         text: `[pi-codemode:job-done] job=${coldIds.slowId} status=exited exit_code=0 elapsed=0s`,
@@ -1687,8 +1778,107 @@ describe("generic kind: barrier tool adapter", () => {
       });
       expect(slowInputRes).toEqual({ action: "handled" });
       expect(cold.sentMessages.some((m) => m.msg.details?.jobId === coldIds.slowId && m.msg.content.includes("COLD_AFTER_SETTLE"))).toBe(true);
+
+      const [preSlowInputRes] = await cold.emit("input", {
+        text: `[pi-codemode:job-done] job=${coldIds.preSlowId} status=exited exit_code=0 elapsed=0s`,
+        source: "rpc",
+      });
+      expect(preSlowInputRes).toEqual({ action: "handled" });
+      expect(cold.sentMessages.some((m) => m.msg.details?.jobId === coldIds.preSlowId && m.msg.content.includes("PRE_COLD_AFTER_SETTLE"))).toBe(true);
     } finally {
       await cold.controller.shutdown();
+    }
+
+    // --- Part 4: Shared-ancestor graft avoids redundant adoption; manual /tree stays isolated until explicit job.adopt() ---
+    const treeH = makeExtHarness({ t3ColdWake: false });
+    try {
+      await treeH.emit("session_start", { reason: "new" });
+      treeH.pushEntry({ id: "tu0", type: "message", message: { role: "user", content: [] } });
+      treeH.pushEntry({ id: "ta0", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc0", name: "codemode" }] } });
+      const rt0 = await treeH.codemode.execute(
+        "tc0",
+        {
+          code: `
+            const ancJob = await $("sleep 0.35 && echo ANCESTOR_WAKE").background({ wake: true });
+            return { ancId: ancJob.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      const { ancId } = JSON.parse(rt0.content[0].text.split("\n\nEffect ledger:")[0]) as { ancId: string };
+      treeH.pushEntry({ id: "ttr0", type: "message", message: { role: "toolResult", toolCallId: "tc0", toolName: "codemode", details: rt0.details } });
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttr0"], messageEntryId: "ta0", outcome: "completed", toolResults: [{ isError: false }] });
+
+      // Graft back to ttr0 (descendant of ta0, which already owns ancJob) -> no redundant adoption
+      treeH.pushEntry({ id: "ta1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "codemode" }] } });
+      const rt1 = await treeH.codemode.execute(
+        "tc1",
+        { code: `await acm.graft("ttr0", "keep ancestor"); return "ok";` },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      treeH.pushEntry({ id: "ttr1", type: "message", message: { role: "toolResult", toolCallId: "tc1", toolName: "codemode", details: rt1.details } });
+      treeH.commitGraftToTarget("ttr0", "ttr1", "tbs1", "tpb1");
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttr1"], messageEntryId: "ta1", outcome: "completed", toolResults: [{ isError: false }] });
+      await waitUntil(() => treeH.sentMessages.some((m) => m.msg.details?.jobId === ancId));
+      const ancSnap = await treeH.controller.getJobManager().status(ancId, "tpb1", new Set(["root", "tu0", "ta0", "ttr0", "tbs1", "tpb1"]));
+      expect(ancSnap.receipt?.ownerBranchId).toBe("ta0");
+      expect(ancSnap.receipt?.adoptions.length).toBe(0);
+
+      // Manual /tree switch to unrelated sibling branch: running jobs stay isolated until explicit job.adopt()
+      treeH.pushEntry({ id: "ta2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc2", name: "codemode" }] } });
+      const rt2 = await treeH.codemode.execute(
+        "tc2",
+        {
+          code: `
+            const isolated = await $("sleep 0.2 && echo TREE_ISOLATED").background({ wake: true });
+            const toAdopt = await $("sleep 0.45 && echo TREE_ADOPTED_WAKE").background({ wake: true });
+            return { isolatedId: isolated.jobId, toAdoptId: toAdopt.jobId };
+          `,
+        },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      const { isolatedId, toAdoptId } = JSON.parse(rt2.content[0].text.split("\n\nEffect ledger:")[0]) as { isolatedId: string; toAdoptId: string };
+      treeH.pushEntry({ id: "ttr2", type: "message", message: { role: "toolResult", toolCallId: "tc2", toolName: "codemode", details: rt2.details } });
+      await treeH.emit("turn_end", { toolResultEntryIds: ["ttr2"], messageEntryId: "ta2", outcome: "completed", toolResults: [{ isError: false }] });
+
+      // Switch /tree back to tu0 (sibling of ta2) and start a sibling branch tb1
+      treeH.switchTreeBranch("tu0");
+      treeH.pushEntry({ id: "tb1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tcb1", name: "codemode" }] } });
+      await treeH.emit("session_tree", {});
+
+      // Verify isolated job is redacted & rejected, then explicitly adopt toAdopt
+      const rtb1 = await treeH.codemode.execute(
+        "tcb1",
+        {
+          code: `
+            const isoSnap = await job(${JSON.stringify(isolatedId)}).status();
+            let isoTailErr = "";
+            try { await job(${JSON.stringify(isolatedId)}).tail(); } catch (e) { isoTailErr = e.message; }
+            await job(${JSON.stringify(toAdoptId)}).adopt("manual takeover");
+            return { isoSummary: isoSnap.commandSummary, isoTailErr };
+          `,
+        },
+        undefined,
+        undefined,
+        treeH.makeCtx(),
+      );
+      expect(rtb1.isError, rtb1.content[0].text).toBe(false);
+      const parsedTb = JSON.parse(rtb1.content[0].text.split("\n\nEffect ledger:")[0]);
+      expect(parsedTb.isoSummary).toBe("Shell command");
+      expect(parsedTb.isoTailErr).toContain("another branch");
+
+      // Wait for adopted job wakeup on tb1; isolated job must NEVER wake tb1
+      await waitUntil(() => treeH.sentMessages.some((m) => m.msg.details?.jobId === toAdoptId));
+      expect(treeH.sentMessages.find((m) => m.msg.details?.jobId === toAdoptId)?.msg.content).toContain("TREE_ADOPTED_WAKE");
+      expect(treeH.sentMessages.some((m) => m.msg.details?.jobId === isolatedId)).toBe(false);
+    } finally {
+      await treeH.controller.shutdown();
     }
   });
 });

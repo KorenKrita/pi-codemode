@@ -181,6 +181,8 @@ export interface CellRunnerDeps {
   onJobMarkQuiet?: (jobId: string) => void;
   isJobQuiet?: (jobId: string) => boolean;
   onJobCancelWakeup?: (jobId: string) => void;
+  onJobAdopted?: (jobId: string) => void;
+  snapshotBarrierHandoffJobs?: () => string[];
   registerActiveJobLaunchListener?: (cb: ((jobId: string) => void) | null) => void;
   cwd: string;
   vm: VmClient;
@@ -257,6 +259,7 @@ export interface RunCodemodeCellResult {
   postBarrierKeepEntries?: KeepBranchEntry[];
   postBarrierKvEntries?: KvBranchEntry[];
   postBarrierJobIds?: string[];
+  handoffJobIds?: string[];
   jobPending?: { jobIds: string[] };
   forgetUsed: boolean;
   forgetAllRequested: boolean;
@@ -499,6 +502,7 @@ export class CellRunner {
     };
     let barrierState: ActiveBarrierState | null = null;
     let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
+    let barrierHandoffJobIds: string[] = [];
     const currentSegment = (): BarrierSegment => (barrierState !== null ? "post" : "pre");
     const origLedgerStart = ledger.start.bind(ledger);
     const startLedgerInSeg = (inp: Parameters<EffectLedger["start"]>[0], seg: BarrierSegment): string => {
@@ -1785,6 +1789,7 @@ export class CellRunner {
           ...(targetId !== undefined ? { targetId } : {}),
           ...(handedOffPageIds !== undefined ? { handedOffPageIds } : {}),
         };
+        barrierHandoffJobIds = this.deps.snapshotBarrierHandoffJobs?.() ?? [];
         this.deps.onBarrierCrossKv?.(targetId);
         resolveSlot("crossed");
         return resultValue;
@@ -2984,6 +2989,7 @@ export class CellRunner {
           const jobId = String(args[0] ?? "");
           const reason = typeof args[1] === "string" && args[1].trim() ? args[1] : "explicit adopt";
           const adoptRes = await this.deps.jobManager.adopt(jobId, this.deps.branchId, reason);
+          this.deps.onJobAdopted?.(jobId);
           if (adoptSeg === "post") recordPostBarrierJob(jobId);
           return adoptRes;
         }
@@ -4593,6 +4599,7 @@ export class CellRunner {
         ...(postBarrierKeepEntries.length > 0 ? { postBarrierKeepEntries } : {}),
         ...(postBarrierKvEntries.length > 0 ? { postBarrierKvEntries } : {}),
         ...(postBarrierJobIds.length > 0 ? { postBarrierJobIds } : {}),
+        ...(barrierHandoffJobIds.length > 0 ? { handoffJobIds: barrierHandoffJobIds } : {}),
         ...(jobPendingSeal ? { jobPending: { jobIds: launchedJobIds } } : {}),
         forgetUsed,
         forgetAllRequested,

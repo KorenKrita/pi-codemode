@@ -202,6 +202,7 @@ export class SessionController {
       keepEntries?: KeepBranchEntry[];
       kvEntries?: KvBranchEntry[];
       postBarrierJobIds?: string[];
+      handoffJobIds?: string[];
     }
   >();
   private pendingBarrierCheckpoints = new Map<
@@ -213,6 +214,7 @@ export class SessionController {
       keepEntries?: KeepBranchEntry[];
       kvEntries?: KvBranchEntry[];
       postBarrierJobIds?: string[];
+      handoffJobIds?: string[];
     }
   >();
   private pendingBarrierVmState: {
@@ -1071,48 +1073,149 @@ export class SessionController {
     return ancestors;
   }
 
+  private collectBarrierHandoffJobIds(exclude?: ReadonlySet<string>): string[] {
+    const ancestors = this.getBranchAncestorIds();
+    const ids = new Set<string>();
+    for (const jobId of this.jobManager.listNonTerminalOwnedJobIds(this.branchId, ancestors)) {
+      if (!exclude?.has(jobId)) ids.add(jobId);
+    }
+    for (const notice of this.pendingWakeups) {
+      if (exclude?.has(notice.jobId)) continue;
+      if (notice.sessionId !== undefined && notice.sessionId !== this.sessionId) continue;
+      if (this.suppressedWakeupJobs.has(notice.jobId) || this.jobManager.isWakeupConsumed(notice.jobId)) continue;
+      if (notice.ownerBranchId === undefined || ancestors.has(notice.ownerBranchId)) {
+        ids.add(notice.jobId);
+      }
+    }
+    for (const [jobId, reg] of this.registeredWakeupJobs) {
+      if (exclude?.has(jobId)) continue;
+      if (reg.sessionId !== this.sessionId) continue;
+      if (this.suppressedWakeupJobs.has(jobId) || this.jobManager.isWakeupConsumed(jobId)) continue;
+      if (ancestors.has(reg.ownerBranchId)) {
+        ids.add(jobId);
+      }
+    }
+    return Array.from(ids);
+  }
+
+  handleJobAdopted(jobId: string): void {
+    if (this.disposed || this.shutdownAbort.signal.aborted) return;
+    const targetBranchId = this.branchId;
+    const targetAncestors = this.getBranchAncestorIds();
+    for (const notice of this.pendingWakeups) {
+      if (notice.jobId === jobId) {
+        notice.ownerBranchId = targetBranchId;
+      }
+    }
+    const reg = this.registeredWakeupJobs.get(jobId);
+    const oldAbort = this.watchedWakeupAborts.get(jobId);
+    if (oldAbort) {
+      this.watchedWakeupAborts.delete(jobId);
+      this.watchedWakeupJobs.delete(jobId);
+      oldAbort.abort();
+    }
+    const alreadyQueued = this.pendingWakeups.some((n) => n.jobId === jobId);
+    const canWatch =
+      !this.suppressedWakeupJobs.has(jobId) &&
+      !this.jobManager.isWakeupConsumed(jobId) &&
+      !alreadyQueued;
+    if (reg && reg.sessionId === this.sessionId) {
+      const nextAncestors = new Set<string>(targetAncestors);
+      this.registeredWakeupJobs.set(jobId, {
+        ...reg,
+        ownerBranchId: targetBranchId,
+        ownerAncestors: nextAncestors,
+      });
+      if (canWatch) {
+        this.watchJobForWakeup(jobId, {
+          quiet: reg.quiet,
+          ownerBranchId: targetBranchId,
+          ownerAncestors: nextAncestors,
+        });
+      }
+    } else if (
+      !reg &&
+      canWatch &&
+      this.isT3ColdWakeEligible() &&
+      this.jobManager.isColdWakeJob(jobId) &&
+      this.jobManager.readWakeupState(jobId) === "absent" &&
+      !this.jobManager.hasTerminalReceipt(jobId)
+    ) {
+      this.registerColdWakeJob(jobId);
+      this.watchJobForWakeup(jobId, {
+        quiet: this.quietJobIds.has(jobId) || this.jobManager.isJobQuiet(jobId),
+        ownerBranchId: targetBranchId,
+        ownerAncestors: targetAncestors,
+      });
+    }
+  }
+
   private rebindPendingTerminalBarrierJob(jobId: string): void {
     if (this.pendingBarrierCheckpoints.size === 0) return;
     const allEntries = this.sessionManagerRef?.getEntries?.() ?? this.latestBranchEntries;
     const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
     const liveIds = new Set(liveBranch.map((e) => e.id));
     for (const [oldEntryId, pending] of this.pendingBarrierCheckpoints.entries()) {
-      if (!pending.postBarrierJobIds?.includes(jobId)) continue;
+      const isPost = Boolean(pending.postBarrierJobIds?.includes(jobId));
+      const isHandoff = !isPost && Boolean(pending.handoffJobIds?.includes(jobId));
+      if (!isPost && !isHandoff) continue;
       const anchorId = this.findPostCrossingCheckpointAnchor(allEntries, oldEntryId);
       if (!anchorId || !liveIds.has(anchorId)) continue;
-      this.jobManager.rebindTerminalBranchSync(jobId, anchorId, "post-barrier commit");
+      if (isHandoff) {
+        const currentOwner = this.jobManager.getOwnerBranchId(jobId);
+        const anchorAncestors = this.collectAnchorAncestors(anchorId, liveBranch, liveIds);
+        if (currentOwner !== undefined && anchorAncestors.has(currentOwner)) return;
+      }
+      this.jobManager.rebindTerminalBranchSync(jobId, anchorId, isPost ? "post-barrier commit" : "barrier handoff");
       return;
     }
   }
 
-  private async migratePostBarrierJobs(
+  private async migrateBarrierJobs(
     jobIds: readonly string[],
     anchorId: string,
     anchorAncestors: ReadonlySet<string>,
     anchorIsLive: boolean,
+    auditNote: string,
+    skipIfAlreadyOwned = false,
   ): Promise<void> {
     const uniqueIds = Array.from(new Set(jobIds));
     await Promise.allSettled(
       uniqueIds.map(async (jobId) => {
         const reg = this.registeredWakeupJobs.get(jobId);
-        // Stop any pre-crossing watcher before rebinding so it cannot observe the new ownerBranchId with stale branch args.
-        const oldAbort = this.watchedWakeupAborts.get(jobId);
-        if (oldAbort) {
-          this.watchedWakeupAborts.delete(jobId);
-          this.watchedWakeupJobs.delete(jobId);
-          oldAbort.abort();
+        const currentOwner = skipIfAlreadyOwned ? this.jobManager.getOwnerBranchId(jobId) : undefined;
+        const alreadyOwned = currentOwner !== undefined && anchorAncestors.has(currentOwner);
+        const effectiveOwnerId = alreadyOwned ? currentOwner : anchorId;
+        if (!alreadyOwned) {
+          // Stop any pre-crossing watcher before rebinding so it cannot observe the new ownerBranchId with stale branch args.
+          const oldAbort = this.watchedWakeupAborts.get(jobId);
+          if (oldAbort) {
+            this.watchedWakeupAborts.delete(jobId);
+            this.watchedWakeupJobs.delete(jobId);
+            oldAbort.abort();
+          }
+          await this.jobManager.rebindBranch(jobId, anchorId, auditNote).catch(() => false);
         }
-        await this.jobManager.rebindBranch(jobId, anchorId, "post-barrier commit").catch(() => false);
         for (const notice of this.pendingWakeups) {
-          if (notice.jobId === jobId) {
-            notice.ownerBranchId = anchorId;
+          if (notice.jobId === jobId && (notice.ownerBranchId === undefined || !anchorAncestors.has(notice.ownerBranchId))) {
+            notice.ownerBranchId = effectiveOwnerId;
           }
         }
         if (reg && reg.sessionId === this.sessionId) {
+          const needsWatcherRebind = !alreadyOwned || !anchorAncestors.has(reg.ownerBranchId);
+          if (!needsWatcherRebind) return;
+          if (alreadyOwned) {
+            const oldAbort = this.watchedWakeupAborts.get(jobId);
+            if (oldAbort) {
+              this.watchedWakeupAborts.delete(jobId);
+              this.watchedWakeupJobs.delete(jobId);
+              oldAbort.abort();
+            }
+          }
           const nextAncestors = new Set<string>(anchorAncestors);
           this.registeredWakeupJobs.set(jobId, {
             ...reg,
-            ownerBranchId: anchorId,
+            ownerBranchId: effectiveOwnerId,
             ownerAncestors: nextAncestors,
           });
           const alreadyQueued = this.pendingWakeups.some((n) => n.jobId === jobId);
@@ -1126,7 +1229,7 @@ export class SessionController {
           ) {
             this.watchJobForWakeup(jobId, {
               quiet: reg.quiet,
-              ownerBranchId: anchorId,
+              ownerBranchId: effectiveOwnerId,
               ownerAncestors: nextAncestors,
             });
           }
@@ -1146,6 +1249,7 @@ export class SessionController {
     const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
     const liveIds = new Set(liveBranch.map((e) => e.id));
     let migratedAnyJobs = false;
+    let processedAnyBarrier = false;
 
     if (this.pendingBarrierVmState) {
       const pendingVm = this.pendingBarrierVmState;
@@ -1192,6 +1296,7 @@ export class SessionController {
       if (!anchorId) {
         if (dropIfMissing) {
           this.pendingBarrierCheckpoints.delete(oldEntryId);
+          processedAnyBarrier = true;
           if (pending.prepared) {
             this.telemetry.record(
               {
@@ -1207,11 +1312,24 @@ export class SessionController {
         continue;
       }
       this.pendingBarrierCheckpoints.delete(oldEntryId);
+      processedAnyBarrier = true;
       const anchorIsLive = liveIds.has(anchorId);
-      if (pending.postBarrierJobIds?.length) {
+      const hasPostJobs = Boolean(pending.postBarrierJobIds?.length);
+      const hasHandoffJobs = Boolean(pending.handoffJobIds?.length);
+      if (hasPostJobs || hasHandoffJobs) {
         const anchorAncestors = this.collectAnchorAncestors(anchorId, liveBranch, liveIds);
-        await this.migratePostBarrierJobs(pending.postBarrierJobIds, anchorId, anchorAncestors, anchorIsLive);
-        migratedAnyJobs = true;
+        if (hasHandoffJobs) {
+          const postSet = new Set(pending.postBarrierJobIds ?? []);
+          const handoffOnly = pending.handoffJobIds!.filter((id) => !postSet.has(id));
+          if (handoffOnly.length > 0) {
+            await this.migrateBarrierJobs(handoffOnly, anchorId, anchorAncestors, anchorIsLive, "barrier handoff", true);
+            migratedAnyJobs = true;
+          }
+        }
+        if (hasPostJobs) {
+          await this.migrateBarrierJobs(pending.postBarrierJobIds!, anchorId, anchorAncestors, anchorIsLive, "post-barrier commit", false);
+          migratedAnyJobs = true;
+        }
       }
       if (anchorIsLive) {
         if (pending.keepEntries?.length) {
@@ -1266,7 +1384,7 @@ export class SessionController {
         );
       }
     }
-    if (migratedAnyJobs && !opts.deferWakeupFlush && this.activeCodemodeCallId === null) {
+    if ((migratedAnyJobs || processedAnyBarrier) && !opts.deferWakeupFlush && this.activeCodemodeCallId === null) {
       this.flushJobWakeups();
     }
   }
@@ -1608,6 +1726,7 @@ export class SessionController {
     this.activeCodemodeCallId = toolCallId;
     this.touchActivity();
     let result: RunCodemodeCellResult;
+    let barrierCrossedInCell = false;
     let activeKeepMap: Map<string, ActiveKeepHelper>;
     let preCellCheckpoint = this.lastCheckpoint;
     let preCellVarsInventoryLine = this.cachedVarsInventoryLine;
@@ -1760,6 +1879,8 @@ export class SessionController {
       onJobMarkQuiet: (jobId) => this.markJobQuiet(jobId),
       isJobQuiet: (jobId) => this.quietJobIds.has(jobId) || this.jobManager.isJobQuiet(jobId),
       onJobCancelWakeup: (jobId) => this.cancelJobWakeup(jobId),
+      onJobAdopted: (jobId) => this.handleJobAdopted(jobId),
+      snapshotBarrierHandoffJobs: () => this.collectBarrierHandoffJobIds(),
       registerActiveJobLaunchListener: (cb) => {
         this.activeJobLaunchListener = cb;
       },
@@ -1873,11 +1994,13 @@ export class SessionController {
       signal,
       defaultWaitForMs: this.config.defaultWaitForMs,
     });
+    barrierCrossedInCell = Boolean(result.barrierCrossed);
     } finally {
       this.activeCodemodeCallId = prevOuter;
       this.touchActivity();
       this.currentActiveKeepMap = prevKeepMap;
-      if (this.activeCodemodeCallId === null) {
+      // Defer wakeup delivery across a barrier crossing until the graft commits (or rolls back).
+      if (this.activeCodemodeCallId === null && !barrierCrossedInCell) {
         this.flushJobWakeups();
       }
     }
@@ -1904,13 +2027,24 @@ export class SessionController {
       result.postBarrierJobIds && result.postBarrierJobIds.length > 0
         ? result.postBarrierJobIds
         : undefined;
-    if (postBarrierKeepEntries || postBarrierKvEntries || postBarrierJobIds) {
+    const postJobSet = new Set(postBarrierJobIds ?? []);
+    const mergedHandoffJobIds = result.barrierCrossed
+      ? Array.from(
+          new Set([
+            ...(result.handoffJobIds ?? []),
+            ...this.collectBarrierHandoffJobIds(postJobSet),
+          ]),
+        ).filter((id) => !postJobSet.has(id))
+      : [];
+    const handoffJobIds = mergedHandoffJobIds.length > 0 ? mergedHandoffJobIds : undefined;
+    if (result.barrierCrossed || postBarrierKeepEntries || postBarrierKvEntries || postBarrierJobIds || handoffJobIds) {
       this.pendingStagedByCallId.set(toolCallId, {
         vmGeneration: this.vmGeneration,
         isBarrierCrossed: true,
         ...(postBarrierKeepEntries ? { keepEntries: postBarrierKeepEntries } : {}),
         ...(postBarrierKvEntries ? { kvEntries: postBarrierKvEntries } : {}),
         ...(postBarrierJobIds ? { postBarrierJobIds } : {}),
+        ...(handoffJobIds ? { handoffJobIds } : {}),
       });
     }
 
@@ -2538,6 +2672,7 @@ export class SessionController {
           ...(stagedEntry.keepEntries ? { keepEntries: stagedEntry.keepEntries } : {}),
           ...(stagedEntry.kvEntries ? { kvEntries: stagedEntry.kvEntries } : {}),
           ...(stagedEntry.postBarrierJobIds ? { postBarrierJobIds: stagedEntry.postBarrierJobIds } : {}),
+          ...(stagedEntry.handoffJobIds ? { handoffJobIds: stagedEntry.handoffJobIds } : {}),
         });
         continue;
       }
@@ -2624,6 +2759,14 @@ export class SessionController {
       findAssistantEntryIdForToolCall(this.sessionManagerRef?.getEntries?.() ?? [], toolCallId);
     if (assistantId) {
       this.batchLatch.latch(assistantId, kind, toolCallId);
+    }
+    if (adapter.kind === "barrier") {
+      const handoffJobIds = this.collectBarrierHandoffJobIds();
+      this.pendingStagedByCallId.set(toolCallId, {
+        vmGeneration: this.vmGeneration,
+        isBarrierCrossed: true,
+        ...(handoffJobIds.length > 0 ? { handoffJobIds } : {}),
+      });
     }
   }
 

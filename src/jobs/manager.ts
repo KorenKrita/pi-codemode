@@ -913,6 +913,26 @@ export class JobManager {
     return this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds);
   }
 
+  hasTerminalReceipt(jobId: string): boolean {
+    const entry = this.lookup(jobId);
+    return entry ? this.exit(entry) !== undefined : false;
+  }
+
+  listNonTerminalOwnedJobIds(
+    branchId: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): string[] {
+    this.scanReceipts();
+    const out: string[] = [];
+    for (const [jobId, entry] of this.jobs) {
+      if (this.exit(entry) !== undefined) continue;
+      if (this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds)) {
+        out.push(jobId);
+      }
+    }
+    return out;
+  }
+
   readWakeupState(jobId: string): WakeupMarkerReason | "absent" | "unknown" {
     const existing = this.jobs.get(jobId);
     const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
