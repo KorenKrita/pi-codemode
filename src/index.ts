@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { KeyStore } from "./crypto/index.ts";
 import { Type } from "typebox";
 import { CORE_CODEMODE_DESCRIPTION } from "./catalog/index.ts";
 import { extractReachesTools, stripPostludeRawBlocks } from "./source/index.ts";
@@ -26,6 +27,7 @@ export interface CreatePiCodemodeOptions {
   settings?: RawSettingsLike;
   env?: NodeJS.ProcessEnv;
   extensionPathHint?: string;
+  keyStore?: KeyStore;
 }
 
 function readAgentSettingsSync(env: NodeJS.ProcessEnv = process.env): RawSettingsLike {
@@ -47,6 +49,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     const controller = new SessionController(pi, config, {
       extensionPathHint: opts.extensionPathHint,
       ownToolMarker,
+      ...(opts.keyStore ? { keyStore: opts.keyStore } : {}),
     });
 
     // 1. Register owned overrides (read, write, edit, sole job-mode bash)

@@ -59,7 +59,7 @@ interface InitializedVm {
 
 export type ContinuityInitResult = InitializedVm & (
   | { kind: "restored"; branchEntryId: string; checkpoint: ReusableCheckpoint }
-  | { kind: "fresh"; reason: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[]; unknownLoss?: boolean; migratedVarNames?: string[] }
+  | { kind: "fresh"; reason: string; errorDetail?: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[]; unknownLoss?: boolean; migratedVarNames?: string[] }
 );
 
 export interface PrepareCheckpointOptions extends CellQuiescence {
@@ -89,6 +89,7 @@ export interface PreparedCheckpoint {
 export interface CheckpointGap {
   kind: "gap";
   reason: string;
+  errorDetail?: string;
   cellCallId: string;
   vars: readonly VarSummary[];
   banner: string;
@@ -105,9 +106,27 @@ export function formatBannerVarList(names: readonly string[], opts: { live?: boo
   return `${names.slice(0, MAX_BANNER_VARS).join(", ")} … (+${extra} more${hint})`;
 }
 
-function gap(cellCallId: string, vars: readonly VarSummary[], reason: string, suggestion = ""): CheckpointGap {
-  return { kind: "gap", reason, cellCallId, vars,
-    banner: `checkpoint skipped (${reason}); current variables: ${formatBannerVarList(vars.map((v) => v.name), { live: true })}.${suggestion}` };
+function formatErrorHead(err: unknown): string {
+  const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  const singleLine = raw.replace(/\s+/g, " ").trim();
+  return singleLine.length > 160 ? `${singleLine.slice(0, 159)}…` : singleLine;
+}
+
+function gap(
+  cellCallId: string,
+  vars: readonly VarSummary[],
+  reason: string,
+  suggestion = "",
+  errorDetail?: string,
+): CheckpointGap {
+  return {
+    kind: "gap",
+    reason,
+    ...(errorDetail ? { errorDetail } : {}),
+    cellCallId,
+    vars,
+    banner: `checkpoint skipped (${reason}); current variables: ${formatBannerVarList(vars.map((v) => v.name), { live: true })}.${suggestion}`,
+  };
 }
 
 function bloatReason(stats: VmMemoryStats): string | undefined {
@@ -137,6 +156,7 @@ export class ContinuityCoordinator {
         // An unknown index or any quarantined personal helper must never look like a verified library.
         personalLibHash: personal.quarantined.length > 0 || personal.hash === undefined ? personalLibraryIntegrityFailed : personal.hash };
       let reason = options.skipSnapshotRestore ? "recycled" : "snapshots_off";
+      let errorDetail: string | undefined;
       let lostVarNames: string[] = [];
       let unknownLoss = false;
       let portableFallbackJson: string | undefined;
@@ -163,8 +183,9 @@ export class ContinuityCoordinator {
               return { kind: "restored", vm, info: { ...info, ...restored }, context,
                 branchEntryId: checkpoint.branchEntryId, checkpoint,
                 banner: `checkpoint restored; retained variables: ${formatBannerVarList(restored.vars.map((v) => v.name), { live: true })}.` };
-            } catch {
+            } catch (err) {
               reason = "vm_restore_failed";
+              errorDetail = formatErrorHead(err);
               lostVarNames = checkpoint.vars.map((v) => v.name);
               portableFallbackJson = checkpoint.portableDataJson;
               await vm.dispose();
@@ -216,6 +237,7 @@ export class ContinuityCoordinator {
         info,
         context,
         reason,
+        ...(errorDetail ? { errorDetail } : {}),
         lostVarNames,
         ...(unknownLoss ? { unknownLoss: true } : {}),
         ...(migratedVarNames.length > 0 ? { migratedVarNames } : {}),
@@ -315,7 +337,13 @@ export class ContinuityCoordinator {
       });
       return { kind: "staged", sessionId, invocationNonce, metadata };
     } catch (err) {
-      return gap(cellCallId, vars, err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_stage_failed");
+      return gap(
+        cellCallId,
+        vars,
+        err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_stage_failed",
+        "",
+        formatErrorHead(err),
+      );
     }
   }
 
@@ -340,7 +368,13 @@ export class ContinuityCoordinator {
       });
       return { kind: "committed", checkpoint: { invocationNonce, vars: metadata.vars } };
     } catch (err) {
-      return gap(metadata.cellCallId, metadata.vars, err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_commit_failed");
+      return gap(
+        metadata.cellCallId,
+        metadata.vars,
+        err instanceof KeyStoreUnavailableError ? "key_store_unavailable" : "snapshot_commit_failed",
+        "",
+        formatErrorHead(err),
+      );
     }
   }
 }

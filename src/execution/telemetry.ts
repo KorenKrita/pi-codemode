@@ -118,6 +118,7 @@ export type TelemetryEvent =
       elapsedMs?: number;
       detail?: string;
       reason?: string;
+      errorHead?: string;
       lostVarsCount?: number;
       quarantinedCount?: number;
     }
@@ -191,6 +192,7 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
         ...ev,
         ...(ev.detail !== undefined ? { detail: sanitizeString(ev.detail, cap(300)) } : {}),
         ...(ev.reason !== undefined ? { reason: sanitizeString(ev.reason, cap(200)) } : {}),
+        ...(ev.errorHead !== undefined ? { errorHead: sanitizeString(ev.errorHead, cap(240)) } : {}),
       };
     case "ephemeral_vm_view":
       return {

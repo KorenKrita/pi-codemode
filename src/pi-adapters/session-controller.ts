@@ -51,6 +51,7 @@ import {
   CodemodeTelemetry,
   CellRunner,
   findAssistantEntryIdForToolCall,
+  redactLedgerDetail,
   type BranchEntryLike,
   type NestedToolExecutor,
   type NestedToolOutcome,
@@ -1029,17 +1030,19 @@ export class SessionController {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {
+        const safeErr = committed.errorDetail ? redactLedgerDetail(committed.errorDetail, 160) : undefined;
         this.telemetry.record(
           {
             event: "runtime_lifecycle",
             kind: "checkpoint_gap",
             reason: committed.reason,
             detail: "stage=barrier_commit",
+            ...(safeErr ? { errorHead: safeErr } : {}),
           },
           this.buildTelemetryContext(ctx, pending.callId),
         );
         ctx?.ui?.notify?.(
-          `pi-codemode checkpoint commit skipped (${committed.reason}): ${committed.banner}`,
+          `pi-codemode checkpoint commit skipped (${committed.reason}${safeErr ? `: ${safeErr}` : ""}): ${committed.banner}`,
           "warning",
         );
       }
@@ -1270,6 +1273,7 @@ export class SessionController {
         elapsedMs: Math.max(0, Math.round(performance.now() - vmStartT0)),
         detail: coldDetailParts.join(" "),
         ...(init.kind === "fresh" && init.reason ? { reason: init.reason } : {}),
+        ...(init.kind === "fresh" && init.errorDetail ? { errorHead: redactLedgerDetail(init.errorDetail, 160) } : {}),
         ...(init.kind === "fresh" && init.lostVarNames.length > 0 ? { lostVarsCount: init.lostVarNames.length } : {}),
         ...(init.kind === "fresh" && init.quarantined.length > 0 ? { quarantinedCount: init.quarantined.length } : {}),
       },
@@ -1811,12 +1815,14 @@ export class SessionController {
           mergeStagedBarrier(prep);
         } else if (prep.kind === "gap") {
           this.lastCheckpoint = undefined;
+          const safeErr = prep.errorDetail ? redactLedgerDetail(prep.errorDetail, 160) : undefined;
           this.telemetry.record(
             {
               event: "runtime_lifecycle",
               kind: "checkpoint_gap",
               reason: prep.reason,
               detail: `stage=prepare fallback=${prep.fallbackPrepared ? (prep.fallbackPrepared.dataOnly ? "data_only" : "staged") : "none"}`,
+              ...(safeErr ? { errorHead: safeErr } : {}),
             },
             this.buildTelemetryContext(ctx, toolCallId),
           );
@@ -2222,12 +2228,14 @@ export class SessionController {
           this.lastCheckpoint = committed.checkpoint;
         }
       } else if (committed.kind === "gap") {
+        const safeErr = committed.errorDetail ? redactLedgerDetail(committed.errorDetail, 160) : undefined;
         this.telemetry.record(
           {
             event: "runtime_lifecycle",
             kind: "checkpoint_gap",
             reason: committed.reason,
             detail: "stage=commit",
+            ...(safeErr ? { errorHead: safeErr } : {}),
           },
           this.buildTelemetryContext(ctx, callId),
         );
@@ -2238,7 +2246,7 @@ export class SessionController {
           };
         }
         ctx.ui?.notify?.(
-          `pi-codemode checkpoint commit skipped (${committed.reason}): ${committed.banner}`,
+          `pi-codemode checkpoint commit skipped (${committed.reason}${safeErr ? `: ${safeErr}` : ""}): ${committed.banner}`,
           "warning",
         );
       }
