@@ -14,7 +14,12 @@ import {
 
 async function createMockT3Cli(
   dir: string,
-  opts: { archived?: boolean; relationshipToParent?: string | null; supportsNoAnswer?: boolean } = {},
+  opts: {
+    archived?: boolean;
+    relationshipToParent?: string | null;
+    supportsNoAnswer?: boolean;
+    pendingRequestCount?: number | null;
+  } = {},
 ) {
   const logPath = join(dir, "t3-calls.jsonl");
   const binPath = join(dir, "mock-t3");
@@ -23,6 +28,9 @@ async function createMockT3Cli(
       threadId: "mcp:test-thread-1",
       archived: opts.archived === true,
       relationshipToParent: opts.relationshipToParent ?? null,
+      ...(opts.pendingRequestCount !== null
+        ? { pendingRequestCount: opts.pendingRequestCount ?? 0 }
+        : {}),
     },
     messages: [],
     error: null,
@@ -315,6 +323,133 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       await new Promise((r) => setTimeout(r, 300));
       const supCalls = await waitForLogLines(supCli.logPath, 1, 150);
       expect(supCalls.length).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("supervisor delivers cold-wake without --no-answer when pendingRequestCount === 0, and skips when pendingRequestCount > 0 or absent", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cw-pa-"));
+    try {
+      // 1) Current real t3 CLI shape: no --no-answer, pendingRequestCount: 0 -> delivers without --no-answer
+      const okDir = join(dir, "ok");
+      await mkdir(okDir, { recursive: true });
+      const okCli = await createMockT3Cli(okDir, { supportsNoAnswer: false, pendingRequestCount: 0 });
+      const mgrOk = new JobManager({ runDir: join(okDir, "r"), receiptDir: join(okDir, "j") });
+      const hOk = await mgrOk.launch({
+        command: "sleep 0.1 && echo OK",
+        cwd: dir,
+        branchId: "b1",
+        waitForMs: 0,
+        survive: true,
+        coldWake: { threadId: "mcp:test-thread-1", t3BinPath: okCli.binPath, homeDir: dir },
+      });
+      const okCalls = await waitForLogLines(okCli.logPath, 3, 5000);
+      expect(okCalls.length).toBe(3);
+      expect(okCalls[2]!.args[0]).toBe("thread");
+      expect(okCalls[2]!.args[1]).toBe("send");
+      expect(okCalls[2]!.args).not.toContain("--no-answer");
+      expect(okCalls[2]!.args.at(-2)).toContain(`[pi-codemode:job-done] job=${hOk.jobId}`);
+
+      // 2) Pending user request (pendingRequestCount: 1) without --no-answer -> skips send
+      const pendDir = join(dir, "pend");
+      await mkdir(pendDir, { recursive: true });
+      const pendCli = await createMockT3Cli(pendDir, { supportsNoAnswer: false, pendingRequestCount: 1 });
+      const mgrPend = new JobManager({ runDir: join(pendDir, "r"), receiptDir: join(pendDir, "j") });
+      await mgrPend.launch({
+        command: "echo done",
+        cwd: dir,
+        branchId: "b1",
+        waitForMs: 0,
+        survive: true,
+        coldWake: { threadId: "mcp:test-thread-1", t3BinPath: pendCli.binPath, homeDir: dir },
+      });
+      const pendCalls = await waitForLogLines(pendCli.logPath, 2, 4000);
+      await new Promise((r) => setTimeout(r, 250));
+      const pendCallsFinal = await waitForLogLines(pendCli.logPath, 3, 200);
+      expect(pendCalls.length).toBe(2);
+      expect(pendCallsFinal.length).toBe(2);
+
+      // 3) Missing pendingRequestCount without --no-answer -> fail-closed, skips send
+      const missDir = join(dir, "miss");
+      await mkdir(missDir, { recursive: true });
+      const missCli = await createMockT3Cli(missDir, { supportsNoAnswer: false, pendingRequestCount: null });
+      const mgrMiss = new JobManager({ runDir: join(missDir, "r"), receiptDir: join(missDir, "j") });
+      await mgrMiss.launch({
+        command: "echo done",
+        cwd: dir,
+        branchId: "b1",
+        waitForMs: 0,
+        survive: true,
+        coldWake: { threadId: "mcp:test-thread-1", t3BinPath: missCli.binPath, homeDir: dir },
+      });
+      const missCalls = await waitForLogLines(missCli.logPath, 2, 4000);
+      await new Promise((r) => setTimeout(r, 250));
+      const missCallsFinal = await waitForLogLines(missCli.logPath, 3, 200);
+      expect(missCalls.length).toBe(2);
+      expect(missCallsFinal.length).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("A67 regression: keep-alive heartbeat after reload redacts persisted quiet job command summary", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-a67-"));
+    try {
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, ".run"),
+          t3KeepAliveMs: 120,
+          t3ColdWake: false,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+      };
+      const h1 = createHarness(dir);
+      const ext1 = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller: ctrl1 } = ext1(h1.pi) as { controller: any };
+      const ctx1 = h1.makeCtx();
+      for (const fn of h1.handlers.get("session_start") ?? []) {
+        await fn({ reason: "new" }, ctx1);
+      }
+      const res = await h1.tools.get("codemode")!.execute(
+        "call-quiet-1",
+        { code: `const h = await $(": SECRET_QCMD_TOKEN; sleep 5").quiet().survive().waitFor(50); return { jobId: h.jobId };` },
+        undefined,
+        undefined,
+        ctx1 as any,
+      );
+      const jobId = /"jobId":\s*"([a-f0-9]+)"/.exec((res.content[0] as { text: string }).text)?.[1];
+      expect(jobId).toBeTruthy();
+      await ctrl1.shutdown();
+
+      // Simulate reload: fresh controller with empty in-memory quietJobIds
+      const h2 = createHarness(dir);
+      const ext2 = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller: ctrl2 } = ext2(h2.pi) as { controller: any };
+      const ctx2 = h2.makeCtx();
+      for (const fn of h2.handlers.get("session_start") ?? []) {
+        await fn({ reason: "reload" }, ctx2);
+      }
+      try {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && h2.sentMessages.length === 0) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        expect(h2.sentMessages.length).toBeGreaterThanOrEqual(1);
+        const hb = String(h2.sentMessages[0]!.msg.content ?? "");
+        expect(hb).toContain(`[${jobId}] Shell command (quiet)`);
+        expect(hb).not.toContain("SECRET_QCMD_TOKEN");
+      } finally {
+        await ctrl2.getJobManager().kill(jobId!, "branch-1").catch(() => {});
+        await ctrl2.shutdown();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

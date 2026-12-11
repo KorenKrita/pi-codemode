@@ -386,7 +386,10 @@ export class SessionController {
         return `${min}m${sec % 60}s`;
       };
       const lines = active.map((j) => {
-        const cmd = this.quietJobIds.has(j.jobId) ? "Shell command (quiet)" : j.commandSummary;
+        const cmd =
+          this.quietJobIds.has(j.jobId) || tickManager.isJobQuiet(j.jobId)
+            ? "Shell command (quiet)"
+            : j.commandSummary;
         return `[${j.jobId}] ${cmd} — ${j.status} (${formatElapsed(j.elapsedMs)})`;
       });
       this.pi.sendMessage(

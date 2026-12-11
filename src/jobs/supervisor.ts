@@ -42,7 +42,7 @@ async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, w
     { env: cliEnv, timeout: 10_000 },
   );
   const parsed = JSON.parse(showRes.stdout) as {
-    thread?: { archived?: unknown; relationshipToParent?: unknown };
+    thread?: { archived?: unknown; relationshipToParent?: unknown; pendingRequestCount?: unknown };
   };
   const thread = parsed?.thread;
   if (!thread || thread.archived === true || thread.relationshipToParent === "subagent") {
@@ -51,8 +51,8 @@ async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, w
   if (existsSync(wakeupMarkerPath)) {
     return;
   }
-  // CM-024: Only send via a public non-answering flag; current `t3 thread send` answers pending
-  // user questions with the message body, so skip delivery unless a non-answering flag is supported.
+  // Prefer --no-answer when supported by t3 CLI; otherwise fall back to pendingRequestCount === 0
+  // so cold-wake works on current t3 builds while still refusing to answer pending user prompts.
   let nonAnsweringFlag: string | null = null;
   try {
     const helpRes = await execFileAsync(
@@ -67,14 +67,19 @@ async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, w
   } catch {
     nonAnsweringFlag = null;
   }
-  if (!nonAnsweringFlag) {
-    process.stderr.write(`cold-wake delivery skipped for ${receipt.jobId}: t3 CLI lacks a non-answering thread send capability\n`);
+  if (!nonAnsweringFlag && thread.pendingRequestCount !== 0) {
+    process.stderr.write(
+      `cold-wake delivery skipped for ${receipt.jobId}: pendingRequestCount=${String(thread.pendingRequestCount)} and t3 CLI lacks --no-answer\n`,
+    );
     return;
   }
   const envelope = formatColdWakeEnvelope(receipt);
+  const sendArgs = nonAnsweringFlag
+    ? ["thread", "send", ...baseDirArgs, nonAnsweringFlag, coldWake.threadId, envelope, "--json"]
+    : ["thread", "send", ...baseDirArgs, coldWake.threadId, envelope, "--json"];
   await execFileAsync(
     coldWake.t3BinPath,
-    ["thread", "send", ...baseDirArgs, nonAnsweringFlag, coldWake.threadId, envelope, "--json"],
+    sendArgs,
     { env: cliEnv, timeout: 15_000 },
   );
 }
