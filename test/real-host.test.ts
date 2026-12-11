@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,23 +13,11 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { createPiCodemodeExtension } from "../src/index.ts";
-import type { KeyStore } from "../src/crypto/index.ts";
 import type { SessionController } from "../src/pi-adapters/session-controller.ts";
 
 type ScriptedReply =
   | { text: string }
   | { tool: string; id?: string; args?: Record<string, unknown> };
-
-function makeMemoryKeyStore(key = randomBytes(32)): KeyStore {
-  return {
-    backendName: "test-memory",
-    available: true,
-    async getOrCreateKey() {
-      return Buffer.from(key);
-    },
-    async deleteKey() {},
-  };
-}
 
 async function startLoopbackLlm(queue: ScriptedReply[]): Promise<{
   endpoint: string;
@@ -92,11 +79,9 @@ async function startLoopbackLlm(queue: ScriptedReply[]): Promise<{
 interface RealHostOptions {
   queue: ScriptedReply[];
   root?: string;
-  keyStore?: KeyStore;
   sessionManager?: SessionManager;
   extraFactories?: ExtensionFactory[];
   toolAdapters?: Array<Record<string, unknown>>;
-  allowWarnings?: boolean;
 }
 
 async function createRealCodemodeHost(opts: RealHostOptions) {
@@ -143,13 +128,11 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
     enableInstallTelemetry: false,
   });
   const sm = opts.sessionManager ?? SessionManager.create(cwd, sessionsDir);
-  const keyStore = opts.keyStore ?? makeMemoryKeyStore();
   const extensionErrors: Array<{ event: string; error: string }> = [];
   const uiAlerts: Array<{ message: string; level: string }> = [];
   let capturedController: SessionController | undefined;
 
   const baseFactory = createPiCodemodeExtension({
-    keyStore,
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
     settings: {
       codemode: {
@@ -221,30 +204,19 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
 
   const assertCleanHost = async () => {
     expect(extensionErrors).toEqual([]);
-    if (!opts.allowWarnings) {
-      expect(uiAlerts).toEqual([]);
-      const gaps = (await readTelemetry()).filter(
-        (r) => r.event === "runtime_lifecycle" && r.kind === "checkpoint_gap",
-      );
-      expect(gaps).toEqual([]);
-    }
+    expect(uiAlerts).toEqual([]);
+    const gaps = (await readTelemetry()).filter(
+      (r) => r.event === "runtime_lifecycle" && r.kind === "checkpoint_gap",
+    );
+    expect(gaps).toEqual([]);
   };
 
   return {
     root,
     cwd,
-    agentDir,
-    sessionsDir,
     sm,
     session,
-    keyStore,
     llm,
-    extensionErrors,
-    uiAlerts,
-    get controller() {
-      if (!capturedController) throw new Error("controller not initialized");
-      return capturedController;
-    },
     readTelemetry,
     assertCleanHost,
     async dispose() {
@@ -263,7 +235,6 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
 describe("real Pi host integration (pi-codemode)", () => {
   test("real codemode execution, SQLite snapshot commit, cross-restart restore, and loadout masking run with zero warnings", async () => {
     const sharedRoot = mkdtempSync(join(tmpdir(), "pi-codemode-real-restart-"));
-    const sharedKeyStore = makeMemoryKeyStore();
 
     const unionToolFactory: ExtensionFactory = (pi) => {
       pi.registerTool({
@@ -288,7 +259,6 @@ describe("real Pi host integration (pi-codemode)", () => {
 
     const host1 = await createRealCodemodeHost({
       root: sharedRoot,
-      keyStore: sharedKeyStore,
       extraFactories: [unionToolFactory],
       queue: [
         {
@@ -346,7 +316,6 @@ describe("real Pi host integration (pi-codemode)", () => {
     const reopenedSm = SessionManager.open(sessionFile, join(sharedRoot, "sessions"));
     const host2 = await createRealCodemodeHost({
       root: sharedRoot,
-      keyStore: sharedKeyStore,
       sessionManager: reopenedSm,
       extraFactories: [unionToolFactory],
       queue: [
@@ -465,46 +434,6 @@ describe("real Pi host integration (pi-codemode)", () => {
       expect(liveToolResults.length).toBe(1);
       expect(liveToolResults[0]).toContain('"preType": "undefined"');
       expect(liveToolResults[0]).toContain('"post": "after"');
-    } finally {
-      await host.dispose();
-    }
-  });
-
-  test("degradation telemetry and ui.notify preserve underlying error head on snapshot_commit_failed", async () => {
-    const host = await createRealCodemodeHost({
-      allowWarnings: true,
-      queue: [
-        {
-          tool: "codemode",
-          id: "call_fail_commit",
-          args: {
-            description: "trigger commit failure",
-            code: `const x = 99; return x;`,
-          },
-        },
-        { text: "handled" },
-      ],
-    });
-
-    try {
-      host.controller.snapshotStore.commitSnapshotMapping = async () => {
-        throw new Error("simulated sqlite bind failure on extra param");
-      };
-
-      await host.session.prompt("run cell with broken commit");
-      expect(host.extensionErrors).toEqual([]);
-
-      const gaps = (await host.readTelemetry()).filter(
-        (r) => r.event === "runtime_lifecycle" && r.kind === "checkpoint_gap",
-      );
-      expect(gaps.length).toBe(1);
-      expect(gaps[0]?.reason).toBe("snapshot_commit_failed");
-      expect(String(gaps[0]?.errorHead ?? "")).toContain("simulated sqlite bind failure on extra param");
-
-      expect(host.uiAlerts.length).toBe(1);
-      expect(host.uiAlerts[0]?.level).toBe("warning");
-      expect(host.uiAlerts[0]?.message).toContain("snapshot_commit_failed");
-      expect(host.uiAlerts[0]?.message).toContain("simulated sqlite bind failure on extra param");
     } finally {
       await host.dispose();
     }

@@ -200,78 +200,7 @@ export function formatKeepHelperSignature(name: string, fnSource: string): strin
     const expr = body[1]?.expression as (Ast & { body?: Ast }) | undefined;
     if (expr && expr.body && typeof expr.body.start === "number") {
       const bodyStart = Math.max(0, expr.body.start - prefix.length);
-      const rawHeader = fnSource.slice(0, bodyStart);
-      let collapsed = "";
-      let inWhitespace = false;
-      let quote: "'" | '"' | null = null;
-      let templateDepth = 0;
-      const exprBraceStack: number[] = [];
-      let inTemplateText = false;
-      for (let i = 0; i < rawHeader.length; i++) {
-        const ch = rawHeader[i]!;
-        if (quote) {
-          collapsed += ch;
-          if (ch === "\\" && i + 1 < rawHeader.length) {
-            collapsed += rawHeader[++i]!;
-          } else if (ch === quote) {
-            quote = null;
-          }
-          continue;
-        }
-        if (inTemplateText) {
-          collapsed += ch;
-          if (ch === "\\" && i + 1 < rawHeader.length) {
-            collapsed += rawHeader[++i]!;
-          } else if (ch === "$" && rawHeader[i + 1] === "{") {
-            collapsed += rawHeader[++i]!;
-            exprBraceStack.push(1);
-            inTemplateText = false;
-            inWhitespace = false;
-          } else if (ch === "`") {
-            templateDepth--;
-            inTemplateText = false;
-          }
-          continue;
-        }
-        if (ch === "'" || ch === '"') {
-          if (inWhitespace && collapsed.length > 0) collapsed += " ";
-          inWhitespace = false;
-          quote = ch;
-          collapsed += ch;
-          continue;
-        }
-        if (ch === "`") {
-          if (inWhitespace && collapsed.length > 0) collapsed += " ";
-          inWhitespace = false;
-          templateDepth++;
-          inTemplateText = true;
-          collapsed += ch;
-          continue;
-        }
-        if (templateDepth > 0 && exprBraceStack.length > 0) {
-          if (ch === "{") {
-            exprBraceStack[exprBraceStack.length - 1]!++;
-          } else if (ch === "}") {
-            exprBraceStack[exprBraceStack.length - 1]!--;
-            if (exprBraceStack[exprBraceStack.length - 1] === 0) {
-              exprBraceStack.pop();
-              if (inWhitespace && collapsed.length > 0) collapsed += " ";
-              inWhitespace = false;
-              collapsed += ch;
-              inTemplateText = true;
-              continue;
-            }
-          }
-        }
-        if (/\s/.test(ch)) {
-          inWhitespace = true;
-        } else {
-          if (inWhitespace && collapsed.length > 0) collapsed += " ";
-          inWhitespace = false;
-          collapsed += ch;
-        }
-      }
-      const header = collapsed.trim();
+      const header = fnSource.slice(0, bodyStart).trim();
       if (header.length > 0) {
         return header.length > 300 ? `${header.slice(0, 299)}…` : header;
       }

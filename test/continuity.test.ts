@@ -952,6 +952,31 @@ describe("Track B", () => {
       } finally {
         await initTrackA.vm.dispose();
       }
+
+      // Real SnapshotStore commit failure preserves bounded errorDetail on CheckpointGap (no monkey-patching)
+      const missingCommit = await coordReg.commitCheckpoint(
+        {
+          kind: "staged",
+          sessionId: "sess-reg",
+          invocationNonce: "never-staged-nonce",
+          metadata: {
+            fingerprints: initTrackA.info.fingerprints,
+            rewriterHash: "r1",
+            trustContext: "t",
+            branchHelpersHash: "bh",
+            personalLibHash: "pl",
+            cellCallId: "rc-missing",
+            memoryStats: initTrackA.info.memoryStats,
+            vars: [],
+          },
+        },
+        "result-missing",
+      );
+      expect(missingCommit.kind).toBe("gap");
+      if (missingCommit.kind === "gap") {
+        expect(missingCommit.reason).toBe("snapshot_commit_failed");
+        expect(missingCommit.errorDetail).toMatch(/staged|missing|not found/i);
+      }
     });
   });
 

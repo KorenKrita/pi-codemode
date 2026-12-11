@@ -563,417 +563,238 @@ function runConservationCheck(
     }
   }
 
-  // Track input leaf consumption (strict 1-to-1; explicit anchor splits track path + line slots separately).
-  const inConsumed = new Array<boolean>(inLeaves.length).fill(false);
-  const anchorUsedPath = new Array<boolean>(inLeaves.length).fill(false);
-  const anchorUsedLine = new Array<boolean>(inLeaves.length).fill(false);
-  const parsedAnchors = inLeaves.map((l) => parseExplicitAnchor(l.value));
+  const matchLeafSet = (
+    subIn: readonly LeafEntry[],
+    subOut: readonly LeafEntry[],
+    presetInToOut?: ReadonlyMap<string, string>,
+    presetOutToIn?: ReadonlyMap<string, string>,
+  ): ValueConservationResult => {
+    const inConsumed = new Array<boolean>(subIn.length).fill(false);
+    const anchorUsedPath = new Array<boolean>(subIn.length).fill(false);
+    const anchorUsedLine = new Array<boolean>(subIn.length).fill(false);
+    const parsedAnchors = subIn.map((l) => parseExplicitAnchor(l.value));
+    const inGroupToOutGroup = new Map<string, string>(presetInToOut);
+    const outGroupToInGroup = new Map<string, string>(presetOutToIn);
+    const deferredDiscriminators: number[] = [];
+    const conservedParentPaths = new Set<string>();
+    const outMatchedInIdx = new Array<number>(subOut.length).fill(-1);
 
-  // Track nested array partition mapping so [[1],[2]] cannot silently regroup into [[1,2]].
-  const inGroupToOutGroup = new Map<string, string>();
-  const outGroupToInGroup = new Map<string, string>();
+    for (let o = 0; o < subOut.length; o++) {
+      const outLeaf = subOut[o]!;
+      let matchedIdx = -1;
 
-  // Track which output leaves were deferred as potential discriminator tags (`type`)
-  const deferredDiscriminators: number[] = [];
-  // Track which output parentPaths have at least one conserved real input leaf
-  const conservedParentPaths = new Set<string>();
-  const outMatchedInIdx = new Array<number>(outLeaves.length).fill(-1);
-
-  // Pre-match grouped array records whole-group 1-to-1 so valid full-record reorderings
-  // sharing leading field values (e.g. same `brand`, distinct `color`) are not rejected by
-  // greedy first-leaf locking, while cross-group regrouping/swaps stay rejected (A27).
-  const inGroupBuckets = new Map<string, number[]>();
-  const outGroupBuckets = new Map<string, number[]>();
-  for (let i = 0; i < inLeaves.length; i++) {
-    const g = inLeaves[i]!.arrayGroup;
-    if (g) {
-      const list = inGroupBuckets.get(g);
-      if (list) list.push(i);
-      else inGroupBuckets.set(g, [i]);
-    }
-  }
-  for (let o = 0; o < outLeaves.length; o++) {
-    const g = outLeaves[o]!.arrayGroup;
-    if (g) {
-      const list = outGroupBuckets.get(g);
-      if (list) list.push(o);
-      else outGroupBuckets.set(g, [o]);
-    }
-  }
-
-  if (inGroupBuckets.size > 0 && outGroupBuckets.size > 0) {
-    interface GroupMatchPlan {
-      pairs: Array<{ outIdx: number; inIdx: number; anchorKind?: "path" | "line" }>;
-      discriminators: number[];
-      conservedPaths: string[];
-    }
-    const tryMatchGroupPair = (inIdxs: number[], outIdxs: number[]): GroupMatchPlan | null => {
-      const localConsumed = new Set<number>();
-      const localAnchorPath = new Set<number>();
-      const localAnchorLine = new Set<number>();
-      const pairs: GroupMatchPlan["pairs"] = [];
-      const discriminators: number[] = [];
-      const conservedPaths = new Set<string>();
-
-      for (const o of outIdxs) {
-        const outLeaf = outLeaves[o]!;
-        let matched = -1;
-        let anchorKind: "path" | "line" | undefined;
-        if (typeof outLeaf.value === "boolean") {
-          for (const preferSameKey of [true, false]) {
-            for (const i of inIdxs) {
-              if (localConsumed.has(i) || localAnchorPath.has(i) || localAnchorLine.has(i)) continue;
-              const inLeaf = inLeaves[i]!;
-              if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
-              if (booleanLeavesMatch(inLeaf, outLeaf, inBoolKeys, outBoolKeys)) {
-                matched = i;
-                localConsumed.add(i);
-                break;
-              }
-            }
-            if (matched >= 0) break;
-          }
-        } else {
-          for (const preferSameKey of [true, false]) {
-            for (const i of inIdxs) {
-              if (localConsumed.has(i) || localAnchorPath.has(i) || localAnchorLine.has(i)) continue;
-              const inLeaf = inLeaves[i]!;
-              if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
-              if (
-                (outLeaf.value === EMPTY_ARRAY_SENTINEL || outLeaf.value === EMPTY_OBJECT_SENTINEL) &&
-                inLeaf.key !== outLeaf.key &&
-                inEmptyContainerKeys.has(outLeaf.key)
-              ) {
+      if (typeof outLeaf.value === "boolean") {
+        for (const preferSameKey of [true, false]) {
+          for (let i = 0; i < subIn.length; i++) {
+            if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
+            const inLeaf = subIn[i]!;
+            if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
+            if (inLeaf.arrayGroup || outLeaf.arrayGroup) {
+              if (!inLeaf.arrayGroup || !outLeaf.arrayGroup) continue;
+              const prevOut = inGroupToOutGroup.get(inLeaf.arrayGroup);
+              const prevIn = outGroupToInGroup.get(outLeaf.arrayGroup);
+              if ((prevOut !== undefined && prevOut !== outLeaf.arrayGroup) || (prevIn !== undefined && prevIn !== inLeaf.arrayGroup)) {
                 continue;
               }
-              if (nonBooleanLeavesMatch(inLeaf, outLeaf, enumInfo)) {
-                matched = i;
-                localConsumed.add(i);
-                break;
-              }
             }
-            if (matched >= 0) break;
-          }
-          if (matched < 0) {
-            for (const i of inIdxs) {
-              if (localConsumed.has(i)) continue;
-              const anchor = parsedAnchors[i];
-              if (!anchor) continue;
-              if (!localAnchorPath.has(i) && outLeaf.value === anchor.path) {
-                localAnchorPath.add(i);
-                matched = i;
-                anchorKind = "path";
-                break;
+            if (booleanLeavesMatch(inLeaf, outLeaf, inBoolKeys, outBoolKeys)) {
+              matchedIdx = i;
+              inConsumed[i] = true;
+              if (inLeaf.arrayGroup && outLeaf.arrayGroup) {
+                inGroupToOutGroup.set(inLeaf.arrayGroup, outLeaf.arrayGroup);
+                outGroupToInGroup.set(outLeaf.arrayGroup, inLeaf.arrayGroup);
               }
-              if (!localAnchorLine.has(i) && outLeaf.value === anchor.line) {
-                localAnchorLine.add(i);
-                matched = i;
-                anchorKind = "line";
-                break;
-              }
+              break;
             }
           }
+          if (matchedIdx >= 0) break;
         }
-        if (matched >= 0) {
-          pairs.push({ outIdx: o, inIdx: matched, ...(anchorKind ? { anchorKind } : {}) });
-          conservedPaths.add(outLeaf.parentPath);
-          continue;
+      } else {
+        for (const preferSameKey of [true, false]) {
+          for (let i = 0; i < subIn.length; i++) {
+            if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
+            const inLeaf = subIn[i]!;
+            if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
+            if (inLeaf.arrayGroup || outLeaf.arrayGroup) {
+              if (!inLeaf.arrayGroup || !outLeaf.arrayGroup) continue;
+              const prevOut = inGroupToOutGroup.get(inLeaf.arrayGroup);
+              const prevIn = outGroupToInGroup.get(outLeaf.arrayGroup);
+              if ((prevOut !== undefined && prevOut !== outLeaf.arrayGroup) || (prevIn !== undefined && prevIn !== inLeaf.arrayGroup)) {
+                continue;
+              }
+            }
+            if (
+              (outLeaf.value === EMPTY_ARRAY_SENTINEL || outLeaf.value === EMPTY_OBJECT_SENTINEL) &&
+              inLeaf.key !== outLeaf.key &&
+              inEmptyContainerKeys.has(outLeaf.key)
+            ) {
+              continue;
+            }
+            if (nonBooleanLeavesMatch(inLeaf, outLeaf, enumInfo)) {
+              matchedIdx = i;
+              inConsumed[i] = true;
+              if (inLeaf.arrayGroup && outLeaf.arrayGroup) {
+                inGroupToOutGroup.set(inLeaf.arrayGroup, outLeaf.arrayGroup);
+                outGroupToInGroup.set(outLeaf.arrayGroup, inLeaf.arrayGroup);
+              }
+              break;
+            }
+          }
+          if (matchedIdx >= 0) break;
         }
-        const allowedForProp = enumInfo.propertyEnums.get(outLeaf.key);
-        const isNestedDiscriminator =
-          outLeaf.parentPath !== "" &&
-          /^type$/i.test(outLeaf.key) &&
-          typeof outLeaf.value === "string" &&
-          Boolean(allowedForProp?.has(outLeaf.value));
-        if (isNestedDiscriminator) {
-          discriminators.push(o);
-          continue;
-        }
-        return null;
-      }
 
-      for (const o of discriminators) {
-        if (!conservedPaths.has(outLeaves[o]!.parentPath)) return null;
-      }
-      for (const i of inIdxs) {
-        if (localAnchorPath.has(i) || localAnchorLine.has(i)) {
-          if (localAnchorPath.has(i) && localAnchorLine.has(i)) localConsumed.add(i);
-          else return null;
-        }
-      }
-      // Every input leaf in the group must be consumed (or match an exact duplicate-alias collapse within the group).
-      for (const i of inIdxs) {
-        if (localConsumed.has(i)) continue;
-        const dropped = inLeaves[i]!;
-        let collapsed = false;
-        if (
-          !dropped.fromArray &&
-          typeof dropped.value !== "boolean" &&
-          dropped.value !== EMPTY_ARRAY_SENTINEL &&
-          dropped.value !== EMPTY_OBJECT_SENTINEL &&
-          dropped.key &&
-          !DIRECTIONAL_KEY_PREFIX_RE.test(dropped.key)
-        ) {
-          for (const p of pairs) {
-            const primaryIn = inLeaves[p.inIdx]!;
-            const outLeaf = outLeaves[p.outIdx]!;
-            if (primaryIn.fromArray || !primaryIn.key || primaryIn.key === dropped.key) continue;
-            if (DIRECTIONAL_KEY_PREFIX_RE.test(primaryIn.key)) continue;
-            const primaryIsKnown = enumInfo.allPropKeys.has(primaryIn.key) && primaryIn.key === outLeaf.key;
-            const droppedIsUnknown = !enumInfo.allPropKeys.has(dropped.key);
-            if (primaryIsKnown && droppedIsUnknown && isSameNormalizedValue(dropped.value, outLeaf.value)) {
-              collapsed = true;
+        if (matchedIdx < 0) {
+          for (let i = 0; i < subIn.length; i++) {
+            if (inConsumed[i]) continue;
+            const anchor = parsedAnchors[i];
+            if (!anchor) continue;
+            if (!anchorUsedPath[i] && outLeaf.value === anchor.path) {
+              anchorUsedPath[i] = true;
+              matchedIdx = i;
+              break;
+            }
+            if (!anchorUsedLine[i] && outLeaf.value === anchor.line) {
+              anchorUsedLine[i] = true;
+              matchedIdx = i;
               break;
             }
           }
         }
-        if (!collapsed) return null;
       }
 
-      return { pairs, discriminators, conservedPaths: [...conservedPaths] };
-    };
-
-    const outGroupNames = [...outGroupBuckets.keys()];
-    const inGroupNames = [...inGroupBuckets.keys()];
-    const adj = new Map<string, Array<{ inGroup: string; plan: GroupMatchPlan }>>();
-    let allHaveCandidate = outGroupNames.length > 0;
-    for (const og of outGroupNames) {
-      const outIdxs = outGroupBuckets.get(og)!;
-      const candidates: Array<{ inGroup: string; plan: GroupMatchPlan }> = [];
-      // Prefer identical group name first for deterministic pairing when records are unchanged.
-      const orderedIn = inGroupBuckets.has(og)
-        ? [og, ...inGroupNames.filter((ig) => ig !== og)]
-        : inGroupNames;
-      for (const ig of orderedIn) {
-        const plan = tryMatchGroupPair(inGroupBuckets.get(ig)!, outIdxs);
-        if (plan) candidates.push({ inGroup: ig, plan });
-      }
-      if (candidates.length === 0) {
-        allHaveCandidate = false;
-        break;
-      }
-      adj.set(og, candidates);
-    }
-
-    if (allHaveCandidate) {
-      const assignedOutForIn = new Map<string, string>();
-      const augment = (og: string, seen: Set<string>): boolean => {
-        for (const { inGroup: ig } of adj.get(og) ?? []) {
-          if (seen.has(ig)) continue;
-          seen.add(ig);
-          const prevOg = assignedOutForIn.get(ig);
-          if (prevOg === undefined || augment(prevOg, seen)) {
-            assignedOutForIn.set(ig, og);
-            return true;
-          }
-        }
-        return false;
-      };
-      let matchedAllGroups = true;
-      for (const og of outGroupNames) {
-        if (!augment(og, new Set())) {
-          matchedAllGroups = false;
-          break;
-        }
-      }
-      if (matchedAllGroups) {
-        for (const [ig, og] of assignedOutForIn.entries()) {
-          inGroupToOutGroup.set(ig, og);
-          outGroupToInGroup.set(og, ig);
-          const chosen = adj.get(og)!.find((c) => c.inGroup === ig)!;
-          for (const p of chosen.plan.pairs) {
-            if (p.anchorKind === "path") anchorUsedPath[p.inIdx] = true;
-            else if (p.anchorKind === "line") anchorUsedLine[p.inIdx] = true;
-            else inConsumed[p.inIdx] = true;
-            outMatchedInIdx[p.outIdx] = p.inIdx;
-          }
-          for (const o of chosen.plan.discriminators) deferredDiscriminators.push(o);
-          for (const cp of chosen.plan.conservedPaths) conservedParentPaths.add(cp);
-        }
-      }
-    }
-  }
-
-  for (let o = 0; o < outLeaves.length; o++) {
-    if ((outMatchedInIdx[o] ?? -1) >= 0 || deferredDiscriminators.includes(o)) continue;
-    const outLeaf = outLeaves[o]!;
-    let matchedIdx = -1;
-
-    if (typeof outLeaf.value === "boolean") {
-      // Pass 1: prefer exact same key first, then compatible renamed key
-      for (const preferSameKey of [true, false]) {
-        for (let i = 0; i < inLeaves.length; i++) {
-          if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
-          const inLeaf = inLeaves[i]!;
-          if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
-          if (inLeaf.arrayGroup || outLeaf.arrayGroup) {
-            if (!inLeaf.arrayGroup || !outLeaf.arrayGroup) continue;
-            const prevOut = inGroupToOutGroup.get(inLeaf.arrayGroup);
-            const prevIn = outGroupToInGroup.get(outLeaf.arrayGroup);
-            if ((prevOut !== undefined && prevOut !== outLeaf.arrayGroup) || (prevIn !== undefined && prevIn !== inLeaf.arrayGroup)) {
-              continue;
-            }
-          }
-          if (booleanLeavesMatch(inLeaf, outLeaf, inBoolKeys, outBoolKeys)) {
-            matchedIdx = i;
-            inConsumed[i] = true;
-            if (inLeaf.arrayGroup && outLeaf.arrayGroup) {
-              inGroupToOutGroup.set(inLeaf.arrayGroup, outLeaf.arrayGroup);
-              outGroupToInGroup.set(outLeaf.arrayGroup, inLeaf.arrayGroup);
-            }
-            break;
-          }
-        }
-        if (matchedIdx >= 0) break;
-      }
-    } else {
-      // Pass 1: exact same key, then any unconsumed matching input leaf
-      for (const preferSameKey of [true, false]) {
-        for (let i = 0; i < inLeaves.length; i++) {
-          if (inConsumed[i] || anchorUsedPath[i] || anchorUsedLine[i]) continue;
-          const inLeaf = inLeaves[i]!;
-          if (preferSameKey && inLeaf.key !== outLeaf.key) continue;
-          // Preserve nested sub-array grouping bijection when input/output have nested array partitions
-          if (inLeaf.arrayGroup || outLeaf.arrayGroup) {
-            if (!inLeaf.arrayGroup || !outLeaf.arrayGroup) continue;
-            const prevOut = inGroupToOutGroup.get(inLeaf.arrayGroup);
-            const prevIn = outGroupToInGroup.get(outLeaf.arrayGroup);
-            if ((prevOut !== undefined && prevOut !== outLeaf.arrayGroup) || (prevIn !== undefined && prevIn !== inLeaf.arrayGroup)) {
-              continue;
-            }
-          }
-          // Block cross-key empty-container swaps when output key already existed as a different key in input
-          if (
-            (outLeaf.value === EMPTY_ARRAY_SENTINEL || outLeaf.value === EMPTY_OBJECT_SENTINEL) &&
-            inLeaf.key !== outLeaf.key &&
-            inEmptyContainerKeys.has(outLeaf.key)
-          ) {
-            continue;
-          }
-          if (nonBooleanLeavesMatch(inLeaf, outLeaf, enumInfo)) {
-            matchedIdx = i;
-            inConsumed[i] = true;
-            if (inLeaf.arrayGroup && outLeaf.arrayGroup) {
-              inGroupToOutGroup.set(inLeaf.arrayGroup, outLeaf.arrayGroup);
-              outGroupToInGroup.set(outLeaf.arrayGroup, inLeaf.arrayGroup);
-            }
-            break;
-          }
-        }
-        if (matchedIdx >= 0) break;
+      if (matchedIdx >= 0) {
+        outMatchedInIdx[o] = matchedIdx;
+        conservedParentPaths.add(outLeaf.parentPath);
+        continue;
       }
 
-      // Pass 2: explicit structured anchor split (e.g. "abc.jsonl#L88" -> "abc.jsonl" + 88)
-      if (matchedIdx < 0) {
-        for (let i = 0; i < inLeaves.length; i++) {
-          if (inConsumed[i]) continue;
-          const anchor = parsedAnchors[i];
-          if (!anchor) continue;
-          if (!anchorUsedPath[i] && outLeaf.value === anchor.path) {
-            anchorUsedPath[i] = true;
-            matchedIdx = i;
-            break;
-          }
-          if (!anchorUsedLine[i] && outLeaf.value === anchor.line) {
-            anchorUsedLine[i] = true;
-            matchedIdx = i;
-            break;
-          }
-        }
+      const allowedForProp = enumInfo.propertyEnums.get(outLeaf.key);
+      const isNestedDiscriminator =
+        outLeaf.parentPath !== "" &&
+        /^type$/i.test(outLeaf.key) &&
+        typeof outLeaf.value === "string" &&
+        Boolean(allowedForProp?.has(outLeaf.value));
+      if (isNestedDiscriminator) {
+        deferredDiscriminators.push(o);
+        continue;
       }
-    }
 
-    if (matchedIdx >= 0) {
-      outMatchedInIdx[o] = matchedIdx;
-      conservedParentPaths.add(outLeaf.parentPath);
-      continue;
-    }
-
-    // Check if this is a candidate nested discriminator tag (`type`/`kind`)
-    const allowedForProp = enumInfo.propertyEnums.get(outLeaf.key);
-    const isNestedDiscriminator =
-      outLeaf.parentPath !== "" &&
-      /^type$/i.test(outLeaf.key) &&
-      typeof outLeaf.value === "string" &&
-      Boolean(allowedForProp?.has(outLeaf.value));
-    if (isNestedDiscriminator) {
-      deferredDiscriminators.push(o);
-      continue;
-    }
-
-    return {
-      ok: false,
-      reason: `output value for "${outLeaf.key || "(root)"}" (${JSON.stringify(outLeaf.value)}) is not conserved from input`,
-    };
-  }
-
-  // Verify every deferred discriminator sits inside a nested object that ALSO holds a conserved input leaf
-  // (e.g. schedule: { type: "once", runAt: "..." }), never an invented standalone object.
-  for (const o of deferredDiscriminators) {
-    const disc = outLeaves[o]!;
-    if (!conservedParentPaths.has(disc.parentPath)) {
       return {
         ok: false,
-        reason: `discriminator "${disc.key}" (${JSON.stringify(disc.value)}) has no sibling conserved input value`,
+        reason: `output value for "${outLeaf.key || "(root)"}" (${JSON.stringify(outLeaf.value)}) is not conserved from input`,
       };
     }
-  }
 
-  // Mark anchor inputs consumed ONLY if BOTH path and line pieces were preserved (no half-anchor truncation!)
-  for (let i = 0; i < inLeaves.length; i++) {
-    if (anchorUsedPath[i] || anchorUsedLine[i]) {
-      if (anchorUsedPath[i] && anchorUsedLine[i]) {
-        inConsumed[i] = true;
-      } else {
+    for (const o of deferredDiscriminators) {
+      const disc = subOut[o]!;
+      if (!conservedParentPaths.has(disc.parentPath)) {
         return {
           ok: false,
-          reason: `anchor input "${inLeaves[i]!.key || "(root)"}" was only partially preserved`,
+          reason: `discriminator "${disc.key}" (${JSON.stringify(disc.value)}) has no sibling conserved input value`,
         };
       }
     }
-  }
 
-  // Reverse check: zero silent drops!
-  // Only allow an unconsumed input leaf if it is an exact same-value duplicate alias of a consumed non-boolean,
-  // non-array, non-directional input leaf (e.g. pr:"42" collapsing into pullNumber:42).
-  for (let i = 0; i < inLeaves.length; i++) {
-    if (inConsumed[i]) continue;
-    const dropped = inLeaves[i]!;
-    let collapsedAsDuplicateAlias = false;
-    if (
-      !dropped.fromArray &&
-      typeof dropped.value !== "boolean" &&
-      dropped.value !== EMPTY_ARRAY_SENTINEL &&
-      dropped.value !== EMPTY_OBJECT_SENTINEL &&
-      dropped.key &&
-      !DIRECTIONAL_KEY_PREFIX_RE.test(dropped.key)
-    ) {
-      for (let o = 0; o < outLeaves.length; o++) {
-        const primaryInIdx = outMatchedInIdx[o]!;
-        if (primaryInIdx < 0) continue;
-        const primaryIn = inLeaves[primaryInIdx]!;
-        const outLeaf = outLeaves[o]!;
-        if (primaryIn.fromArray || !primaryIn.key || primaryIn.key === dropped.key) continue;
-        if (DIRECTIONAL_KEY_PREFIX_RE.test(primaryIn.key)) continue;
-        // Require the surviving key to be a real schema property and the collapsed key to be an unknown alias
-        // with the exact same normalized value.
-        const primaryIsKnown = enumInfo.allPropKeys.has(primaryIn.key) && primaryIn.key === outLeaf.key;
-        const droppedIsUnknown = !enumInfo.allPropKeys.has(dropped.key);
-        if (primaryIsKnown && droppedIsUnknown && isSameNormalizedValue(dropped.value, outLeaf.value)) {
-          collapsedAsDuplicateAlias = true;
-          break;
+    for (let i = 0; i < subIn.length; i++) {
+      if (anchorUsedPath[i] || anchorUsedLine[i]) {
+        if (anchorUsedPath[i] && anchorUsedLine[i]) {
+          inConsumed[i] = true;
+        } else {
+          return {
+            ok: false,
+            reason: `anchor input "${subIn[i]!.key || "(root)"}" was only partially preserved`,
+          };
         }
       }
     }
-    if (!collapsedAsDuplicateAlias) {
-      return {
-        ok: false,
-        reason: `input field "${dropped.key || "(root)"}" (${String(dropped.value)}) was dropped`,
-      };
+
+    for (let i = 0; i < subIn.length; i++) {
+      if (inConsumed[i]) continue;
+      const dropped = subIn[i]!;
+      let collapsedAsDuplicateAlias = false;
+      if (
+        !dropped.fromArray &&
+        typeof dropped.value !== "boolean" &&
+        dropped.value !== EMPTY_ARRAY_SENTINEL &&
+        dropped.value !== EMPTY_OBJECT_SENTINEL &&
+        dropped.key &&
+        !DIRECTIONAL_KEY_PREFIX_RE.test(dropped.key)
+      ) {
+        for (let o = 0; o < subOut.length; o++) {
+          const primaryInIdx = outMatchedInIdx[o]!;
+          if (primaryInIdx < 0) continue;
+          const primaryIn = subIn[primaryInIdx]!;
+          const outLeaf = subOut[o]!;
+          if (primaryIn.fromArray || !primaryIn.key || primaryIn.key === dropped.key) continue;
+          if (DIRECTIONAL_KEY_PREFIX_RE.test(primaryIn.key)) continue;
+          const primaryIsKnown = enumInfo.allPropKeys.has(primaryIn.key) && primaryIn.key === outLeaf.key;
+          const droppedIsUnknown = !enumInfo.allPropKeys.has(dropped.key);
+          if (primaryIsKnown && droppedIsUnknown && isSameNormalizedValue(dropped.value, outLeaf.value)) {
+            collapsedAsDuplicateAlias = true;
+            break;
+          }
+        }
+      }
+      if (!collapsedAsDuplicateAlias) {
+        return {
+          ok: false,
+          reason: `input field "${dropped.key || "(root)"}" (${String(dropped.value)}) was dropped`,
+        };
+      }
+    }
+
+    return { ok: true };
+  };
+
+  // Pre-match grouped array records whole-group 1-to-1 by reusing matchLeafSet on each
+  // candidate (inGroup, outGroup) pair (A27).
+  const inGroupBuckets = new Map<string, LeafEntry[]>();
+  const outGroupBuckets = new Map<string, LeafEntry[]>();
+  for (const l of inLeaves) {
+    if (l.arrayGroup) {
+      const list = inGroupBuckets.get(l.arrayGroup);
+      if (list) list.push(l);
+      else inGroupBuckets.set(l.arrayGroup, [l]);
+    }
+  }
+  for (const l of outLeaves) {
+    if (l.arrayGroup) {
+      const list = outGroupBuckets.get(l.arrayGroup);
+      if (list) list.push(l);
+      else outGroupBuckets.set(l.arrayGroup, [l]);
+    }
+  }
+  const presetInToOut = new Map<string, string>();
+  const presetOutToIn = new Map<string, string>();
+  if (inGroupBuckets.size > 0 && inGroupBuckets.size === outGroupBuckets.size) {
+    const outKeys = [...outGroupBuckets.keys()];
+    const inKeys = [...inGroupBuckets.keys()];
+    const adj = new Map<string, string[]>();
+    for (const og of outKeys) {
+      adj.set(og, inKeys.filter((ig) => matchLeafSet(inGroupBuckets.get(ig)!, outGroupBuckets.get(og)!).ok));
+    }
+    const assignedOutForIn = new Map<string, string>();
+    const augment = (og: string, seen: Set<string>): boolean => {
+      for (const ig of adj.get(og) ?? []) {
+        if (seen.has(ig)) continue;
+        seen.add(ig);
+        const cur = assignedOutForIn.get(ig);
+        if (!cur || augment(cur, seen)) {
+          assignedOutForIn.set(ig, og);
+          return true;
+        }
+      }
+      return false;
+    };
+    if (outKeys.every((og) => augment(og, new Set<string>()))) {
+      for (const [ig, og] of assignedOutForIn.entries()) {
+        presetInToOut.set(ig, og);
+        presetOutToIn.set(og, ig);
+      }
     }
   }
 
-  return { ok: true };
+  return matchLeafSet(inLeaves, outLeaves, presetInToOut, presetOutToIn);
 }
 
 export function checkBidirectionalValueConservation(

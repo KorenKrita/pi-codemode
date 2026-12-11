@@ -383,22 +383,12 @@ export class CellRunner {
       targetId?: string | null;
       handedOffPageIds?: readonly string[];
     }
-    const upstreamTruncatedPayloads = new Map<BarrierSegment, Set<string>>();
-    const upstreamCleanPayloads = new Map<BarrierSegment, Set<string>>();
-    const recordUpstreamPayload = (seg: BarrierSegment, payload: string, truncated: boolean): void => {
-      const trimmed = payload.trim();
-      if (!trimmed) return;
-      const bucketMap = truncated ? upstreamTruncatedPayloads : upstreamCleanPayloads;
-      let set = bucketMap.get(seg);
-      if (!set) {
-        set = new Set<string>();
-        bucketMap.set(seg, set);
-      }
-      set.add(payload);
-      if (trimmed !== payload) set.add(trimmed);
-      // Also record JSON-escaped form so truncated text returned inside an object/array matches.
-      const escaped = JSON.stringify(payload).slice(1, -1);
-      if (escaped !== payload) set.add(escaped);
+    const grepOutputsBySeg = new Map<BarrierSegment, Array<{ text: string; truncated: boolean }>>();
+    const recordGrepOutput = (seg: BarrierSegment, text: string, truncated: boolean): void => {
+      if (!text.trim()) return;
+      const list = grepOutputsBySeg.get(seg);
+      if (list) list.push({ text, truncated });
+      else grepOutputsBySeg.set(seg, [{ text, truncated }]);
     };
     let barrierState: ActiveBarrierState | null = null;
     let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
@@ -2717,11 +2707,10 @@ export class CellRunner {
           const grepSeg = currentSegment();
           const trackGrepReturn = <T>(val: T): T => {
             if (typeof val === "string") {
-              recordUpstreamPayload(grepSeg, val, grepUpstreamTruncated);
+              recordGrepOutput(grepSeg, val, grepUpstreamTruncated);
             } else if (val && typeof val === "object") {
               try {
-                recordUpstreamPayload(grepSeg, JSON.stringify(val), grepUpstreamTruncated);
-                recordUpstreamPayload(grepSeg, JSON.stringify(val, null, 2), grepUpstreamTruncated);
+                recordGrepOutput(grepSeg, JSON.stringify(val, null, 2), grepUpstreamTruncated);
               } catch {
                 // ignore non-serializable
               }
@@ -3422,30 +3411,20 @@ export class CellRunner {
       force = false,
     ): { pageId?: string; pageHint?: string } => {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
-      const hasTruncatedPayloadInText = (): boolean => {
-        const truncSet = upstreamTruncatedPayloads.get(seg);
-        if (!truncSet || truncSet.size === 0) return false;
-        // Strip any clean upstream payloads present in `text` so a prior truncated probe that
-        // happens to be a literal prefix of a larger complete retry does not taint the clean output,
-        // while keeping truncated output detected even if a later clean call also ran (INC2).
-        let residual = text;
-        const cleanSet = upstreamCleanPayloads.get(seg);
-        if (cleanSet && cleanSet.size > 0) {
-          const cleanByLen = [...cleanSet].sort((a, b) => b.length - a.length);
-          for (const clean of cleanByLen) {
-            if (clean && residual.includes(clean)) {
-              residual = residual.split(clean).join("");
-            }
-          }
-        }
-        if (!residual.trim()) return false;
-        for (const sample of truncSet) {
-          if (sample && residual.includes(sample)) return true;
-        }
-        return false;
-      };
+      const segGrep = grepOutputsBySeg.get(seg);
+      const exactGrep = segGrep ? [...segGrep].reverse().find((e) => e.text === text) : undefined;
+      const grepUpstreamClipped = exactGrep
+        ? exactGrep.truncated
+        : Boolean(
+            segGrep?.some(
+              (e) =>
+                e.truncated &&
+                text.includes(e.text) &&
+                !segGrep.some((c) => !c.truncated && c.text.includes(e.text) && text.includes(c.text)),
+            ),
+          );
       const upstreamClipped =
-        hasTruncatedPayloadInText() ||
+        grepUpstreamClipped ||
         /bytes omitted|output truncated|some lines truncated|… \(truncated\)|\[\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\s+limit reached(?:\.|\]|\b)|\[\d+\s+(?:matches|results|entries)\s+limit reached(?:\.|\]|\b)/i.test(
           text,
         );
