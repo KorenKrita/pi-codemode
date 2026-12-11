@@ -823,4 +823,101 @@ return "post-ok";`,
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("A15 e2e: acm.read omitted-limit char continuation is not consumed by narrower positive limit, but is consumed by omitted or 0 limit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-retained-a15-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const pageStore = new PageStore(join(dir, "pages"));
+    try {
+      const acmSchema = {
+        description: "Read node",
+        parameters: {
+          type: "object",
+          properties: {
+            ref: { type: "string" },
+            offset: { type: "number" },
+            limit: { type: "number" },
+            charOffset: { type: "number" },
+            maxChars: { type: "number" },
+          },
+          required: ["ref"],
+        },
+      };
+      const runner = new CellRunner({
+        sessionId: "sess-rf-a15",
+        branchId: "main",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: makeInMemoryKv(),
+        pageStore,
+        toolAdapters: [
+          { tool: "acm_read", namespace: "acm", method: "read", kind: "direct", positionalArgs: ["ref"], readOnly: true },
+        ],
+        getCatalogSnapshot: () => ({
+          callable: [{ name: "acm_read", description: acmSchema.description, parameters: acmSchema.parameters }],
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          async executeTool(name, args): Promise<NestedToolOutcome> {
+            const a = args as Record<string, unknown>;
+            if (name !== "acm_read") return { isError: true, text: `unknown tool ${name}` };
+            const normRef = typeof a.ref === "string" ? a.ref.trim().toUpperCase() : "";
+            if (normRef === "L6" && a.offset === 1 && a.charOffset === 6 && a.limit === 1) {
+              const payload = { ref: "L6", text: "", truncated: true, next: { offset: 2, limit: 1 } };
+              return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+            }
+            if (normRef === "L6" && a.offset === 1 && a.charOffset === 6 && (a.limit === undefined || a.limit === 0)) {
+              const payload = { ref: "L6", text: "rest-of-node", truncated: false };
+              return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+            }
+            if (normRef === "L6") {
+              const payload = { ref: "L6", text: "head-6", truncated: true, next: { offset: 1, charOffset: 6 } };
+              return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+            }
+            const payload = { ref: normRef, text: "other-node", truncated: false };
+            return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+          },
+          getValidationHooks: (name) => ({ exists: name === "acm_read", validateArguments: () => ({ valid: true }) }),
+          getToolSchema: (name) => (name === "acm_read" ? acmSchema : undefined),
+          isOwnFileOverrideActive: () => false,
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const rNarrow = await runner.run({
+        toolCallId: "a15-narrow",
+        assistantEntryId: "a15-1",
+        source: `const a = await acm.read("L6", { maxChars: 6 }); await acm.read(a.ref, { ...a.next, limit: 1 }); return "narrow";`,
+      });
+      expect(rNarrow.ok, rNarrow.text).toBe(true);
+      expect(rNarrow.text).toContain("Effect ledger (retained facts):");
+      expect(rNarrow.text).toContain('"charOffset":6');
+
+      const rZero = await runner.run({
+        toolCallId: "a15-zero",
+        assistantEntryId: "a15-2",
+        source: `const a = await acm.read("L6", { maxChars: 6 }); await acm.read(a.ref, { ...a.next, limit: 0 }); return "zero";`,
+      });
+      expect(rZero.ok, rZero.text).toBe(true);
+      expect(rZero.text).toBe("zero");
+
+      const rOmitted = await runner.run({
+        toolCallId: "a15-omitted",
+        assistantEntryId: "a15-3",
+        source: `const a = await acm.read("L6", { maxChars: 6 }); await acm.read(a.ref, a.next); return "omitted";`,
+      });
+      expect(rOmitted.ok, rOmitted.text).toBe(true);
+      expect(rOmitted.text).toBe("omitted");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

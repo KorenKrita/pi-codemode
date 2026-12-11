@@ -423,7 +423,7 @@ export class CellRunner {
         if (ident.compositeNext) {
           if (!argRec) continue;
           if (ident.targetKey !== extractContinuationTargetKey(toolName, argRec, ident.compositeNext)) continue;
-          if (matchesCompositeNextArgs(argRec, ident.compositeNext)) {
+          if (matchesCompositeNextArgs(toolName, argRec, ident.compositeNext)) {
             matchedIds.add(prevId);
           }
         }
@@ -4795,6 +4795,7 @@ function extractContinuationTargetKey(
 }
 
 function matchesCompositeNextArgs(
+  toolName: string,
   args: Record<string, unknown>,
   compositeNext: Record<string, string | number | boolean>,
 ): boolean {
@@ -4805,6 +4806,10 @@ function matchesCompositeNextArgs(
     } else if (actual !== expected) {
       return false;
     }
+  }
+  if (toolName === "acm_read" && !("limit" in compositeNext)) {
+    const actualLimit = args.limit;
+    if (actualLimit !== undefined && actualLimit !== 0) return false;
   }
   return true;
 }
