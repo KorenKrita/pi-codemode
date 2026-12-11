@@ -167,12 +167,65 @@ describe("Batch CM-1 regressions: runtime & source wrapping", () => {
       const checkPub = await vm.runCell({ source: "typeof shouldNotPublish;" });
       expect(checkPub.value).toBe("undefined");
 
-      // CM-005: unawaited host call marks VM non-quiescent and blocks exportSnapshot
+      // CM-005: unawaited host call marks VM non-quiescent and blocks exportSnapshot immediately after that cell
       const unawaited = await vm.runCell({ source: "const later = sleep(500); 99;" });
       expect(unawaited.ok).toBe(true);
       expect(unawaited.hasUnsettledHostCalls).toBe(true);
       await expect(vm.exportSnapshot()).rejects.toThrow(/unsettled host calls/i);
+
+      // Late host reply from the abandoned call must be ignored and a subsequent clean cell must resume snapshotting
       (pendingHostResolve as (() => void) | null)?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const cleanAfterUnawaited = await vm.runCell({ source: "const recoveredAfterUnawaited = 321; recoveredAfterUnawaited;" });
+      expect(cleanAfterUnawaited.ok).toBe(true);
+      expect(cleanAfterUnawaited.hasUnsettledHostCalls).toBeUndefined();
+      const snapAfterClean = await vm.exportSnapshot();
+      expect(snapAfterClean.snapshotBase64.length).toBeGreaterThan(0);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("unsettled host calls from Promise.all fail-fast do not permanently lock out snapshots", async () => {
+    let releaseSlow: (() => void) | null = null;
+    const vm = new VmClient({
+      bridge: async (op, args) => {
+        if (op === "sleep") {
+          const ms = Number(args[0] ?? 0);
+          if (ms === 1) throw new Error("fast fail");
+          return await new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    try {
+      await vm.ensureStarted();
+      const failed = await vm.runCell({
+        source: "await Promise.all([sleep(1), sleep(999)]);",
+      });
+      expect(failed.ok).toBe(false);
+      expect(failed.hasUnsettledHostCalls).toBe(true);
+      await expect(vm.exportSnapshot()).rejects.toThrow(/unsettled host calls/i);
+
+      // Even before the slow host call resolves, a subsequent clean cell resets quiescence and snapshots succeed.
+      const clean = await vm.runCell({ source: "const afterFailFast = 77; afterFailFast;" });
+      expect(clean.ok).toBe(true);
+      expect(clean.value).toBe(77);
+      expect(clean.hasUnsettledHostCalls).toBeUndefined();
+      const snap = await vm.exportSnapshot();
+      expect(snap.snapshotBase64.length).toBeGreaterThan(0);
+
+      // Late resolution of the abandoned slow call must not corrupt the VM or block further snapshots.
+      (releaseSlow as (() => void) | null)?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const next = await vm.runCell({ source: "afterFailFast + 1;" });
+      expect(next.ok).toBe(true);
+      expect(next.value).toBe(78);
+      expect(next.hasUnsettledHostCalls).toBeUndefined();
+      const snap2 = await vm.exportSnapshot();
+      expect(snap2.snapshotBase64.length).toBeGreaterThan(0);
     } finally {
       await vm.dispose();
     }

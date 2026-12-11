@@ -223,7 +223,7 @@ interface ActiveCell {
 let activeCell: ActiveCell | null = null;
 let nextCallSeq = 1;
 let nextCellSeq = 1;
-let hasUnsettledHostPromises = false;
+let lastCellHadUnsettledHostCalls = false;
 let activeTerminalCallKeys = new Set<string>(["keep_save"]);
 let activeTerminalToolNames = new Set<string>();
 
@@ -972,7 +972,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   if (cell.pumpFatalError !== null) {
     cell.settled = true;
     activeCell = null;
-    if (cell.pendingCalls.size > 0) hasUnsettledHostPromises = true;
+    lastCellHadUnsettledHostCalls = cell.pendingCalls.size > 0;
     clearPendingCellHandles(cell);
     Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
     Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
@@ -993,7 +993,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
-      ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+      ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
       ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
     });
     return;
@@ -1004,7 +1004,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   if (cell.interruptTriggered || isCellCancelled(cell) || reason !== INTERRUPT_NONE) {
     cell.settled = true;
     activeCell = null;
-    if (cell.pendingCalls.size > 0) hasUnsettledHostPromises = true;
+    lastCellHadUnsettledHostCalls = cell.pendingCalls.size > 0;
     clearPendingCellHandles(cell);
     Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
     Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
@@ -1025,7 +1025,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
-      ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+      ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
       ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
     });
     return;
@@ -1045,10 +1045,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
 
   cell.settled = true;
   activeCell = null;
-  const hadUnsettledHostCalls = cell.pendingCalls.size > 0;
-  if (hadUnsettledHostCalls) {
-    hasUnsettledHostPromises = true;
-  }
+  lastCellHadUnsettledHostCalls = cell.pendingCalls.size > 0;
 
   // Safe to resolve synchronously because state !== 0 (does not enter promiseWaiters).
   const settled = await targetVm.resolvePromise(cell.promiseHandle);
@@ -1097,7 +1094,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: false,
       sealed: false,
-      ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+      ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
       ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
       ...(implicitTail ? { implicitBarrierTailReturn: true } : {}),
       ...(hasPostBarrierState ? { hasPostBarrierState: true } : {}),
@@ -1163,7 +1160,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       vmDisposed: false,
       exitedEarly: true,
       sealed: false,
-      ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+      ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
       ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
       ...(hasPostBarrierState ? { hasPostBarrierState: true } : {}),
       ...(returnUpstreamTruncated !== undefined ? { returnUpstreamTruncated } : {}),
@@ -1190,7 +1187,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     vmDisposed: false,
     exitedEarly: false,
     sealed: false,
-    ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+    ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
     ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
   });
 }
@@ -1265,7 +1262,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           preludeHash: PRELUDE_HASH,
         };
 
-        hasUnsettledHostPromises = false;
+        lastCellHadUnsettledHostCalls = false;
         prevCellHadRawBlocks = false;
         const memoryStats = sampleMemoryStatsTracked(vm);
         respond(cmd.reqId, true, {
@@ -1299,11 +1296,12 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             vmDisposed: false,
             exitedEarly: false,
             sealed: false,
-            ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+            ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
           });
           return;
         }
 
+        lastCellHadUnsettledHostCalls = false;
         Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
         if (cmd.cellSeq === undefined || Atomics.load(ctrl, CTRL_CANCEL_SEQ_SLOT) !== cmd.cellSeq) {
           Atomics.store(ctrl, CTRL_CANCEL_SLOT, 0);
@@ -1351,7 +1349,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           }
           cell.settled = true;
           activeCell = null;
-          if (cell.pendingCalls.size > 0) hasUnsettledHostPromises = true;
+          lastCellHadUnsettledHostCalls = cell.pendingCalls.size > 0;
           clearPendingCellHandles(cell);
           const discardedBindings = collectDiscardedBindings(vm, cell.declaredNames);
           safeDeletePublish(vm);
@@ -1383,7 +1381,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             vmDisposed: false,
             exitedEarly: false,
             sealed: false,
-            ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+            ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
           });
           return;
         }
@@ -1411,6 +1409,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           Atomics.store(ctrl, CTRL_SEAL_SLOT, 0);
           cell.settled = true;
           activeCell = null;
+          lastCellHadUnsettledHostCalls = cell.pendingCalls.size > 0;
           clearPendingCellHandles(cell);
           const discardedBindings = collectDiscardedBindings(vm, cell.declaredNames);
           safeDeletePublish(vm);
@@ -1428,7 +1427,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             vmDisposed: false,
             exitedEarly: false,
             sealed: false,
-            ...(hasUnsettledHostPromises ? { hasUnsettledHostCalls: true } : {}),
+            ...(lastCellHadUnsettledHostCalls ? { hasUnsettledHostCalls: true } : {}),
             ...(cell.barrierOutputIndex !== undefined ? { barrierOutputIndex: cell.barrierOutputIndex } : {}),
           });
           return;
@@ -1705,7 +1704,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
       case "export_snapshot": {
         if (!vm) throw new Error("VM not initialized");
         if (activeCell) throw new Error("Refusing snapshot: VM is not quiescent (cell active)");
-        if (hasUnsettledHostPromises) {
+        if (lastCellHadUnsettledHostCalls) {
           throw new Error("Refusing snapshot: VM is not quiescent (unsettled host calls)");
         }
         if (vm._getExports().qjs_is_job_pending()) {
@@ -1924,7 +1923,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           lastSampledMemoryStats = finalStats;
           lastSampledVars = nextVars;
           guestDirtySinceLastSample = false;
-          hasUnsettledHostPromises = false;
+          lastCellHadUnsettledHostCalls = false;
           prevCellHadRawBlocks = false;
           oldVm.dispose();
           if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
@@ -1986,7 +1985,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           preludeHash: PRELUDE_HASH,
         };
         // Restored snapshot may still hold currentRaw from the last committed cell; force clearing on the next cell.
-        hasUnsettledHostPromises = false;
+        lastCellHadUnsettledHostCalls = false;
         prevCellHadRawBlocks = true;
         const memoryStats = sampleMemoryStatsTracked(vm);
         respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVarsSafe(vm) ?? [], meta: readMetaSafe(vm) });
