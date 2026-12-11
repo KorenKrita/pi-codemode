@@ -22,29 +22,60 @@ function isFffBracketNotice(trimmed: string, nextLine?: string): boolean {
   );
 }
 
-export function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => string): string {
+export function rebaseExternalFffGrepText(raw: string, rebase: (resultPath: string) => string | null): string {
   const lines = raw.split(/\r?\n/);
-  let currentFile = "";
-  const out = lines.map((line, idx) => {
+  let currentFile: string | null = "";
+  let keptHitOrHeader = false;
+  let hasNoticeOrCursor = false;
+  const out: string[] = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
     const trimmed = line.trim();
-    if (!trimmed || trimmed === "No matches found") return line;
+    if (!trimmed) {
+      if (out.length > 0 && out[out.length - 1] !== "") out.push(line);
+      continue;
+    }
+    if (trimmed === "No matches found") {
+      out.push(line);
+      continue;
+    }
     if (
       !isFffHitOrContextLine(lines[idx + 1]) &&
       /^(?:\[)?(?:No exact matches|Maybe you meant|Fuzzy fallback|0 exact matches)/i.test(trimmed)
     ) {
       currentFile = "";
-      return line;
+      hasNoticeOrCursor = true;
+      out.push(line);
+      continue;
     }
-    if (/^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.test(trimmed)) return line;
+    if (/^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/.test(trimmed)) {
+      hasNoticeOrCursor = true;
+      out.push(line);
+      continue;
+    }
     if (isFffBracketNotice(trimmed, lines[idx + 1])) {
       if (/no exact matches|fuzzy|maybe you meant|suggestion/i.test(trimmed)) currentFile = "";
-      return line;
+      hasNoticeOrCursor = true;
+      out.push(line);
+      continue;
     }
-    if (currentFile && isFffHitOrContextLine(line)) return line;
+    if (isFffHitOrContextLine(line)) {
+      if (currentFile === null) continue;
+      if (currentFile) {
+        keptHitOrHeader = true;
+        out.push(line);
+        continue;
+      }
+    }
     const rebased = rebase(line);
     currentFile = rebased;
-    return rebased;
-  });
+    if (rebased !== null) {
+      keptHitOrHeader = true;
+      out.push(rebased);
+    }
+  }
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  if (!keptHitOrHeader && !hasNoticeOrCursor) return "No matches found";
   return out.join("\n");
 }
 

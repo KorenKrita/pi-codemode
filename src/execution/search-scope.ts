@@ -31,7 +31,7 @@ export function stripFffAnnotation(path: string): string {
 
 // FFF does not expose the auxiliary root. It may reuse any previously indexed
 // ancestor of its requested root; test full relative paths, never basenames.
-export function externalFffScope(path: unknown, cwd: string): ((resultPath: string) => string) | undefined {
+export function externalFffScope(path: unknown, cwd: string): ((resultPath: string) => string | null) | undefined {
   if (typeof path !== "string") return undefined;
   const routed = expandHomePath(path.trim());
   if (!isAbsolute(routed) && routed !== ".." && !routed.startsWith(`..${sep}`)) return undefined;
@@ -52,14 +52,15 @@ export function externalFffScope(path: unknown, cwd: string): ((resultPath: stri
       if (!name || name.split(sep).includes("..")) continue;
       for (let base = root; ; base = dirname(base)) {
         const candidate = resolve(base, name);
-        if (stat(candidate)?.isFile()) candidates.add(candidate);
+        if (contains(candidate) && stat(candidate)?.isFile()) candidates.add(candidate);
         if (isAbsolute(name) || base === dirname(base)) break;
       }
     }
-    const [candidate] = candidates;
-    if (candidates.size !== 1 || !contains(candidate!)) {
+    if (candidates.size === 0) return null;
+    if (candidates.size > 1) {
       throw new Error(`Cannot unambiguously resolve FFF result ${JSON.stringify(resultPath)} in ${JSON.stringify(path)}`);
     }
+    const [candidate] = candidates;
     return candidate!;
   };
 }

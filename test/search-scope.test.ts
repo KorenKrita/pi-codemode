@@ -321,13 +321,79 @@ test("external find preserves notices and does not guess across possible auxilia
       expect(value(await f.cell(`await ${helper}({path:${scope}, structured:false})`))).toBe(`${file}\n\n${notice}`);
       expect(value(await f.cell(`await ${helper}.paths({path:${scope}})`))).toEqual([file]);
     }
+    // Ancestor files outside scope (e.g. ~/.DS_Store or parent AGENTS.md) must not cause false ambiguity
     await writeFile(join(f.external, "..", "example space.txt"), "different\n");
-    const found = await f.cell(`await find.paths({path:${scope}})`);
-    expect(found.ok).toBe(false);
-    expect(found.text).toContain("Cannot unambiguously resolve FFF result");
+    expect(value(await f.cell(`await find.paths({path:${scope}})`))).toEqual([file]);
     f.reply = (name) => name === "grep" ? fff("example space.txt\n 1: needle") : undefined;
-    expect((await f.cell(`await grep("needle", {path:${scope},structured:true})`)).text).toContain("Cannot unambiguously resolve FFF result");
-    expect(f.calls.some((c) => c.name === "read")).toBe(false);
+    expect(value(await f.cell(`await grep("needle", {path:${scope},structured:true})`))).toEqual({
+      matches: [{ file, line: 1, text: "needle" }],
+      truncated: false,
+    });
+
+    // Genuine within-scope ambiguity (e.g. nested same-named dir sub/dup.txt vs sub/sub/dup.txt) must still throw
+    const subDir = join(f.external, "sub");
+    await mkdir(join(subDir, "sub"), { recursive: true });
+    await writeFile(join(subDir, "dup.txt"), "outer\n");
+    await writeFile(join(subDir, "sub", "dup.txt"), "inner\n");
+    const subScope = JSON.stringify(`${subDir}/**`);
+    f.reply = (name) => name === "find" ? fff("sub/dup.txt") : name === "grep" ? fff("sub/dup.txt\n 1: outer") : undefined;
+    const ambigFind = await f.cell(`await find.paths({path:${subScope}})`);
+    expect(ambigFind.ok).toBe(false);
+    expect(ambigFind.text).toContain("Cannot unambiguously resolve FFF result");
+    const ambigGrep = await f.cell(`await grep("outer", {path:${subScope},structured:true})`);
+    expect(ambigGrep.ok).toBe(false);
+    expect(ambigGrep.text).toContain("Cannot unambiguously resolve FFF result");
+  });
+});
+
+test("external FFF find and grep silently filter out-of-scope sibling and deeper glob hits", async () => {
+  await fixture(async (f) => {
+    const siblingDir = join(f.external, "..", "sibling-repo");
+    await mkdir(siblingDir, { recursive: true });
+    await writeFile(join(siblingDir, "outside.ts"), "needle outside\n");
+    await mkdir(join(f.external, "nested"), { recursive: true });
+    const topFile = join(f.external, "top.ts");
+    const deepFile = join(f.external, "nested", "deep.ts");
+    await writeFile(topFile, "  needle top\n");
+    await writeFile(deepFile, "  needle deep\n");
+
+    // 1. Out-of-scope sibling returned alongside an in-scope file (ancestor index reuse)
+    f.reply = (name) => name === "find"
+      ? fff("sibling-repo/outside.ts\ntop.ts")
+      : name === "grep"
+        ? fff("sibling-repo/outside.ts\n 1: needle outside\n\ntop.ts\n 1: needle top")
+        : undefined;
+    expect(value(await f.cell(`await find.paths({path:${JSON.stringify(f.external)}})`))).toEqual([topFile]);
+    expect(value(await f.cell(`await find({path:${JSON.stringify(f.external)}, structured:false})`))).toBe(topFile);
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:true})`))).toEqual({
+      matches: [{ file: topFile, line: 1, text: "  needle top" }],
+      truncated: false,
+    });
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:false})`))).toBe(`${topFile}\n 1: needle top`);
+
+    // 2. Single-level glob (dir/*) filters out deeper recursive hits returned by FFF instead of throwing
+    const shallowGlob = JSON.stringify(`${f.external}/*`);
+    f.reply = (name) => name === "find"
+      ? fff("nested/deep.ts\ntop.ts")
+      : name === "grep"
+        ? fff("nested/deep.ts\n 1: needle deep\n\ntop.ts\n 1: needle top")
+        : undefined;
+    expect(value(await f.cell(`await find.paths({path:${shallowGlob}})`))).toEqual([topFile]);
+    expect(value(await f.cell(`await grep("needle", {path:${shallowGlob}, structured:true})`))).toEqual({
+      matches: [{ file: topFile, line: 1, text: "  needle top" }],
+      truncated: false,
+    });
+
+    // 3. All hits out of scope yields empty results / "No matches found" cleanly
+    f.reply = (name) => name === "find"
+      ? fff("sibling-repo/outside.ts")
+      : name === "grep"
+        ? fff("sibling-repo/outside.ts\n 1: needle outside")
+        : undefined;
+    expect(value(await f.cell(`await find({path:${JSON.stringify(f.external)}})`))).toEqual({ paths: [], truncated: false });
+    expect(value(await f.cell(`await find({path:${JSON.stringify(f.external)}, structured:false})`))).toBe("No files found matching pattern");
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:true})`))).toEqual({ matches: [], truncated: false });
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:false})`))).toBe("No matches found");
   });
 });
 

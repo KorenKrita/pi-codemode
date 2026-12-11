@@ -1554,17 +1554,42 @@ export class CellRunner {
         const count = outcome.details?.totalMatched;
         if (typeof count === "number" && count > 0) {
           const file = scoped ? scoped(FIND_NO_MATCH) : FIND_NO_MATCH;
+          if (file === null) {
+            if (wantStructured) return parseStructuredFindOutput(outcome.text, includeRaw, outcome.details, []);
+            return wantPaths ? [] : FIND_NO_MATCH;
+          }
           if (wantStructured) return parseStructuredFindOutput(file, includeRaw, outcome.details, [file]);
           return wantPaths ? [file] : file;
         }
         if (wantStructured) return parseStructuredFindOutput(outcome.text, includeRaw, outcome.details, []);
         return wantPaths ? [] : outcome.text;
       }
-      const rebased = !scoped
-        ? outcome.text
-        : outcome.text.split(/\r?\n/).map((line) =>
-            !line || /^\[(?:\d+ more match|Query ")/.test(line) ? line : scoped(line)
-          ).join("\n");
+      let rebased: string;
+      if (!scoped) {
+        rebased = outcome.text;
+      } else {
+        const outLines: string[] = [];
+        let keptPath = false;
+        let hasNotice = false;
+        for (const line of outcome.text.split(/\r?\n/)) {
+          if (!line) {
+            if (outLines.length > 0 && outLines[outLines.length - 1] !== "") outLines.push(line);
+            continue;
+          }
+          if (/^\[(?:\d+ more match|Query ")/.test(line)) {
+            hasNotice = true;
+            outLines.push(line);
+            continue;
+          }
+          const resolved = scoped(line);
+          if (resolved !== null) {
+            keptPath = true;
+            outLines.push(resolved);
+          }
+        }
+        while (outLines.length > 0 && outLines[outLines.length - 1] === "") outLines.pop();
+        rebased = !keptPath && !hasNotice ? FIND_NO_MATCH : outLines.join("\n");
+      }
       // External paths are already uniquely resolved by externalFffScope; cwd paths check disk before stripping annotations.
       const lineResolver = scoped ? undefined : resolveCwdFffFindLine;
       if (wantStructured) return parseStructuredFindOutput(rebased, includeRaw, outcome.details, undefined, lineResolver);
@@ -3184,7 +3209,22 @@ export class CellRunner {
             }
           }
           if (parsed && external) {
-            for (const match of [...parsed.matches, ...(parsed.suggestions ?? [])]) match.file = external(match.file);
+            const rebaseList = <T extends { file: string }>(items: T[]): T[] => {
+              const kept: T[] = [];
+              for (const item of items) {
+                const resolved = external(item.file);
+                if (resolved !== null) {
+                  item.file = resolved;
+                  kept.push(item);
+                }
+              }
+              return kept;
+            };
+            parsed.matches = rebaseList(parsed.matches);
+            if (parsed.suggestions) {
+              parsed.suggestions = rebaseList(parsed.suggestions);
+              if (parsed.suggestions.length === 0) delete parsed.suggestions;
+            }
           }
           if (parsed && bridgedGlob && requestedGlob && !external) {
             const globRe = compileGlobPattern(bridgedEffectiveGlob ?? requestedGlob);
