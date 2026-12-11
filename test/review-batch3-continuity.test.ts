@@ -1395,4 +1395,87 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       await ctrl.shutdown();
     }
   });
+
+  test("CM-031: dynamic toolAdapters namespace replaces stale kept-helper getter on reload while keeping fixed globals locked", async () => {
+    const dir = makeTmp("cm3-cm031-");
+    const entries: any[] = [];
+    const makePi = () =>
+      ({
+        appendEntry: (customType: string, data: unknown) => {
+          entries.push({ id: `e-${entries.length + 1}`, type: "custom", customType, data });
+        },
+        sendMessage: () => {},
+        getAllTools: () => [],
+      }) as unknown as ExtensionAPI;
+
+    const makeCtx = (withHandbookTool: boolean): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: withHandbookTool
+          ? [
+              {
+                name: "handbook_read",
+                description: "Read handbook",
+                parameters: { type: "object", properties: { topic: { type: "string" } } },
+              },
+            ]
+          : [],
+        executeTool: async (name: string, args: any) => {
+          if (name === "handbook_read") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: `handbook:${args?.topic ?? "default"}` }] },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } };
+        },
+        sessionManager: {
+          getSessionId: () => "sess-cm031",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const keyStore = makeKeyStore();
+    const cfg1 = resolveCodemodeConfig({
+      codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const ctrl1 = new SessionController(makePi(), cfg1, { keyStore });
+    try {
+      const rKeep = await ctrl1.executeCodemodeCall(
+        "k1",
+        `await keep("handbook", () => "old-user-helper");\nreturn handbook();`,
+        undefined,
+        makeCtx(false),
+      );
+      expect(rKeep.ok, rKeep.text).toBe(true);
+      expect(rKeep.cellExec?.value).toBe("old-user-helper");
+    } finally {
+      await ctrl1.shutdown();
+    }
+
+    const cfg2 = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [{ tool: "handbook_read", namespace: "handbook", method: "read", kind: "direct" }],
+      },
+    });
+    const ctrl2 = new SessionController(makePi(), cfg2, { keyStore });
+    try {
+      const rCall = await ctrl2.executeCodemodeCall(
+        "k2",
+        `return [typeof handbook, typeof handbook.read, await handbook.read({ topic: "intro" })];`,
+        undefined,
+        makeCtx(true),
+      );
+      expect(rCall.ok, rCall.text).toBe(true);
+      expect(rCall.cellExec?.value).toEqual(["object", "function", "handbook:intro"]);
+    } finally {
+      await ctrl2.shutdown();
+    }
+  });
 });

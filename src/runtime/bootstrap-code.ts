@@ -2867,9 +2867,8 @@ export const PRELUDE_SOURCE = `
         }
       }
       for (const [name, sig] of desired) {
-        if (Object.hasOwn(meta, name)) {
-          delete ns[name];
-          delete meta[name];
+        if (Object.hasOwn(meta, name) || Object.hasOwn(keptGlobals, name)) {
+          globalThis.__cm_delete(name);
         }
         if (dynamicAdapterGlobals.get(name) === sig) continue;
         if (Object.hasOwn(globalThis, name)) continue;
