@@ -128,6 +128,22 @@ export type TelemetryEvent =
       degradationKind?: "memory" | "checkpoint";
       viewChars: number;
       viewText: string;
+    }
+  | {
+      event: "model_helper";
+      helper: "classify" | "llm";
+      provider: string;
+      model: string;
+      ok: boolean;
+      errorCode?: string;
+      retried?: boolean;
+      elapsedMs: number;
+      questionCount?: number;
+      imageCount?: number;
+      wantJson?: boolean;
+      hasSchema?: boolean;
+      inputChars?: number;
+      usage?: { input: number; output: number; totalTokens: number };
     };
 
 const TELEMETRY_SCHEMA_VERSION = 1;
@@ -198,6 +214,13 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
       return {
         ...ev,
         viewText: sanitizeString(ev.viewText, cap(2_000)),
+      };
+    case "model_helper":
+      return {
+        ...ev,
+        provider: sanitizeString(ev.provider, cap(80)),
+        model: sanitizeString(ev.model, cap(120)),
+        ...(ev.errorCode !== undefined ? { errorCode: sanitizeString(ev.errorCode, cap(64)) } : {}),
       };
   }
 }

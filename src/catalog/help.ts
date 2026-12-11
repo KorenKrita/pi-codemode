@@ -1,5 +1,5 @@
 import { HOST_GLOBAL_NAMES } from "../source/index.ts";
-import { compactFirstSentence, isDiscoverableExposure, namespaceName, scriptToolName, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
+import { compactFirstSentence, isDiscoverableExposure, namespaceName, scriptToolName, type HelperAvailability, type LoadoutToolInfo, type PrepareLoadoutInput } from "./loadout.ts";
 import { inferMcpNamespace, resolveMcpServerTools } from "./mcp-resolver.ts";
 import { formatJsonSchemaAsTs } from "./schema-ts.ts";
 import { DEFAULT_TOOL_ADAPTERS, adapterCallKey, findAdapterByCallKey, findAdapterByGlobal, findAdapterByTool, findExactAdapterByTool, type ToolAdapterSpec } from "./tool-adapters.ts";
@@ -16,6 +16,7 @@ export interface CatalogSnapshot extends Pick<PrepareLoadoutInput, "callable">,
   Partial<Pick<PrepareLoadoutInput, "getNamespace" | "getPromptGuidelines" | "getExposure">> {
   keptHelpers?: readonly KeptHelperInfo[];
   toolAdapters?: readonly ToolAdapterSpec[];
+  helpers?: HelperAvailability;
 }
 
 export interface SearchToolsOptions {
@@ -108,7 +109,14 @@ const GLOBALS = {
     'await page(id: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean; charOffset?: number; maxChars?: number; grep?: string; regex?: boolean; literal?: boolean; ignoreCase?: boolean; caseSensitive?: boolean; json?: boolean }): Promise<{ id, ref, label, totalLines, chars, offset?, returnedLines?, totalChars?, charOffset?, returnedChars?, truncated, next?, hint?, truncatedUpstream?, text? | json? | matches? }>',
     'Read a session-scoped L2 paged output (@pN or "pN"). Defaults: offset=1 (1-based line), limit=200 lines (max 2000), charOffset=0 (0-based char within slice), maxChars=16000 (0 = cap 100000); truncated text reads include `next` continuation params and a search-first `hint` (omitted when untruncated). grep mode searches lines (default literal, case-insensitive; limit=50, max 200; truncated includes `hint` without a `next` cursor); json: true parses full page as JSON. See also page.put(), page.list(), page.pin().',
   ],
-  models: ["models.classify(args); models.generateImages(args)", "Classify inputs or generate images."],
+  classify: [
+    'await classify({ state: Record<string, unknown>, questions: Record<string, ChoiceQuestion | ScoreQuestion | BoolQuestion>, images?: Array<{ data: string; mimeType: "image/png" | "image/jpeg"; type?: "image" }> }, { timeoutMs?: number }?): Promise<Record<string, ClassifierAnswer>>',
+    'Run the preset System One classifier over structured state (and optional PNG/JPEG images from read(p, { attach: false, includeData: true }).images). Returns flattened answers map directly; throws structured INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / CLASSIFY_ERROR on failure. Also tolerates positional classify(state, questions, opts?).',
+  ],
+  llm: [
+    "await llm(prompt: string, opts?: { system?: string; input?: unknown; json?: boolean; schema?: Record<string, unknown>; images?: Array<{ data: string; mimeType: string; type?: 'image' }>; timeoutMs?: number }): Promise<string | unknown>",
+    "Stateless single-turn preset fast model call (queued concurrency; no tools; uses the configured model's maxTokens). Serializes and fences `input` inside <input_data> as untrusted data. `json: true` parses JSON; `schema` validates strictly against JSON Schema; both do 1 corrective retry. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR. Also tolerates single-object llm({ prompt, ...opts }).",
+  ],
   modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
 
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
@@ -134,8 +142,7 @@ const SUBHELPERS = {
   "page.put": ["await page.put(val: unknown, label?: string): Promise<{ id, ref, label, chars, preview, pinned, truncatedUpstream? }>", "Store a string or JSON-serializable value in the session L2 page store and return its PageMeta handle (@pN)."],
   "page.list": ["await page.list(): Promise<Array<{ id, ref, label, chars, preview, pinned, truncatedUpstream? }>>", "List visible session L2 pages on the active branch (including pinned and handed-off pages)."],
   "page.pin": ["await page.pin(id: string, pinned?: boolean): Promise<{ id, ref, label, chars, preview, pinned, truncatedUpstream? }>", "Pin (default true) or unpin a session L2 page so it stays visible across branches."],
-  "models.classify": ["models.classify(args: Record<string, unknown>)", "Classify an input (calls backing models_classify tool when registered)."],
-  "models.generateImages": ["models.generateImages(args: Record<string, unknown>)", "Generate images (calls backing models_generate_images tool when registered)."],
+
   "read.json": ["read.json(path: string)", "Read and parse JSON."],
   "read.lines": ["read.lines(path: string, startLine?: number, endLine?: number) | read.lines(path: string, opts?: { offset?: number; limit?: number; lineNumbers?: boolean })", "Read text and split it into lines (1-based inclusive range for startLine/endLine, or 1-based offset + count for { offset, limit }; lineNumbers: true formats \"N: …\" and strips leading UTF-8 BOM on line 1)."],
 
@@ -1203,7 +1210,12 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot, opts?
           .filter((name): name is string => Boolean(name)),
       ),
     ];
-    const controlGlobals = [...activeAdapterGlobals, "sleep", "exit", "models", "_"];
+    const controlGlobals = [...activeAdapterGlobals, "sleep", "exit", "_"];
+    const aiGlobals = [
+      ...(snapshot.helpers?.classify !== false ? ["classify"] : []),
+      ...(snapshot.helpers?.llm !== false ? ["llm"] : []),
+    ];
+    const aiSegment = aiGlobals.length > 0 ? ` | ai: ${aiGlobals.join(", ")}` : "";
     const directAliasNote =
       directExternalGlobals.length > 0
         ? `; ${directExternalGlobals.join("/")} ${directExternalGlobals.length === 1 ? "is also a global" : "are also globals"}`
@@ -1222,8 +1234,8 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot, opts?
         return scriptName ?? call;
       });
     return [
-      `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("models")`,
-      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, page/page.put/page.list/page.pin, personal | output: text, image, console, preview, table, diff | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
+      `Topics: ${Object.keys(TOPICS).join(", ")}, shell (alias of jobs) — call help("<topic>") or help("<global>") for signatures & examples, e.g. help("exit"), help("$.raw"), help("classify")`,
+      `Globals — files: read/read.json/read.lines/read.hex, write/write.json/write.bytes/write.base64, edit, modify, undo/undo.list, trash, raw${searchSegment} | shell: $, $.raw, jobs, job | state: vars, forget/forget.all, keep/keep.save, store/store.delete/store.keys/store.clear, load, page/page.put/page.list/page.pin, personal | output: text, image, console, preview, table, diff${aiSegment} | discovery: help, searchTools, describeTool, describeNamespace, tools, mcp, ALL_TOOLS | control: ${controlGlobals.join(", ")}`,
       `External tools: ${externalTools.join(", ") || "none"} (call via tools.<name>(...)${directAliasNote})`,
       `MCP namespaces: ${namespaces.map((ns) => `${scriptToolName(ns)} (${nsCounts.get(ns)})`).join(", ") || "none"}`,
       mcpToolsLine,
@@ -1275,6 +1287,12 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot, opts?
   if (topic === "ffind" && !liveNames.has("ffind") && !liveNames.has("find")) {
     return 'ffind is not available in this environment (backing tool "ffind"/"find" is not registered). Use $ instead.';
   }
+  if (topic === "classify" && snapshot.helpers?.classify === false) {
+    return "classify is not available in this environment (disabled in config or configured classifier model/credentials unavailable).";
+  }
+  if (topic === "llm" && snapshot.helpers?.llm === false) {
+    return "llm is not available in this environment (disabled in config or configured model/credentials unavailable).";
+  }
   const defaultAdapterGlobalNames = new Set(DEFAULT_TOOL_ADAPTERS.flatMap((a) => (a.global ? [a.global] : [])));
   if (nsSection) {
     return nsSection;
@@ -1318,10 +1336,7 @@ export function help(topic: string | undefined, snapshot: CatalogSnapshot, opts?
       return toolDoc(docTool, snapshot);
     }
   } else if (!defaultAdapterGlobalNames.has(topic)) {
-    if (topic === "models.classify" || topic === "models.generateImages") {
-      const backing = toolByName(topic === "models.classify" ? "models_classify" : "models_generate_images", snapshot);
-      if (backing) return toolDoc(backing, snapshot);
-    }
+
     const global = globalDocs.get(topic);
     if (global) return withGuidelines(global.join("\n"), snapshot.getPromptGuidelines?.(topic));
   }

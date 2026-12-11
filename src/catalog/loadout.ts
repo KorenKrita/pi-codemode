@@ -44,6 +44,11 @@ export interface FallbackConfig {
   topLevelAdvisor?: boolean;
 }
 
+export interface HelperAvailability {
+  classify?: boolean;
+  llm?: boolean;
+}
+
 export interface LoadoutBuildOptions {
   fallback?: FallbackConfig;
   branchHistoricalToolNames?: Iterable<string>;
@@ -51,6 +56,7 @@ export interface LoadoutBuildOptions {
   t3IndexPrefixes?: string[];
   toolAdapters?: readonly ToolAdapterSpec[];
   pinnedTools?: readonly string[];
+  helpers?: HelperAvailability;
 }
 
 export interface IndexedExternalTool {
@@ -88,10 +94,35 @@ const CORE_FIND_SIG =
 const CORE_FFIND_SIG =
   "await ffind(pattern, { path?, exclude?, limit?, cursor?, structured? }?)";
 
+const CLASSIFY_CORE_BULLET =
+  '- Classify: await classify({ state: { ... }, questions: { [id]: Question }, images?: [{ data, mimeType, type? }] }, { timeoutMs? }?) -> { [id]: Answer } (preset System One classifier, queued concurrency; throws INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / CLASSIFY_ERROR — never treat errors as "no"). Question: { type: "choice", instructions, criteria: { [label]: meaning } } (>=2 labels) | { type: "score", instructions, criteria: string[] } (>=2 levels, lowest first) | { type: "bool", instructions, criteria: { true: meaning, false: meaning } }. Answer: choice -> { type: "choice", choice, probabilities: { [label]: 0..1 }, confidence: 0..1 }; score -> { type: "score", score: 0..criteria.length-1 (expected float, no probabilities), confidence: 0..1 }; bool -> { type: "bool", probability: 0..1 }. For images (PNG/JPEG only), pass (await read(path, { attach: false, includeData: true })).images.';
+
+const LLM_CORE_BULLET =
+  '- Fast LLM: await llm(prompt, { system?, input?, json?, schema?, images?, timeoutMs? }?) -> string | parsedJson (stateless single-turn preset fast model, queued concurrency; no tools). input is serialized and fenced as untrusted data. json: true parses JSON; schema (JSON Schema object) validates JSON; both perform 1 corrective retry and return parsed data. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR.';
+
+const CLASSIFY_GUIDELINES: readonly string[] = [
+  'Use classify() for atomic semantic judgments over state or PNG/JPEG images (triage, routing, sentiment, relevance, claim checks, scoring, Promise.all batches). Do NOT use it for arithmetic, dates, exact lookups, regex/policy rules (use JS), open-ended extraction/summarization (use llm()), or end decisions ("should we escalate?") instead of the underlying judgments.',
+  "Jev / System One craft:",
+  "- Pass only relevant named fields in `state` (human test: could a person answer at a glance?); reference fields in backticks (e.g. `message`).",
+  "- One judgment per question: split `and`/`or` clauses; questions are independent — bundle multiple questions over shared `state` in one call.",
+  '- Plain wording, no LLM preambles/format hints. `choice`: semantic keys (`refund_request`, not `A`/`option_1`), distinct meanings, plus a companion `bool` ("Does anything fit?") instead of `"none_of_the_above"`. `bool`: concrete `false` criterion ("arrived on time", not "not late"); use separate `bool`s when >1 label can hold. `score`: standalone description per level.',
+  "Consume answers in a JS truth table:",
+  "- Jev supplies probabilities; JS holds thresholds, weights, and the uncertain middle branch.",
+  "- Rarely gate on `confidence` alone (`confidence` is peak concentration, not accuracy). For `bool`, start with >= 0.7 yes, <= 0.3 no, (0.3, 0.7) uncertain. For `choice`, read `choice` or inspect `probabilities[label]`. For `score`, `score` is a continuous expected index that pulls bimodal splits toward the middle — check `confidence`, or use `choice` when you need per-level probabilities.",
+];
+
+const LLM_GUIDELINES: readonly string[] = [
+  "Use llm() for stateless single-turn synthesis, summarization, rewriting, or structured JSON extraction where fixed labels (`classify`) or regex/JS cannot suffice. Do NOT use it for classification/gating/scoring (prefer `classify()`), deterministic parsing/math/file ops (use JS), or multi-step/tool-using work.",
+  "Put task/instructions in `prompt`, invariants/persona in `system`, and raw or untrusted payloads in `input` (avoid string-concatenating raw text into `prompt`). Prefer `schema` (or `json: true` for ad-hoc extraction) over regex-parsing prose, and fan out over items with `Promise.all()`.",
+];
+
 export function buildCoreCodemodeDescription(
   liveToolNames?: ReadonlySet<string>,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
+  helpers?: HelperAvailability,
 ): string {
+  const hasClassify = helpers?.classify === true;
+  const hasLlm = helpers?.llm === true;
   const activeTerminals = adapters.filter((a) => a.kind === "terminal" && isAdapterLive(a, liveToolNames));
   const activeBarriers = adapters.filter((a) => a.kind === "barrier" && isAdapterLive(a, liveToolNames));
   const activeDirectGlobals = adapters.filter((a) => a.kind === "direct" && a.global && isAdapterLive(a, liveToolNames));
@@ -155,7 +186,7 @@ export function buildCoreCodemodeDescription(
     "trash", "diff", "job", "tools",
   ].join(", ");
   return [
-    `Run JavaScript with tools/mcp and $; ${fileAndSearchTools}; preview, table, diff, vars, ${hasAsk ? "ask, " : ""}keep.`,
+    `Run JavaScript with tools/mcp and $; ${fileAndSearchTools}; preview, table, diff, vars, ${hasAsk ? "ask, " : ""}${hasClassify ? "classify, " : ""}${hasLlm ? "llm, " : ""}keep.`,
     `Sandboxed QuickJS (not Node/Bun: no fetch, Buffer, process, require, setTimeout, Intl). All I/O${hasAnySearch ? ", search" : ""} & formatting helpers are async — use await.`,
     '- Read: await read(path, { offset?, limit?, lineNumbers?, attach?, includeData? }) -> string (text) | { text, attached, images } (images attach natively; whole-file text preserves BOM & CRLF while slices/lineNumbers normalize CRLF to LF); read.json(path); read.lines(path, startLine?, endLine? | { offset?, limit?, lineNumbers? }) -> string[]; read.hex(path, { offsetBytes?, maxBytes? }) -> string.',
     '- Write & edit: await write(path, content, { expectedHash? }) (creates parent dirs; expectedHash guards with prior SHA-256 or "absent"; write.json / write.bytes / write.base64); await edit(path, old, new | [[old, new], ...]) (unique matches in original text; matches raw EOL literally — use \\r\\n or modify() on CRLF); await modify(path, lfText => nextLf) (LF without BOM; preserves BOM & per-line EOL); await undo(path, steps?) / undo.list(path?); await trash(path, { ignoreMissing? }) (throws ENOENT unless ignoreMissing: true).',
@@ -166,6 +197,8 @@ export function buildCoreCodemodeDescription(
     '- State: top-level const/let persist across cells ({ ... } blocks do not). vars() (sync), forget(name) / forget.all({ includeKept? }) (clears bindings & reclaims VM memory; keeps keep() helpers by default), await keep(name, fn) (pure, no local captures; registers name directly — call name(...), NOT the return metadata), personal.<name>, await store(k, v) / load(k) / store.delete / store.keys / store.clear (JSON round-trip), exit(v?) (rethrow in catch), await sleep(ms), _ (prior return).',
     `- Output & formatters: return a value (wrap bare objects as return { a: 1 } or ({ a: 1 })); order: text() -> <console_output> -> return; top-level variables matching host globals (e.g. ${reservedExamples}, personal) stay cell-local and are not persisted across cells. await image(dataUrl | { mimeType, data }) (complete PNG/JPEG/GIF/WebP). Formatters return strings (do not auto-print): await preview(v), await table(rows), await diff(oldText, newText, { labelA?, labelB?, patch?, maxLines? }) (takes content strings, not paths).`,
     '- Literal text (raw): for text containing backslashes, backticks, or ${...} (e.g. long Markdown/prompts, embedded scripts, or shell commands with parameter expansion like ${var#...}), use sync raw("NAME") / raw.NAME with postlude markers on separate lines after all JS (=== raw:NAME === ... === end:NAME ===; pass $(raw.NAME) for shell; literal mechanism, not a third editor).',
+    ...(hasClassify ? [CLASSIFY_CORE_BULLET] : []),
+    ...(hasLlm ? [LLM_CORE_BULLET] : []),
     `- Runtime, errors & controls: optional line-1 directive // @options: {"timeout_ms": 60000, "max_output_tokens": 8000}. On error/timeout, top-level bindings are discarded while completed writes/jobs remain (check Effect ledger). Host-generated errors carry structured err.code & err.toolName (e.g. ENOENT, EISDIR, EDIT_NO_MATCH, HASH_MISMATCH, EXIT_NONZERO, ETIMEDOUT, INVALID_OPTION). Terminal controls (${terminalLabels.join(" / ")}) seal immediately.${barrierClause}`,
     `- MCP & discovery: 1. await describeNamespace() / await searchTools(q, { namespace? }) -> 2. await describeTool("ns.method", { signatureOnly: true }) (or describeTool.schema(...)) -> 3. await mcp(ns).method(args) (sync proxy; async methods: $tools(), $help(method?, opts?), $schema(method), $call(exactName, args)) or tools.<name>(args) (both return unwrapped values${directClause}). Sync ALL_TOOLS; await help(topicOrGlobal?) for built-ins.`,
     'help() lists all helpers; use help("files" | "jobs" | "state" | "mcp" | "output" | "options") for details.',
@@ -351,7 +384,16 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     }
   }
 
-  const sections = [buildCoreCodemodeDescription(callableLiveNames, adapters)];
+  if (opts.helpers?.classify && !seenGuidelineTools.has("classify")) {
+    preservedGuidelines.push({ toolName: "classify", guidelines: [...CLASSIFY_GUIDELINES] });
+    seenGuidelineTools.add("classify");
+  }
+  if (opts.helpers?.llm && !seenGuidelineTools.has("llm")) {
+    preservedGuidelines.push({ toolName: "llm", guidelines: [...LLM_GUIDELINES] });
+    seenGuidelineTools.add("llm");
+  }
+
+  const sections = [buildCoreCodemodeDescription(callableLiveNames, adapters, opts.helpers)];
   if (controlRenderLines.length) {
     sections.push(["Controls:", ...controlRenderLines].join("\n"));
   }

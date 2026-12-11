@@ -87,4 +87,25 @@ export {
   type TerminalControlOutcome,
   type TerminalControlRequest,
 } from "./cell-runner.ts";
+export {
+  DEFAULT_CLASSIFY_CONFIG,
+  DEFAULT_LLM_CONFIG,
+  ModelHelperCellTracker,
+  executeClassify,
+  executeLlm,
+  isClassifyHelperAvailable,
+  isLlmHelperAvailable,
+  parseJsonMaybeFenced,
+  validateJsonAgainstSchema,
+  validateSchemaDefinition,
+  type ClassifyExecutionMeta,
+  type ClassifyHelperConfig,
+  type ExecuteClassifyDeps,
+  type ExecuteLlmDeps,
+  type LlmExecutionMeta,
+  type LlmHelperConfig,
+  type LlmReasoningLevel,
+  type ModelHelperRegistry,
+  type ModelHelperUsageSummary,
+} from "./model-helpers.ts";
 export { rankSuggestions, suggestSiblingPaths, suggestUnknownArgKeys } from "./suggestions.ts";

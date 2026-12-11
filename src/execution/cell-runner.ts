@@ -109,6 +109,16 @@ import {
   shortenStructuredJson,
   tryCompactJsonContainerLosslessly,
 } from "./structured-return.ts";
+import {
+  DEFAULT_CLASSIFY_CONFIG,
+  DEFAULT_LLM_CONFIG,
+  ModelHelperCellTracker,
+  executeClassify,
+  executeLlm,
+  type ClassifyHelperConfig,
+  type LlmHelperConfig,
+  type ModelHelperRegistry,
+} from "./model-helpers.ts";
 
 export interface NestedToolOutcome {
   isError: boolean;
@@ -194,6 +204,9 @@ export interface CellRunnerDeps {
   staleTracker?: StaleFileTracker;
   fileQueue?: FileMutationQueue;
   trashedPaths?: Set<string>;
+  modelRegistry?: ModelHelperRegistry;
+  classifyConfig?: ClassifyHelperConfig;
+  llmConfig?: LlmHelperConfig;
 }
 
 export interface RunCodemodeCellInput {
@@ -377,6 +390,9 @@ export class CellRunner {
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
     const adapters = this.deps.toolAdapters ?? DEFAULT_TOOL_ADAPTERS;
+    const classifyCfg = this.deps.classifyConfig ?? DEFAULT_CLASSIFY_CONFIG;
+    const llmCfg = this.deps.llmConfig ?? DEFAULT_LLM_CONFIG;
+    const modelHelperTracker = new ModelHelperCellTracker(classifyCfg, llmCfg);
     let pendingTerminal: { kind: TerminalControlKind; adapter?: ToolAdapterSpec; args: unknown[] } | null = null;
     interface ActiveBarrierState {
       tool: string;
@@ -3372,11 +3388,115 @@ export class CellRunner {
           return res;
         }
 
-        case "models_classify":
-        case "models_generate_images": {
-          const targetTool = op === "models_classify" ? "models_classify" : "models_generate_images";
-          const outcome = await runNestedToolAtCall(targetTool, op, args[0] ?? {});
-          return outcome.structuredContent ?? outcome.text;
+        case "classify": {
+          const initiatedSeg = currentSegment();
+          const eff = startLedgerInSeg({ toolName: "classify", op: "classify" }, initiatedSeg);
+          const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
+          const startedAt = Date.now();
+          try {
+            const { answers, meta } = await executeClassify(args, {
+              config: classifyCfg,
+              registry: this.deps.modelRegistry,
+              tracker: modelHelperTracker,
+              signal: helperSignal,
+            });
+            ledger.finish(eff, {
+              status: "ok",
+              detail: redactLedgerDetail(
+                `classify(${meta.provider}/${meta.model}, questions=${meta.questionCount}, images=${meta.imageCount})`,
+              ),
+            });
+            emitTel({
+              event: "model_helper",
+              helper: "classify",
+              provider: meta.provider,
+              model: meta.model,
+              ok: true,
+              elapsedMs: meta.elapsedMs,
+              questionCount: meta.questionCount,
+              imageCount: meta.imageCount,
+              ...(meta.usage ? { usage: meta.usage } : {}),
+            });
+            return answers;
+          } catch (err) {
+            const errCode = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
+            const code = typeof errCode === "string" ? errCode : "CLASSIFY_ERROR";
+            const msg = err instanceof Error ? err.message : String(err);
+            const status = code === "ECANCELLED" ? "killed" : "failed";
+            ledger.finish(eff, {
+              status,
+              retryAdvice: code === "INVALID_OPTION" || code === "UNAVAILABLE" ? "do_not_retry" : "safe_retry",
+              detail: redactLedgerDetail(`[${code}] ${msg}`),
+            });
+            emitTel({
+              event: "model_helper",
+              helper: "classify",
+              provider: classifyCfg.provider,
+              model: classifyCfg.model,
+              ok: false,
+              errorCode: code,
+              elapsedMs: Date.now() - startedAt,
+            });
+            throw err;
+          }
+        }
+        case "llm": {
+          const initiatedSeg = currentSegment();
+          const eff = startLedgerInSeg({ toolName: "llm", op: "llm" }, initiatedSeg);
+          const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
+          const startedAt = Date.now();
+          try {
+            const { value, meta } = await executeLlm(args, {
+              config: llmCfg,
+              registry: this.deps.modelRegistry,
+              tracker: modelHelperTracker,
+              signal: helperSignal,
+            });
+            ledger.finish(eff, {
+              status: "ok",
+              detail: redactLedgerDetail(
+                `llm(${meta.provider}/${meta.model}, json=${meta.wantJson}, schema=${meta.hasSchema}, images=${meta.imageCount}${meta.retried ? ", retried=1" : ""})`,
+              ),
+            });
+            emitTel({
+              event: "model_helper",
+              helper: "llm",
+              provider: meta.provider,
+              model: meta.model,
+              ok: true,
+              retried: meta.retried,
+              elapsedMs: meta.elapsedMs,
+              imageCount: meta.imageCount,
+              wantJson: meta.wantJson,
+              hasSchema: meta.hasSchema,
+              ...(meta.inputChars !== undefined ? { inputChars: meta.inputChars } : {}),
+              ...(meta.usage ? { usage: meta.usage } : {}),
+            });
+            return value;
+          } catch (err) {
+            const errCode = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
+            const code = typeof errCode === "string" ? errCode : "LLM_ERROR";
+            const msg = err instanceof Error ? err.message : String(err);
+            const status = code === "ECANCELLED" ? "killed" : "failed";
+            ledger.finish(eff, {
+              status,
+              retryAdvice:
+                code === "INVALID_OPTION" || code === "UNAVAILABLE" || code === "UNSERIALIZABLE"
+                  ? "do_not_retry"
+                  : "safe_retry",
+              detail: redactLedgerDetail(`[${code}] ${msg}`),
+            });
+            emitTel({
+              event: "model_helper",
+              helper: "llm",
+              provider: llmCfg.provider,
+              model: llmCfg.model,
+              ok: false,
+              errorCode: code,
+              elapsedMs: Date.now() - startedAt,
+            });
+            throw err;
+          }
         }
 
         default:

@@ -1007,7 +1007,8 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
           const hRead = await help(read);
           const hReadJson = await help(read.json);
           const hDollarRaw = await help($.raw);
-          const hModels = await help(models);
+          const hClassify = await help(classify);
+          const hLlm = await help(llm);
           const hKept = await help(doubleMe);
           const hNum = await help(123);
 
@@ -1024,7 +1025,7 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
           } catch (e) {
             sigErr = { code: e.code, signal: e.signal };
           }
-          return { hRead, hReadJson, hDollarRaw, hModels, hKept, hNum, readValErr, sigErr };
+          return { hRead, hReadJson, hDollarRaw, hClassify, hLlm, hKept, hNum, readValErr, sigErr };
         `,
       });
       expect(res.ok, res.text).toBe(true);
@@ -1033,7 +1034,8 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       expect(val.hRead).not.toContain("Topics: files, jobs");
       expect(val.hReadJson).toContain("read.json(path: string)");
       expect(val.hDollarRaw).toContain("$.raw(val: unknown)");
-      expect(val.hModels).toContain("models.classify");
+      expect(val.hClassify).toContain("await classify(");
+      expect(val.hLlm).toContain("await llm(");
       expect(val.hKept).toContain("(x) => x * 2");
       expect(val.hNum).toContain('No help for "123"');
       expect(val.readValErr).toMatchObject({ code: "INVALID_ARGUMENTS", toolName: "read" });

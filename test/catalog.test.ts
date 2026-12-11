@@ -370,7 +370,8 @@ declare const tools: {
     expect(help("files", snapshot)).toContain("offset/limit slices");
     expect(help("jobs", snapshot)).toContain("$.raw(val)");
     expect(help("shell", snapshot)).toBe(help("jobs", snapshot));
-    expect(describeTool("models", snapshot)).toContain('help("models")');
+    expect(describeTool("classify", snapshot)).toContain('help("classify")');
+    expect(describeTool("llm", snapshot)).toContain('help("llm")');
     expect(describeTool("read.hex", snapshot)).toContain('help("read.hex")');
     const writeSnap = {
       callable: [{
@@ -636,7 +637,8 @@ declare const tools: {
       callable: [{ name: "read" }, { name: "codex_research", description: "Web research." }],
     };
     const bareDir = help(undefined, bareSnap);
-    expect(bareDir).toContain("control: sleep, exit, models, _");
+    expect(bareDir).toContain("ai: classify, llm");
+    expect(bareDir).toContain("control: sleep, exit, _");
     expect(bareDir).not.toContain("are also globals");
     expect(bareDir).not.toContain("search: ");
     expect(help("files", bareSnap)).not.toContain("- grep(");
@@ -846,7 +848,7 @@ declare const tools: {
     };
 
     const index = help(undefined, snap);
-    expect(index).toContain("control: ask, notes, acm, tools.custom_gate, sleep, exit, models, _");
+    expect(index).toContain("control: ask, notes, acm, tools.custom_gate, sleep, exit, _");
     const externalLine = index.split("\n").find((line) => line.startsWith("External tools:"))!;
     expect(externalLine).toBe(
       "External tools: acm.path, acm.read, acm.search, acm.tree, notes, session_search (call via tools.<name>(...); notes/acm are also globals)",

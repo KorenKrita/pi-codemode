@@ -2709,10 +2709,65 @@ export const PRELUDE_SOURCE = `
       }
       return callHost("load", [k]);
     },
-    models: Object.freeze({
-      classify: (args) => callHost("models_classify", [args]),
-      generateImages: (args) => callHost("models_generate_images", [args]),
-    }),
+    classify: async (...args) => {
+      if (args.length > 0 && args[0] && typeof args[0] === "object") {
+        const checkJsonSafe = (val, label) => {
+          try {
+            const s = JSON.stringify(val, (_k, v) => {
+              if (v instanceof Map || v instanceof Set) {
+                throw new Error((v instanceof Map ? "Map" : "Set") + " is not JSON-serializable");
+              }
+              return v;
+            });
+            if (s === undefined) throw new Error("serialized to undefined");
+          } catch (e) {
+            throw invalidOptionError("classify", "classify(): " + label + " must be JSON-serializable (" + safeErrMsg(e) + ")");
+          }
+        };
+        if ("state" in args[0] && args[0].state && typeof args[0].state === "object" && !Array.isArray(args[0].state)) {
+          checkJsonSafe(args[0].state, "state");
+        } else if (args.length >= 2 && !Array.isArray(args[0])) {
+          checkJsonSafe(args[0], "state");
+        }
+      }
+      return callHost("classify", args);
+    },
+    llm: async (...args) => {
+      const serializeVmInput = (val) => {
+        if (val === undefined || typeof val === "string") return val;
+        let serialized;
+        try {
+          serialized = JSON.stringify(val, (_k, v) => {
+            if (v instanceof Map || v instanceof Set) {
+              const kind = v instanceof Map ? "Map" : "Set";
+              const convHint = kind === "Map" ? "[...map] or Object.fromEntries(map)" : "[...set]";
+              const err = new Error("llm(): input contains a " + kind + " which does not serialize to JSON — convert via " + convHint + " first");
+              err.code = "UNSERIALIZABLE"; err.toolName = "llm";
+              throw err;
+            }
+            return v;
+          }, 2);
+        } catch (e) {
+          if (e && typeof e === "object" && e.code === "UNSERIALIZABLE" && e.toolName === "llm") throw e;
+          const err = new Error("llm(): input must be a string or JSON-serializable value (" + safeErrMsg(e) + ")");
+          err.code = "UNSERIALIZABLE"; err.toolName = "llm";
+          throw err;
+        }
+        if (serialized === undefined) {
+          const err = new Error("llm(): input must be a string or JSON-serializable value (serialized to undefined)");
+          err.code = "UNSERIALIZABLE"; err.toolName = "llm";
+          throw err;
+        }
+        return serialized;
+      };
+      if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && "input" in args[0] && args[0].input !== undefined && typeof args[0].input !== "string") {
+        return callHost("llm", [{ ...args[0], input: serializeVmInput(args[0].input) }]);
+      }
+      if (args.length >= 2 && args[1] && typeof args[1] === "object" && !Array.isArray(args[1]) && "input" in args[1] && args[1].input !== undefined && typeof args[1].input !== "string") {
+        return callHost("llm", [args[0], { ...args[1], input: serializeVmInput(args[1].input) }, ...args.slice(2)]);
+      }
+      return callHost("llm", args);
+    },
     page: Object.assign(
       async (id, opts) => {
         if (opts !== undefined) {

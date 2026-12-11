@@ -4,7 +4,17 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { parseToolAdapters, type FallbackConfig, type ToolAdapterSpec } from "../catalog/index.ts";
 import type { SnapshotMode } from "../continuity/index.ts";
-import type { ArgRepairApi, ArgRepairConfig, ArgRepairEffort, TelemetryConfig } from "../execution/index.ts";
+import {
+  DEFAULT_CLASSIFY_CONFIG,
+  DEFAULT_LLM_CONFIG,
+  type ArgRepairApi,
+  type ArgRepairConfig,
+  type ArgRepairEffort,
+  type ClassifyHelperConfig,
+  type LlmHelperConfig,
+  type LlmReasoningLevel,
+  type TelemetryConfig,
+} from "../execution/index.ts";
 
 export type UndoStorageMode = "memory" | "encrypted-disk";
 
@@ -35,6 +45,8 @@ export interface CodemodeConfig {
   };
   argRepair: ArgRepairConfig;
   telemetry: TelemetryConfig;
+  classify: ClassifyHelperConfig;
+  llm: LlmHelperConfig;
 }
 
 export interface RawSettingsLike {
@@ -60,6 +72,8 @@ export interface RawSettingsLike {
     t3BinPath?: unknown;
     argRepair?: unknown;
     telemetry?: unknown;
+    classify?: unknown;
+    llm?: unknown;
   };
 }
 
@@ -110,6 +124,76 @@ function parseArgRepairConfig(
     readOnlyTools: parseStringArray(rec.readOnlyTools),
     nonReadOnlyTools: parseStringArray(rec.nonReadOnlyTools),
     ...(cachePath ? { cachePath } : {}),
+  };
+}
+
+function parseClampedInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    const n = Math.trunc(val);
+    if (n >= min) return Math.min(max, n);
+  }
+  return fallback;
+}
+
+function parseClassifyConfig(raw: unknown, env: NodeJS.ProcessEnv): ClassifyHelperConfig {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const envEnabled = env.PI_CODEMODE_CLASSIFY;
+  const enabled =
+    envEnabled === "1" || envEnabled === "true"
+      ? true
+      : envEnabled === "0" || envEnabled === "false"
+        ? false
+        : rec.enabled !== false;
+  const provider =
+    typeof rec.provider === "string" && rec.provider.trim()
+      ? rec.provider.trim()
+      : DEFAULT_CLASSIFY_CONFIG.provider;
+  const model =
+    typeof rec.model === "string" && rec.model.trim()
+      ? rec.model.trim()
+      : DEFAULT_CLASSIFY_CONFIG.model;
+  return {
+    enabled,
+    provider,
+    model,
+    maxConcurrency: parseClampedInt(rec.maxConcurrency, DEFAULT_CLASSIFY_CONFIG.maxConcurrency, 1, 128),
+    maxCallsPerCell: parseClampedInt(rec.maxCallsPerCell, DEFAULT_CLASSIFY_CONFIG.maxCallsPerCell, 0, 10_000),
+    timeoutMs: parseClampedInt(rec.timeoutMs, DEFAULT_CLASSIFY_CONFIG.timeoutMs, 500, 300_000),
+  };
+}
+
+function parseLlmReasoning(v: unknown, fallback: LlmReasoningLevel): LlmReasoningLevel {
+  return v === "off" || v === "minimal" || v === "low" || v === "medium" || v === "high" || v === "xhigh" || v === "max"
+    ? v
+    : fallback;
+}
+
+function parseLlmConfig(raw: unknown, env: NodeJS.ProcessEnv): LlmHelperConfig {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const envEnabled = env.PI_CODEMODE_LLM;
+  const enabled =
+    envEnabled === "1" || envEnabled === "true"
+      ? true
+      : envEnabled === "0" || envEnabled === "false"
+        ? false
+        : rec.enabled !== false;
+  const provider =
+    typeof rec.provider === "string" && rec.provider.trim()
+      ? rec.provider.trim()
+      : DEFAULT_LLM_CONFIG.provider;
+  const model =
+    typeof rec.model === "string" && rec.model.trim()
+      ? rec.model.trim()
+      : DEFAULT_LLM_CONFIG.model;
+  return {
+    enabled,
+    provider,
+    model,
+    reasoning: parseLlmReasoning(rec.reasoning, DEFAULT_LLM_CONFIG.reasoning),
+    maxConcurrency: parseClampedInt(rec.maxConcurrency, DEFAULT_LLM_CONFIG.maxConcurrency, 1, 64),
+    maxCallsPerCell: parseClampedInt(rec.maxCallsPerCell, DEFAULT_LLM_CONFIG.maxCallsPerCell, 0, 10_000),
+    timeoutMs: parseClampedInt(rec.timeoutMs, DEFAULT_LLM_CONFIG.timeoutMs, 1_000, 300_000),
+    maxInputChars: parseClampedInt(rec.maxInputChars, DEFAULT_LLM_CONFIG.maxInputChars, 1_000, 2_000_000),
   };
 }
 
@@ -275,5 +359,7 @@ export function resolveCodemodeConfig(
     },
     argRepair: parseArgRepairConfig(cm.argRepair, baseDir, env),
     telemetry: parseTelemetryConfig(cm.telemetry, baseDir, env),
+    classify: parseClassifyConfig(cm.classify, env),
+    llm: parseLlmConfig(cm.llm, env),
   };
 }

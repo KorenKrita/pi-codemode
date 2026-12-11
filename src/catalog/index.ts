@@ -26,6 +26,7 @@ export {
   type CatalogNamespaceLookup,
   type CodemodeLoadout,
   type FallbackConfig,
+  type HelperAvailability,
   type IndexedExternalTool,
   type LoadoutBuildOptions,
   type LoadoutInput,

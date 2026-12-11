@@ -19,6 +19,7 @@ import {
   mapAdapterArgs,
   type CatalogSnapshot,
   type CodemodeLoadout,
+  type HelperAvailability,
   type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
@@ -51,8 +52,11 @@ import {
   CodemodeTelemetry,
   CellRunner,
   findAssistantEntryIdForToolCall,
+  isClassifyHelperAvailable,
+  isLlmHelperAvailable,
   redactLedgerDetail,
   type BranchEntryLike,
+  type ModelHelperRegistry,
   type NestedToolExecutor,
   type NestedToolOutcome,
   type RunCodemodeCellResult,
@@ -212,6 +216,8 @@ export class SessionController {
     getEntries?: () => RawBranchEntry[];
   } | null = null;
   private lastModelMeta: { provider?: string; modelId?: string } = {};
+  private modelRegistryRef: ModelHelperRegistry | null = null;
+  private lastLoadoutHelpers: HelperAvailability | null = null;
   private watchedWakeupJobs = new Set<string>();
   private watchedWakeupAborts = new Map<string, AbortController>();
   private suppressedWakeupJobs = new Set<string>();
@@ -790,6 +796,10 @@ export class SessionController {
       getEntries?: () => RawBranchEntry[];
     };
     this.sessionManagerRef = sm;
+    const mr = (ctx as { modelRegistry?: ModelHelperRegistry } | undefined)?.modelRegistry;
+    if (mr) {
+      this.modelRegistryRef = mr;
+    }
     const model = (ctx as { model?: { provider?: string; id?: string } } | undefined)?.model;
     if (model?.provider || model?.id) {
       this.lastModelMeta = {
@@ -1121,6 +1131,20 @@ export class SessionController {
     return refs;
   }
 
+  getHelperAvailability(registry?: ModelHelperRegistry | null): HelperAvailability {
+    const reg = registry ?? this.modelRegistryRef;
+    return {
+      classify: isClassifyHelperAvailable(this.config.classify, reg),
+      llm: isLlmHelperAvailable(this.config.llm, reg),
+    };
+  }
+
+  needsLoadoutRefreshForHelpers(): boolean {
+    if (!this.lastLoadoutHelpers) return false;
+    const cur = this.getHelperAvailability();
+    return cur.classify !== this.lastLoadoutHelpers.classify || cur.llm !== this.lastLoadoutHelpers.llm;
+  }
+
   prepareLoadout(loadout: ToolLoadout): CodemodeLoadout {
     this.lastLoadout = loadout;
     // Read live branch entries directly from sessionManager so AgentSession.navigateTree
@@ -1132,6 +1156,8 @@ export class SessionController {
     }
     const historicalTools = this.extractBranchHistoricalTools(liveEntries);
     const t3IndexPrefixes = process.env.T3_MCP_URL ? ["mcp__t3-code__"] : [];
+    const helpers = this.getHelperAvailability();
+    this.lastLoadoutHelpers = helpers;
     return buildCodemodeLoadout(loadout, {
       fallback: this.config.fallback,
       branchHistoricalToolNames: historicalTools,
@@ -1139,6 +1165,7 @@ export class SessionController {
       t3IndexPrefixes,
       toolAdapters: this.config.toolAdapters,
       pinnedTools: this.config.pinnedTools,
+      helpers,
     });
   }
 
@@ -1470,11 +1497,13 @@ export class SessionController {
           getNamespace: (n) => this.lastLoadout!.getNamespace(n),
           getPromptGuidelines: (n) => this.lastLoadout!.getPromptGuidelines(n),
           toolAdapters: this.config.toolAdapters,
+          helpers: this.getHelperAvailability((ctx as { modelRegistry?: ModelHelperRegistry }).modelRegistry),
         };
       }
       return {
         callable: ctx.tools.map(withFallbackOutputSchema),
         toolAdapters: this.config.toolAdapters,
+        helpers: this.getHelperAvailability((ctx as { modelRegistry?: ModelHelperRegistry }).modelRegistry),
       };
     };
 
@@ -1585,6 +1614,9 @@ export class SessionController {
       staleTracker: this.staleTracker,
       fileQueue: this.fileQueue,
       trashedPaths: this.trashedPaths,
+      modelRegistry: (ctx as { modelRegistry?: ModelHelperRegistry }).modelRegistry ?? this.modelRegistryRef ?? undefined,
+      classifyConfig: this.config.classify,
+      llmConfig: this.config.llm,
     });
 
     const prevOuter = this.activeCodemodeCallId;

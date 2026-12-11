@@ -162,6 +162,13 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         controller.syncSessionMeta(ctx);
         await controller.ensureRecoveredJobsKeepAlive();
       }
+      if (
+        controller.needsLoadoutRefreshForHelpers() &&
+        typeof pi.getActiveTools === "function" &&
+        typeof pi.setActiveTools === "function"
+      ) {
+        pi.setActiveTools(pi.getActiveTools());
+      }
       // Heal sessions reloaded/resumed from hashline-style extensions that disabled `edit`
       // while keeping `write` active: `/reload` does not re-enable previously disabled defaults.
       if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
@@ -178,6 +185,13 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
     });
     pi.on("session_tree", async (_event, ctx) => {
       await controller.resetForBranchOrSession(ctx);
+      if (
+        controller.needsLoadoutRefreshForHelpers() &&
+        typeof pi.getActiveTools === "function" &&
+        typeof pi.setActiveTools === "function"
+      ) {
+        pi.setActiveTools(pi.getActiveTools());
+      }
     });
     pi.on("session_shutdown", async () => {
       await controller.shutdown();
