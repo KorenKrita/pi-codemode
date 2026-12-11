@@ -675,15 +675,16 @@ export class CellRunner {
       filePath: string,
       toolName: "write" | "edit",
       opName: string,
+      seg?: BarrierSegment,
     ): Promise<{ abs: string; pre: Awaited<ReturnType<typeof readLocalFileWithHash>> }> => {
       const abs = await resolvePathSymlinkSafe(filePath, this.deps.cwd);
       try {
         return { abs, pre: await readLocalFileWithHash(abs) };
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
-          throw failLedger(toolName, opName, `Cannot ${toolName} "${filePath}": path is a directory`, "EISDIR");
+          throw failLedger(toolName, opName, `Cannot ${toolName} "${filePath}": path is a directory`, "EISDIR", undefined, seg);
         }
-        const eff = ledger.start({ toolName, op: opName });
+        const eff = seg ? startLedgerInSeg({ toolName, op: opName }, seg) : ledger.start({ toolName, op: opName });
         ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
         if (err && typeof err === "object" && !("toolName" in err)) Object.assign(err, { toolName });
         throw err;
@@ -1938,6 +1939,8 @@ export class CellRunner {
 
         case "write":
         case "write_bytes": {
+          checkAdmission("write", op);
+          const initiatedSeg = currentSegment();
           const isBytes = op === "write_bytes";
           const filePath = String(args[0] ?? "");
           const payload = String(args[1] ?? "");
@@ -1955,12 +1958,15 @@ export class CellRunner {
               "write",
             );
           }
-          const { abs, pre } = await readPreimageOrFail(filePath, "write", op);
+          const { abs, pre } = await readPreimageOrFail(filePath, "write", op, initiatedSeg);
           const expectedHash = explicitHash ?? pre.hash;
           const outcome = await runNestedToolAtCall(
             "write",
             op,
             isBytes ? { path: filePath, contentBase64: payload, expectedHash } : { path: filePath, content: payload, expectedHash },
+            undefined,
+            undefined,
+            { segmentOverride: initiatedSeg },
           );
           this.trashedPaths.delete(abs);
           if (!outcome.structuredContent || typeof outcome.structuredContent !== "object") return outcome.text;
@@ -1971,6 +1977,8 @@ export class CellRunner {
 
         case "edit":
         case "edit_batch": {
+          checkAdmission("edit", op);
+          const initiatedSeg = currentSegment();
           const filePath = String(args[0] ?? "");
           if (!this.deps.nestedTools.isOwnFileOverrideActive("edit")) {
             throw taggedError(`Refusing conditional edit("${filePath}"): active edit tool is not pi-codemode's override.`, "BACKEND_UNSUPPORTED", "edit");
@@ -1979,29 +1987,36 @@ export class CellRunner {
             op === "edit_batch"
               ? (args[1] as Array<[string, string]>)
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
-          const { pre } = await readPreimageOrFail(filePath, "edit", op);
+          const { pre } = await readPreimageOrFail(filePath, "edit", op, initiatedSeg);
           if (!pre.exists || pre.bytes === null) {
-            throw failLedger("edit", op, `Cannot edit "${filePath}": file does not exist`, "ENOENT");
+            throw failLedger("edit", op, `Cannot edit "${filePath}": file does not exist`, "ENOENT", undefined, initiatedSeg);
           }
           let original: string;
           try {
             original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pre.bytes!);
           } catch (err) {
-            throw failLedger("edit", op, `Cannot edit "${filePath}": file is not valid UTF-8`, "INVALID_ENCODING", { cause: err });
+            throw failLedger("edit", op, `Cannot edit "${filePath}": file is not valid UTF-8`, "INVALID_ENCODING", { cause: err }, initiatedSeg);
           }
           let nextContent: string;
           try {
             nextContent = applyEdits(original!, edits);
           } catch (err) {
-            const eff = ledger.start({ toolName: "edit", op });
+            const eff = startLedgerInSeg({ toolName: "edit", op }, initiatedSeg);
             ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
             throw err;
           }
-          const outcome = await runNestedToolAtCall("edit", "edit", {
-            path: filePath,
-            content: nextContent,
-            expectedHash: pre.hash,
-          });
+          const outcome = await runNestedToolAtCall(
+            "edit",
+            "edit",
+            {
+              path: filePath,
+              content: nextContent,
+              expectedHash: pre.hash,
+            },
+            undefined,
+            undefined,
+            { segmentOverride: initiatedSeg },
+          );
           const fmt = inspectTextFormat(Buffer.from(nextContent, "utf8"));
           return outcome.structuredContent && typeof outcome.structuredContent === "object"
             ? { ...outcome.structuredContent, replacedCount: edits.length, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
@@ -2200,6 +2215,7 @@ export class CellRunner {
 
         // ---- Privacy-Aligned Multi-Step Undo (undoToken zero-leak) ----
         case "undo": {
+          checkAdmission("undo", "undo");
           const undoSeg = currentSegment();
           const filePath = String(args[0] ?? "");
           const steps = Number(args[1] ?? 1);
@@ -2246,11 +2262,18 @@ export class CellRunner {
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
           let outcome: NestedToolOutcome;
           try {
-            outcome = await runNestedToolAtCall("write", "undo", {
-              path: filePath,
-              undoToken,
-              expectedHash: cur.hash,
-            });
+            outcome = await runNestedToolAtCall(
+              "write",
+              "undo",
+              {
+                path: filePath,
+                undoToken,
+                expectedHash: cur.hash,
+              },
+              undefined,
+              undefined,
+              { segmentOverride: undoSeg },
+            );
           } finally {
             this.deps.undoStore.releaseUndoToken(undoToken);
           }

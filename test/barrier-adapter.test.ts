@@ -1087,6 +1087,82 @@ describe("generic kind: barrier tool adapter", () => {
     }
   });
 
+  test("CM-044: Promise.all([write/edit, acm.graft]) attributes pre-barrier file calls to initiating segment even when preimage read spans barrier", async () => {
+    const cwd = makeTempDir("pi-cm-barrier-cm044-");
+    const jobDir = makeTempDir("pi-cm-barrier-cm044-jobs-");
+    writeFileSync(join(cwd, "generated-report.txt"), "old-report\n", "utf8");
+    writeFileSync(join(cwd, "edited-report.txt"), "status=draft\n", "utf8");
+    const vm = new VmClient();
+    const runner = new CellRunner({
+      sessionId: "sess-barrier-cm044",
+      branchId: "root",
+      cwd,
+      vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(jobDir, "run"), receiptDir: join(jobDir, "rcpt") }),
+      sessionKvStore: new Map<string, unknown>(),
+      batchLatch: new AssistantBatchLatch(),
+      toolAdapters: [ACM_BARRIER_ADAPTER],
+      getCatalogSnapshot: () => ({
+        callable: [
+          { name: "acm_graft", description: "Graft", parameters: { type: "object", properties: { to: { type: "string" }, payload: { type: "string" } } } },
+          { name: "write", description: "Write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" }, expectedHash: { type: "string" } } } },
+          { name: "edit", description: "Edit", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" }, expectedHash: { type: "string" } } } },
+        ],
+        toolAdapters: [ACM_BARRIER_ADAPTER],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      onTerminalControl: async () => ({ text: "", isError: false }),
+      nestedTools: {
+        isOwnFileOverrideActive: (name) => name === "write" || name === "edit",
+        getToolSchema: () => undefined,
+        getValidationHooks: (name) => ({ exists: name === "acm_graft" || name === "write" || name === "edit" }),
+        executeTool: async (name, args) => {
+          const rec = (args ?? {}) as Record<string, unknown>;
+          if (name === "acm_graft") {
+            return { text: "Graft staged -> root", isError: false, details: { preserveVm: false, targetId: null } };
+          }
+          if (name === "write" || name === "edit") {
+            const full = join(cwd, String(rec.path ?? ""));
+            writeFileSync(full, String(rec.content ?? ""), "utf8");
+            return { text: `${name} ${String(rec.path)}`, isError: false, structuredContent: { path: full } };
+          }
+          return { text: "ok", isError: false };
+        },
+      },
+    });
+    try {
+      const res = await runner.run({
+        toolCallId: "tc-cm044",
+        assistantEntryId: "a-cm044",
+        source: `
+          await Promise.all([
+            write("generated-report.txt", "new-report\\n"),
+            edit("edited-report.txt", "draft", "final"),
+            acm.graft("root", "rotate"),
+          ]);
+          await write("target-note.txt", "post-only\\n");
+        `,
+      });
+      expect(res.ok, res.text).toBe(true);
+      expect(readFileSync(join(cwd, "generated-report.txt"), "utf8")).toBe("new-report\n");
+      expect(readFileSync(join(cwd, "edited-report.txt"), "utf8")).toBe("status=final\n");
+      expect(readFileSync(join(cwd, "target-note.txt"), "utf8")).toBe("post-only\n");
+      expect(res.verifiedEffects?.writes.map((w) => w.path).sort()).toEqual([
+        join(cwd, "edited-report.txt"),
+        join(cwd, "generated-report.txt"),
+      ]);
+      expect(res.postBarrier?.verifiedEffects?.writes.map((w) => w.path)).toEqual([join(cwd, "target-note.txt")]);
+      expect(res.ledger.map((e) => e.toolName).sort()).toEqual(["acm_graft", "edit", "write"]);
+      expect(res.postBarrier?.text).toContain("target-note.txt");
+      expect(res.postBarrier?.text).not.toContain("generated-report.txt");
+      expect(res.postBarrier?.text).not.toContain("edited-report.txt");
+    } finally {
+      await vm.dispose();
+    }
+  });
+
   test("round-3 regression A6: parameter defaults resolve against full parameter scope", async () => {
     const cwd = makeTempDir("pi-cm-barrier-param-");
     const jobDir = makeTempDir("pi-cm-barrier-param-jobs-");
