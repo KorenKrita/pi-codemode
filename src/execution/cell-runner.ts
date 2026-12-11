@@ -1402,6 +1402,10 @@ export class CellRunner {
           delete rec.outputLogPath;
         }
         const failedJobId = typeof rec.jobId === "string" ? rec.jobId : errJobId;
+        if (failedJobId) {
+          if (!launchedJobIds.includes(failedJobId)) launchedJobIds.push(failedJobId);
+          if (initiatedSeg === "post") recordPostBarrierJob(failedJobId);
+        }
         if (isQuietBash && failedJobId) {
           markQuietJob(failedJobId);
         }

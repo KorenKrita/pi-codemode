@@ -1377,8 +1377,14 @@ describe("generic kind: barrier tool adapter", () => {
             }
             const t = tools.get(name);
             if (!t) throw new Error(`unknown tool ${name}`);
-            const out = await t.execute(`nested-${name}-${Date.now()}`, args, undefined, undefined, makeCtx());
-            return { result: out, isError: Boolean(out?.isError) };
+            try {
+              const out = await t.execute(`nested-${name}-${Date.now()}`, args, undefined, undefined, makeCtx());
+              return { result: out, isError: Boolean(out?.isError) };
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              const details = err && typeof err === "object" ? { ...(err as Record<string, unknown>) } : undefined;
+              return { result: { content: [{ type: "text", text: msg }], ...(details ? { details } : {}) }, isError: true, durationMs: 1 };
+            }
           },
         }) as unknown as ExtensionToolContext;
 
@@ -1443,12 +1449,18 @@ describe("generic kind: barrier tool adapter", () => {
               await sleep(40);
               await acm.graft("root", "switch branch");
               const postRaw = await tools.bash({ command: "echo POST_RAW && sleep 5", mode: "job", waitForMs: 50 });
+              let postFailId = "";
+              try {
+                await $("echo POST_FAIL && exit 7");
+              } catch (e) {
+                postFailId = e.jobId ?? "";
+              }
               const preSpan = await preSpanP;
               const postCtrl = await $("echo POST_LIVE && sleep 5").background({ wake: false });
               const postWake = await $("sleep 0.35 && echo POST_HOT_WAKE").background({ wake: true });
               const postFastWake = await $("echo POST_FAST_WAKE").background({ wake: true });
               await sleep(120);
-              return { preSpanId: preSpan.jobId, postRawId: postRaw.jobId, postCtrlId: postCtrl.jobId, postWakeId: postWake.jobId, postFastWakeId: postFastWake.jobId };
+              return { preSpanId: preSpan.jobId, postRawId: postRaw.jobId, postFailId, postCtrlId: postCtrl.jobId, postWakeId: postWake.jobId, postFastWakeId: postFastWake.jobId };
             })();
           `,
         },
@@ -1461,9 +1473,10 @@ describe("generic kind: barrier tool adapter", () => {
       const preMatch = /PRE_JOB=([a-f0-9]+)/.exec(r1.content[0].text as string);
       expect(preMatch).not.toBeNull();
       const postText = r1.details.postBarrier.text as string;
-      const postIds = JSON.parse(postText.split("\n\nEffect ledger:")[0]!) as {
+      const postIds = JSON.parse(postText.split("\n\n")[0]!) as {
         preSpanId: string;
         postRawId: string;
+        postFailId: string;
         postCtrlId: string;
         postWakeId: string;
         postFastWakeId: string;
@@ -1497,6 +1510,7 @@ describe("generic kind: barrier tool adapter", () => {
             try { await job(${JSON.stringify(ids.preSpanId)}).tail(); } catch (e) { preSpanTailErr = e.message; }
             const postRawTail = await job(${JSON.stringify(ids.postRawId)}).tail();
             const postRawKill = await job(${JSON.stringify(ids.postRawId)}).kill();
+            const postFailTail = await job(${JSON.stringify(ids.postFailId)}).tail();
             const postSnap = await job(${JSON.stringify(ids.postCtrlId)}).status();
             const postTail = await job(${JSON.stringify(ids.postCtrlId)}).tail();
             const postKill = await job(${JSON.stringify(ids.postCtrlId)}).kill();
@@ -1506,6 +1520,7 @@ describe("generic kind: barrier tool adapter", () => {
               preSpanTailErr,
               postRawTail,
               postRawKilled: postRawKill.killed,
+              postFailTail,
               postSummary: postSnap.commandSummary,
               postReachable: postSnap.reachable,
               postTail,
@@ -1524,6 +1539,7 @@ describe("generic kind: barrier tool adapter", () => {
       expect(parsed2.preSpanTailErr).toContain("another branch");
       expect(parsed2.postRawTail).toContain("POST_RAW");
       expect(parsed2.postRawKilled).toBe(true);
+      expect(parsed2.postFailTail).toContain("POST_FAIL");
       expect(parsed2.postSummary).toContain("POST_LIVE");
       expect(parsed2.postReachable).toBe(true);
       expect(parsed2.postTail).toContain("POST_LIVE");
