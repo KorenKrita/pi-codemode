@@ -1299,7 +1299,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           for (const fn of [() => $(123), () => $(["echo", "hi"]), () => $\`printf '%s' \${"a\\0b"}\`]) {
             try { await fn(); errs.push("RAN"); } catch (e) { errs.push(e.code); }
           }
-          const big = await $("head -c 70000 /dev/zero | tr '\\\\000' x");
+          const big = await $("head -c 270000 /dev/zero | tr '\\\\000' x");
           const small = await $("printf ok");
           const bomJson = await $("printf '\\\\357\\\\273\\\\277{\\\"n\\\":1}'").json();
           const bg = await $("sleep 2").background({ wake: false });
@@ -1376,7 +1376,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const rTruncJsonAndImgs = await controller.executeCodemodeCall(
         "df2-misc",
         `
-          await write("long.json", JSON.stringify('prefix"' + "x".repeat(65534)));
+          await write("long.json", JSON.stringify('prefix"' + "x".repeat(1_100_000)));
           let truncJsonCode = null;
           try { await $("cat long.json").json(); } catch (e) { truncJsonCode = e.code; }
 
@@ -2239,7 +2239,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           // B8: truncated & outputBytes preserved on EXIT_NONZERO and TRUNCATED_OUTPUT
           try { await $("python3 -c 'import sys; sys.stdout.write(\\"a\\"*70000); sys.exit(3)'"); }
           catch (e) { out.b8Nonzero = { code: e.code, toolName: e.toolName, truncated: e.truncated, outputBytes: e.outputBytes }; }
-          try { await $("python3 -c 'import sys; sys.stdout.write(\\"a\\"*70000)'").json(); }
+          try { await $("python3 -c 'import sys; sys.stdout.write(\\"a\\"*1100000)'").json(); }
           catch (e) { out.b8Json = { code: e.code, toolName: e.toolName, truncated: e.truncated, outputBytes: e.outputBytes }; }
 
           // A11: pending quiet job blanks .output
@@ -2271,7 +2271,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(rRev1.text).toContain("Effect ledger (retained facts):");
       const rev1Parsed = JSON.parse(rRev1.text.split("\n\nEffect ledger (retained facts):")[0]!);
       expect(rev1Parsed.b8Nonzero).toEqual({ code: "EXIT_NONZERO", toolName: "bash", truncated: true, outputBytes: 70000 });
-      expect(rev1Parsed.b8Json).toEqual({ code: "TRUNCATED_OUTPUT", toolName: "bash", truncated: true, outputBytes: 70000 });
+      expect(rev1Parsed.b8Json).toEqual({ code: "TRUNCATED_OUTPUT", toolName: "bash", truncated: true, outputBytes: 1100000 });
       expect(rev1Parsed.a11.output).toBe("");
       expect(rev1Parsed.b12).toEqual({ reads: 1, stored: { reading: 1 } });
       expect(rev1Parsed.inc1.attached).toBe(true);
@@ -3692,7 +3692,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
-  test("explicit .timeout(ms) links sync wait window past defaultWaitForMs and middle-truncates >64 KiB output with outputLogPath", async () => {
+  test("explicit .timeout(ms) links sync wait window past defaultWaitForMs and middle-truncates >256 KiB output with outputLogPath", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-timeout-trunc-"));
     const settings = {
       codemode: {
@@ -3765,18 +3765,21 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const hardCapText = rHardCap.content[0]?.type === "text" ? rHardCap.content[0].text : "";
       expect(hardCapText).toContain("Cell wall timeout exceeded");
 
-      // 6. >64 KiB output: middle-truncated head+tail + readable outputLogPath, JSON TRUNCATED_OUTPUT carries logPath, quiet omits logPath
+      // 6. >256 KiB output: middle-truncated head+tail + readable outputLogPath, .json() auto-reads <=1 MiB disk log and throws TRUNCATED_OUTPUT past 1 MiB, quiet omits logPath
       const rBig = await codemodeTool.execute(
         "tl-big-out",
         {
           code: `
-            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"HEAD_TOKEN\\\\n\\"); sys.stdout.write(\\"A\\"*60000 + \\"\\\\nMIDDLE_NEEDLE\\\\n\\" + \\"B\\"*60000 + \\"\\\\n\\"); sys.stdout.write(\\"TAIL_TOKEN\\\\n\\")'";
+            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"HEAD_TOKEN\\\\n\\"); sys.stdout.write(\\"A\\"*250000 + \\"\\\\nMIDDLE_NEEDLE\\\\n\\" + \\"B\\"*250000 + \\"\\\\n\\"); sys.stdout.write(\\"TAIL_TOKEN\\\\n\\")'";
             const ok = await $(cmd);
             const fullText = await read(ok.outputLogPath);
             const quiet = await $(cmd).quiet();
             const directQuiet = await tools.bash({ command: cmd, quiet: true, waitForMs: 5000 });
+            const bigJsonCmd = "python3 -c 'import json,sys; sys.stdout.write(json.dumps({\\"pad\\":\\"x\\"*300000,\\"ok\\":True}))'";
+            const parsedBigJson = await $(bigJsonCmd).json();
+            const hugeJsonCmd = "python3 -c 'import json,sys; sys.stdout.write(json.dumps({\\"pad\\":\\"y\\"*1100000}))'";
             let jsonErr;
-            try { await $(cmd).json(); } catch (e) { jsonErr = { code: e.code, logPath: e.outputLogPath, msg: String(e.message) }; }
+            try { await $(hugeJsonCmd).json(); } catch (e) { jsonErr = { code: e.code, logPath: e.outputLogPath, msg: String(e.message) }; }
             let nzErr;
             try { await $(cmd + "; exit 7"); } catch (e) { nzErr = { code: e.code, truncated: e.truncated, logPath: e.outputLogPath }; }
             return {
@@ -3790,6 +3793,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
               quietOutput: quiet.output,
               directQuietHasLogPath: Boolean(directQuiet && typeof directQuiet === "object" && "outputLogPath" in directQuiet),
               directQuietOutput: directQuiet && typeof directQuiet === "object" ? directQuiet.output : String(directQuiet),
+              parsedBigJsonLen: parsedBigJson.pad.length,
+              parsedBigJsonOk: parsedBigJson.ok,
               jsonErr,
               nzErr,
             };
@@ -3812,9 +3817,11 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(bigParsed.quietOutput).toBe("");
       expect(bigParsed.directQuietHasLogPath).toBe(false);
       expect(bigParsed.directQuietOutput).toBe("");
+      expect(bigParsed.parsedBigJsonLen).toBe(300000);
+      expect(bigParsed.parsedBigJsonOk).toBe(true);
       expect(bigParsed.jsonErr.code).toBe("TRUNCATED_OUTPUT");
       expect(typeof bigParsed.jsonErr.logPath).toBe("string");
-      expect(bigParsed.jsonErr.msg).toContain(bigParsed.jsonErr.logPath);
+      expect(bigParsed.jsonErr.msg).toContain("1 MiB log cap");
       expect(bigParsed.nzErr.code).toBe("EXIT_NONZERO");
       expect(bigParsed.nzErr.truncated).toBe(true);
       expect(typeof bigParsed.nzErr.logPath).toBe("string");
@@ -3870,7 +3877,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         "tl-b10-quiet-wait",
         {
           code: `
-            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"Q_HEAD\\\\n\\" + \\"q\\"*80000 + \\"\\\\nQ_TAIL\\\\n\\")'";
+            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"Q_HEAD\\\\n\\" + \\"q\\"*300000 + \\"\\\\nQ_TAIL\\\\n\\")'";
             const qh = await $(cmd).quiet().waitFor(0);
             const done = await qh.waitFor(5000);
             return {
@@ -3899,7 +3906,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const rDirectText = await codemodeTool.execute(
         "tl-direct-text-48k",
         {
-          code: `return await $("python3 -c 'import sys; sys.stdout.write(\\"DIRECT_HEAD\\\\n\\"); sys.stdout.write(\\"A\\"*60000 + \\"\\\\nMIDDLE\\\\n\\" + \\"B\\"*60000 + \\"\\\\n\\"); sys.stdout.write(\\"DIRECT_TAIL\\\\n\\")'").text();`,
+          code: `return await $("python3 -c 'import sys; sys.stdout.write(\\"DIRECT_HEAD\\\\n\\"); sys.stdout.write(\\"A\\"*250000 + \\"\\\\nMIDDLE\\\\n\\" + \\"B\\"*250000 + \\"\\\\n\\"); sys.stdout.write(\\"DIRECT_TAIL\\\\n\\")'").text();`,
         },
         undefined,
         undefined,
@@ -3915,7 +3922,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const rPrefixedText = await codemodeTool.execute(
         "tl-prefixed-48k",
         {
-          code: `text("phase-1: " + "p".repeat(4096)); return await $("python3 -c 'import sys; sys.stdout.write(\\"PRE_HEAD\\\\n\\"); sys.stdout.write(\\"A\\"*60000 + \\"\\\\nMIDDLE\\\\n\\" + \\"B\\"*60000 + \\"\\\\n\\"); sys.stdout.write(\\"PRE_TAIL\\\\n\\")'").text();`,
+          code: `text("phase-1: " + "p".repeat(4096)); return await $("python3 -c 'import sys; sys.stdout.write(\\"PRE_HEAD\\\\n\\"); sys.stdout.write(\\"A\\"*250000 + \\"\\\\nMIDDLE\\\\n\\" + \\"B\\"*250000 + \\"\\\\n\\"); sys.stdout.write(\\"PRE_TAIL\\\\n\\")'").text();`,
         },
         undefined,
         undefined,
@@ -3933,7 +3940,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         "tl-failed-quiet-wait",
         {
           code: `
-            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"QF_HEAD\\\\n\\" + \\"q\\"*80000 + \\"\\\\nQF_TAIL\\\\n\\"); sys.exit(4)'";
+            const cmd = "python3 -c 'import sys; sys.stdout.write(\\"QF_HEAD\\\\n\\" + \\"q\\"*300000 + \\"\\\\nQF_TAIL\\\\n\\"); sys.exit(4)'";
             let id = "";
             try { await $(cmd).quiet(); } catch (e) { id = e.jobId; }
             const d = await job(id).waitFor(5000);

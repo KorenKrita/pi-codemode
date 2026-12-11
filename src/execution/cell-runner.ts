@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { readFile, realpath } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
   DEFAULT_TOOL_ADAPTERS,
@@ -28,8 +28,6 @@ import {
   type ToolAdapterSpec,
 } from "../catalog/index.ts";
 import {
-  DEFAULT_PAGE_READ_CHARS,
-  DEFAULT_PAGE_READ_LINES,
   formatKeepHelperSignature,
   buildTrackAInstallScripts,
   projectActiveKeepHelpers,
@@ -56,6 +54,7 @@ import {
 import {
   DEFAULT_WAIT_FOR_MS,
   MAX_OUTPUT_LOG_BYTES,
+  MAX_TAIL_BYTES,
   MAX_TIMEOUT_LINKED_WAIT_MS,
   TIMEOUT_WAIT_GRACE_MS,
   type JobManager,
@@ -1407,7 +1406,7 @@ export class CellRunner {
                   (receiptBytes !== undefined && receiptBytes > 8192) ||
                   (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n"));
                 if (needRedactedCheck) {
-                  const readBudget = Math.min(Math.max(receiptBytes ?? 8192, 8192), 65536);
+                  const readBudget = Math.min(Math.max(receiptBytes ?? 8192, 8192), MAX_TAIL_BYTES);
                   let tailTimer: ReturnType<typeof setTimeout> | undefined;
                   const rawTail = await Promise.race([
                     this.deps.jobManager
@@ -1420,7 +1419,7 @@ export class CellRunner {
                     if (tailTimer !== undefined) clearTimeout(tailTimer);
                   });
                   if (typeof rawTail === "string") {
-                    const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length * 4, 65536));
+                    const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length * 4, MAX_TAIL_BYTES));
                     clipped = Buffer.byteLength(redacted, "utf8") > 8192;
                   } else {
                     clipped = receiptBytes !== undefined && receiptBytes > 8192;
@@ -1483,12 +1482,12 @@ export class CellRunner {
       toolName: string,
       raw: Record<string, unknown>,
       outcome: NestedToolOutcome,
-      opts: { wantPaths?: boolean; wantStructured?: boolean; includeRaw?: boolean } = {},
+      opts: { wantPaths?: boolean; wantStructured?: boolean; includeRaw?: boolean; explicitPlainText?: boolean } = {},
     ): Promise<unknown> => {
       const wantPaths = Boolean(opts.wantPaths);
       const wantStructured = Boolean(opts.wantStructured);
       const includeRaw = Boolean(opts.includeRaw);
-      if (outcome.structuredContent !== undefined) return outcome.structuredContent;
+      if (!opts.explicitPlainText && outcome.structuredContent !== undefined) return outcome.structuredContent;
       const schema = this.deps.nestedTools.getToolSchema(toolName);
       if ((wantPaths || wantStructured) && outcome.text === FIND_NO_MATCH && outcome.details === undefined && schema?.isBuiltinFind) {
         const normalized = normalizeArgsAgainstSchema(raw, schema.parameters) as Record<string, unknown>;
@@ -2577,6 +2576,7 @@ export class CellRunner {
             cfg.backgroundWake === true &&
             cfg.survive !== false &&
             this.deps.isT3ColdWakeEligible?.() === true;
+          let bashEffectId: string | undefined;
           const outcome = await runNestedToolAtCall(
             "bash",
             "shell",
@@ -2593,7 +2593,12 @@ export class CellRunner {
             },
             undefined,
             undefined,
-            cfg.quiet ? { quiet: true } : undefined,
+            {
+              ...(cfg.quiet ? { quiet: true } : {}),
+              onEffectId: (id) => {
+                bashEffectId = id;
+              },
+            },
           );
           const sc = outcome.structuredContent ?? {};
           const jobId = typeof sc.jobId === "string" ? sc.jobId : undefined;
@@ -2644,34 +2649,57 @@ export class CellRunner {
           const stdout = typeof sc.output === "string" ? sc.output : outcome.text;
           if (cfg.mode === "text") return wrapShell("value", stdout.replace(/\r?\n$/, ""));
           if (cfg.mode === "json") {
+            let jsonSource = stdout;
             if (sc.truncated) {
-              const bytesInfo = typeof sc.outputBytes === "number" ? ` (${sc.outputBytes} bytes)` : "";
               const logPath = typeof sc.outputLogPath === "string" ? sc.outputLogPath : undefined;
-              const logHint =
-                logPath && !sc.logWrapped
-                  ? `full log: ${logPath} (use read.json(${JSON.stringify(logPath)}))`
-                  : "redirect to a file and use read.json()";
-              throw Object.assign(
-                new Error(
-                  `bash .json(): output exceeded the 64 KiB cap${bytesInfo} and was truncated; ${logHint}`,
-                ),
-                {
-                  code: "TRUNCATED_OUTPUT",
-                  toolName: "bash",
-                  truncated: true,
-                  outputBytes: sc.outputBytes,
-                  ...(logPath ? { outputLogPath: logPath } : {}),
-                },
+              const overLogCap = Boolean(
+                sc.logWrapped ||
+                  (typeof sc.outputBytes === "number" && sc.outputBytes > MAX_OUTPUT_LOG_BYTES),
               );
+              let loadedFullLog = false;
+              if (logPath && !overLogCap) {
+                try {
+                  const st = await stat(logPath);
+                  if (st.isFile() && st.size <= MAX_OUTPUT_LOG_BYTES) {
+                    jsonSource = await readFile(logPath, "utf8");
+                    loadedFullLog = true;
+                    if (bashEffectId) {
+                      ledger.markTruncationConsumed((e) => e.id === bashEffectId);
+                    }
+                  }
+                } catch {
+                  // Fall through to TRUNCATED_OUTPUT if the disk log is missing or unreadable.
+                }
+              }
+              if (!loadedFullLog) {
+                const bytesInfo = typeof sc.outputBytes === "number" ? ` (${sc.outputBytes} bytes)` : "";
+                const capLabel = overLogCap ? "1 MiB log cap" : "256 KiB cap";
+                const logHint =
+                  logPath && !overLogCap
+                    ? `full log: ${logPath} (use read.json(${JSON.stringify(logPath)}))`
+                    : "redirect to a file and use read.json()";
+                throw Object.assign(
+                  new Error(
+                    `bash .json(): output exceeded the ${capLabel}${bytesInfo} and was truncated; ${logHint}`,
+                  ),
+                  {
+                    code: "TRUNCATED_OUTPUT",
+                    toolName: "bash",
+                    truncated: true,
+                    outputBytes: sc.outputBytes,
+                    ...(logPath ? { outputLogPath: logPath } : {}),
+                  },
+                );
+              }
             }
             try {
-              const cleanJson = stdout.startsWith("\uFEFF") ? stdout.slice(1) : stdout;
+              const cleanJson = jsonSource.startsWith("\uFEFF") ? jsonSource.slice(1) : jsonSource;
               return wrapShell("value", JSON.parse(cleanJson));
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);
               throw Object.assign(
                 new Error(`bash .json(): invalid JSON output: ${detail}`),
-                { code: "INVALID_JSON", toolName: "bash", output: stdout, truncated: false },
+                { code: "INVALID_JSON", toolName: "bash", output: jsonSource, truncated: false },
               );
             }
           }
@@ -2857,7 +2885,8 @@ export class CellRunner {
         // ---- Search & Data Plane Helpers ----
         case "grep": {
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
-          const wantStructured = Boolean(raw.structured);
+          const explicitPlainText = raw.structured === false;
+          const wantStructured = !explicitPlainText;
           const ctxRaw = typeof raw.context === "number" ? raw.context : (typeof raw.context === "string" && raw.context.trim() !== "" ? Number(raw.context) : 0);
           const hasContext = Number.isFinite(ctxRaw) && Math.floor(ctxRaw) >= 1;
           const includeRaw = raw.includeRaw !== undefined ? Boolean(raw.includeRaw) : (wantStructured && hasContext);
@@ -3073,6 +3102,9 @@ export class CellRunner {
               true,
             );
           }
+          if (wantStructured && outcome.structuredContent !== undefined && !(bridgedGlob && requestedGlob)) {
+            return trackGrepReturn(outcome.structuredContent);
+          }
           const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
           const collisions = new Map<string, string>();
           const parsed = wantStructured || (bridgedGlob && requestedGlob)
@@ -3147,7 +3179,7 @@ export class CellRunner {
             }
             return trackGrepReturn(parsed, parsed.truncated || grepUpstreamTruncated, parsed.cursor);
           }
-          if (outcome.structuredContent !== undefined) return trackGrepReturn(outcome.structuredContent);
+          if (!explicitPlainText && outcome.structuredContent !== undefined) return trackGrepReturn(outcome.structuredContent);
           return trackGrepReturn(external ? rebaseExternalFffGrepText(outcome.text, external) : outcome.text);
         }
 
@@ -3156,7 +3188,8 @@ export class CellRunner {
           const isFfindCall = op === "ffind";
           const raw = args[0] && typeof args[0] === "object" ? { ...(args[0] as Record<string, unknown>) } : {};
           const wantPaths = args[1] === true;
-          const wantStructured = !wantPaths && Boolean(raw.structured);
+          const explicitPlainText = !wantPaths && raw.structured === false;
+          const wantStructured = !wantPaths && !explicitPlainText;
           const includeRaw = Boolean(raw.includeRaw);
           if ("structured" in raw) delete raw.structured;
           if ("includeRaw" in raw) delete raw.includeRaw;
@@ -3219,7 +3252,7 @@ export class CellRunner {
               findEffectId = id;
             },
           });
-          const finalized = await finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
+          const finalized = await finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw, explicitPlainText });
           const findDetected = detectFindOutcomeTruncation(outcome);
           const structuredFindMeta =
             wantStructured && finalized && typeof finalized === "object"
@@ -3998,17 +4031,11 @@ export class CellRunner {
         createdPageIds.add(meta.id);
         const scopeLabel = upstreamClipped ? "received output" : "full output";
         const totalLines = text.length === 0 ? 1 : text.split(/\r?\n/).length;
-        const estPages = Math.max(
-          1,
-          Math.ceil(totalLines / DEFAULT_PAGE_READ_LINES),
-          Math.ceil(meta.chars / DEFAULT_PAGE_READ_CHARS),
-        );
-        const pageWord = estPages === 1 ? "page" : "pages";
         return {
           pageId: meta.id,
           scopeLabel,
-          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars, ~${estPages} ${pageWord}); search first: await page("${meta.id}", { grep: "..." }), or paginate: { offset?, limit?, json? }]`,
-          compactPageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { grep?, offset?, limit?, json? })]`,
+          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars); read via await page("${meta.id}") and filter in JS before returning (or { grep?, offset?, limit?, json? })]`,
+          compactPageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}") (or { grep?, offset?, limit?, json? })]`,
         };
       } catch {
         return {};

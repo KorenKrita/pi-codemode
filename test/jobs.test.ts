@@ -406,9 +406,9 @@ test("sliceHead and formatMiddleTruncatedOutput preserve UTF-8 boundaries, head/
 });
 
 posix("middle-truncated output keeps head+tail and full outputLogPath (<=1 MiB) and head.log fallback (>1 MiB)", async () => {
-  // 1. 90 KiB output (between 64 KiB and 1 MiB): output.log has full content
+  // 1. ~500 KiB output (between 256 KiB and 1 MiB): output.log has full content
   const midJob = await jobs.launch({
-    command: `python3 -c 'import sys; sys.stdout.write("MID_HEAD_MARKER\\n"); sys.stdout.write("M"*60000 + "\\nMID_CENTER_SECRET\\n" + "N"*60000 + "\\n"); sys.stdout.write("MID_TAIL_MARKER\\n")'`,
+    command: `python3 -c 'import sys; sys.stdout.write("MID_HEAD_MARKER\\n"); sys.stdout.write("M"*250000 + "\\nMID_CENTER_SECRET\\n" + "N"*250000 + "\\n"); sys.stdout.write("MID_TAIL_MARKER\\n")'`,
     cwd: runDir,
     branchId: "A",
     waitForMs: 5000,

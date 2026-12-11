@@ -12,9 +12,9 @@ export const MAX_KILL_AFTER_MS = 14_400_000;
 export const DEFAULT_WAIT_FOR_MS = 45_000;
 export const TIMEOUT_WAIT_GRACE_MS = 5_000;
 export const MAX_TIMEOUT_LINKED_WAIT_MS = 30 * 60 * 1000;
-export const MAX_TAIL_BYTES = 64 * 1024;
-export const HEAD_CAPTURE_BYTES = 16 * 1024;
-export const MAX_OUTPUT_LOG_BYTES = 16 * MAX_TAIL_BYTES;
+export const MAX_TAIL_BYTES = 256 * 1024;
+export const HEAD_CAPTURE_BYTES = 64 * 1024;
+export const MAX_OUTPUT_LOG_BYTES = 1024 * 1024;
 
 export interface JobMetadata {
   jobId: string;
@@ -200,7 +200,7 @@ export function encodeJsonLine(value: unknown): string {
 }
 
 export function readJsonLines(stream: Readable, onMessage: (value: unknown) => void, onError: (error: Error) => void): void {
-  const maxBytes = 1024 * 1024;
+  const maxBytes = 2 * 1024 * 1024;
   let parts: Buffer[] = [];
   let length = 0;
   let failed = false;
@@ -211,7 +211,7 @@ export function readJsonLines(stream: Readable, onMessage: (value: unknown) => v
         const end = chunk.indexOf(10, offset);
         const part = chunk.subarray(offset, end === -1 ? undefined : end);
         length += part.length;
-        if (length > maxBytes) throw new Error("JSONL frame exceeds 1 MiB");
+        if (length > maxBytes) throw new Error("JSONL frame exceeds 2 MiB");
         parts.push(part);
         if (end === -1) break;
         const line = Buffer.concat(parts, length).toString("utf8");

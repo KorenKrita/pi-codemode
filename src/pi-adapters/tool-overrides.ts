@@ -31,7 +31,7 @@ import {
   writeIfLocal,
   writeInvalidBase64Error,
 } from "../files/index.ts";
-import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, sliceTail, type JobManager } from "../jobs/index.ts";
+import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, MAX_TAIL_BYTES, sliceTail, type JobManager } from "../jobs/index.ts";
 import { readTextRange } from "../files/read-range.ts";
 import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
@@ -640,7 +640,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           if (initial.receipt?.truncated) {
             const firstNl = rawForRedaction.indexOf("\n");
             if (firstNl >= 0 && firstNl < rawForRedaction.length - 1) {
-              // Drop the partial first line severed by the 64 KiB raw tail boundary so key=value
+              // Drop the partial first line severed by the raw tail boundary so key=value
               // secret prefixes cut off before the window cannot leak unredacted values.
               rawForRedaction = rawForRedaction.slice(firstNl + 1);
               droppedLeadingFragment = true;
@@ -652,7 +652,7 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
               }
             }
           }
-          const redacted = redactLedgerDetail(rawForRedaction, Math.max(rawForRedaction.length * 4, 65536));
+          const redacted = redactLedgerDetail(rawForRedaction, Math.max(rawForRedaction.length * 4, MAX_TAIL_BYTES));
           const redactedBuf = Buffer.from(redacted, "utf8");
           if (redactedBuf.byteLength > 8192) {
             let tail = sliceTail(redactedBuf, { bytes: 8192 });

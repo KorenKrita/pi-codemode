@@ -82,8 +82,8 @@ test("concrete grep cannot promote unrelated FFF exact results", async () => {
     await writeFile(join(f.cwd, "new.txt"), "different content\n");
     await writeFile(join(f.cwd, "old.txt"), "needle\n");
     f.reply = (name) => name === "grep" ? fff("old.txt\n 1: needle") : undefined;
-    expect(value(await f.cell(`await grep("needle", {path:"new.txt", structured:true})`))).toEqual({ matches: [], truncated: false });
-    expect(value(await f.cell(`await grep("needle", "new.txt")`))).toBe("No matches found");
+    expect(value(await f.cell(`await grep("needle", "new.txt")`))).toEqual({ matches: [], truncated: false });
+    expect(value(await f.cell(`await grep("needle", {path:"new.txt", structured:false})`))).toBe("No matches found");
   });
 });
 
@@ -97,9 +97,10 @@ test("concrete grep sees fresh hits with literal, regex, case and file constrain
     expect(first.truncated).toBe(true);
     expect(value(await f.cell(source.replace("limit:1", `limit:1, cursor:${JSON.stringify(first.cursor)}`)))).toEqual({ matches: [{ file: "new file.txt", line: 3, text: "    a+b" }], truncated: false });
     const abs = JSON.stringify(file);
-    expect(value(await f.cell(`await grep("A+B", {path:${abs}, regex:true, caseSensitive:true})`))).toContain(" 2:   AAB");
-    expect(value(await f.cell(`await grep("a+b", {path:${abs}, literal:true, glob:"*.ts"})`))).toBe("No matches found");
-    expect(value(await f.cell(`await grep("a+b", {path:${abs}, literal:true, exclude:["*.txt"]})`))).toBe("No matches found");
+    expect(value(await f.cell(`await grep("A+B", {path:${abs}, regex:true, caseSensitive:true})`))).toEqual({ matches: [{ file: "new file.txt", line: 2, text: "  AAB" }], truncated: false });
+    expect(value(await f.cell(`await grep("A+B", {path:${abs}, regex:true, caseSensitive:true, structured:false})`))).toContain(" 2:   AAB");
+    expect(value(await f.cell(`await grep("a+b", {path:${abs}, literal:true, glob:"*.ts"})`))).toEqual({ matches: [], truncated: false });
+    expect(value(await f.cell(`await grep("a+b", {path:${abs}, literal:true, exclude:["*.txt"], structured:false})`))).toBe("No matches found");
   });
 });
 
@@ -205,7 +206,8 @@ test("ordinary FFF grep preserves literal annotation-shaped paths, page order, r
     expect(value(await f.cell(`await grep("needle", {path:".", glob:"*.ts", cursor:"fff_next", structured:true})`)))
       .toEqual({ matches: matches.slice(1), truncated: true, cursor: "fff_next" });
     expect(f.calls.at(-1)?.args).toMatchObject({ path: "./**/*.ts", cursor: "fff_next" });
-    expect(value(await f.cell(`await grep("needle")`))).toBe(raw);
+    expect(value(await f.cell(`await grep("needle")`))).toEqual({ matches, truncated: true, cursor: "fff_next" });
+    expect(value(await f.cell(`await grep("needle", {structured:false})`))).toBe(raw);
   });
 });
 
@@ -284,8 +286,8 @@ test("external FFF grep rebases both directory and glob hits, not cwd lookalikes
     await writeFile(join(f.cwd, "nest", "example.txt"), "\tneedle\n");
     f.reply = (name) => name === "grep" ? fff("nest/example.txt  [modified in git]\n 1: needle") : undefined;
     for (const path of [f.external, `${f.external}/**/*.txt`, "../external folder/**"]) {
-      expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(path)}, structured:true})`))).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });
-      expect(value(await f.cell(`await grep("needle", ${JSON.stringify(path)})`))).toBe(`${file}\n 1: needle`);
+      expect(value(await f.cell(`await grep("needle", ${JSON.stringify(path)})`))).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });
+      expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(path)}, structured:false})`))).toBe(`${file}\n 1: needle`);
     }
     const exact = value(await f.cell(`await grep("needle", {path:${JSON.stringify(file)}, structured:true})`));
     expect(exact).toEqual({ matches: [{ file, line: 1, text: "    needle" }], truncated: false });
@@ -297,10 +299,10 @@ test("external FFF grep rebases both directory and glob hits, not cwd lookalikes
     await writeFile(bracketFile, "needle special\n");
     await writeFile(bannerFile, "ctx\nneedle banner\n");
     f.reply = (name) => name === "grep" ? fff("[mode: literal, case-sensitive]\n\n[draft]\n 1: needle special") : undefined;
-    expect(value(await f.cell(`await grep("needle", ${JSON.stringify(f.external)})`)))
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:false})`)))
       .toBe(`[mode: literal, case-sensitive]\n\n${bracketFile}\n 1: needle special`);
     f.reply = (name) => name === "grep" ? fff("[No exact matches]\n 1- ctx\n 2: needle banner") : undefined;
-    expect(value(await f.cell(`await grep("needle", ${JSON.stringify(f.external)})`)))
+    expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:false})`)))
       .toBe(`${bannerFile}\n 1- ctx\n 2: needle banner`);
     expect(value(await f.cell(`await grep("needle", {path:${JSON.stringify(f.external)}, structured:true})`)))
       .toEqual({ matches: [{ file: bannerFile, line: 2, text: "needle banner" }], truncated: false });
@@ -315,7 +317,8 @@ test("external find preserves notices and does not guess across possible auxilia
     const notice = '[1 more match available. cursor="3" to continue]';
     f.reply = (name) => name === "find" || name === "ffind" ? fff(`example space.txt  [untracked in git]\n\n${notice}`) : undefined;
     for (const helper of ["find", "ffind"]) {
-      expect(value(await f.cell(`await ${helper}({path:${scope}})`))).toBe(`${file}\n\n${notice}`);
+      expect(value(await f.cell(`await ${helper}({path:${scope}})`))).toEqual({ paths: [file], cursor: "3", truncated: true });
+      expect(value(await f.cell(`await ${helper}({path:${scope}, structured:false})`))).toBe(`${file}\n\n${notice}`);
       expect(value(await f.cell(`await ${helper}.paths({path:${scope}})`))).toEqual([file]);
     }
     await writeFile(join(f.external, "..", "example space.txt"), "different\n");

@@ -299,7 +299,7 @@ text(JSON.stringify(rows, null, 2));`;
     try {
       const res = await ctrl.executeCodemodeCall(
         "c-grep",
-        `// @options: {"max_output_tokens": 80}\nreturn await grep("hello");`,
+        `// @options: {"max_output_tokens": 80}\nreturn await grep("hello", { structured: false });`,
         undefined,
         ctx,
       );

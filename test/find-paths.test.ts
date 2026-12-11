@@ -58,13 +58,21 @@ for (const dedicatedFfind of [true, false]) {
     const value = await runSearchCell(`return [
       await find.paths('missing'), await ffind.paths('missing'),
       await find('missing'), await ffind('missing'),
+      await find('missing', { structured: false }), await ffind('missing', { structured: false }),
     ];`, async (name) => {
       called.push(name);
       return { isError: false, text: noMatch, details: { totalMatched: 0, totalFiles: 2, pageIndex: 0, hasMore: false } };
     }, dedicatedFfind);
     const fuzzyTool = dedicatedFfind ? "ffind" : "find";
-    expect(called).toEqual(["find", fuzzyTool, "find", fuzzyTool]);
-    expect(value).toEqual([[], [], noMatch, noMatch]);
+    expect(called).toEqual(["find", fuzzyTool, "find", fuzzyTool, "find", fuzzyTool]);
+    expect(value).toEqual([
+      [],
+      [],
+      { paths: [], truncated: false },
+      { paths: [], truncated: false },
+      noMatch,
+      noMatch,
+    ]);
   });
 }
 
@@ -146,11 +154,14 @@ test.skipIf(!Bun.which("fd") && !Bun.which("fdfind"))("builtin find distinguishe
         ${absoluteGlob}
         await find.paths(name, 'ignored'), await ffind.paths(name, 'empty'),
         await find(name), await ffind('missing'),
+        await find(name, { structured: false }), await ffind('missing', { structured: false }),
       ];
     `, undefined, ctx);
     expect(result.cellExec?.error).toBeUndefined();
     expect(result.cellExec?.value).toEqual([
-      [noMatch], [noMatch], [], [noMatch], [noMatch], ...(absoluteGlob ? [[noMatch]] : []), [], [], noMatch, noMatch,
+      [noMatch], [noMatch], [], [noMatch], [noMatch], ...(absoluteGlob ? [[noMatch]] : []), [], [],
+      { paths: [noMatch], truncated: false }, { paths: [], truncated: false },
+      noMatch, noMatch,
     ]);
 
     for (const source of [{ source: "local" }, undefined]) {

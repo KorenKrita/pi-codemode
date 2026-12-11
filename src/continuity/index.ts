@@ -1,6 +1,6 @@
 export { validateKeepHelper, formatKeepHelperSignature } from "./keep-ast.ts";
 export { BranchKvStore, KV_BRANCH_ENTRY_TYPE, projectBranchKv, type KvBranchEntry } from "./branch-kv.ts";
-export { DEFAULT_PAGE_READ_CHARS, DEFAULT_PAGE_READ_LINES, PageStore, collectHandedOffPageIds, type PageMeta, type PageReadOpts, type PageReadResult } from "./page-store.ts";
+export { DEFAULT_PAGE_READ_CHARS, PageStore, collectHandedOffPageIds, type PageMeta, type PageReadOpts, type PageReadResult } from "./page-store.ts";
 export { PersonalLibraryStore, type PersonalLibraryEntry } from "./library.ts";
 export {
   buildTrackAInstallScripts, collectHiddenEntryIds, computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,

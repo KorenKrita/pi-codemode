@@ -78,16 +78,28 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     expect(rTruncLimit.matches).toHaveLength(2);
     expect(rTruncLimit.truncated).toBe(true);
 
-    // Minified single-line >16k JSON reassembles losslessly by following res.next
+    // Default page() returns full page (>2000 lines and >100k chars) untruncated up to 1 MiB,
+    // while explicit maxChars still reassembles losslessly by following res.next
+    const manyLines = Array.from({ length: 2_500 }, (_, i) => `row-${i + 1}`).join("\n");
+    const mMany = store.put(manyLines, { label: "many-lines", sourceEntryId: "e-1" });
+    const rManyFull = store.read(mMany.id, {}, new Set(["e-1"]));
+    expect(rManyFull.truncated).toBe(false);
+    expect(rManyFull.returnedLines).toBe(2_500);
+    expect(rManyFull.text).toBe(manyLines);
+
     const bigOneLineJson = JSON.stringify({ rows: Array.from({ length: 1200 }, (_, i) => ({ id: i, val: "payload_" + i })) });
     expect(bigOneLineJson.includes("\n")).toBe(false);
     expect(bigOneLineJson.length).toBeGreaterThan(25_000);
     const mBig = store.put(bigOneLineJson, { label: "minified", sourceEntryId: "e-1" });
+    const rBigFull = store.read(mBig.id, {}, new Set(["e-1"]));
+    expect(rBigFull.truncated).toBe(false);
+    expect(rBigFull.text).toBe(bigOneLineJson);
+
     let assembled = "";
-    let cursor: { offset: number; limit: number; charOffset?: number } | undefined = undefined;
+    let cursor: { offset: number; limit?: number; charOffset?: number } | undefined = undefined;
     let chunks = 0;
     while (true) {
-      const res = store.read(mBig.id, cursor ?? {}, new Set(["e-1"]));
+      const res = store.read(mBig.id, { ...(cursor ?? {}), maxChars: 10_000 }, new Set(["e-1"]));
       assembled += res.text ?? "";
       chunks++;
       if (!res.truncated) {
@@ -98,8 +110,19 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       cursor = res.next;
       expect(chunks).toBeLessThan(10);
     }
-    expect(chunks).toBeGreaterThanOrEqual(2);
+    expect(chunks).toBeGreaterThanOrEqual(3);
     expect(assembled).toBe(bigOneLineJson);
+
+    // >1 MiB page hits default 1 MiB guardrail; maxChars: 0 returns unlimited
+    const over1MiB = "Q".repeat(1_050_000);
+    const mHuge = store.put(over1MiB, { label: "huge", sourceEntryId: "e-1" });
+    const rHugeDefault = store.read(mHuge.id, {}, new Set(["e-1"]));
+    expect(rHugeDefault.truncated).toBe(true);
+    expect(rHugeDefault.returnedChars).toBeLessThanOrEqual(1_048_576);
+    expect(rHugeDefault.next?.charOffset).toBe(rHugeDefault.returnedChars);
+    const rHugeUnlim = store.read(mHuge.id, { maxChars: 0 }, new Set(["e-1"]));
+    expect(rHugeUnlim.truncated).toBe(false);
+    expect(rHugeUnlim.returnedChars).toBe(1_050_000);
 
     // CRLF and trailing empty line preserved across line boundaries
     const mCrlf = store.put("alpha\r\nbeta\r\n", { label: "crlf", sourceEntryId: "e-1" });
@@ -608,8 +631,8 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       const r1 = store.read(mLines.id, { offset: 1, limit: 4 }, new Set(["e-1"]));
       expect(r1.truncated).toBe(true);
       expect(typeof r1.hint).toBe("string");
-      expect(r1.hint!.indexOf("grep")).toBeGreaterThanOrEqual(0);
-      expect(r1.hint!.indexOf("grep")).toBeLessThan(r1.hint!.indexOf("offset:"));
+      expect(r1.hint).not.toContain("Search first:");
+      expect(r1.hint).toContain("Next: await page(");
       expect(r1.hint).toContain("8 lines");
       expect(r1.hint).toContain("~2 pages left");
 
@@ -647,7 +670,7 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
         }
         expect(typeof res.hint).toBe("string");
         expect((res.text?.length ?? 0) + res.hint!.length).toBeLessThanOrEqual(pageCap);
-        expect(res.hint!.indexOf("grep")).toBeGreaterThanOrEqual(0);
+        expect(res.hint).toContain("Next: await page(");
         expect(res.next).toBeDefined();
         cursor = { ...res.next!, maxChars: pageCap };
         expect(pages).toBeLessThan(20);

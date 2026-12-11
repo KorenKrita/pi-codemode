@@ -645,7 +645,7 @@ describe("Effect ledger retained facts on normal return", () => {
       expect(rA6Ffind.text).toContain("result limit (2) reached");
 
       // A11: delayed handle.waitFor() truncated completion surfaces bytes + log path, and same-segment read(outputLogPath) consumes it
-      const delayedCmd = `python3 -c 'import sys,time; time.sleep(0.2); sys.stdout.write("Z"*81920)'`;
+      const delayedCmd = `python3 -c 'import sys,time; time.sleep(0.2); sys.stdout.write("Z"*270000)'`;
       const rA11Unread = await runner.run({
         toolCallId: "reg-a11-unread",
         assistantEntryId: "reg-5",
@@ -654,7 +654,7 @@ describe("Effect ledger retained facts on normal return", () => {
       expect(rA11Unread.ok, rA11Unread.text).toBe(true);
       expect(rA11Unread.text).toStartWith("exited\n\nEffect ledger (retained facts):");
       expect(rA11Unread.text).toContain("[ok] bash[job_wait_for]");
-      expect(rA11Unread.text).toContain("81920 bytes");
+      expect(rA11Unread.text).toContain("270000 bytes");
       expect(rA11Unread.text).toContain("full log:");
 
       const rA11Consumed = await runner.run({
@@ -663,7 +663,7 @@ describe("Effect ledger retained facts on normal return", () => {
         source: `const h = await $(${JSON.stringify(delayedCmd)}).waitFor(0); const fin = await h.waitFor(5000); const full = await read(fin.outputLogPath); return full.length;`,
       });
       expect(rA11Consumed.ok, rA11Consumed.text).toBe(true);
-      expect(rA11Consumed.text).toBe("81920");
+      expect(rA11Consumed.text).toBe("270000");
 
       // A15: long (>120 chars) and redacted-secret raw cursors consume via private identity without exposing secrets
       const rA15Long = await runner.run({

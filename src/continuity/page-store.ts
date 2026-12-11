@@ -44,7 +44,7 @@ export interface PageReadOpts {
 
 export interface PageReadNext {
   offset: number;
-  limit: number;
+  limit?: number;
   charOffset?: number;
   lineNumbers?: boolean;
 }
@@ -69,10 +69,7 @@ export interface PageReadResult {
   matches?: Array<{ line: number; text: string }>;
 }
 
-export const DEFAULT_PAGE_READ_LINES = 200;
-const MAX_PAGE_READ_LINES = 2_000;
-export const DEFAULT_PAGE_READ_CHARS = 16_000;
-const MAX_PAGE_READ_CHARS = 100_000;
+export const DEFAULT_PAGE_READ_CHARS = 1_048_576;
 
 function invalidPageOption(message: string): Error {
   return Object.assign(new Error(`page(): ${message}`), {
@@ -483,21 +480,19 @@ export class PageStore {
     const offset = opts.offset !== undefined
       ? assertPageInt(opts.offset, "offset", 1, undefined, "offset is 1-based line number (use charOffset >= 0 for characters)")
       : 1;
-    const limit = opts.limit !== undefined
-      ? assertPageInt(opts.limit, "limit", 1, MAX_PAGE_READ_LINES)
-      : DEFAULT_PAGE_READ_LINES;
+    const rawLimit = opts.limit !== undefined
+      ? assertPageInt(opts.limit, "limit", 0)
+      : undefined;
+    const limit = rawLimit !== undefined && rawLimit > 0 ? rawLimit : undefined;
     const charOffset = opts.charOffset !== undefined
       ? assertPageInt(opts.charOffset, "charOffset", 0)
       : 0;
-    const rawMaxChars = opts.maxChars !== undefined
+    const effectiveMaxChars = opts.maxChars !== undefined
       ? assertPageInt(opts.maxChars, "maxChars", 0)
       : DEFAULT_PAGE_READ_CHARS;
-    const effectiveMaxChars = rawMaxChars === 0
-      ? MAX_PAGE_READ_CHARS
-      : Math.min(MAX_PAGE_READ_CHARS, rawMaxChars);
 
     const startIdx = offset - 1;
-    const sliced = allLines.slice(startIdx, startIdx + limit);
+    const sliced = limit !== undefined ? allLines.slice(startIdx, startIdx + limit) : allLines.slice(startIdx);
     const formattedLines = opts.lineNumbers
       ? sliced.map((l, i) => `${offset + i}: ${l}`)
       : sliced;
@@ -509,7 +504,7 @@ export class PageStore {
       }
     }
     const totalChars = lineSlicedText.length;
-    const lineTruncated = startIdx + sliced.length < totalLines;
+    const lineTruncated = limit !== undefined && startIdx + sliced.length < totalLines;
     const afterSliceLines = Math.max(0, totalLines - (startIdx + sliced.length));
     let afterSliceChars = 0;
     if (afterSliceLines > 0) {
@@ -530,6 +525,7 @@ export class PageStore {
       }
     }
     const lnOpt = opts.lineNumbers ? { lineNumbers: true } : {};
+    const limitOpt = limit !== undefined ? { limit } : rawLimit === 0 ? { limit: 0 } : {};
 
     const buildTextHint = (returnedLen: number, isCharTrunc: boolean, nextObj: PageReadNext): string => {
       const deliveredEnd = charOffset + returnedLen;
@@ -540,55 +536,60 @@ export class PageStore {
       const remainingLines = unfinishedWindowLines + afterSliceLines;
       const sliceRemainingChars = Math.max(0, totalChars - deliveredEnd);
       const totalRemainingChars = sliceRemainingChars + afterSliceChars;
-      const pageCharStep = Math.max(1, effectiveMaxChars);
-      const slicePages = isCharTrunc ? Math.ceil(sliceRemainingChars / pageCharStep) : 0;
-      const linePages = lineTruncated
-        ? Math.max(Math.ceil(afterSliceLines / limit), Math.ceil(afterSliceChars / pageCharStep))
+      const slicePages = isCharTrunc
+        ? (effectiveMaxChars > 0 ? Math.ceil(sliceRemainingChars / effectiveMaxChars) : 1)
+        : 0;
+      const linePages = lineTruncated && limit !== undefined
+        ? Math.max(Math.ceil(afterSliceLines / limit), effectiveMaxChars > 0 ? Math.ceil(afterSliceChars / effectiveMaxChars) : 0)
         : 0;
       const estPages = Math.max(1, slicePages + linePages);
       const remParts: string[] = [];
       if (remainingLines > 0) remParts.push(`${remainingLines} ${remainingLines === 1 ? "line" : "lines"}`);
       remParts.push(`${totalRemainingChars} chars`);
-      const nextArgs: string[] = [`offset: ${nextObj.offset}`, `limit: ${nextObj.limit}`];
+      const nextArgs: string[] = [`offset: ${nextObj.offset}`];
+      if (nextObj.limit !== undefined) nextArgs.push(`limit: ${nextObj.limit}`);
       if (nextObj.charOffset !== undefined) nextArgs.push(`charOffset: ${nextObj.charOffset}`);
+      if (opts.maxChars !== undefined) nextArgs.push(`maxChars: ${opts.maxChars}`);
       if (nextObj.lineNumbers) nextArgs.push("lineNumbers: true");
-      return `Search first: await page("${rec.id}", { grep: "..." }) instead of sequential paging. Remaining: ${remParts.join(", ")} (~${estPages} ${estPages === 1 ? "page" : "pages"} left). Next: await page("${rec.id}", { ${nextArgs.join(", ")} }).`;
+      return `Truncated; remaining: ${remParts.join(", ")} (~${estPages} ${estPages === 1 ? "page" : "pages"} left). Next: await page("${rec.id}", { ${nextArgs.join(", ")} }).`;
     };
 
-    // Reserve hint length inside effectiveMaxChars when truncating (and budget is roomy enough)
-    // so text + hint fits within the page budget without re-triggering downstream truncation.
-    let text = lineSlicedText.slice(charOffset, charOffset + effectiveMaxChars);
+    let text = effectiveMaxChars > 0
+      ? lineSlicedText.slice(charOffset, charOffset + effectiveMaxChars)
+      : lineSlicedText.slice(charOffset);
     let charTruncated = charOffset + text.length < totalChars;
     let truncated = charTruncated || lineTruncated;
     let next: PageReadNext | undefined = charTruncated
-      ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+      ? { offset, ...limitOpt, charOffset: charOffset + text.length, ...lnOpt }
       : lineTruncated
-        ? { offset: offset + sliced.length, limit, ...lnOpt }
+        ? { offset: offset + sliced.length, limit: limit!, ...lnOpt }
         : undefined;
     let hint: string | undefined = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
 
-    for (let pass = 0; pass < 4; pass++) {
-      if (!hint || text.length + hint.length <= effectiveMaxChars) break;
-      const reservedBudget = effectiveMaxChars - hint.length;
-      if (reservedBudget < 1) break;
-      const candText = lineSlicedText.slice(charOffset, charOffset + reservedBudget);
-      if (candText.length === 0) break;
-      const candCharTrunc = charOffset + candText.length < totalChars;
-      const candTrunc = candCharTrunc || lineTruncated;
-      const candNext: PageReadNext | undefined = candCharTrunc
-        ? { offset, limit, charOffset: charOffset + candText.length, ...lnOpt }
-        : lineTruncated
-          ? { offset: offset + sliced.length, limit, ...lnOpt }
-          : undefined;
-      const candHint = candTrunc && candNext ? buildTextHint(candText.length, candCharTrunc, candNext) : undefined;
-      if (candHint && candText.length + candHint.length > effectiveMaxChars && effectiveMaxChars - candHint.length < 1) {
-        break;
+    if (effectiveMaxChars > 0) {
+      for (let pass = 0; pass < 4; pass++) {
+        if (!hint || text.length + hint.length <= effectiveMaxChars) break;
+        const reservedBudget = effectiveMaxChars - hint.length;
+        if (reservedBudget < 1) break;
+        const candText = lineSlicedText.slice(charOffset, charOffset + reservedBudget);
+        if (candText.length === 0) break;
+        const candCharTrunc = charOffset + candText.length < totalChars;
+        const candTrunc = candCharTrunc || lineTruncated;
+        const candNext: PageReadNext | undefined = candCharTrunc
+          ? { offset, ...limitOpt, charOffset: charOffset + candText.length, ...lnOpt }
+          : lineTruncated
+            ? { offset: offset + sliced.length, limit: limit!, ...lnOpt }
+            : undefined;
+        const candHint = candTrunc && candNext ? buildTextHint(candText.length, candCharTrunc, candNext) : undefined;
+        if (candHint && candText.length + candHint.length > effectiveMaxChars && effectiveMaxChars - candHint.length < 1) {
+          break;
+        }
+        text = candText;
+        charTruncated = candCharTrunc;
+        truncated = candTrunc;
+        next = candNext;
+        hint = candHint;
       }
-      text = candText;
-      charTruncated = candCharTrunc;
-      truncated = candTrunc;
-      next = candNext;
-      hint = candHint;
     }
 
     return {
@@ -630,7 +631,7 @@ export class PageStore {
       const flags = [m.pinned ? "pinned" : "", m.truncatedUpstream ? "partial-upstream" : ""].filter(Boolean).join(",");
       lines.push(`- ${m.ref} [${m.label}${flags ? ` · ${flags}` : ""}] (${m.chars} chars): ${m.preview}`);
     }
-    lines.push("Search first with await page(\"pN\", { grep: \"...\" }), or paginate with { offset?, limit?, lineNumbers?, charOffset?, maxChars?, json? } (1-based line offset; 0-based charOffset).");
+    lines.push("Read full page in JS via await page(\"pN\") (up to 1 MiB; filter before returning), or slice/search with { grep?, offset?, limit?, lineNumbers?, charOffset?, maxChars?, json? }.");
     lines.push("</active_pages>");
     return lines.join("\n");
   }
