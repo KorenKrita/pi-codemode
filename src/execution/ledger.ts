@@ -25,6 +25,17 @@ export interface SourceLocation {
   column: number;
 }
 
+export interface EffectTruncationInfo {
+  reason?: string;
+  cursor?: string;
+  next?: string;
+  outputBytes?: number;
+  outputLogPath?: string;
+  logWrapped?: boolean;
+  /** True when a subsequent call in the same segment consumed this cursor or read the full log. */
+  consumed?: boolean;
+}
+
 export interface EffectLedgerEntry {
   id: string;
   toolName: string;
@@ -35,6 +46,7 @@ export interface EffectLedgerEntry {
   elapsedMs: number;
   detail: string;
   jobId?: string;
+  truncation?: EffectTruncationInfo;
 }
 
 const MAX_DETAIL_CHARS = 300;
@@ -214,6 +226,19 @@ export interface FinishEffectInput {
   retryAdvice?: RetryAdvice;
   detail?: string;
   jobId?: string;
+  truncation?: EffectTruncationInfo;
+}
+
+function sanitizeTruncationInfo(info: EffectTruncationInfo): EffectTruncationInfo {
+  return {
+    ...(info.reason ? { reason: redactLedgerDetail(info.reason, 120) } : {}),
+    ...(info.cursor ? { cursor: redactLedgerDetail(info.cursor, 120) } : {}),
+    ...(info.next ? { next: redactLedgerDetail(info.next, 120) } : {}),
+    ...(typeof info.outputBytes === "number" && Number.isFinite(info.outputBytes) ? { outputBytes: info.outputBytes } : {}),
+    ...(info.outputLogPath ? { outputLogPath: redactLedgerDetail(info.outputLogPath, 240) } : {}),
+    ...(info.logWrapped ? { logWrapped: true } : {}),
+    ...(info.consumed ? { consumed: true } : {}),
+  };
 }
 
 export class EffectLedger {
@@ -268,6 +293,9 @@ export class EffectLedger {
     if (outcome.jobId !== undefined) {
       tracked.entry.jobId = outcome.jobId;
     }
+    if (outcome.truncation !== undefined) {
+      tracked.entry.truncation = sanitizeTruncationInfo(outcome.truncation);
+    }
     let advice = outcome.retryAdvice ?? defaultRetryAdvice(outcome.status);
     if (outcome.status === "abandoned" && advice === "safe_retry") {
       advice = "verify_before_retry";
@@ -305,12 +333,29 @@ export class EffectLedger {
     }
   }
 
+  setTruncation(id: string, info: EffectTruncationInfo): void {
+    const entry = this.entries.find((e) => e.id === id);
+    if (!entry) return;
+    entry.truncation = sanitizeTruncationInfo(info);
+  }
+
+  markTruncationConsumed(predicate: (entry: EffectLedgerEntry) => boolean): void {
+    for (const entry of this.entries) {
+      if (entry.truncation && !entry.truncation.consumed && predicate(entry)) {
+        entry.truncation.consumed = true;
+      }
+    }
+  }
+
   get inFlightCount(): number {
     return this.inFlight.size;
   }
 
   snapshot(): EffectLedgerEntry[] {
-    return this.entries.map((e) => ({ ...e }));
+    return this.entries.map((e) => ({
+      ...e,
+      ...(e.truncation ? { truncation: { ...e.truncation } } : {}),
+    }));
   }
 
   formatSummary(): string {
@@ -318,19 +363,77 @@ export class EffectLedger {
   }
 }
 
-export function formatLedgerEntries(entries: readonly EffectLedgerEntry[]): string {
+export function formatTruncationTag(t: EffectTruncationInfo): string {
+  const parts: string[] = ["truncated"];
+  if (t.reason && t.reason !== "output truncated") {
+    parts.push(t.reason);
+  }
+  if (typeof t.outputBytes === "number") {
+    parts.push(`${t.outputBytes} bytes`);
+  }
+  if (t.cursor) {
+    parts.push(`cursor=${JSON.stringify(t.cursor)}`);
+  }
+  if (t.next) {
+    parts.push(`next=${t.next}`);
+  }
+  if (t.outputLogPath) {
+    parts.push(`${t.logWrapped ? "rolled tail log" : "full log"}: ${t.outputLogPath}`);
+  }
+  return parts.join("; ");
+}
+
+export function formatLedgerEntries(
+  entries: readonly EffectLedgerEntry[],
+  opts?: { singleLine?: boolean; compactRetained?: boolean },
+): string {
   if (entries.length === 0) return "";
   return entries
     .map((e) => {
       const loc = e.location ? ` ${e.location.filename}:${e.location.line}:${e.location.column}` : "";
       const job = e.jobId ? ` job=${e.jobId}` : "";
       const advice = e.retryAdvice !== "none" ? ` retry=${e.retryAdvice}` : "";
-      const cleanDetail = e.detail ? e.detail.replace(/(?:\r?\n)+$/, "") : "";
+      const trunc = e.truncation ? `; ${formatTruncationTag(e.truncation)}` : "";
+      let cleanDetail = e.detail ? e.detail.replace(/(?:\r?\n)+$/, "") : "";
+      if (opts?.compactRetained && (e.status === "ok" || e.status === "detached")) {
+        cleanDetail = "";
+      } else if (opts?.singleLine && cleanDetail) {
+        cleanDetail = cleanDetail.replace(/\r?\n+/g, " | ");
+        if (opts.compactRetained && cleanDetail.length > 80) {
+          cleanDetail = `${sliceCodePointsAtOffsets(cleanDetail, 0, 77)}...`;
+        }
+      }
       const detail = cleanDetail ? ` — ${cleanDetail}` : "";
       const opTag = e.op && e.op !== e.toolName && e.op !== "mcp_call" && e.op !== "tool_call" ? `[${e.op}]` : "";
-      return `[${e.status}] ${e.toolName}${opTag}${loc} (${e.elapsedMs}ms${job}${advice})${detail}`;
+      return `[${e.status}] ${e.toolName}${opTag}${loc} (${e.elapsedMs}ms${job}${advice}${trunc})${detail}`;
     })
     .join("\n");
+}
+
+export function selectRetainedLedgerEntries(entries: readonly EffectLedgerEntry[]): EffectLedgerEntry[] {
+  return entries.filter(
+    (e) =>
+      e.status === "abandoned" ||
+      (e.status === "killed" && e.op !== "job_kill") ||
+      e.status === "blocked" ||
+      Boolean(e.truncation && !e.truncation.consumed),
+  );
+}
+
+const DEFAULT_MAX_RETAINED_LEDGER_ENTRIES = 10;
+
+export function formatRetainedLedgerEntries(
+  entries: readonly EffectLedgerEntry[],
+  maxEntries = DEFAULT_MAX_RETAINED_LEDGER_ENTRIES,
+): string {
+  const selected = selectRetainedLedgerEntries(entries);
+  if (selected.length === 0) return "";
+  const cap = Math.max(1, Math.trunc(maxEntries));
+  const omitted = Math.max(0, selected.length - cap);
+  const shown = omitted > 0 ? selected.slice(-cap) : selected;
+  const formatted = formatLedgerEntries(shown, { singleLine: true, compactRetained: true });
+  const prefix = omitted > 0 ? `... (+${omitted} earlier retained ${omitted === 1 ? "entry" : "entries"})\n` : "";
+  return `Effect ledger (retained facts):\n${prefix}${formatted}`;
 }
 
 function defaultRetryAdvice(status: EffectStatus): RetryAdvice {

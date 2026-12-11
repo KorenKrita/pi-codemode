@@ -92,11 +92,13 @@ import {
   EffectLedger,
   classifyImmediateToolError,
   formatLedgerEntries,
+  formatRetainedLedgerEntries,
   redactArgRepairPair,
   redactLedgerDetail,
   redactTextWithSecrets,
   sliceCodePointsAtOffsets,
   type EffectLedgerEntry,
+  type EffectTruncationInfo,
   type ToolValidationHooks,
   type VerifiedCommandReceipt,
   type VerifiedEffects,
@@ -570,6 +572,25 @@ export class CellRunner {
               : undefined;
         const canonicalKey = await this.deps.staleTracker?.recordRead(safePath, readHash, staleGen);
         if (canonicalKey) touchedPaths.add(canonicalKey);
+        const unconsumedBashLogs = ledger
+          .snapshot()
+          .filter(
+            (e) =>
+              ledgerSegmentById.get(e.id) === seg &&
+              e.toolName === "bash" &&
+              Boolean(e.truncation && !e.truncation.consumed && !e.truncation.logWrapped && e.truncation.outputLogPath),
+          );
+        if (unconsumedBashLogs.length > 0) {
+          const matchedIds = new Set<string>();
+          for (const entry of unconsumedBashLogs) {
+            const logPath = entry.truncation!.outputLogPath!;
+            const resolvedLog = await resolvePathSymlinkSafe(logPath, this.deps.cwd).catch(() => resolvePath(logPath));
+            if (resolvedLog === safePath) matchedIds.add(entry.id);
+          }
+          if (matchedIds.size > 0) {
+            ledger.markTruncationConsumed((e) => matchedIds.has(e.id));
+          }
+        }
       } else if (toolName === "bash") {
         const isQuiet = Boolean(runOpts?.quiet || argRec?.quiet === true);
         const sc = outcome.structuredContent;
@@ -802,6 +823,7 @@ export class CellRunner {
         quiet?: boolean;
         segmentOverride?: BarrierSegment;
         location?: { filename: string; line: number; column: number };
+        onEffectId?: (id: string) => void;
       },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
@@ -810,6 +832,7 @@ export class CellRunner {
         { toolName, op, ...(runOpts?.location ? { location: runOpts.location } : {}) },
         initiatedSeg,
       );
+      runOpts?.onEffectId?.(effectId);
       const effectiveSignal = overrideSignal ?? signal;
       const toolSchema = this.deps.nestedTools.getToolSchema(toolName);
       const normalizedArgs = toolSchema?.parameters
@@ -880,11 +903,27 @@ export class CellRunner {
             detail = baseDetail;
           }
         }
+        const isQuietCall = Boolean(
+          runOpts?.quiet ||
+            (normalizedArgs && typeof normalizedArgs === "object" && !Array.isArray(normalizedArgs) && (normalizedArgs as Record<string, unknown>).quiet === true),
+        );
+        const truncation = detectRunOutcomeTruncation(toolName, outcome, isQuietCall);
         ledger.finish(effectId, {
           status: okStatus,
           detail,
           jobId,
+          ...(truncation ? { truncation } : {}),
         });
+        const consumedTokens = extractConsumedCursorTokens(normalizedArgs);
+        if (consumedTokens.length > 0) {
+          ledger.markTruncationConsumed(
+            (e) =>
+              e.id !== effectId &&
+              ledgerSegmentById.get(e.id) === initiatedSeg &&
+              e.toolName === toolName &&
+              Boolean(e.truncation?.cursor && consumedTokens.includes(e.truncation.cursor)),
+          );
+        }
         const rawExitCode =
           exitCode !== undefined ? exitCode : sc?.exitCode === null ? null : undefined;
         await recordSucceededFact(toolName, normalizedArgs, outcome, okStatus, rawExitCode, runOpts, initiatedSeg);
@@ -1041,11 +1080,31 @@ export class CellRunner {
                 for (const img of replayOutcome.images) images.push({ ...img, seg: initiatedSeg });
               }
               if (!replayOutcome.isError) {
+                runOpts?.onEffectId?.(replayEffectId);
                 const baseDetail = runOpts?.ledgerDetailOverride ?? redactLedgerDetail(replayOutcome.text, 120);
+                const isQuietReplay = Boolean(
+                  runOpts?.quiet ||
+                    (repair.repairedArgs &&
+                      typeof repair.repairedArgs === "object" &&
+                      !Array.isArray(repair.repairedArgs) &&
+                      (repair.repairedArgs as Record<string, unknown>).quiet === true),
+                );
+                const replayTruncation = detectRunOutcomeTruncation(toolName, replayOutcome, isQuietReplay);
                 ledger.finish(replayEffectId, {
                   status: "ok",
                   detail: redactLedgerDetail(`repaired(${safeChanges.join("; ") || "schema"}): ${baseDetail}`),
+                  ...(replayTruncation ? { truncation: replayTruncation } : {}),
                 });
+                const replayConsumedTokens = extractConsumedCursorTokens(repair.repairedArgs);
+                if (replayConsumedTokens.length > 0) {
+                  ledger.markTruncationConsumed(
+                    (e) =>
+                      e.id !== replayEffectId &&
+                      ledgerSegmentById.get(e.id) === initiatedSeg &&
+                      e.toolName === toolName &&
+                      Boolean(e.truncation?.cursor && replayConsumedTokens.includes(e.truncation.cursor)),
+                  );
+                }
                 recordRepairTel("ok");
                 const replayExit =
                   typeof replayOutcome.structuredContent?.exitCode === "number" ||
@@ -1322,6 +1381,19 @@ export class CellRunner {
         }
         if (!isQuietBash && failedJobId && typeof rec.outputLogPath === "string" && rec.truncated === true) {
           failedBashLogs.set(failedJobId, { path: rec.outputLogPath, wrapped: Boolean(rec.logWrapped), seg: initiatedSeg });
+        }
+        if (rec.truncated === true) {
+          ledger.setTruncation(effectId, {
+            reason: isQuietBash
+              ? "output truncated (quiet)"
+              : rec.logWrapped
+                ? "output truncated (log wrapped)"
+                : "output truncated",
+            ...(typeof rec.outputBytes === "number" ? { outputBytes: rec.outputBytes } : {}),
+            ...(!isQuietBash && typeof rec.outputLogPath === "string"
+              ? { outputLogPath: rec.outputLogPath, ...(rec.logWrapped ? { logWrapped: true } : {}) }
+              : {}),
+          });
         }
       }
       throw structuredErr;
@@ -2093,7 +2165,16 @@ export class CellRunner {
           }
           const hex = outcome.structuredContent.hex;
           const byteCount = typeof outcome.structuredContent.bytes === "number" ? outcome.structuredContent.bytes : hex.length / 2;
-          ledger.finish(eff, { status: "ok", detail: `read.hex ${filePath} (${byteCount} bytes)` });
+          const totalBytes = typeof outcome.structuredContent.totalBytes === "number" ? outcome.structuredContent.totalBytes : undefined;
+          const hexTruncation: EffectTruncationInfo | undefined =
+            opts.maxBytes === undefined && totalBytes !== undefined && start + byteCount < totalBytes
+              ? { reason: `read ${byteCount}/${totalBytes} bytes`, next: `offsetBytes=${start + byteCount}` }
+              : undefined;
+          ledger.finish(eff, {
+            status: "ok",
+            detail: `read.hex ${filePath} (${byteCount} bytes)`,
+            ...(hexTruncation ? { truncation: hexTruncation } : {}),
+          });
           const safeHexPath = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => resolvePath(filePath));
           touchedPaths.add(safeHexPath);
           const canonicalHex = await this.deps.staleTracker?.recordRead(safeHexPath, undefined, staleGen);
@@ -2888,10 +2969,17 @@ export class CellRunner {
               delete raw.glob;
             }
           }
+          const requestedGrepCursor = typeof raw.cursor === "string" && raw.cursor.trim() ? raw.cursor.trim() : undefined;
           // Local paging tokens are not meaningful to FFF's index cursor cache.
           if (localCursor) delete raw.cursor;
           const grepSeg = currentSegment();
-          const outcome = await runNestedToolAtCall("grep", "grep", raw, undefined, undefined, { segmentOverride: grepSeg });
+          let grepEffectId: string | undefined;
+          const outcome = await runNestedToolAtCall("grep", "grep", raw, undefined, undefined, {
+            segmentOverride: grepSeg,
+            onEffectId: (id) => {
+              grepEffectId = id;
+            },
+          });
           const grepUpstreamTruncated = Boolean(
             outcome.details?.linesTruncated === true ||
               outcome.details?.matchLimitReached !== undefined ||
@@ -2899,8 +2987,32 @@ export class CellRunner {
                 typeof outcome.details.truncation === "object" &&
                 (outcome.details.truncation as { truncated?: unknown }).truncated === true),
           );
-          const trackGrepReturn = <T>(val: T, truncatedOverride?: boolean): unknown => {
-            const isTrunc = truncatedOverride ?? grepUpstreamTruncated;
+          const rawGrepCursorMatch = /\[?Continue with cursor="([^"]+)"\]?/.exec(outcome.text);
+          const rawGrepCursor = rawGrepCursorMatch?.[1];
+          const grepReason =
+            outcome.details?.matchLimitReached !== undefined
+              ? `match limit (${outcome.details.matchLimitReached}) reached`
+              : outcome.details?.linesTruncated === true
+                ? "lines truncated"
+                : undefined;
+          const trackGrepReturn = <T>(val: T, truncatedOverride?: boolean, cursorOverride?: string): unknown => {
+            const effectiveCursor = cursorOverride ?? rawGrepCursor;
+            const isTrunc = truncatedOverride ?? (grepUpstreamTruncated || Boolean(effectiveCursor));
+            if (requestedGrepCursor && grepEffectId) {
+              ledger.markTruncationConsumed(
+                (e) =>
+                  e.id !== grepEffectId &&
+                  ledgerSegmentById.get(e.id) === grepSeg &&
+                  e.toolName === "grep" &&
+                  e.truncation?.cursor === requestedGrepCursor,
+              );
+            }
+            if ((isTrunc || Boolean(effectiveCursor)) && grepEffectId) {
+              ledger.setTruncation(grepEffectId, {
+                ...(effectiveCursor ? { cursor: effectiveCursor } : {}),
+                ...(grepReason ? { reason: grepReason } : {}),
+              });
+            }
             if (typeof val === "string") {
               recordSearchOutput(grepSeg, val, isTrunc);
               return val;
@@ -2935,6 +3047,7 @@ export class CellRunner {
             return trackGrepReturn(
               wantStructured ? { ...exact, ...(includeRaw ? { raw: exactText } : {}) } : exactText,
               exact.truncated,
+              exact.cursor,
             );
           }
           const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
@@ -2978,8 +3091,8 @@ export class CellRunner {
               if (parsed.suggestions.length === 0) delete parsed.suggestions;
             }
             if (!wantStructured) {
-              if (parsed.matches.length === 0) return trackGrepReturn("No matches found");
-              return trackGrepReturn(formatFilteredGrepText(parsed.matches, parsed.cursor));
+              if (parsed.matches.length === 0) return trackGrepReturn("No matches found", parsed.truncated, parsed.cursor);
+              return trackGrepReturn(formatFilteredGrepText(parsed.matches, parsed.cursor), parsed.truncated, parsed.cursor);
             }
           }
           if (wantStructured && parsed) {
@@ -3008,7 +3121,7 @@ export class CellRunner {
                 }
               }
             }
-            return trackGrepReturn(parsed);
+            return trackGrepReturn(parsed, parsed.truncated || grepUpstreamTruncated, parsed.cursor);
           }
           if (outcome.structuredContent !== undefined) return trackGrepReturn(outcome.structuredContent);
           return trackGrepReturn(external ? rebaseExternalFffGrepText(outcome.text, external) : outcome.text);
@@ -3073,21 +3186,51 @@ export class CellRunner {
               throw Object.assign(new Error(`Path not found: ${p}`), { code: "ENOENT", toolName: op });
             }
           }
+          const requestedFindCursor = typeof raw.cursor === "string" && raw.cursor.trim() ? raw.cursor.trim() : undefined;
           const findSeg = currentSegment();
-          const outcome = await runNestedToolAtCall(target, op, raw, undefined, undefined, { segmentOverride: findSeg });
+          let findEffectId: string | undefined;
+          const outcome = await runNestedToolAtCall(target, op, raw, undefined, undefined, {
+            segmentOverride: findSeg,
+            onEffectId: (id) => {
+              findEffectId = id;
+            },
+          });
           const finalized = await finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
+          const parsedFindMeta =
+            wantStructured && finalized && typeof finalized === "object"
+              ? (finalized as { truncated?: unknown; cursor?: unknown })
+              : parseStructuredFindOutput(outcome.text, false, outcome.details);
           const findDetailsTrunc = outcome.details?.truncation as { truncated?: unknown } | undefined;
           const findUpstreamTruncated = Boolean(
             outcome.details?.resultLimitReached !== undefined ||
               outcome.details?.truncated === true ||
               outcome.details?.hasMore === true ||
               findDetailsTrunc?.truncated === true ||
-              (wantStructured &&
-                finalized &&
-                typeof finalized === "object" &&
-                (finalized as { truncated?: unknown }).truncated === true) ||
-              (!wantStructured && parseStructuredFindOutput(outcome.text, false, outcome.details).truncated),
+              parsedFindMeta.truncated === true,
           );
+          if (requestedFindCursor && findEffectId) {
+            ledger.markTruncationConsumed(
+              (e) =>
+                e.id !== findEffectId &&
+                ledgerSegmentById.get(e.id) === findSeg &&
+                e.toolName === target &&
+                e.truncation?.cursor === requestedFindCursor,
+            );
+          }
+          if (findUpstreamTruncated && findEffectId) {
+            const findCursor =
+              typeof parsedFindMeta.cursor === "string" && parsedFindMeta.cursor.trim()
+                ? parsedFindMeta.cursor.trim()
+                : undefined;
+            const findReason =
+              outcome.details?.resultLimitReached !== undefined
+                ? `result limit (${outcome.details.resultLimitReached}) reached`
+                : undefined;
+            ledger.setTruncation(findEffectId, {
+              ...(findCursor ? { cursor: findCursor } : {}),
+              ...(findReason ? { reason: findReason } : {}),
+            });
+          }
           if (typeof finalized === "string") {
             recordSearchOutput(findSeg, finalized, findUpstreamTruncated);
             return finalized;
@@ -3706,8 +3849,10 @@ export class CellRunner {
       if (signal) signal.removeEventListener("abort", onAbort);
     }
 
-    if (!cellExec.ok && ledger.inFlightCount > 0) {
-      ledger.abandonAllInFlight(cellExec.error ?? cellExec.errorKind ?? "cell failed");
+    if (ledger.inFlightCount > 0) {
+      ledger.abandonAllInFlight(
+        cellExec.ok ? "cell returned while call still in flight" : (cellExec.error ?? cellExec.errorKind ?? "cell failed"),
+      );
     }
 
     const ledgerEntries = ledger.snapshot();
@@ -3787,7 +3932,7 @@ export class CellRunner {
       seg: BarrierSegment = "pre",
       force = false,
       directSearchTruncated?: boolean,
-    ): { pageId?: string; pageHint?: string; compactPageHint?: string } => {
+    ): { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string } => {
       if ((!force && text.length <= charBudget) || !this.deps.pageStore) return {};
       const segSearch = searchOutputsBySeg.get(seg);
       const exactSearch = segSearch ? [...segSearch].reverse().find((e) => e.text === text) : undefined;
@@ -3826,6 +3971,7 @@ export class CellRunner {
         const pageWord = estPages === 1 ? "page" : "pages";
         return {
           pageId: meta.id,
+          scopeLabel,
           pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars, ~${estPages} ${pageWord}); search first: await page("${meta.id}", { grep: "..." }), or paginate: { offset?, limit?, json? }]`,
           compactPageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}", { grep?, offset?, limit?, json? })]`,
         };
@@ -3898,6 +4044,10 @@ export class CellRunner {
         preSections.push(
           `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${preArgRepairs.map(formatArgRepairNotice).join("\n")}`,
         );
+      }
+      const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
+      if (preRetainedBlock) {
+        preSections.push(preRetainedBlock);
       }
       const preText = preSections.join("\n\n") || "(barrier crossed)";
 
@@ -4008,18 +4158,20 @@ export class CellRunner {
           postArgRepairs.length > 0
             ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`
             : undefined;
-        if (postSections.length === 0 && !postRepairBlock && (postLedgerEntries.length > 0 || postVe !== undefined)) {
+        const postRetainedBlock = formatRetainedLedgerEntries(postLedgerEntries) || undefined;
+        const postPreservedSuffix = [postRepairBlock, postRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+        if (postSections.length === 0 && !postPreservedSuffix && (postLedgerEntries.length > 0 || postVe !== undefined)) {
           const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
           if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         }
-        if (postSections.length > 0 || postRepairBlock || postImages.length > 0 || postPageIdSet.size > 0) {
+        if (postSections.length > 0 || postPreservedSuffix || postImages.length > 0 || postPageIdSet.size > 0) {
           postHasContent = true;
           if (postSections.length > 0) {
             const postDelivered = deliverBoundedSections({
               sections: postSections,
               jsonSectionIndex: postReturnSectionIndex >= 0 ? postReturnSectionIndex : postSections.length === 1 ? 0 : -1,
               outputJsonSpans: postOutText ? extractTextJsonSpans(postOutputs, 0) : undefined,
-              preservedSuffix: postRepairBlock,
+              preservedSuffix: postPreservedSuffix,
               maxOutputTokens: cellExec.maxOutputTokens,
               keepTailOnFallback: true,
               autoPage: (fullText, force) =>
@@ -4036,7 +4188,7 @@ export class CellRunner {
             if (postDelivered.pageId) postPageIdSet.add(postDelivered.pageId);
             postDeliveredText = postDelivered.text;
           } else {
-            postDeliveredText = postRepairBlock ?? "";
+            postDeliveredText = postPreservedSuffix ?? "";
           }
         }
       } else {
@@ -4342,8 +4494,10 @@ export class CellRunner {
       plainOkRepairs.length > 0
         ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainOkRepairs.map(formatArgRepairNotice).join("\n")}`
         : undefined;
+    const plainOkRetainedBlock = cellExec.ok ? formatRetainedLedgerEntries(ledgerEntries) || undefined : undefined;
+    const plainOkPreservedSuffix = [plainOkRepairBlock, plainOkRetainedBlock].filter(Boolean).join("\n\n") || undefined;
     const rawJoined = sections.join("\n\n");
-    const finalText = rawJoined || plainOkRepairBlock || "(no output)";
+    const finalText = rawJoined || plainOkPreservedSuffix || "(no output)";
     let autoPageId: string | undefined;
     let deliveredText: string;
     let wasTruncated: boolean;
@@ -4353,7 +4507,7 @@ export class CellRunner {
         sections,
         jsonSectionIndex: returnSectionIndex >= 0 ? returnSectionIndex : sections.length === 1 ? 0 : -1,
         outputJsonSpans: outText ? extractTextJsonSpans(cellExec.outputs, 0) : undefined,
-        preservedSuffix: plainOkRepairBlock,
+        preservedSuffix: plainOkPreservedSuffix,
         maxOutputTokens: cellExec.maxOutputTokens,
         keepTailOnFallback: true,
         autoPage: (fullText, force) =>
@@ -4482,6 +4636,147 @@ function isReadOnlyLedgerToolCall(
   const adapter = findExactAdapterByTool(toolName, adapters);
   if (adapter) return isAdapterReadOnly(adapter, args);
   return READ_ONLY_LEDGER_TOOLS.has(toolName);
+}
+
+const CURSOR_ARG_KEYS = [
+  "cursor",
+  "nextCursor",
+  "afterPosition",
+  "beforePosition",
+  "pageToken",
+  "nextPageToken",
+  "offset",
+  "charOffset",
+] as const;
+
+function extractConsumedCursorTokens(args: unknown): string[] {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return [];
+  const rec = args as Record<string, unknown>;
+  const tokens: string[] = [];
+  for (const key of CURSOR_ARG_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) {
+      tokens.push(val.trim());
+    } else if (typeof val === "number" && Number.isFinite(val)) {
+      tokens.push(String(val));
+    }
+  }
+  return tokens;
+}
+
+const SPECIALIZED_TRUNCATION_TOOLS = new Set(["bash", "read", "grep", "find", "ffind", "write", "edit"]);
+
+function extractCursorAndNextFromRecord(rec: Record<string, unknown>): { cursor?: string; next?: string } {
+  let cursor: string | undefined;
+  for (const key of ["cursor", "nextCursor", "nextPosition", "nextOffset", "nextPageToken"] as const) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) {
+      cursor = val.trim();
+      break;
+    }
+    if (typeof val === "number" && Number.isFinite(val)) {
+      cursor = String(val);
+      break;
+    }
+  }
+  let next: string | undefined;
+  if (rec.next !== undefined && rec.next !== null) {
+    if (typeof rec.next === "string" && rec.next.trim()) {
+      next = rec.next.trim();
+    } else if (typeof rec.next === "number" && Number.isFinite(rec.next)) {
+      next = String(rec.next);
+    } else if (typeof rec.next === "object" && !Array.isArray(rec.next)) {
+      const nextRec = rec.next as Record<string, unknown>;
+      if (!cursor) {
+        const numericNext = nextRec.offset ?? nextRec.charOffset ?? nextRec.cursor ?? nextRec.nextCursor;
+        if (typeof numericNext === "string" && numericNext.trim()) cursor = numericNext.trim();
+        else if (typeof numericNext === "number" && Number.isFinite(numericNext)) cursor = String(numericNext);
+      }
+      try {
+        const serialized = JSON.stringify(nextRec);
+        if (serialized && serialized.length <= 120) next = serialized;
+      } catch {
+        // ignore non-serializable next hint
+      }
+    }
+  }
+  return { ...(cursor ? { cursor } : {}), ...(next ? { next } : {}) };
+}
+
+function detectTruncationFromRecord(rec: Record<string, unknown>): EffectTruncationInfo | undefined {
+  const nestedTrunc =
+    rec.truncation && typeof rec.truncation === "object" && !Array.isArray(rec.truncation)
+      ? (rec.truncation as { truncated?: unknown })
+      : undefined;
+  const isTrunc =
+    rec.truncated === true ||
+    rec.hasMore === true ||
+    rec.partial === true ||
+    nestedTrunc?.truncated === true;
+  if (!isTrunc) return undefined;
+  const { cursor, next } = extractCursorAndNextFromRecord(rec);
+  const reason =
+    rec.partial === true && rec.truncated !== true && rec.hasMore !== true
+      ? "partial results"
+      : rec.hasMore === true && rec.truncated !== true
+        ? "hasMore"
+        : undefined;
+  return {
+    ...(reason ? { reason } : {}),
+    ...(cursor ? { cursor } : {}),
+    ...(next ? { next } : {}),
+  };
+}
+
+function detectRunOutcomeTruncation(
+  toolName: string,
+  outcome: NestedToolOutcome,
+  isQuiet: boolean,
+): EffectTruncationInfo | undefined {
+  if (toolName === "bash") {
+    const sc = outcome.structuredContent;
+    if (sc?.truncated !== true) return undefined;
+    return {
+      reason: isQuiet
+        ? "output truncated (quiet)"
+        : sc.logWrapped === true
+          ? "output truncated (log wrapped)"
+          : "output truncated",
+      ...(typeof sc.outputBytes === "number" ? { outputBytes: sc.outputBytes } : {}),
+      ...(!isQuiet && typeof sc.outputLogPath === "string"
+        ? { outputLogPath: sc.outputLogPath, ...(sc.logWrapped === true ? { logWrapped: true } : {}) }
+        : {}),
+    };
+  }
+  if (toolName === "read") {
+    const nestedTrunc =
+      outcome.details?.truncation && typeof outcome.details.truncation === "object"
+        ? (outcome.details.truncation as { truncated?: unknown })
+        : undefined;
+    if (
+      outcome.details?.truncated === true ||
+      nestedTrunc?.truncated === true ||
+      outcome.structuredContent?.truncated === true
+    ) {
+      return { reason: "output truncated" };
+    }
+    return undefined;
+  }
+  if (SPECIALIZED_TRUNCATION_TOOLS.has(toolName)) return undefined;
+
+  if (outcome.details && typeof outcome.details === "object") {
+    const hit = detectTruncationFromRecord(outcome.details);
+    if (hit) return hit;
+  }
+  if (outcome.structuredContent && typeof outcome.structuredContent === "object") {
+    const hit = detectTruncationFromRecord(outcome.structuredContent);
+    if (hit) return hit;
+  }
+  const unwrapped = unwrapToolOutcome(outcome);
+  if (unwrapped && typeof unwrapped === "object" && !Array.isArray(unwrapped)) {
+    return detectTruncationFromRecord(unwrapped as Record<string, unknown>);
+  }
+  return undefined;
 }
 const DEFAULT_MAX_OUTPUT_CHARS = 48_000;
 
@@ -4620,7 +4915,7 @@ function deliverBoundedSections(opts: {
   readonly preservedSuffix?: string;
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
-  readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string; compactPageHint?: string };
+  readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string };
 }): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
   const { sections, jsonSectionIndex, outputJsonSpans, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
   const totalBudget = computeCharBudget(maxOutputTokens);
@@ -4760,10 +5055,14 @@ function deliverBoundedSections(opts: {
 
   // Phase 5 fallback: character truncation (head/tail + pageHint), preserving critical suffix (e.g. Arg repair notices)
   // while keeping total delivery within totalBudget by falling back to compact page hints before truncating (INC3).
+  const scopedShortRef = paged.pageId
+    ? `[${paged.scopeLabel ?? "output"} paged as @${paged.pageId}]`
+    : undefined;
   const pickFittingPageHint = (budget: number, noticeBase: string): string | undefined => {
     const candidates = [
       paged.pageHint,
       paged.compactPageHint,
+      scopedShortRef,
       paged.pageId ? `[paged as @${paged.pageId}]` : undefined,
     ].filter((c): c is string => Boolean(c));
     for (const c of candidates) {
@@ -4784,7 +5083,12 @@ function deliverBoundedSections(opts: {
           return noticeCore;
         }
         const shortRefs = paged.pageId
-          ? [`[output truncated; paged as @${paged.pageId}]`, `[paged as @${paged.pageId}]`, `[@${paged.pageId}]`]
+          ? [
+              `[${paged.scopeLabel ?? "output"} paged as @${paged.pageId}]`,
+              `[output truncated; paged as @${paged.pageId}]`,
+              `[paged as @${paged.pageId}]`,
+              `[@${paged.pageId}]`,
+            ]
           : ["[output truncated]"];
         for (const shortRef of shortRefs) {
           if (bodyBudget >= shortRef.length + 16) {
@@ -4795,6 +5099,7 @@ function deliverBoundedSections(opts: {
             return shortRef;
           }
         }
+        if (scopedShortRef) return scopedShortRef;
         return bodyBudget > 0 ? sliceCodePointsAtOffsets(shortRefs[shortRefs.length - 1]!, 0, bodyBudget) : "";
       })()
     : boundGuestText(fullBody, maxOutputTokens, keepTailOnFallback, chosenPageHint);

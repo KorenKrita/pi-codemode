@@ -355,7 +355,8 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
         `,
       });
       expect(res.ok).toBe(true);
-      const parsed = JSON.parse(res.text) as Record<string, Record<string, unknown>>;
+      expect(res.text).toContain("Effect ledger (retained facts):");
+      const parsed = JSON.parse(res.text.split("\n\nEffect ledger (retained facts):")[0]!) as Record<string, Record<string, unknown>>;
       expect(parsed.timeout).toEqual({
         code: "ETIMEDOUT",
         toolName: "bash",
@@ -790,7 +791,8 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
         `,
       });
       expect(res.ok, res.text).toBe(true);
-      const val = JSON.parse(res.text) as Record<string, unknown>;
+      expect(res.text).toContain("Effect ledger (retained facts):");
+      const val = JSON.parse(res.text.split("\n\nEffect ledger (retained facts):")[0]!) as Record<string, unknown>;
       expect(val.badBashJson).toMatchObject({ ok: false, code: "INVALID_JSON", toolName: "bash" });
       expect(val.killedState).toMatchObject({ ok: false, code: "ETIMEDOUT", toolName: "bash", status: "killed", state: "killed" });
       expect(val.badCwdMissing).toMatchObject({ ok: false, code: "ENOENT", toolName: "bash" });
@@ -1029,7 +1031,8 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
         `,
       });
       expect(res.ok, res.text).toBe(true);
-      const val = JSON.parse(res.text) as Record<string, any>;
+      expect(res.text).toContain("Effect ledger (retained facts):");
+      const val = JSON.parse(res.text.split("\n\nEffect ledger (retained facts):")[0]!) as Record<string, any>;
       expect(val.hRead).toContain("read(path: string, opts?:");
       expect(val.hRead).not.toContain("Topics: files, jobs");
       expect(val.hReadJson).toContain("read.json(path: string)");
