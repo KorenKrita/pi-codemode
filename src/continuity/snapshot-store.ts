@@ -330,7 +330,7 @@ export class SnapshotStore {
 
   commitSnapshotMapping(options: CommitSnapshotMappingOptions): Promise<void> {
     return this.serialize(async () => {
-      const { sessionId, branchEntryId, invocationNonce, cleanReuseOfNonce, dataOnly, dataOnlyReason, ...metadata } = options;
+      const { sessionId, branchEntryId, invocationNonce, cleanReuseOfNonce, dataOnly, dataOnlyReason, sessionTreeEntries, ...metadata } = options;
       const key = await this.key();
       const name = this.mappingName(sessionId, branchEntryId);
       const target = join(this.baseDir, "mappings", name);
@@ -426,7 +426,7 @@ export class SnapshotStore {
       const preferred = dataOnly
         ? this.portableBlobPath(sessionId, mapping.blobNonce)
         : join(this.baseDir, "blobs", this.blobName(sessionId, mapping.blobNonce));
-      await this.prune(key, preferred, target, sessionId, options.sessionTreeEntries);
+      await this.prune(key, preferred, target, sessionId, sessionTreeEntries);
       if (!await fileExists(target)) throw new Error("Snapshot mapping exceeds retention limits");
     });
   }

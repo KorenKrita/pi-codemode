@@ -394,8 +394,10 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       getAllTools: () => [],
     } as unknown as ExtensionAPI;
 
+    const warnings: string[] = [];
     const makeCtx = (): ExtensionToolContext => ({
       cwd: dir,
+      ui: { notify: (msg: string) => warnings.push(msg) },
       tools: [],
       executeTool: async () => ({ isError: true, result: { content: [{ type: "text", text: "unused" }] } }),
       sessionManager: {
@@ -418,7 +420,8 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       allEntries.push(a);
       const r = await ctrl.executeCodemodeCall(`call_${idBase}`, code, undefined, makeCtx());
       expect(r.ok, r.text).toBe(true);
-      const tr = { id: `tr_${idBase}`, parentId: a.id, type: "message", message: { role: "toolResult", toolCallId: `call_${idBase}`, toolName: "codemode" } };
+      // Realistic Pi SessionEntry objects carry undefined optional fields; they must never leak into snapshot mapping JSON.
+      const tr = { id: `tr_${idBase}`, parentId: a.id, type: "message", customType: undefined, message: { role: "toolResult", toolCallId: `call_${idBase}`, toolName: "codemode", details: undefined } };
       activeBranch.push(tr);
       allEntries.push(tr);
       branches.set(tr.id, [...activeBranch]);
@@ -444,6 +447,7 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       await new Promise((r) => setTimeout(r, 15));
       // Leaf C forks from B1 (so B1 is now an internal node, leaves are A, B, C)
       leafC = await runStep(c1, nodeB1, "C", `mark = "C"; return mark;`);
+      expect(warnings).toEqual([]);
     } finally {
       await c1.shutdown();
     }
