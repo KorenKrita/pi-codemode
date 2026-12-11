@@ -1799,7 +1799,10 @@ export class CellRunner {
               const short = rawName.replace(/^mcp__/, "");
               if (short) liveNamespaces.add(short);
               if (typeof info !== "string" && info.aliases) {
-                for (const a of info.aliases) if (a) liveNamespaces.add(a);
+                for (const a of info.aliases) {
+                  const shortAlias = a.replace(/^mcp__/, "");
+                  if (shortAlias) liveNamespaces.add(shortAlias);
+                }
               }
             }
             const normalizedServer = serverName.replace(/^mcp__/, "");
@@ -1834,7 +1837,10 @@ export class CellRunner {
               const short = rawName.replace(/^mcp__/, "");
               if (short) liveNamespaces.add(short);
               if (typeof info !== "string" && info.aliases) {
-                for (const a of info.aliases) if (a) liveNamespaces.add(a);
+                for (const a of info.aliases) {
+                  const shortAlias = a.replace(/^mcp__/, "");
+                  if (shortAlias) liveNamespaces.add(shortAlias);
+                }
               }
             }
             const normalizedServer = serverName.replace(/^mcp__/, "");

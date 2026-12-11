@@ -569,17 +569,26 @@ export class PageStore {
 
     for (let pass = 0; pass < 4; pass++) {
       if (!hint || text.length + hint.length <= effectiveMaxChars) break;
-      if (effectiveMaxChars < hint.length + 64) break;
       const reservedBudget = effectiveMaxChars - hint.length;
-      text = lineSlicedText.slice(charOffset, charOffset + reservedBudget);
-      charTruncated = charOffset + text.length < totalChars;
-      truncated = charTruncated || lineTruncated;
-      next = charTruncated
-        ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+      if (reservedBudget < 1) break;
+      const candText = lineSlicedText.slice(charOffset, charOffset + reservedBudget);
+      if (candText.length === 0) break;
+      const candCharTrunc = charOffset + candText.length < totalChars;
+      const candTrunc = candCharTrunc || lineTruncated;
+      const candNext: PageReadNext | undefined = candCharTrunc
+        ? { offset, limit, charOffset: charOffset + candText.length, ...lnOpt }
         : lineTruncated
           ? { offset: offset + sliced.length, limit, ...lnOpt }
           : undefined;
-      hint = truncated && next ? buildTextHint(text.length, charTruncated, next) : undefined;
+      const candHint = candTrunc && candNext ? buildTextHint(candText.length, candCharTrunc, candNext) : undefined;
+      if (candHint && candText.length + candHint.length > effectiveMaxChars && effectiveMaxChars - candHint.length < 1) {
+        break;
+      }
+      text = candText;
+      charTruncated = candCharTrunc;
+      truncated = candTrunc;
+      next = candNext;
+      hint = candHint;
     }
 
     return {

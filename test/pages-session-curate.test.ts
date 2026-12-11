@@ -624,6 +624,12 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       expect(rMid.truncated).toBe(true);
       expect(rMid.hint).toContain("9 lines");
 
+      // A4 (round-2): tight 256-char budget that still fits full hint + body keeps text.length + hint.length <= 256
+      const rTight256 = store.read(mLog.id, { limit: 12, maxChars: 256 }, new Set(["e-1"]));
+      expect(rTight256.truncated).toBe(true);
+      expect(rTight256.text?.length ?? 0).toBeGreaterThan(0);
+      expect((rTight256.text?.length ?? 0) + (rTight256.hint?.length ?? 0)).toBeLessThanOrEqual(256);
+
       // 2. Char-truncated single-line page: text.length + hint.length <= maxChars while reassembling losslessly
       const bigLine = Array.from({ length: 400 }, (_, i) => `seg${String(i).padStart(4, "0")}_${"X".repeat(40)}`).join("|");
       const mBig = store.put(bigLine, { label: "big", sourceEntryId: "e-1" });

@@ -200,9 +200,10 @@ export async function suggestSiblingPaths(
 
   // Preserve the caller's directory prefix verbatim (without lexical `..` collapse)
   // so retrying a symlink-relative path like `current/../config.json` reaches the exact same parent.
-  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const withoutTrailingSep = trimmed.replace(/[\\/]+$/, "");
+  const lastSep = Math.max(withoutTrailingSep.lastIndexOf("/"), withoutTrailingSep.lastIndexOf("\\"));
   if (lastSep < 0) return matchedNames;
-  const rawPrefix = trimmed.slice(0, lastSep + 1);
+  const rawPrefix = withoutTrailingSep.slice(0, lastSep + 1);
   if (rawPrefix === "./" || rawPrefix === ".\\") return matchedNames;
   return matchedNames.map((name) => `${rawPrefix}${name}`);
 }

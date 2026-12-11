@@ -297,6 +297,10 @@ describe("structured error suggestions", () => {
             out.symlinkErr = { code: e.code, sug: e.suggestions };
             out.symlinkRetry = JSON.parse(await read(e.suggestions[0]));
           }
+          try { await read("current/../confg.json/"); } catch (e) {
+            out.trailingSlashErr = { code: e.code, sug: e.suggestions };
+            out.trailingSlashRetry = JSON.parse(await read(e.suggestions[0]));
+          }
           try { await tools.read({ path: "docs/confg.json" }); } catch (e) { out.toolsRead = { code: e.code, sug: e.suggestions, msg: e.message }; }
           try { await tools.edit({ path: "docs/confg.json", oldText: "1", newText: "2" }); } catch (e) { out.toolsEdit = { code: e.code, sug: e.suggestions, msg: e.message }; }
           return out;
@@ -311,6 +315,8 @@ describe("structured error suggestions", () => {
       expect(msgMatches).toEqual(parsed.cap5.sug);
       expect(parsed.symlinkErr.sug).toEqual(["current/../config.json"]);
       expect(parsed.symlinkRetry).toEqual({ origin: "DOCS" });
+      expect(parsed.trailingSlashErr.sug).toEqual(["current/../config.json"]);
+      expect(parsed.trailingSlashRetry).toEqual({ origin: "DOCS" });
       expect(parsed.toolsRead.code).toBe("ENOENT");
       expect(parsed.toolsRead.sug).toEqual(["docs/config.json"]);
       expect(parsed.toolsEdit.code).toBe("ENOENT");
