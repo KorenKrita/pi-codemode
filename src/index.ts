@@ -164,6 +164,7 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
         await controller.resetForBranchOrSession(ctx);
       } else {
         controller.syncSessionMeta(ctx);
+        await controller.recoverColdWakeWatchers();
         await controller.ensureRecoveredJobsKeepAlive();
       }
       if (

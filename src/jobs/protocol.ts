@@ -36,9 +36,7 @@ export interface ColdWakeConfig {
   t3BinPath: string;
   homeDir: string;
   t3HomeDir?: string;
-  /** PID of the launching Pi host process, used to yield briefly for hot steer when alive. */
-  hostPid?: number;
-  /** Maximum ms supervisor waits for an alive host to atomically claim wakeup.done (default 200ms). */
+  /** Maximum ms supervisor waits for an active Pi session to atomically claim wakeup.done (default 200ms). */
   hotWakeGraceMs?: number;
 }
 

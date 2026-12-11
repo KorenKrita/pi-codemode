@@ -362,6 +362,7 @@ export class SessionController {
 
   isAgentBusy(): boolean {
     if (this.activeCodemodeCallId !== null) return true;
+    if (!this.agentRunActive) return false;
     if (this.hostIsIdle !== null) {
       try {
         return !this.hostIsIdle();
@@ -369,7 +370,7 @@ export class SessionController {
         // Fall back to lifecycle flag when host callback fails.
       }
     }
-    return this.agentRunActive;
+    return true;
   }
 
   handleAgentStart(ctx?: ExtensionContext): void {
@@ -1602,14 +1603,25 @@ export class SessionController {
     if (this.oneShotVmNotice?.shownInContext) {
       this.oneShotVmNotice = null;
     }
-    const vm = await this.ensureVmInitialized(ctx, {
-      toolCallId,
-      ...(assistantEntryId ? { inFlightCall: { assistantEntryId, toolCallId } } : {}),
-    });
+    const prevOuter = this.activeCodemodeCallId;
+    const prevKeepMap = this.currentActiveKeepMap;
+    this.activeCodemodeCallId = toolCallId;
+    this.touchActivity();
+    let result: RunCodemodeCellResult;
+    let activeKeepMap: Map<string, ActiveKeepHelper>;
+    let preCellCheckpoint = this.lastCheckpoint;
+    let preCellVarsInventoryLine = this.cachedVarsInventoryLine;
+    let preCellBranchHelpersHash = this.activeContextHash.context?.branchHelpersHash;
+    let vm: VmClient;
+    try {
+      vm = await this.ensureVmInitialized(ctx, {
+        toolCallId,
+        ...(assistantEntryId ? { inFlightCall: { assistantEntryId, toolCallId } } : {}),
+      });
     this.barrierHasPostState = false;
 
     const keepEntries = this.extractKeepEntries(this.latestBranchEntries);
-    const activeKeepMap: Map<string, ActiveKeepHelper> = projectActiveKeepHelpers(keepEntries);
+    activeKeepMap = projectActiveKeepHelpers(keepEntries);
     const maxKeepRevByName = new Map<string, number>();
     for (const ke of keepEntries) {
       maxKeepRevByName.set(ke.name, Math.max(maxKeepRevByName.get(ke.name) ?? 0, ke.revision));
@@ -1849,24 +1861,18 @@ export class SessionController {
       llmConfig: this.config.llm,
     });
 
-    const prevOuter = this.activeCodemodeCallId;
-    const prevKeepMap = this.currentActiveKeepMap;
-    const preCellCheckpoint = this.lastCheckpoint;
-    const preCellVarsInventoryLine = this.cachedVarsInventoryLine;
-    const preCellBranchHelpersHash = this.activeContextHash.context?.branchHelpersHash;
-    this.activeCodemodeCallId = toolCallId;
-    this.touchActivity();
+    preCellCheckpoint = this.lastCheckpoint;
+    preCellVarsInventoryLine = this.cachedVarsInventoryLine;
+    preCellBranchHelpersHash = this.activeContextHash.context?.branchHelpersHash;
     this.currentActiveKeepMap = activeKeepMap;
-    let result: RunCodemodeCellResult;
-    try {
-      result = await runner.run({
-        toolCallId,
-        assistantEntryId,
-        source: code,
-        description,
-        signal,
-        defaultWaitForMs: this.config.defaultWaitForMs,
-      });
+    result = await runner.run({
+      toolCallId,
+      assistantEntryId,
+      source: code,
+      description,
+      signal,
+      defaultWaitForMs: this.config.defaultWaitForMs,
+    });
     } finally {
       this.activeCodemodeCallId = prevOuter;
       this.touchActivity();
@@ -2946,7 +2952,46 @@ export class SessionController {
         });
       }
     }
+    await this.recoverColdWakeWatchers();
     await this.ensureRecoveredJobsKeepAlive();
+  }
+
+  async recoverColdWakeWatchers(): Promise<void> {
+    if (this.disposed || this.shutdownAbort.signal.aborted) return;
+    if (!this.isT3ColdWakeEligible()) return;
+    const expectedSessionId = this.sessionId;
+    const ids = this.jobManager.scanReceipts();
+    if (ids.length === 0) return;
+    const candidates = ids.filter(
+      (id) =>
+        (this.coldWakeJobs.has(id) || this.jobManager.isColdWakeJob(id)) &&
+        !this.watchedWakeupJobs.has(id) &&
+        !this.suppressedWakeupJobs.has(id) &&
+        this.jobManager.readWakeupState(id) === "absent",
+    );
+    if (candidates.length === 0) return;
+    const ancestors = this.getBranchAncestorIds();
+    const snaps = await Promise.all(
+      candidates.map(async (id) => ({
+        id,
+        snap: await this.jobManager.status(id, this.branchId, ancestors).catch(() => null),
+      })),
+    );
+    if (this.disposed || this.shutdownAbort.signal.aborted || this.sessionId !== expectedSessionId) return;
+    const currentAncestors = this.getBranchAncestorIds();
+    for (const { id, snap } of snaps) {
+      if (!snap || (snap.status !== "running" && snap.status !== "starting")) continue;
+      if (this.watchedWakeupJobs.has(id) || this.suppressedWakeupJobs.has(id)) continue;
+      if (this.jobManager.readWakeupState(id) !== "absent") continue;
+      const ownerBranchId = this.jobManager.getOwnerBranchId(id);
+      if (ownerBranchId === undefined || !currentAncestors.has(ownerBranchId)) continue;
+      this.registerColdWakeJob(id);
+      this.watchJobForWakeup(id, {
+        quiet: this.jobManager.isJobQuiet(id),
+        ownerBranchId,
+        ownerAncestors: currentAncestors,
+      });
+    }
   }
 
   async ensureRecoveredJobsKeepAlive(): Promise<void> {

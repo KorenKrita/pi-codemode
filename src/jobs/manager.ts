@@ -268,6 +268,10 @@ export class JobManager {
     return this.lookup(jobId)?.quiet === true;
   }
 
+  getOwnerBranchId(jobId: string): string | undefined {
+    return this.lookup(jobId)?.ownerBranchId;
+  }
+
   private terminal(entry: Entry, receipt: ExitReceipt, owned = false) {
     return this.snapshot(entry, receipt.killedBy || receipt.signal ? "killed" : "exited", false, receipt.elapsedMs, owned);
   }

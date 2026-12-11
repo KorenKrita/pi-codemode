@@ -912,37 +912,95 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
     }
   });
 
-  test("supervisor skips hot-wake grace wait immediately when hostPid is no longer alive", async () => {
+  test("A3 regression: resumed Pi session recovers hot watcher for running cold-wake job and delivers steer with zero cold thread send", async () => {
     if (process.platform === "win32") return;
-    const dir = await mkdtemp(join("/tmp", "cm-cw-dead-"));
+    const dir = await mkdtemp(join("/tmp", "cm-cw-resume-"));
     try {
       const { binPath, logPath } = await createMockT3Cli(dir);
-      const mgr = new JobManager({ runDir: join(dir, "r"), receiptDir: join(dir, "j") });
-      // Spawn and await a short-lived process to obtain a guaranteed-dead PID.
-      const deadProc = Bun.spawn(["/bin/sh", "-c", "exit 0"]);
-      const deadPid = deadProc.pid;
-      await deadProc.exited;
-
-      const t0 = performance.now();
-      await mgr.launch({
-        command: "echo dead-host",
-        cwd: dir,
-        branchId: "b1",
-        waitForMs: 0,
-        survive: true,
-        coldWake: {
-          threadId: "mcp:test-thread-1",
+      const gatePath = join(dir, "release.gate");
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, ".run"),
+          t3KeepAliveMs: 80,
+          t3ColdWake: true,
           t3BinPath: binPath,
-          homeDir: dir,
-          hostPid: deadPid,
-          hotWakeGraceMs: 5_000,
         },
-      });
-      const calls = await waitForLogLines(logPath, 3, 4000);
-      const elapsed = performance.now() - t0;
-      expect(calls.length).toBe(3);
-      // Must finish well under the 5_000ms grace period since hostPid is dead.
-      expect(elapsed).toBeLessThan(3_000);
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+
+      // 1) Original Pi launches a detached cold-wake job, settles, and exits cleanly (idle reclamation).
+      const harness1 = createHarness(dir, "branch-1", { isIdle: () => false });
+      const ext1 = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller: ctrl1 } = ext1(harness1.pi) as { controller: any };
+      const ctx1 = harness1.makeCtx();
+      for (const fn of harness1.handlers.get("session_start") ?? []) {
+        await fn({ reason: "new" }, ctx1);
+      }
+      for (const fn of harness1.handlers.get("agent_start") ?? []) {
+        await fn({ type: "agent_start" }, ctx1);
+      }
+      const res = await harness1.tools.get("codemode")!.execute(
+        "call-resume-1",
+        {
+          code: `const h = await $(${JSON.stringify(`while [ ! -f "${gatePath}" ]; do sleep 0.03; done; echo RESUMED_HOT_STEER`)}).background({ wake: true }); return { jobId: h.jobId, detached: h.detached };`,
+        },
+        undefined,
+        undefined,
+        ctx1 as any,
+      );
+      const jobId = /"jobId":\s*"([a-f0-9]+)"/.exec((res.content[0] as { text: string }).text)![1]!;
+      for (const fn of harness1.handlers.get("agent_settled") ?? []) {
+        await fn({ type: "agent_settled" }, harness1.makeCtx());
+      }
+      await ctrl1.shutdown();
+
+      // 2) Resumed Pi restores the same session on a descendant leaf and starts an active run without querying jobs.
+      const harness2 = createHarness(dir, "branch-2", { isIdle: () => false });
+      harness2.setBranch("branch-2", [
+        { id: "branch-1", type: "message", message: { role: "user", content: [] } },
+        { id: "branch-2", type: "message", message: { role: "user", content: [] } },
+      ]);
+      const ext2 = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller: ctrl2 } = ext2(harness2.pi) as { controller: any };
+      try {
+        const ctx2 = harness2.makeCtx();
+        for (const fn of harness2.handlers.get("session_start") ?? []) {
+          await fn({ reason: "startup" }, ctx2);
+        }
+        expect(ctrl2.keepAliveTimer).toBeNull();
+        for (const fn of harness2.handlers.get("agent_start") ?? []) {
+          await fn({ type: "agent_start" }, ctx2);
+        }
+
+        // Release the job while resumed Pi's run is active.
+        await writeFile(gatePath, "go\n", "utf8");
+
+        const deadline = Date.now() + 4000;
+        while (harness2.sentMessages.length === 0 && Date.now() < deadline) {
+          await Bun.sleep(20);
+        }
+        expect(harness2.sentMessages.length).toBe(1);
+        expect(harness2.sentMessages[0]!.msg.customType).toBe("pi-codemode:job-done");
+        expect(harness2.sentMessages[0]!.msg.content).toContain("RESUMED_HOT_STEER");
+        expect(harness2.sentMessages[0]!.msg.details).toEqual({ jobId });
+        expect(harness2.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(ctrl2.getJobManager().readWakeupState(jobId)).toBe("delivered");
+
+        // Confirm zero cold T3 CLI calls after supervisor grace window.
+        await Bun.sleep(450);
+        const cliCalls = await waitForLogLines(logPath, 1, 100);
+        expect(cliCalls.length).toBe(0);
+      } finally {
+        await ctrl2.shutdown();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

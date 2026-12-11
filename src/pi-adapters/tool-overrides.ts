@@ -578,7 +578,6 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
                 t3BinPath: refs.config.t3BinPath,
                 homeDir: homedir(),
                 ...(refs.config.t3HomeDir ? { t3HomeDir: refs.config.t3HomeDir } : {}),
-                hostPid: process.pid,
               },
             }
           : {}),

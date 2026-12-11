@@ -30,18 +30,7 @@ function execFileAsync(
   });
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 async function waitForHotWakeGrace(coldWake: ColdWakeConfig, wakeupMarkerPath: string): Promise<boolean> {
-  if (coldWake.hostPid === undefined) return false;
   const graceMs =
     typeof coldWake.hotWakeGraceMs === "number" && Number.isFinite(coldWake.hotWakeGraceMs)
       ? Math.max(0, Math.trunc(coldWake.hotWakeGraceMs))
@@ -50,7 +39,6 @@ async function waitForHotWakeGrace(coldWake: ColdWakeConfig, wakeupMarkerPath: s
   const deadline = performance.now() + graceMs;
   while (performance.now() < deadline) {
     if (existsSync(wakeupMarkerPath)) return true;
-    if (!isProcessAlive(coldWake.hostPid)) return existsSync(wakeupMarkerPath);
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     await delay(Math.min(15, remaining));
@@ -59,8 +47,8 @@ async function waitForHotWakeGrace(coldWake: ColdWakeConfig, wakeupMarkerPath: s
 }
 
 async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, wakeupMarkerPath: string): Promise<void> {
-  // Yield briefly while the launching Pi process is alive so an active turn can claim hot steer
-  // and suppress T3 CLI cold-wake without spawning t3 thread show/send.
+  // Yield briefly so an active Pi session (including one resumed after idle reclamation) can claim
+  // hot steer and suppress T3 CLI cold-wake without spawning t3 thread show/send.
   if (await waitForHotWakeGrace(coldWake, wakeupMarkerPath)) {
     return;
   }
