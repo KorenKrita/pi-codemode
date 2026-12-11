@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -1890,6 +1890,192 @@ return [triple(7), closureFn(17)];`,
       expect(projectedJson).toContain("VM memory:");
       expect(projectedJson).toContain("key_store_unavailable");
       expect(projectedJson).toContain("live bindings will not survive restart");
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
+  test("A5: tail-only clearVm graft onto anchor with kept helpers disposes VM before next fresh cell", async () => {
+    const dir = makeTmp("cm3-a5-");
+    const telDir = join(dir, "telemetry");
+    const ks = makeKeyStore();
+    const allEntries: any[] = [];
+    let leafId: string | null = null;
+    const appendRaw = (entry: Record<string, unknown>) => {
+      const id = (entry.id as string) ?? `e-${allEntries.length + 1}`;
+      const parentId = "parentId" in entry ? (entry.parentId as string | null) : leafId;
+      const full = { ...entry, id, parentId };
+      allEntries.push(full);
+      leafId = id;
+      return full;
+    };
+    const getBranch = (fromId?: string) => {
+      const byId = new Map<string, any>();
+      for (const e of allEntries) byId.set(e.id, e);
+      const chain: any[] = [];
+      let cur = fromId ?? leafId;
+      while (cur) {
+        const node = byId.get(cur);
+        if (!node) break;
+        chain.push(node);
+        cur = node.parentId ?? null;
+      }
+      return chain.reverse();
+    };
+    appendRaw({ id: "u0", parentId: null, type: "message", message: { role: "user", content: "hi" } });
+
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        telemetry: { enabled: true, dir: telDir },
+        toolAdapters: [
+          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier", positionalArgs: ["to", "headline", "payload"] },
+        ],
+      },
+    });
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => {
+        appendRaw({ type: "custom", customType, data });
+      },
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+
+    const ctrl = new SessionController(pi, config, { keyStore: ks });
+    let targetAnchorId = "u0";
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [{ name: "acm_graft", description: "barrier", parameters: { type: "object", properties: {} } }],
+        executeTool: async (name: string) => {
+          if (name === "acm_graft") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: "staged" }], details: { targetId: targetAnchorId, preserveVm: false } },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } };
+        },
+        sessionManager: {
+          getSessionId: () => "sess-a5",
+          getLeafId: () => leafId,
+          getBranch,
+          getEntries: () => allEntries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const readLifecycleEvents = async (): Promise<Array<{ event?: string; kind?: string; detail?: string }>> => {
+      await ctrl.telemetry.flush();
+      const files = readdirSync(telDir).filter((f) => f.endsWith(".jsonl")).sort();
+      return files
+        .flatMap((f) =>
+          readFileSync(join(telDir, f), "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as { event?: string; kind?: string; detail?: string }),
+        )
+        .filter((e) => e.event === "runtime_lifecycle");
+    };
+
+    try {
+      const a0 = appendRaw({
+        id: "a0",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c0", name: "codemode" }] },
+      });
+      const r0 = await ctrl.executeCodemodeCall(
+        "c0",
+        `await keep("base", () => 11); return base();`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r0.ok, r0.text).toBe(true);
+      const tr0 = appendRaw({
+        id: "tr0",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "c0", toolName: "codemode", details: {} },
+      });
+      targetAnchorId = tr0.id;
+      await ctrl.handleTurnEnd([tr0.id], makeCtx(), a0.id);
+
+      const aDep = appendRaw({
+        id: "aDep",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "cDep", name: "codemode" }] },
+      });
+      const rDep = await ctrl.executeCodemodeCall(
+        "cDep",
+        `await keep("departOnly", () => 99); return departOnly();`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rDep.ok, rDep.text).toBe(true);
+      const trDep = appendRaw({
+        id: "trDep",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "cDep", toolName: "codemode", details: {} },
+      });
+      await ctrl.handleTurnEnd([trDep.id], makeCtx(), aDep.id);
+
+      const a1 = appendRaw({
+        id: "a1",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] },
+      });
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `await acm.graft(${JSON.stringify(targetAnchorId)}, "departed", "summary");`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.postBarrier?.ok).toBe(true);
+      const tr1 = appendRaw({
+        id: "tr1",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", details: { postBarrier: r1.postBarrier } },
+      });
+      const summary = appendRaw({
+        id: "sum1",
+        parentId: targetAnchorId,
+        type: "branch_summary",
+        fromId: tr1.id,
+        details: { preserveVm: false },
+      });
+      appendRaw({
+        id: "post1",
+        parentId: summary.id,
+        type: "custom_message",
+        customType: "acm:post_barrier",
+      });
+      await ctrl.handleTurnEnd([tr1.id], makeCtx(), a1.id);
+
+      const beforeNextCount = (await readLifecycleEvents()).length;
+      appendRaw({
+        id: "a2",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] },
+      });
+      const r2 = await ctrl.executeCodemodeCall(
+        "c2",
+        `return { base: base(), depart: typeof departOnly };`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.cellExec?.value).toEqual({ base: 11, depart: "undefined" });
+
+      const nextEvents = (await readLifecycleEvents()).slice(beforeNextCount).map((e) => ({
+        kind: e.kind,
+        detail: e.detail,
+      }));
+      expect(nextEvents).toEqual([
+        { kind: "vm_branch_switch", detail: "disposed" },
+        { kind: "vm_cold_start", detail: "init=fresh" },
+      ]);
     } finally {
       await ctrl.shutdown();
     }

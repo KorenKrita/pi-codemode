@@ -1914,13 +1914,16 @@ export class SessionController {
       };
     }
 
+    const hasPostBarrierNonKeptVar = result.cellExec?.vars?.some((v) => !v.kept) === true;
+    const hasPostBarrierKeepSet = postBarrierKeepEntries?.some((e) => e.type === "keep_set") === true;
     if (
       result.barrierCrossed &&
       !result.barrierCrossed.preserveVm &&
       !result.forgetAllRequested &&
       result.cellExec?.ok &&
       (result.cellExec.publishedBindings.length > 0 ||
-        (result.cellExec.vars?.length ?? 0) > 0 ||
+        hasPostBarrierNonKeptVar ||
+        hasPostBarrierKeepSet ||
         result.cellExec.hasPostBarrierState === true)
     ) {
       this.barrierHasPostState = true;
