@@ -64,10 +64,15 @@ describe("Batch CM-5B regressions", () => {
 
 
   test("CM-011 & CM-013: co-redacts password aliases and JSON-escaped credentials, preserves Arg repair notices under tight budget, enforces maxPayloadChars", async () => {
-    // Co-redaction of pwd -> password and arbitrary alias -> password
+    // Co-redaction of pwd -> password and arbitrary alias -> password (both directions, incl. R2-A29 password -> passcode)
     const pair = redactArgRepairPair({ query: "alpha", secretAlias: "z9!" }, { query: "alpha", password: "z9!" }, 400);
     expect(pair.rawSummary).not.toContain("z9!");
     expect(pair.repairedSummary).not.toContain("z9!");
+    const revPair = redactArgRepairPair({ query: "alpha", password: "Demo-Code-77" }, { query: "alpha", passcode: "Demo-Code-77" }, 400);
+    expect(revPair.rawSummary).not.toContain("Demo-Code-77");
+    expect(revPair.repairedSummary).not.toContain("Demo-Code-77");
+    expect(revPair.repairedSummary).toContain('"passcode":"[REDACTED]"');
+    expect(revPair.secretValues.has("Demo-Code-77")).toBe(true);
 
     // JSON-escaped password inside string field
     const escapedTel = sanitizeTelemetryJson({ query: '{"password": "j7Q"}' }, 400);

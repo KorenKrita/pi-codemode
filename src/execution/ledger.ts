@@ -153,11 +153,24 @@ export function redactArgRepairPair(
   maxChars = 400,
 ): { rawSummary: string; repairedSummary?: string; secretValues: Set<string> } {
   const secretValues = new Set<string>();
+  const nonSensitiveRawKeys = new Set<string>();
   const nonSensitiveRepairedKeys = new Set<string>();
-  let repairedSummary: string | undefined;
+  collectNonSensitiveKeys(rawArgs, nonSensitiveRawKeys);
   if (repairedArgs !== undefined) {
     collectNonSensitiveKeys(repairedArgs, nonSensitiveRepairedKeys);
-    const cleanRepaired = redactStructuredValue(repairedArgs, { secretValuesOut: secretValues });
+    // Pass 1: collect secrets from both sides before formatting either summary so
+    // credential renames in either direction (e.g. password -> passcode) stay co-redacted.
+    redactStructuredValue(repairedArgs, { secretValuesOut: secretValues });
+  }
+  redactStructuredValue(rawArgs, { secretValuesOut: secretValues });
+
+  let repairedSummary: string | undefined;
+  if (repairedArgs !== undefined) {
+    const cleanRepaired = redactStructuredValue(repairedArgs, {
+      secretValuesOut: secretValues,
+      extraSecretValues: secretValues,
+      nonSensitiveKeepKeys: nonSensitiveRawKeys,
+    });
     try {
       repairedSummary = redactTextWithSecrets(JSON.stringify(cleanRepaired), secretValues, maxChars);
     } catch {
