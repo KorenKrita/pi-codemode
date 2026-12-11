@@ -419,13 +419,72 @@ function hasRequiredAlternativeConstraint(schema: Record<string, unknown>): bool
   });
 }
 
+function isObjectLikeSchema(value: unknown): boolean {
+  const rec = record(value);
+  if (!rec) return false;
+  if (Object.hasOwn(rec, "const") || Array.isArray(rec.enum)) return false;
+  if (rec.type !== undefined) return rec.type === "object";
+  return record(rec.properties) !== undefined || Array.isArray(rec.required);
+}
+
+function samePlainPrimitiveType(schemas: readonly unknown[]): boolean {
+  if (schemas.length === 0) return false;
+  let kind: string | undefined;
+  for (const s of schemas) {
+    if (!isPlainPrimitiveSchema(s)) return false;
+    const raw = (record(s) as { type: string }).type;
+    const norm = raw === "integer" ? "number" : raw;
+    if (kind === undefined) kind = norm;
+    else if (kind !== norm) return false;
+  }
+  return true;
+}
+
+function combinePropertySchemas(
+  base: readonly unknown[],
+  alts: readonly unknown[],
+  altBranchCount: number,
+  isRequired: boolean,
+): unknown {
+  const effectiveAlts =
+    isRequired && alts.length > 0 && alts.length < altBranchCount && alts.some(isObjectLikeSchema)
+      ? [...alts, { type: "object" }]
+      : alts;
+  if (base.length === 0) {
+    if (effectiveAlts.length === 0) return undefined;
+    if (effectiveAlts.length === 1 || samePlainPrimitiveType(effectiveAlts)) return effectiveAlts[0];
+    return { anyOf: [...effectiveAlts] };
+  }
+  if (effectiveAlts.length === 0) {
+    if (base.length === 1 || samePlainPrimitiveType(base)) return base[0];
+    return { allOf: [...base] };
+  }
+  if (samePlainPrimitiveType([...base, ...effectiveAlts])) return base[0];
+  return { allOf: [...base], anyOf: [...effectiveAlts] };
+}
+
 function renderCompactObjectInline(
   schema: Record<string, unknown>,
   depth: number,
   maxKeys: number,
   skipKeys?: ReadonlySet<string>,
 ): { text: string; keyCount: number; hasRequired: boolean } {
-  const properties: Record<string, unknown> = { ...(record(schema.properties) ?? {}) };
+  const basePropSchemas = new Map<string, unknown[]>();
+  const altPropSchemas = new Map<string, unknown[]>();
+  const keyOrder: string[] = [];
+  const pushProp = (target: Map<string, unknown[]>, key: string, propSchema: unknown): void => {
+    let list = target.get(key);
+    if (!list) {
+      list = [];
+      target.set(key, list);
+      keyOrder.push(key);
+    }
+    list.push(propSchema);
+  };
+  const directProps = record(schema.properties);
+  if (directProps) {
+    for (const [k, v] of Object.entries(directProps)) pushProp(basePropSchemas, k, v);
+  }
   const required = new Set(
     Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : [],
   );
@@ -437,9 +496,7 @@ function renderCompactObjectInline(
       if (!partRec) continue;
       const partProps = record(partRec.properties);
       if (partProps) {
-        for (const [k, v] of Object.entries(partProps)) {
-          if (!(k in properties)) properties[k] = v;
-        }
+        for (const [k, v] of Object.entries(partProps)) pushProp(basePropSchemas, k, v);
       }
       if (Array.isArray(partRec.required)) {
         for (const k of partRec.required) if (typeof k === "string") required.add(k);
@@ -448,6 +505,7 @@ function renderCompactObjectInline(
   }
 
   const alts = schema.anyOf ?? schema.oneOf;
+  const altBranchCount = Array.isArray(alts) ? alts.length : 0;
   if (Array.isArray(alts) && alts.length > 0) {
     const branchReqSets: Set<string>[] = [];
     for (const alt of alts) {
@@ -455,9 +513,7 @@ function renderCompactObjectInline(
       if (!altRec) continue;
       const altProps = record(altRec.properties);
       if (altProps) {
-        for (const [k, v] of Object.entries(altProps)) {
-          if (!(k in properties)) properties[k] = v;
-        }
+        for (const [k, v] of Object.entries(altProps)) pushProp(altPropSchemas, k, v);
       }
       const reqSet = new Set(
         Array.isArray(altRec.required) ? altRec.required.filter((k): k is string => typeof k === "string") : [],
@@ -474,7 +530,7 @@ function renderCompactObjectInline(
 
   const allKeys = [
     ...new Set([
-      ...Object.keys(properties),
+      ...keyOrder,
       ...[...required],
       ...[...branchRequiredAny],
     ]),
@@ -495,7 +551,12 @@ function renderCompactObjectInline(
 
   const parts = shown.map((key) => {
     const isReq = required.has(key);
-    const propSchema = properties[key];
+    const propSchema = combinePropertySchemas(
+      basePropSchemas.get(key) ?? [],
+      altPropSchemas.get(key) ?? [],
+      altBranchCount,
+      isReq,
+    );
     const namePart = `${propertyName(key)}${isReq ? "" : "?"}`;
     if (!propSchema || isPlainPrimitiveSchema(propSchema)) {
       return namePart;
@@ -521,6 +582,7 @@ function renderCompactType(value: unknown, depth: number): string {
   if (Array.isArray(schema.enum)) return renderCompactEnum(schema.enum);
 
   const alternatives = schema.anyOf ?? schema.oneOf;
+  const hasAllOf = Array.isArray(schema.allOf) && schema.allOf.length > 0;
   if (Array.isArray(alternatives) && alternatives.length > 0) {
     const lits = extractLiteralUnion(alternatives);
     if (lits) return renderCompactEnum(lits);
@@ -529,15 +591,34 @@ function renderCompactType(value: unknown, depth: number): string {
       if (depth >= 2) return "object";
       return renderCompactObjectInline(schema, depth, 5).text;
     }
+    if (hasAllOf && (schema.allOf as unknown[]).every(isObjectLikeSchema) && alternatives.every(isObjectLikeSchema)) {
+      if (depth >= 2) return "object";
+      return renderCompactObjectInline(schema, depth, 5).text;
+    }
     const rendered = [...new Set(alternatives.map((opt) => renderCompactType(opt, depth)))].filter((t) => t !== "never");
     if (rendered.length === 0) return "unknown";
     const joined = rendered.join(" | ");
     if (rendered.length <= 3 && joined.length <= 56) return joined;
-    return `${rendered.slice(0, 2).join(" | ")} | ...`;
+    if (alternatives.every(isObjectLikeSchema)) {
+      if (depth >= 2) return "object";
+      return renderCompactObjectInline(schema, depth, 5).text;
+    }
+    return rendered.length > 2 ? `${rendered.slice(0, 2).join(" | ")} | ...` : joined;
   }
 
-  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
-    const parts = schema.allOf.map((p) => renderCompactType(p, depth)).filter((t) => t !== "unknown");
+  if (hasAllOf) {
+    const allOf = schema.allOf as unknown[];
+    const hasObjectContent =
+      Boolean(record(schema.properties)) ||
+      allOf.some((p) => {
+        const r = record(p);
+        return Boolean(r && (record(r.properties) || Array.isArray(r.required)));
+      });
+    if (hasObjectContent && allOf.every(isObjectLikeSchema)) {
+      if (depth >= 2) return "object";
+      return renderCompactObjectInline(schema, depth, 5).text;
+    }
+    const parts = [...new Set(allOf.map((p) => renderCompactType(p, depth)).filter((t) => t !== "unknown"))];
     return parts.length > 0 ? parts.join(" & ") : "unknown";
   }
 

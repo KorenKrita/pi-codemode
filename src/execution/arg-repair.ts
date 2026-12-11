@@ -795,7 +795,7 @@ function runConservationCheck(
   }
 
   for (let o = 0; o < outLeaves.length; o++) {
-    if (outMatchedInIdx[o] >= 0 || deferredDiscriminators.includes(o)) continue;
+    if ((outMatchedInIdx[o] ?? -1) >= 0 || deferredDiscriminators.includes(o)) continue;
     const outLeaf = outLeaves[o]!;
     let matchedIdx = -1;
 

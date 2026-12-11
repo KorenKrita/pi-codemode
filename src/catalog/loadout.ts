@@ -241,6 +241,18 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
 
   const declared = new Set(loadout.declared.map(({ name }) => name));
   const callable = new Map(loadout.callable.map((tool) => [tool.name, tool]));
+  const callableKeys = [...callable.keys()];
+  const formatSafeToolsCallExpr = (name: string): string => {
+    const sName = scriptToolName(name);
+    const hasScriptCollision =
+      !PINNED_VALID_IDENT_RE.test(name) &&
+      callableKeys.some((other) => other !== name && (other === sName || scriptToolName(other) === sName));
+    return PINNED_VALID_IDENT_RE.test(name)
+      ? `tools.${name}`
+      : !hasScriptCollision && PINNED_VALID_IDENT_RE.test(sName)
+        ? `tools.${sName}`
+        : `tools[${JSON.stringify(name)}]`;
+  };
   const callableLiveNames = new Set<string>();
   const t3Prefixes = opts.t3IndexPrefixes ?? ["mcp__t3-code__"];
   const indexedExternalTools: IndexedExternalTool[] = [];
@@ -264,7 +276,7 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     if (boundAdapter?.kind === "terminal") {
       const ctrlCall = boundAdapter.namespace && boundAdapter.method
         ? adapterCallKey(boundAdapter)
-        : boundAdapter.global ?? `tools.${scriptToolName(name)}`;
+        : boundAdapter.global ?? formatSafeToolsCallExpr(name);
       const summary = compactFirstSentence(tool.description, 250);
       const sig = formatCompactToolSignature({
         toolName: name,
@@ -298,19 +310,9 @@ export function buildCodemodeLoadout(loadout: PrepareLoadoutInput, opts: Loadout
     const displayCall = boundAdapter?.namespace && boundAdapter.method
       ? adapterCallKey(boundAdapter)
       : boundAdapter?.global ?? scriptToolName(name);
-    const sName = scriptToolName(name);
-    const hasScriptCollision =
-      !PINNED_VALID_IDENT_RE.test(name) &&
-      [...callable.keys()].some((other) => other !== name && (other === sName || scriptToolName(other) === sName));
-    const safeToolsExpr =
-      PINNED_VALID_IDENT_RE.test(name)
-        ? `tools.${name}`
-        : !hasScriptCollision && PINNED_VALID_IDENT_RE.test(sName)
-          ? `tools.${sName}`
-          : `tools[${JSON.stringify(name)}]`;
     const sigCallExpr = boundAdapter?.namespace && boundAdapter.method
       ? adapterCallKey(boundAdapter)
-      : boundAdapter?.global ?? safeToolsExpr;
+      : boundAdapter?.global ?? formatSafeToolsCallExpr(name);
     const summary = compactFirstSentence(tool.description, 250);
     indexedExternalTools.push({
       name,

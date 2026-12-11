@@ -1148,6 +1148,79 @@ describe("formatCompactToolSignature & tiered pinnedTools", () => {
       callExpr: "tools.bare_tool",
     });
     expect(unknownParams).toBe("tools.bare_tool");
+
+    // 7. A83: anyOf/oneOf branches sharing a nested object property must not claim branch-1 required keys as common required;
+    //    allOf branches sharing a nested object property must preserve all required keys.
+    const unionLocateSig = formatCompactToolSignature({
+      toolName: "probe_locate",
+      callExpr: "tools.probe_locate",
+      parameters: {
+        anyOf: [
+          {
+            type: "object",
+            properties: {
+              mode: { const: "byId" },
+              target: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+            },
+            required: ["mode", "target"],
+          },
+          {
+            type: "object",
+            properties: {
+              mode: { const: "byPath" },
+              target: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+            },
+            required: ["mode", "target"],
+          },
+        ],
+      },
+    });
+    expect(unionLocateSig).toBe('tools.probe_locate({ mode: "byId" | "byPath", target: { id } | { path } })');
+
+    const allOfNestedSig = formatCompactToolSignature({
+      toolName: "probe_allof",
+      callExpr: "tools.probe_allof",
+      parameters: {
+        allOf: [
+          {
+            type: "object",
+            properties: {
+              target: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+            },
+            required: ["target"],
+          },
+          {
+            type: "object",
+            properties: {
+              target: { type: "object", properties: { project: { type: "string" } }, required: ["project"] },
+            },
+            required: ["target"],
+          },
+        ],
+      },
+    });
+    expect(allOfNestedSig).toBe("tools.probe_allof({ target: { id, project } })");
+
+    const basePlusAltSig = formatCompactToolSignature({
+      toolName: "probe_mixed",
+      callExpr: "tools.probe_mixed",
+      parameters: {
+        type: "object",
+        properties: {
+          target: {
+            type: "object",
+            properties: { shared: { type: "string" }, id: { type: "string" }, path: { type: "string" } },
+            required: ["shared"],
+          },
+        },
+        required: ["target"],
+        oneOf: [
+          { properties: { target: { required: ["id"] } } },
+          { properties: { target: { required: ["path"] } } },
+        ],
+      },
+    });
+    expect(basePlusAltSig).toBe("tools.probe_mixed({ target: { shared, id?, path? } })");
   });
 
   test("buildCodemodeLoadout pins deferred/codemode MCP tools by exact, ns.method, and ns.* without changing hiddenDeclarations", async () => {
