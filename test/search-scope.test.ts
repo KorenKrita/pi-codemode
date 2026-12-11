@@ -507,3 +507,31 @@ test("A87 regression: equivalent absolute search root inside cwd keeps matching 
     ]);
   });
 });
+
+test("A1 regression: Pi builtin structured grep hydrates indentation from search root or target file", async () => {
+  await fixture(async (f) => {
+    f.backend = "rg";
+    await mkdir(join(f.cwd, "sub"), { recursive: true });
+    await writeFile(join(f.cwd, "same.ts"), "export const a = 0;\n\tconst needleKey = 1;\n");
+    await writeFile(join(f.cwd, "sub", "same.ts"), "export const a = 0;\n    const needleKey = 1;\n");
+
+    f.reply = (name) =>
+      name === "grep"
+        ? { isError: false, text: "same.ts:2: const needleKey = 1;" }
+        : undefined;
+
+    const dirRes = value(await f.cell(
+      `await grep("needleKey", { path: "sub", glob: "*.ts" })`,
+    )) as { matches: Array<{ file: string; line: number; text: string }> };
+    expect(dirRes.matches).toEqual([
+      { file: "same.ts", line: 2, text: "    const needleKey = 1;" },
+    ]);
+
+    const fileRes = value(await f.cell(
+      `await grep("needleKey", { path: "sub/same.ts" })`,
+    )) as { matches: Array<{ file: string; line: number; text: string }> };
+    expect(fileRes.matches).toEqual([
+      { file: "same.ts", line: 2, text: "    const needleKey = 1;" },
+    ]);
+  });
+});

@@ -3155,12 +3155,30 @@ export class CellRunner {
             // Hydrate exact verbatim source lines from disk so leading indentation trimmed by FFF is restored
             // and structured matches can be passed directly into edit().
             if (parsed.matches.length > 0) {
+              let builtinSearchBase: string | undefined;
+              let builtinExactFile: string | undefined;
+              if (!isFff && !external) {
+                const searchTarget = typeof raw.path === "string" && raw.path.trim()
+                  ? resolvePath(raw.path.trim())
+                  : this.deps.cwd;
+                try {
+                  if ((await stat(searchTarget)).isDirectory()) {
+                    builtinSearchBase = searchTarget;
+                  } else {
+                    builtinExactFile = searchTarget;
+                  }
+                } catch {
+                  builtinSearchBase = this.deps.cwd;
+                }
+              }
               for (const m of parsed.matches) {
                 if (!lineCache.has(m.file)) {
                   if (external) {
                     lineCache.set(m.file, (await readSearchText(m.file)).split(/\r?\n/));
                   } else try {
-                    const absFile = await resolvePathSymlinkSafe(m.file, this.deps.cwd);
+                    const absFile = builtinExactFile
+                      ? await resolvePathSymlinkSafe(builtinExactFile, this.deps.cwd)
+                      : await resolvePathSymlinkSafe(m.file, builtinSearchBase ?? this.deps.cwd);
                     const textBytes = await readFile(absFile);
                     const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(textBytes);
                     lineCache.set(m.file, decoded.split(/\r?\n/));

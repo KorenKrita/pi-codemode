@@ -311,7 +311,7 @@
 - `$` 通过嵌套 `bash`（`mode: "job"`）启动命令，保留 `bash` 权限门身份与 T3 原生 `command_execution` 子任务渲染。
 - **严禁伪造成功退出码**：由 `pi-codemode` 注册唯一的 job-mode `bash` 覆写（移除 `extensions/bg`），在 job 模式下 `exit_code` 允许缺省（已核实 T3 `adapter.ts` 读取 `structuredContent.exit_code ?? details.exitCode`，缺省时不展示退出码）。当嵌套 `bash` 仅完成后台作业启动并交回控制权时，必须展示 **`launched J7; exit unknown`**（绝不汇报合成的 exit 0）；真实退出状态与退出码由作业终态回执另行发布。
 - **输出截断（留头留尾 + 落盘日志路径）与报错预算**：
-  - 正常/nothrow 返回在输出超过 64 KiB 时，按留头（约 16 KiB）+ 省略提示（含省略字节数与可读的 `outputLogPath`）+ 留尾（约 47 KiB）截断，总字节仍不超过 64 KiB，同时在返回对象上附带 `outputLogPath`（仅当前拥有者分支可见、`.quiet()` 下不暴露）；`output.log` 在 1 MiB 以内保留完整输出，超过 1 MiB 滚动为末尾 64 KiB 并另存 16 KiB `head.log` 且在回执标记 `logWrapped: true`。`handle.tail()` 保持纯尾语义不变。
+  - 正常/nothrow 返回在输出超过 256 KiB 时，按留头（约 64 KiB）+ 省略提示（含省略字节数与可读的 `outputLogPath`）+ 留尾（约 191 KiB）截断，总字节仍不超过 256 KiB，同时在返回对象上附带 `outputLogPath`（仅当前拥有者分支可见、`.quiet()` 下不暴露）；`output.log` 在 1 MiB 以内保留完整输出，超过 1 MiB 滚动为末尾 256 KiB 并另存 64 KiB `head.log` 且在回执标记 `logWrapped: true`。`handle.tail()` 保持纯尾语义不变。
   - 非零退出（`EXIT_NONZERO`）在完成敏感信息脱敏后严格按 8192 UTF-8 字节截尾（不破坏多字节字符与行边界），以真实回执字节数与脱敏后字节数为准设置 `err.truncated` / `err.outputBytes`（并在非 quiet 时附带 `err.outputLogPath`）；未捕获的截断报错在摘要后附带日志路径提示，在较紧 `max_output_tokens` 下由 `boundErrorText()` 保留首行错误头与末尾真实失败行。
 
 ### 6.2 双时钟一策略（Two Clocks + One Policy）
