@@ -100,7 +100,7 @@ describe("Effect ledger retained facts on normal return", () => {
     const vm = new VmClient();
     const jobManager = new JobManager({ runDir: join(dir, "jobs") });
     const undoStore = new UndoStore({ storageMode: "memory" });
-    const pageStore = new PageStore("sess-rf");
+    const pageStore = new PageStore(join(dir, "pages-rf"));
     const bashLogPath = join(dir, "bash-full.log");
     await writeFile(bashLogPath, "FULL_BASH_LOG_CONTENT\n", "utf8");
     const bigBinPath = join(dir, "big.bin");
@@ -418,6 +418,316 @@ describe("Effect ledger retained facts on normal return", () => {
       expect(rBarrier.postBarrier?.text).toContain("Effect ledger (retained facts):");
       expect(rBarrier.postBarrier?.text).toContain('cursor="find_c2"');
       expect(rBarrier.postBarrier?.text).not.toContain('cursor="fff_c2"');
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("review regressions (A4/A6/A11/A15/A16/A22): direct grep/find/ffind, delayed handle.waitFor, raw/composite cursor consumption, and barrier pre budget", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-retained-reg-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const pageStore = new PageStore(join(dir, "pages-rf-reg"));
+
+    const longCursor = `eyJhZnRlciI6InJlcG9ydC0xLnR4dCIsInZlcnNpb24iOiI${"a".repeat(130)}"}`;
+    const secretCursor = "http://127.0.0.1/items?after=p1&token=supersecret999";
+    const barrierReceipt =
+      "Graft staged -> root (1 block(s), ~119 tokens, clearing VM). Will commit atomically at turn_end if all tool calls in this batch succeed.";
+
+    const schemas: Record<string, any> = {
+      grep: {
+        description: "Search files",
+        parameters: { type: "object", properties: { pattern: { type: "string" }, limit: { type: "number" }, cursor: { type: "string" } }, required: ["pattern"] },
+      },
+      find: {
+        description: "Find files",
+        parameters: { type: "object", properties: { pattern: { type: "string" }, limit: { type: "number" }, cursor: { type: "string" } } },
+      },
+      ffind: {
+        description: "Fuzzy find files",
+        parameters: { type: "object", properties: { pattern: { type: "string" }, limit: { type: "number" }, cursor: { type: "string" } } },
+      },
+      read: {
+        description: "Read file",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+      bash: {
+        description: "Run shell",
+        parameters: { type: "object", properties: { command: { type: "string" }, waitForMs: { type: "number" } }, required: ["command"] },
+      },
+      mcp__reports__list_items: {
+        description: "List paged reports",
+        parameters: { type: "object", properties: { mode: { type: "string" }, cursor: { type: "string" } } },
+      },
+      acm_read: {
+        description: "Read node",
+        parameters: { type: "object", properties: { ref: { type: "string" }, offset: { type: "number" }, limit: { type: "number" }, charOffset: { type: "number" } }, required: ["ref"] },
+      },
+      branch_jump: {
+        description: "Cross branch barrier",
+        parameters: { type: "object", properties: {} },
+      },
+    };
+
+    const nestedTools: NestedToolExecutor = {
+      async executeTool(name, args): Promise<NestedToolOutcome> {
+        const a = (args ?? {}) as Record<string, unknown>;
+        if (name === "grep") {
+          if (a.pattern === "DENSECAP") {
+            return {
+              isError: false,
+              text: "dense/only.dat\n 1: DENSECAP\n\n[dense/only.dat reached the 200-matches-per-file cap; grep with path set to that file (or use rg) for the rest]",
+            };
+          }
+          return {
+            isError: false,
+            text: 'src/a.ts\n 1: hit\n\n[Continue with cursor="fff_c9"]',
+            details: { matchLimitReached: 2 },
+          };
+        }
+        if (name === "find") {
+          return {
+            isError: false,
+            text: 'a.ts\nb.ts\n\n[43 more matches available. cursor="4" to continue]',
+            details: { hasMore: true },
+          };
+        }
+        if (name === "ffind") {
+          return {
+            isError: false,
+            text: "a.ts\nb.ts\n\n[2 results limit reached]",
+            details: { resultLimitReached: 2 },
+          };
+        }
+        if (name === "read") {
+          const content = await Bun.file(String(a.path)).text();
+          return { isError: false, text: content, structuredContent: { content, path: String(a.path), hash: "h-log" } };
+        }
+        if (name === "bash") {
+          const launched = await jobManager.launch({
+            command: String(a.command),
+            cwd: dir,
+            branchId: "main",
+          });
+          const waited = await jobManager.waitFor(launched.jobId, Number(a.waitForMs ?? 0), undefined, "main");
+          if (waited.outcome === "finished") {
+            return {
+              isError: false,
+              text: waited.output ?? "",
+              structuredContent: {
+                jobId: launched.jobId,
+                status: waited.status,
+                exitCode: waited.receipt?.exitCode ?? null,
+                output: waited.output ?? "",
+                truncated: Boolean(waited.receipt?.truncated),
+                outputBytes: waited.receipt?.outputBytes,
+                outputLogPath: waited.outputLogPath,
+              },
+            };
+          }
+          return {
+            isError: false,
+            text: `running ${launched.jobId}`,
+            structuredContent: { jobId: launched.jobId, status: "running", detached: true },
+          };
+        }
+        if (name === "mcp__reports__list_items") {
+          const expected = a.mode === "secret" ? secretCursor : longCursor;
+          if (a.cursor === expected) {
+            const payload = { items: ["p2"], hasMore: false };
+            return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+          }
+          const payload = {
+            items: ["p1"],
+            hasMore: true,
+            nextCursor: expected,
+            ...(a.mode === "secret" ? { next: { mode: "secret", offset: 1 } } : {}),
+          };
+          return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+        }
+        if (name === "acm_read") {
+          if (a.ref === "L2" && a.offset === 1 && a.limit === 200 && a.charOffset === 16000) {
+            const payload = { ref: "L2", text: "tail-part", truncated: false };
+            return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+          }
+          if (a.ref === "L2") {
+            const payload = { ref: "L2", text: "head-part", truncated: true, next: { offset: 1, limit: 200, charOffset: 16000 } };
+            return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+          }
+          const payload = { ref: String(a.ref), text: "Recorded.", truncated: false };
+          return { isError: false, text: JSON.stringify(payload), structuredContent: payload };
+        }
+        if (name === "branch_jump") {
+          return { isError: false, text: barrierReceipt, details: { preserveVm: true } };
+        }
+        return { isError: false, text: "ok" };
+      },
+      getValidationHooks(name) {
+        return { exists: name in schemas, validateArguments: () => ({ valid: true }) };
+      },
+      getToolSchema(name) {
+        return schemas[name];
+      },
+      isOwnFileOverrideActive: () => true,
+    };
+
+    const runner = new CellRunner({
+      sessionId: "sess-rf-reg",
+      branchId: "main",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: makeInMemoryKv(),
+      pageStore,
+      getCatalogSnapshot: () => ({
+        callable: Object.entries(schemas).map(([name, s]) => ({
+          name,
+          description: s.description,
+          parameters: s.parameters,
+        })),
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      toolAdapters: [
+        { tool: "acm_read", namespace: "acm", method: "read", kind: "direct", positionalArgs: ["ref"], readOnly: true },
+        { tool: "branch_jump", namespace: "branch", method: "jump", kind: "barrier" },
+      ],
+      nestedTools,
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // A4: direct tools.grep limit/cursor + text grep() no-cursor FFF per-file cap
+      const rA4Direct = await runner.run({
+        toolCallId: "reg-a4-direct",
+        assistantEntryId: "reg-1",
+        source: `await tools.grep({ pattern: "hit", limit: 2 }); return 2;`,
+      });
+      expect(rA4Direct.ok).toBe(true);
+      expect(rA4Direct.text).toContain("[ok] grep[tool]");
+      expect(rA4Direct.text).toContain('cursor="fff_c9"');
+
+      const rA4Dense = await runner.run({
+        toolCallId: "reg-a4-dense",
+        assistantEntryId: "reg-2",
+        source: `await grep("DENSECAP"); return 200;`,
+      });
+      expect(rA4Dense.ok).toBe(true);
+      expect(rA4Dense.text).toContain("Effect ledger (retained facts):");
+      expect(rA4Dense.text).toContain("[ok] grep");
+      expect(rA4Dense.text).toContain("truncated");
+
+      // A6: direct tools.find & tools.ffind
+      const rA6Find = await runner.run({
+        toolCallId: "reg-a6-find",
+        assistantEntryId: "reg-3",
+        source: `await tools.find({ pattern: "a", limit: 2 }); return 2;`,
+      });
+      expect(rA6Find.ok).toBe(true);
+      expect(rA6Find.text).toContain("[ok] find[tool]");
+      expect(rA6Find.text).toContain('cursor="4"');
+
+      const rA6Ffind = await runner.run({
+        toolCallId: "reg-a6-ffind",
+        assistantEntryId: "reg-4",
+        source: `await tools.ffind({ pattern: "a", limit: 2 }); return 2;`,
+      });
+      expect(rA6Ffind.ok).toBe(true);
+      expect(rA6Ffind.text).toContain("[ok] ffind[tool]");
+      expect(rA6Ffind.text).toContain("result limit (2) reached");
+
+      // A11: delayed handle.waitFor() truncated completion surfaces bytes + log path, and same-segment read(outputLogPath) consumes it
+      const delayedCmd = `python3 -c 'import sys,time; time.sleep(0.2); sys.stdout.write("Z"*81920)'`;
+      const rA11Unread = await runner.run({
+        toolCallId: "reg-a11-unread",
+        assistantEntryId: "reg-5",
+        source: `const h = await $(${JSON.stringify(delayedCmd)}).waitFor(0); const fin = await h.waitFor(5000); return fin.state;`,
+      });
+      expect(rA11Unread.ok, rA11Unread.text).toBe(true);
+      expect(rA11Unread.text).toStartWith("exited\n\nEffect ledger (retained facts):");
+      expect(rA11Unread.text).toContain("[ok] bash[job_wait_for]");
+      expect(rA11Unread.text).toContain("81920 bytes");
+      expect(rA11Unread.text).toContain("full log:");
+
+      const rA11Consumed = await runner.run({
+        toolCallId: "reg-a11-consumed",
+        assistantEntryId: "reg-6",
+        source: `const h = await $(${JSON.stringify(delayedCmd)}).waitFor(0); const fin = await h.waitFor(5000); const full = await read(fin.outputLogPath); return full.length;`,
+      });
+      expect(rA11Consumed.ok, rA11Consumed.text).toBe(true);
+      expect(rA11Consumed.text).toBe("81920");
+
+      // A15: long (>120 chars) and redacted-secret raw cursors consume via private identity without exposing secrets
+      const rA15Long = await runner.run({
+        toolCallId: "reg-a15-long",
+        assistantEntryId: "reg-7",
+        source: `
+          const p1 = await mcp("reports").list_items({ mode: "long" });
+          const p2 = await mcp("reports").list_items({ mode: "long", cursor: p1.nextCursor });
+          return p1.items.length + p2.items.length;
+        `,
+      });
+      expect(rA15Long.ok, rA15Long.text).toBe(true);
+      expect(rA15Long.text).toBe("2");
+
+      const rA15Secret = await runner.run({
+        toolCallId: "reg-a15-secret",
+        assistantEntryId: "reg-8",
+        source: `
+          const p1 = await mcp("reports").list_items({ mode: "secret" });
+          const p2 = await mcp("reports").list_items({ mode: "secret", cursor: p1.nextCursor });
+          return p1.items.length + p2.items.length;
+        `,
+      });
+      expect(rA15Secret.ok, rA15Secret.text).toBe(true);
+      expect(rA15Secret.text).toBe("2");
+
+      // A16: composite next requires same target and all continuation fields; reread & other-ref preserve truncation
+      const rA16Reread = await runner.run({
+        toolCallId: "reg-a16-reread",
+        assistantEntryId: "reg-9",
+        source: `await acm.read("L2"); await acm.read("L2", { offset: 1 }); return "reread";`,
+      });
+      expect(rA16Reread.ok).toBe(true);
+      expect(rA16Reread.text).toContain("Effect ledger (retained facts):");
+      expect(rA16Reread.text).toContain("charOffset");
+
+      const rA16OtherRef = await runner.run({
+        toolCallId: "reg-a16-other",
+        assistantEntryId: "reg-10",
+        source: `await acm.read("L2"); await acm.read("L3", { offset: 1 }); return "other";`,
+      });
+      expect(rA16OtherRef.ok).toBe(true);
+      expect(rA16OtherRef.text).toContain("Effect ledger (retained facts):");
+
+      const rA16Follow = await runner.run({
+        toolCallId: "reg-a16-follow",
+        assistantEntryId: "reg-11",
+        source: `const a = await acm.read("L2"); const b = await acm.read("L2", a.next); return b.text;`,
+      });
+      expect(rA16Follow.ok).toBe(true);
+      expect(rA16Follow.text).toBe("tail-part");
+
+      // A22: barrier pre success keeps pre output + barrier receipt + retained suffix within max_output_tokens budget
+      const rA22 = await runner.run({
+        toolCallId: "reg-a22-pre-budget",
+        assistantEntryId: "reg-12",
+        source: `// @options: {"max_output_tokens": 160}
+text("PRE:" + "x".repeat(474));
+await grep("hit", { limit: 2 });
+await branch.jump();
+return "post-ok";`,
+      });
+      expect(rA22.ok, rA22.text).toBe(true);
+      expect(rA22.text.length).toBeLessThanOrEqual(640);
+      expect(rA22.text).toMatch(/@p\d+/);
+      expect(rA22.text).toContain("Effect ledger (retained facts):");
+      expect(rA22.text).toContain('cursor="fff_c9"');
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

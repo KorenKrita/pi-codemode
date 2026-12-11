@@ -333,9 +333,13 @@ export class EffectLedger {
     }
   }
 
-  setTruncation(id: string, info: EffectTruncationInfo): void {
+  setTruncation(id: string, info: EffectTruncationInfo | undefined): void {
     const entry = this.entries.find((e) => e.id === id);
     if (!entry) return;
+    if (info === undefined) {
+      delete entry.truncation;
+      return;
+    }
     entry.truncation = sanitizeTruncationInfo(info);
   }
 

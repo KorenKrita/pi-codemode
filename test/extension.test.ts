@@ -3884,11 +3884,16 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         undefined,
         ctx,
       );
-      expect(JSON.parse(rQuietLater.content[0]?.type === "text" ? rQuietLater.content[0].text : "{}")).toEqual({
+      const quietLaterText = rQuietLater.content[0]?.type === "text" ? rQuietLater.content[0].text : "";
+      const [quietLaterBody, quietLaterRetained = ""] = quietLaterText.split("\n\nEffect ledger (retained facts):\n");
+      expect(JSON.parse(quietLaterBody || "{}")).toEqual({
         hasLogPath: false,
         hasPathMarker: false,
         hasTail: true,
       });
+      expect(quietLaterRetained).toContain("output truncated (quiet)");
+      expect(quietLaterRetained).not.toContain("output.log");
+      expect(quietLaterRetained).not.toContain("Q_HEAD");
 
       // 9. Returning >48K middle-truncated $(cmd).text() preserves head, outputLogPath marker, AND tail under default 48K guest cap
       const rDirectText = await codemodeTool.execute(

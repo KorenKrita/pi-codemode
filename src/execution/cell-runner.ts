@@ -55,6 +55,7 @@ import {
 } from "../files/index.ts";
 import {
   DEFAULT_WAIT_FOR_MS,
+  MAX_OUTPUT_LOG_BYTES,
   MAX_TIMEOUT_LINKED_WAIT_MS,
   TIMEOUT_WAIT_GRACE_MS,
   type JobManager,
@@ -375,6 +376,64 @@ export class CellRunner {
     // BarrierSegment declared at module scope
     const ledger = new EffectLedger();
     const ledgerSegmentById = new Map<string, BarrierSegment>();
+    const truncationContinuations = new Map<string, TruncationContinuationIdentity>();
+    const recordTruncationContinuation = (
+      id: string,
+      toolName: string,
+      seg: BarrierSegment,
+      args: unknown,
+      detected?: { rawCursor?: string; compositeNext?: Record<string, string | number | boolean> },
+    ): void => {
+      if (!detected?.rawCursor && !detected?.compositeNext) {
+        truncationContinuations.delete(id);
+        return;
+      }
+      const targetKey = detected.compositeNext
+        ? extractContinuationTargetKey(args, detected.compositeNext)
+        : undefined;
+      truncationContinuations.set(id, {
+        toolName,
+        seg,
+        ...(detected.rawCursor ? { rawCursor: detected.rawCursor } : {}),
+        ...(detected.compositeNext ? { compositeNext: detected.compositeNext } : {}),
+        ...(targetKey !== undefined ? { targetKey } : {}),
+      });
+    };
+    const consumeMatchingContinuations = (
+      currentId: string,
+      toolName: string,
+      seg: BarrierSegment,
+      args: unknown,
+      explicitRawCursor?: string,
+    ): void => {
+      const consumedTokens = extractConsumedCursorTokens(args);
+      if (explicitRawCursor && !consumedTokens.includes(explicitRawCursor)) {
+        consumedTokens.push(explicitRawCursor);
+      }
+      const argRec =
+        args && typeof args === "object" && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : undefined;
+      const matchedIds = new Set<string>();
+      for (const [prevId, ident] of truncationContinuations.entries()) {
+        if (prevId === currentId || ident.seg !== seg || ident.toolName !== toolName) continue;
+        if (ident.rawCursor && consumedTokens.includes(ident.rawCursor)) {
+          matchedIds.add(prevId);
+          continue;
+        }
+        if (ident.compositeNext) {
+          if (!argRec) continue;
+          if (ident.targetKey !== extractContinuationTargetKey(argRec, ident.compositeNext)) continue;
+          if (matchesCompositeNextArgs(argRec, ident.compositeNext)) {
+            matchedIds.add(prevId);
+          }
+        }
+      }
+      if (matchedIds.size > 0) {
+        ledger.markTruncationConsumed((e) => matchedIds.has(e.id));
+        for (const id of matchedIds) truncationContinuations.delete(id);
+      }
+    };
     const images: Array<{ data: string; mimeType: string; seg: BarrierSegment }> = [];
     const argRepairNotices: Array<{ notice: ArgRepairNotice; seg: BarrierSegment }> = [];
     let argRepairAttempts = 0;
@@ -907,23 +966,15 @@ export class CellRunner {
           runOpts?.quiet ||
             (normalizedArgs && typeof normalizedArgs === "object" && !Array.isArray(normalizedArgs) && (normalizedArgs as Record<string, unknown>).quiet === true),
         );
-        const truncation = detectRunOutcomeTruncation(toolName, outcome, isQuietCall);
+        const detectedTrunc = detectRunOutcomeTruncation(toolName, outcome, isQuietCall, normalizedArgs);
         ledger.finish(effectId, {
           status: okStatus,
           detail,
           jobId,
-          ...(truncation ? { truncation } : {}),
+          ...(detectedTrunc ? { truncation: detectedTrunc.info } : {}),
         });
-        const consumedTokens = extractConsumedCursorTokens(normalizedArgs);
-        if (consumedTokens.length > 0) {
-          ledger.markTruncationConsumed(
-            (e) =>
-              e.id !== effectId &&
-              ledgerSegmentById.get(e.id) === initiatedSeg &&
-              e.toolName === toolName &&
-              Boolean(e.truncation?.cursor && consumedTokens.includes(e.truncation.cursor)),
-          );
-        }
+        recordTruncationContinuation(effectId, toolName, initiatedSeg, normalizedArgs, detectedTrunc);
+        consumeMatchingContinuations(effectId, toolName, initiatedSeg, normalizedArgs);
         const rawExitCode =
           exitCode !== undefined ? exitCode : sc?.exitCode === null ? null : undefined;
         await recordSucceededFact(toolName, normalizedArgs, outcome, okStatus, rawExitCode, runOpts, initiatedSeg);
@@ -1089,22 +1140,25 @@ export class CellRunner {
                       !Array.isArray(repair.repairedArgs) &&
                       (repair.repairedArgs as Record<string, unknown>).quiet === true),
                 );
-                const replayTruncation = detectRunOutcomeTruncation(toolName, replayOutcome, isQuietReplay);
+                const replayDetectedTrunc = detectRunOutcomeTruncation(
+                  toolName,
+                  replayOutcome,
+                  isQuietReplay,
+                  repair.repairedArgs,
+                );
                 ledger.finish(replayEffectId, {
                   status: "ok",
                   detail: redactLedgerDetail(`repaired(${safeChanges.join("; ") || "schema"}): ${baseDetail}`),
-                  ...(replayTruncation ? { truncation: replayTruncation } : {}),
+                  ...(replayDetectedTrunc ? { truncation: replayDetectedTrunc.info } : {}),
                 });
-                const replayConsumedTokens = extractConsumedCursorTokens(repair.repairedArgs);
-                if (replayConsumedTokens.length > 0) {
-                  ledger.markTruncationConsumed(
-                    (e) =>
-                      e.id !== replayEffectId &&
-                      ledgerSegmentById.get(e.id) === initiatedSeg &&
-                      e.toolName === toolName &&
-                      Boolean(e.truncation?.cursor && replayConsumedTokens.includes(e.truncation.cursor)),
-                  );
-                }
+                recordTruncationContinuation(
+                  replayEffectId,
+                  toolName,
+                  initiatedSeg,
+                  repair.repairedArgs,
+                  replayDetectedTrunc,
+                );
+                consumeMatchingContinuations(replayEffectId, toolName, initiatedSeg, repair.repairedArgs);
                 recordRepairTel("ok");
                 const replayExit =
                   typeof replayOutcome.structuredContent?.exitCode === "number" ||
@@ -1348,7 +1402,7 @@ export class CellRunner {
             }
             if (rec.truncated === undefined) {
               let clipped = Boolean(snap.receipt.truncated);
-              if (!clipped) {
+              if (!clipped && !isQuietBash) {
                 const needRedactedCheck =
                   (receiptBytes !== undefined && receiptBytes > 8192) ||
                   (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n"));
@@ -1383,17 +1437,15 @@ export class CellRunner {
           failedBashLogs.set(failedJobId, { path: rec.outputLogPath, wrapped: Boolean(rec.logWrapped), seg: initiatedSeg });
         }
         if (rec.truncated === true) {
-          ledger.setTruncation(effectId, {
-            reason: isQuietBash
-              ? "output truncated (quiet)"
-              : rec.logWrapped
-                ? "output truncated (log wrapped)"
-                : "output truncated",
-            ...(typeof rec.outputBytes === "number" ? { outputBytes: rec.outputBytes } : {}),
-            ...(!isQuietBash && typeof rec.outputLogPath === "string"
-              ? { outputLogPath: rec.outputLogPath, ...(rec.logWrapped ? { logWrapped: true } : {}) }
-              : {}),
-          });
+          ledger.setTruncation(
+            effectId,
+            buildBashTruncationInfo(
+              isQuietBash,
+              typeof rec.outputBytes === "number" ? rec.outputBytes : undefined,
+              typeof rec.outputLogPath === "string" ? rec.outputLogPath : undefined,
+              Boolean(rec.logWrapped),
+            ),
+          );
         }
       }
       throw structuredErr;
@@ -1411,59 +1463,7 @@ export class CellRunner {
       return content;
     };
 
-    const parseStructuredFindOutput = (
-      text: string,
-      includeRaw: boolean,
-      details?: Record<string, unknown>,
-      resolvedPathsOverride?: string[],
-      resolvePathLine?: (line: string) => string,
-    ): { paths: string[]; cursor?: string; truncated: boolean; raw?: string } => {
-      if (resolvedPathsOverride !== undefined) {
-        return { paths: resolvedPathsOverride, truncated: false, ...(includeRaw ? { raw: text } : {}) };
-      }
-      const paths: string[] = [];
-      let cursor: string | undefined;
-      const detailsTrunc = details?.truncation as { truncated?: boolean } | undefined;
-      let truncated =
-        typeof details?.resultLimitReached === "number" ||
-        details?.hasMore === true ||
-        details?.truncated === true ||
-        Boolean(detailsTrunc?.truncated);
-      if (text !== FIND_NO_MATCH) {
-        for (const rawLine of text.split(/\r?\n/)) {
-          const trimmed = rawLine.trim();
-          if (!trimmed) continue;
-          const cursorMatch =
-            /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/i.exec(trimmed) ??
-            /^\[[^\]]*\bcursor="([^"]+)"[^\]]*\]$/i.exec(trimmed);
-          if (cursorMatch) {
-            cursor = cursorMatch[1];
-            truncated = true;
-            continue;
-          }
-          if (
-            /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)[^\]]*\]$/i.test(trimmed) ||
-            /^(?:Showing|Truncated)\s/i.test(trimmed)
-          ) {
-            const cappedMatch = /\bOutput capped at (\d+)\/(\d+)\b/i.exec(trimmed);
-            if (
-              /more match|truncated|limit reached/i.test(trimmed) ||
-              (cappedMatch !== null && Number(cappedMatch[1]) < Number(cappedMatch[2]))
-            ) {
-              truncated = true;
-            }
-            continue;
-          }
-          paths.push(resolvePathLine ? resolvePathLine(trimmed) : trimmed);
-        }
-      }
-      return {
-        paths,
-        ...(cursor ? { cursor } : {}),
-        truncated,
-        ...(includeRaw ? { raw: text } : {}),
-      };
-    };
+
 
     const resolveCwdFffFindLine = (line: string): string => {
       const unannotated = stripFffAnnotation(line);
@@ -2165,11 +2165,10 @@ export class CellRunner {
           }
           const hex = outcome.structuredContent.hex;
           const byteCount = typeof outcome.structuredContent.bytes === "number" ? outcome.structuredContent.bytes : hex.length / 2;
-          const totalBytes = typeof outcome.structuredContent.totalBytes === "number" ? outcome.structuredContent.totalBytes : undefined;
-          const hexTruncation: EffectTruncationInfo | undefined =
-            opts.maxBytes === undefined && totalBytes !== undefined && start + byteCount < totalBytes
-              ? { reason: `read ${byteCount}/${totalBytes} bytes`, next: `offsetBytes=${start + byteCount}` }
-              : undefined;
+          const hexTruncation = detectReadHexDefaultWindowTruncation(
+            { hex: true, offsetBytes: start, ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}) },
+            outcome.structuredContent,
+          );
           ledger.finish(eff, {
             status: "ok",
             detail: `read.hex ${filePath} (${byteCount} bytes)`,
@@ -2730,6 +2729,7 @@ export class CellRunner {
           if (args[1] !== undefined && ms > 0) {
             this.deps.vm.extendDefaultWallTimeout?.(ms + 15_000);
           }
+          const waitSeg = currentSegment();
           const waitRes = await this.deps.jobManager.waitFor(
             jobId,
             ms,
@@ -2742,9 +2742,35 @@ export class CellRunner {
             this.deps.onJobWatchForWakeup?.(jobId, quietJob ? { quiet: true } : undefined);
           } else {
             this.deps.onJobCancelWakeup?.(jobId);
-            if (waitRes.status === "killed") {
-              const eff = ledger.start({ toolName: "bash", op: "job_wait_for", jobId, ...(callLoc ? { location: callLoc } : {}) });
-              ledger.finish(eff, { status: "killed", jobId, detail: `job ${jobId} ${waitRes.status}` });
+            const receipt = waitRes.receipt;
+            const effectiveLogWrapped = Boolean(
+              receipt?.logWrapped ||
+                (typeof receipt?.outputBytes === "number" && receipt.outputBytes > MAX_OUTPUT_LOG_BYTES),
+            );
+            const waitTruncation: EffectTruncationInfo | undefined =
+              receipt?.truncated === true
+                ? buildBashTruncationInfo(
+                    quietJob,
+                    typeof receipt.outputBytes === "number" ? receipt.outputBytes : undefined,
+                    typeof waitRes.outputLogPath === "string" ? waitRes.outputLogPath : undefined,
+                    effectiveLogWrapped,
+                  )
+                : undefined;
+            if (waitRes.status === "killed" || waitTruncation) {
+              const eff = startLedgerInSeg(
+                { toolName: "bash", op: "job_wait_for", jobId, ...(callLoc ? { location: callLoc } : {}) },
+                waitSeg,
+              );
+              ledger.finish(eff, {
+                status: waitRes.status === "killed" ? "killed" : "ok",
+                jobId,
+                detail: quietJob
+                  ? waitRes.status === "killed"
+                    ? "(quiet, killed)"
+                    : "(quiet)"
+                  : `job ${jobId} ${waitRes.status}`,
+                ...(waitTruncation ? { truncation: waitTruncation } : {}),
+              });
             }
           }
           if (quietJob) {
@@ -2980,38 +3006,32 @@ export class CellRunner {
               grepEffectId = id;
             },
           });
-          const grepUpstreamTruncated = Boolean(
-            outcome.details?.linesTruncated === true ||
-              outcome.details?.matchLimitReached !== undefined ||
-              (outcome.details?.truncation &&
-                typeof outcome.details.truncation === "object" &&
-                (outcome.details.truncation as { truncated?: unknown }).truncated === true),
-          );
-          const rawGrepCursorMatch = /\[?Continue with cursor="([^"]+)"\]?/.exec(outcome.text);
-          const rawGrepCursor = rawGrepCursorMatch?.[1];
-          const grepReason =
-            outcome.details?.matchLimitReached !== undefined
-              ? `match limit (${outcome.details.matchLimitReached}) reached`
-              : outcome.details?.linesTruncated === true
-                ? "lines truncated"
-                : undefined;
-          const trackGrepReturn = <T>(val: T, truncatedOverride?: boolean, cursorOverride?: string): unknown => {
-            const effectiveCursor = cursorOverride ?? rawGrepCursor;
+          const grepDetected = detectGrepOutcomeTruncation(outcome);
+          const grepUpstreamTruncated = grepDetected.isTruncated;
+          const grepReason = grepDetected.reason;
+          const trackGrepReturn = <T>(
+            val: T,
+            truncatedOverride?: boolean,
+            cursorOverride?: string,
+            isExactLocal = false,
+          ): unknown => {
+            const effectiveCursor = isExactLocal ? cursorOverride : (cursorOverride ?? grepDetected.rawCursor);
             const isTrunc = truncatedOverride ?? (grepUpstreamTruncated || Boolean(effectiveCursor));
             if (requestedGrepCursor && grepEffectId) {
-              ledger.markTruncationConsumed(
-                (e) =>
-                  e.id !== grepEffectId &&
-                  ledgerSegmentById.get(e.id) === grepSeg &&
-                  e.toolName === "grep" &&
-                  e.truncation?.cursor === requestedGrepCursor,
-              );
+              consumeMatchingContinuations(grepEffectId, "grep", grepSeg, raw, requestedGrepCursor);
             }
-            if ((isTrunc || Boolean(effectiveCursor)) && grepEffectId) {
-              ledger.setTruncation(grepEffectId, {
-                ...(effectiveCursor ? { cursor: effectiveCursor } : {}),
-                ...(grepReason ? { reason: grepReason } : {}),
-              });
+            if (grepEffectId) {
+              if (isTrunc || Boolean(effectiveCursor)) {
+                const effectiveReason = isExactLocal ? undefined : grepReason;
+                ledger.setTruncation(grepEffectId, {
+                  ...(effectiveCursor ? { cursor: effectiveCursor } : {}),
+                  ...(effectiveReason ? { reason: effectiveReason } : {}),
+                });
+                recordTruncationContinuation(grepEffectId, "grep", grepSeg, raw, { rawCursor: effectiveCursor });
+              } else {
+                ledger.setTruncation(grepEffectId, undefined);
+                truncationContinuations.delete(grepEffectId);
+              }
             }
             if (typeof val === "string") {
               recordSearchOutput(grepSeg, val, isTrunc);
@@ -3028,6 +3048,8 @@ export class CellRunner {
               return trackGrepReturn(
                 wantStructured ? { matches: [], truncated: false, ...(includeRaw ? { raw: "No matches found" } : {}) } : "No matches found",
                 false,
+                undefined,
+                true,
               );
             }
             const pattern = exactArgs.pattern;
@@ -3048,6 +3070,7 @@ export class CellRunner {
               wantStructured ? { ...exact, ...(includeRaw ? { raw: exactText } : {}) } : exactText,
               exact.truncated,
               exact.cursor,
+              true,
             );
           }
           const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
@@ -3091,8 +3114,9 @@ export class CellRunner {
               if (parsed.suggestions.length === 0) delete parsed.suggestions;
             }
             if (!wantStructured) {
-              if (parsed.matches.length === 0) return trackGrepReturn("No matches found", parsed.truncated, parsed.cursor);
-              return trackGrepReturn(formatFilteredGrepText(parsed.matches, parsed.cursor), parsed.truncated, parsed.cursor);
+              const bridgedTrunc = parsed.truncated || grepUpstreamTruncated;
+              if (parsed.matches.length === 0) return trackGrepReturn("No matches found", bridgedTrunc, parsed.cursor);
+              return trackGrepReturn(formatFilteredGrepText(parsed.matches, parsed.cursor), bridgedTrunc, parsed.cursor);
             }
           }
           if (wantStructured && parsed) {
@@ -3196,40 +3220,31 @@ export class CellRunner {
             },
           });
           const finalized = await finalizeFind(target, raw, outcome, { wantPaths, wantStructured, includeRaw });
-          const parsedFindMeta =
+          const findDetected = detectFindOutcomeTruncation(outcome);
+          const structuredFindMeta =
             wantStructured && finalized && typeof finalized === "object"
               ? (finalized as { truncated?: unknown; cursor?: unknown })
-              : parseStructuredFindOutput(outcome.text, false, outcome.details);
-          const findDetailsTrunc = outcome.details?.truncation as { truncated?: unknown } | undefined;
-          const findUpstreamTruncated = Boolean(
-            outcome.details?.resultLimitReached !== undefined ||
-              outcome.details?.truncated === true ||
-              outcome.details?.hasMore === true ||
-              findDetailsTrunc?.truncated === true ||
-              parsedFindMeta.truncated === true,
-          );
+              : undefined;
+          const findUpstreamTruncated = Boolean(findDetected.isTruncated || structuredFindMeta?.truncated === true);
           if (requestedFindCursor && findEffectId) {
-            ledger.markTruncationConsumed(
-              (e) =>
-                e.id !== findEffectId &&
-                ledgerSegmentById.get(e.id) === findSeg &&
-                e.toolName === target &&
-                e.truncation?.cursor === requestedFindCursor,
-            );
+            consumeMatchingContinuations(findEffectId, target, findSeg, raw, requestedFindCursor);
           }
-          if (findUpstreamTruncated && findEffectId) {
-            const findCursor =
-              typeof parsedFindMeta.cursor === "string" && parsedFindMeta.cursor.trim()
-                ? parsedFindMeta.cursor.trim()
-                : undefined;
-            const findReason =
-              outcome.details?.resultLimitReached !== undefined
-                ? `result limit (${outcome.details.resultLimitReached}) reached`
-                : undefined;
-            ledger.setTruncation(findEffectId, {
-              ...(findCursor ? { cursor: findCursor } : {}),
-              ...(findReason ? { reason: findReason } : {}),
-            });
+          if (findEffectId) {
+            if (findUpstreamTruncated) {
+              const findCursor =
+                (typeof structuredFindMeta?.cursor === "string" && structuredFindMeta.cursor.trim()
+                  ? structuredFindMeta.cursor.trim()
+                  : undefined) ?? findDetected.rawCursor;
+              const findReason = findDetected.info?.reason;
+              ledger.setTruncation(findEffectId, {
+                ...(findCursor ? { cursor: findCursor } : {}),
+                ...(findReason ? { reason: findReason } : {}),
+              });
+              recordTruncationContinuation(findEffectId, target, findSeg, raw, { rawCursor: findCursor });
+            } else {
+              ledger.setTruncation(findEffectId, undefined);
+              truncationContinuations.delete(findEffectId);
+            }
           }
           if (typeof finalized === "string") {
             recordSearchOutput(findSeg, finalized, findUpstreamTruncated);
@@ -4034,42 +4049,43 @@ export class CellRunner {
             ? b.resultValue
             : safeJsonStringify(b.resultValue);
 
-      const preSections: string[] = [];
+      const preRepairBlock =
+        preArgRepairs.length > 0
+          ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${preArgRepairs.map(formatArgRepairNotice).join("\n")}`
+          : undefined;
+      const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
+      const prePreservedSuffix = [preRepairBlock, preRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+      const preBodySections: string[] = [];
+      if (preOutText) preBodySections.push(preOutText);
+      if (barrierResultText) preBodySections.push(barrierResultText);
       let preTruncated = false;
       let preBoundMeta: BoundedDeliveryMeta | undefined;
-      if (preOutText) {
+      let preText: string;
+      if (preBodySections.length > 0) {
         const preDelivered = deliverBoundedSections({
-          sections: [preOutText],
-          jsonSectionIndex: 0,
-          outputJsonSpans: extractTextJsonSpans(preOutputs, 0),
+          sections: preBodySections,
+          jsonSectionIndex: preOutText ? 0 : -1,
+          outputJsonSpans: preOutText ? extractTextJsonSpans(preOutputs, 0) : undefined,
+          preservedSuffix: prePreservedSuffix,
           maxOutputTokens: cellExec.maxOutputTokens,
           keepTailOnFallback: false,
-          autoPage: (fullText) =>
+          autoPage: (fullText, force) =>
             autoPageIfNeeded(
               fullText,
               input.description?.trim() ? `${input.description.trim()} (pre-barrier)` : "pre-barrier-output",
               toolCallId,
               "pre",
-              false,
+              force,
               resolveDirectSearchTruncated(preOutputs),
             ),
         });
         preTruncated = preDelivered.truncated;
         preBoundMeta = preDelivered;
         if (preDelivered.pageId) prePageIds.push(preDelivered.pageId);
-        preSections.push(preDelivered.text);
+        preText = preDelivered.text;
+      } else {
+        preText = prePreservedSuffix ?? "(barrier crossed)";
       }
-      if (barrierResultText) preSections.push(barrierResultText);
-      if (preArgRepairs.length > 0) {
-        preSections.push(
-          `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${preArgRepairs.map(formatArgRepairNotice).join("\n")}`,
-        );
-      }
-      const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
-      if (preRetainedBlock) {
-        preSections.push(preRetainedBlock);
-      }
-      const preText = preSections.join("\n\n") || "(barrier crossed)";
 
       let postOk = cellExec.ok;
       let postHasContent = false;
@@ -4684,9 +4700,215 @@ function extractConsumedCursorTokens(args: unknown): string[] {
   return tokens;
 }
 
-const SPECIALIZED_TRUNCATION_TOOLS = new Set(["bash", "read", "grep", "find", "ffind", "write", "edit"]);
+interface TruncationContinuationIdentity {
+  readonly toolName: string;
+  readonly seg: BarrierSegment;
+  readonly rawCursor?: string;
+  readonly compositeNext?: Record<string, string | number | boolean>;
+  readonly targetKey?: string;
+}
 
-function extractCursorAndNextFromRecord(rec: Record<string, unknown>): { cursor?: string; next?: string } {
+interface DetectedOutcomeTruncation {
+  readonly info: EffectTruncationInfo;
+  readonly rawCursor?: string;
+  readonly compositeNext?: Record<string, string | number | boolean>;
+}
+
+const CONTINUATION_TARGET_KEYS = [
+  "ref",
+  "path",
+  "file",
+  "id",
+  "threadId",
+  "session",
+  "sessionPath",
+  "itemId",
+  "environmentId",
+  "projectId",
+] as const;
+
+function extractContinuationTargetKey(
+  args: unknown,
+  compositeNext: Record<string, string | number | boolean>,
+): string {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return "";
+  const rec = args as Record<string, unknown>;
+  const parts: string[] = [];
+  for (const key of CONTINUATION_TARGET_KEYS) {
+    if (key in compositeNext) continue;
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) parts.push(`${key}=${val.trim()}`);
+    else if (typeof val === "number" && Number.isFinite(val)) parts.push(`${key}=${val}`);
+  }
+  return parts.join("\0");
+}
+
+function matchesCompositeNextArgs(
+  args: Record<string, unknown>,
+  compositeNext: Record<string, string | number | boolean>,
+): boolean {
+  for (const [key, expected] of Object.entries(compositeNext)) {
+    const actual = args[key];
+    if (typeof expected === "string") {
+      if (typeof actual !== "string" || actual.trim() !== expected) return false;
+    } else if (actual !== expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseStructuredFindOutput(
+  text: string,
+  includeRaw: boolean,
+  details?: Record<string, unknown>,
+  resolvedPathsOverride?: string[],
+  resolvePathLine?: (line: string) => string,
+): { paths: string[]; cursor?: string; truncated: boolean; raw?: string } {
+  if (resolvedPathsOverride !== undefined) {
+    return { paths: resolvedPathsOverride, truncated: false, ...(includeRaw ? { raw: text } : {}) };
+  }
+  const paths: string[] = [];
+  let cursor: string | undefined;
+  const detailsTrunc = details?.truncation as { truncated?: boolean } | undefined;
+  let truncated =
+    typeof details?.resultLimitReached === "number" ||
+    details?.hasMore === true ||
+    details?.truncated === true ||
+    Boolean(detailsTrunc?.truncated);
+  if (text !== FIND_NO_MATCH) {
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const cursorMatch =
+        /^(?:\[)?(?:Continue with )?cursor="([^"]+)"(?:\])?$/i.exec(trimmed) ??
+        /^\[[^\]]*\bcursor="([^"]+)"[^\]]*\]$/i.exec(trimmed);
+      if (cursorMatch) {
+        cursor = cursorMatch[1];
+        truncated = true;
+        continue;
+      }
+      if (
+        /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)[^\]]*\]$/i.test(trimmed) ||
+        /^(?:Showing|Truncated)\s/i.test(trimmed)
+      ) {
+        const cappedMatch = /\bOutput capped at (\d+)\/(\d+)\b/i.exec(trimmed);
+        if (
+          /more match|truncated|limit reached/i.test(trimmed) ||
+          (cappedMatch !== null && Number(cappedMatch[1]) < Number(cappedMatch[2]))
+        ) {
+          truncated = true;
+        }
+        continue;
+      }
+      paths.push(resolvePathLine ? resolvePathLine(trimmed) : trimmed);
+    }
+  }
+  return {
+    paths,
+    ...(cursor ? { cursor } : {}),
+    truncated,
+    ...(includeRaw ? { raw: text } : {}),
+  };
+}
+
+function detectReadHexDefaultWindowTruncation(
+  args: unknown,
+  sc?: Record<string, unknown>,
+): EffectTruncationInfo | undefined {
+  const argRec =
+    args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
+  if (!argRec || argRec.hex !== true || argRec.maxBytes !== undefined) return undefined;
+  if (!sc || typeof sc.hex !== "string" || typeof sc.totalBytes !== "number") return undefined;
+  const byteCount = typeof sc.bytes === "number" ? sc.bytes : sc.hex.length / 2;
+  const start =
+    typeof sc.offsetBytes === "number"
+      ? sc.offsetBytes
+      : typeof argRec.offsetBytes === "number"
+        ? argRec.offsetBytes
+        : 0;
+  if (start + byteCount < sc.totalBytes) {
+    return { reason: `read ${byteCount}/${sc.totalBytes} bytes`, next: `offsetBytes=${start + byteCount}` };
+  }
+  return undefined;
+}
+
+function detectGrepOutcomeTruncation(outcome: NestedToolOutcome): {
+  isTruncated: boolean;
+  info?: EffectTruncationInfo;
+  rawCursor?: string;
+  reason?: string;
+} {
+  const parsed = parseStructuredGrepOutput(outcome.text);
+  const detailsTruncated = Boolean(
+    outcome.details?.linesTruncated === true ||
+      outcome.details?.matchLimitReached !== undefined ||
+      (outcome.details?.truncation &&
+        typeof outcome.details.truncation === "object" &&
+        (outcome.details.truncation as { truncated?: unknown }).truncated === true),
+  );
+  const rawCursor = typeof parsed.cursor === "string" && parsed.cursor.trim() ? parsed.cursor.trim() : undefined;
+  const isTruncated = detailsTruncated || parsed.truncated || Boolean(rawCursor);
+  const reason =
+    outcome.details?.matchLimitReached !== undefined
+      ? `match limit (${outcome.details.matchLimitReached}) reached`
+      : outcome.details?.linesTruncated === true
+        ? "lines truncated"
+        : undefined;
+  if (!isTruncated) return { isTruncated: false };
+  return {
+    isTruncated: true,
+    ...(rawCursor ? { rawCursor } : {}),
+    ...(reason ? { reason } : {}),
+    info: {
+      ...(rawCursor ? { cursor: rawCursor } : {}),
+      ...(reason ? { reason } : {}),
+    },
+  };
+}
+
+function detectFindOutcomeTruncation(outcome: NestedToolOutcome): {
+  isTruncated: boolean;
+  info?: EffectTruncationInfo;
+  rawCursor?: string;
+} {
+  const sc = outcome.structuredContent;
+  const parsed = parseStructuredFindOutput(outcome.text, false, outcome.details);
+  const detailsTrunc = outcome.details?.truncation as { truncated?: unknown } | undefined;
+  const scCursor = typeof sc?.cursor === "string" && sc.cursor.trim() ? sc.cursor.trim() : undefined;
+  const isTruncated = Boolean(
+    outcome.details?.resultLimitReached !== undefined ||
+      outcome.details?.truncated === true ||
+      outcome.details?.hasMore === true ||
+      detailsTrunc?.truncated === true ||
+      sc?.truncated === true ||
+      sc?.hasMore === true ||
+      parsed.truncated === true,
+  );
+  if (!isTruncated) return { isTruncated: false };
+  const rawCursor =
+    scCursor ?? (typeof parsed.cursor === "string" && parsed.cursor.trim() ? parsed.cursor.trim() : undefined);
+  const reason =
+    outcome.details?.resultLimitReached !== undefined
+      ? `result limit (${outcome.details.resultLimitReached}) reached`
+      : undefined;
+  return {
+    isTruncated: true,
+    ...(rawCursor ? { rawCursor } : {}),
+    info: {
+      ...(rawCursor ? { cursor: rawCursor } : {}),
+      ...(reason ? { reason } : {}),
+    },
+  };
+}
+
+const SPECIALIZED_TRUNCATION_TOOLS = new Set(["write", "edit"]);
+
+function extractCursorAndNextFromRecord(rec: Record<string, unknown>): {
+  cursor?: string;
+  next?: string;
+  compositeNext?: Record<string, string | number | boolean>;
+} {
   let cursor: string | undefined;
   for (const key of ["cursor", "nextCursor", "nextPosition", "nextOffset", "nextPageToken"] as const) {
     const val = rec[key];
@@ -4700,17 +4922,29 @@ function extractCursorAndNextFromRecord(rec: Record<string, unknown>): { cursor?
     }
   }
   let next: string | undefined;
+  let compositeNext: Record<string, string | number | boolean> | undefined;
   if (rec.next !== undefined && rec.next !== null) {
     if (typeof rec.next === "string" && rec.next.trim()) {
       next = rec.next.trim();
+      if (!cursor) cursor = next;
     } else if (typeof rec.next === "number" && Number.isFinite(rec.next)) {
       next = String(rec.next);
+      if (!cursor) cursor = next;
     } else if (typeof rec.next === "object" && !Array.isArray(rec.next)) {
       const nextRec = rec.next as Record<string, unknown>;
-      if (!cursor) {
-        const numericNext = nextRec.offset ?? nextRec.charOffset ?? nextRec.cursor ?? nextRec.nextCursor;
-        if (typeof numericNext === "string" && numericNext.trim()) cursor = numericNext.trim();
-        else if (typeof numericNext === "number" && Number.isFinite(numericNext)) cursor = String(numericNext);
+      const fields: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(nextRec)) {
+        if (typeof v === "string" && v.trim()) fields[k] = v.trim();
+        else if (typeof v === "number" && Number.isFinite(v)) fields[k] = v;
+        else if (typeof v === "boolean") fields[k] = v;
+      }
+      const fieldKeys = Object.keys(fields);
+      if (fieldKeys.length > 0) {
+        if (!cursor && fieldKeys.length === 1 && (fieldKeys[0] === "cursor" || fieldKeys[0] === "nextCursor")) {
+          cursor = String(fields[fieldKeys[0]!]);
+        } else {
+          compositeNext = fields;
+        }
       }
       try {
         const serialized = JSON.stringify(nextRec);
@@ -4720,10 +4954,14 @@ function extractCursorAndNextFromRecord(rec: Record<string, unknown>): { cursor?
       }
     }
   }
-  return { ...(cursor ? { cursor } : {}), ...(next ? { next } : {}) };
+  return {
+    ...(cursor ? { cursor } : {}),
+    ...(next ? { next } : {}),
+    ...(compositeNext ? { compositeNext } : {}),
+  };
 }
 
-function detectTruncationFromRecord(rec: Record<string, unknown>): EffectTruncationInfo | undefined {
+function detectTruncationFromRecord(rec: Record<string, unknown>): DetectedOutcomeTruncation | undefined {
   const nestedTrunc =
     rec.truncation && typeof rec.truncation === "object" && !Array.isArray(rec.truncation)
       ? (rec.truncation as { truncated?: unknown })
@@ -4734,7 +4972,7 @@ function detectTruncationFromRecord(rec: Record<string, unknown>): EffectTruncat
     rec.partial === true ||
     nestedTrunc?.truncated === true;
   if (!isTrunc) return undefined;
-  const { cursor, next } = extractCursorAndNextFromRecord(rec);
+  const { cursor, next, compositeNext } = extractCursorAndNextFromRecord(rec);
   const reason =
     rec.partial === true && rec.truncated !== true && rec.hasMore !== true
       ? "partial results"
@@ -4742,9 +4980,32 @@ function detectTruncationFromRecord(rec: Record<string, unknown>): EffectTruncat
         ? "hasMore"
         : undefined;
   return {
-    ...(reason ? { reason } : {}),
-    ...(cursor ? { cursor } : {}),
-    ...(next ? { next } : {}),
+    info: {
+      ...(reason ? { reason } : {}),
+      ...(cursor ? { cursor } : {}),
+      ...(next ? { next } : {}),
+    },
+    ...(cursor ? { rawCursor: cursor } : {}),
+    ...(compositeNext ? { compositeNext } : {}),
+  };
+}
+
+function buildBashTruncationInfo(
+  isQuiet: boolean,
+  outputBytes?: number,
+  outputLogPath?: string,
+  logWrapped = false,
+): EffectTruncationInfo {
+  return {
+    reason: isQuiet
+      ? "output truncated (quiet)"
+      : logWrapped
+        ? "output truncated (log wrapped)"
+        : "output truncated",
+    ...(outputBytes !== undefined ? { outputBytes } : {}),
+    ...(!isQuiet && outputLogPath !== undefined
+      ? { outputLogPath, ...(logWrapped ? { logWrapped: true } : {}) }
+      : {}),
   };
 }
 
@@ -4752,20 +5013,18 @@ function detectRunOutcomeTruncation(
   toolName: string,
   outcome: NestedToolOutcome,
   isQuiet: boolean,
-): EffectTruncationInfo | undefined {
+  args?: unknown,
+): DetectedOutcomeTruncation | undefined {
   if (toolName === "bash") {
     const sc = outcome.structuredContent;
     if (sc?.truncated !== true) return undefined;
     return {
-      reason: isQuiet
-        ? "output truncated (quiet)"
-        : sc.logWrapped === true
-          ? "output truncated (log wrapped)"
-          : "output truncated",
-      ...(typeof sc.outputBytes === "number" ? { outputBytes: sc.outputBytes } : {}),
-      ...(!isQuiet && typeof sc.outputLogPath === "string"
-        ? { outputLogPath: sc.outputLogPath, ...(sc.logWrapped === true ? { logWrapped: true } : {}) }
-        : {}),
+      info: buildBashTruncationInfo(
+        isQuiet,
+        typeof sc.outputBytes === "number" ? sc.outputBytes : undefined,
+        typeof sc.outputLogPath === "string" ? sc.outputLogPath : undefined,
+        sc.logWrapped === true,
+      ),
     };
   }
   if (toolName === "read") {
@@ -4778,9 +5037,18 @@ function detectRunOutcomeTruncation(
       nestedTrunc?.truncated === true ||
       outcome.structuredContent?.truncated === true
     ) {
-      return { reason: "output truncated" };
+      return { info: { reason: "output truncated" } };
     }
-    return undefined;
+    const hexTrunc = detectReadHexDefaultWindowTruncation(args, outcome.structuredContent);
+    return hexTrunc ? { info: hexTrunc } : undefined;
+  }
+  if (toolName === "grep") {
+    const g = detectGrepOutcomeTruncation(outcome);
+    return g.info ? { info: g.info, ...(g.rawCursor ? { rawCursor: g.rawCursor } : {}) } : undefined;
+  }
+  if (toolName === "find" || toolName === "ffind") {
+    const f = detectFindOutcomeTruncation(outcome);
+    return f.info ? { info: f.info, ...(f.rawCursor ? { rawCursor: f.rawCursor } : {}) } : undefined;
   }
   if (SPECIALIZED_TRUNCATION_TOOLS.has(toolName)) return undefined;
 
@@ -5083,7 +5351,6 @@ function deliverBoundedSections(opts: {
       paged.pageHint,
       paged.compactPageHint,
       scopedShortRef,
-      paged.pageId ? `[paged as @${paged.pageId}]` : undefined,
     ].filter((c): c is string => Boolean(c));
     for (const c of candidates) {
       // Reserve space for newline separator + noticeBase + space + hint + at least 1 body char
