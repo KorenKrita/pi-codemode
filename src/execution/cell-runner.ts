@@ -1535,7 +1535,7 @@ export class CellRunner {
           const requiredKeys = Array.isArray(schemaObj?.required)
             ? new Set(schemaObj.required.filter((k): k is string => typeof k === "string"))
             : undefined;
-          toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps, requiredKeys);
+          toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps, requiredKeys, schemaObj);
         }
         // Run barrier tool mid-cell; on failure, abort the cell host-side before resuming guest so catch cannot swallow it.
         const outcome = await runNestedTool(adapter.tool, callKey, toolArgs);
@@ -1651,7 +1651,7 @@ export class CellRunner {
         const requiredKeys = Array.isArray(schemaObj?.required)
           ? new Set(schemaObj.required.filter((k): k is string => typeof k === "string"))
           : undefined;
-        const toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps, requiredKeys);
+        const toolArgs = mapAdapterArgs(adapter, callArgs, schemaProps, requiredKeys, schemaObj);
         const outcome = await runNestedToolAtCall(adapter.tool, callKey, toolArgs);
         return outcome.structuredContent ?? outcome.text;
       };

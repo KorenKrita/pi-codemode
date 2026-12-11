@@ -505,6 +505,7 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
   const jsSource = source.slice(0, postlude.offset);
   const spans = scanLineSpans(source, postlude.offset, postlude.lineNumber);
   const rawBlocks: Record<string, string> = Object.create(null);
+  const closedBlocks: Array<{ name: string; closeLine: number }> = [];
 
   let idx = 0;
   while (idx < spans.length) {
@@ -516,6 +517,19 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
 
     const openMatch = RAW_OPEN_RE.exec(line.text);
     if (!openMatch) {
+      // Check whether a previously closed block actually closed early because its payload
+      // contained a literal `=== end:NAME ===` line (leaving the real closing marker below).
+      for (let b = closedBlocks.length - 1; b >= 0; b--) {
+        const prevBlock = closedBlocks[b]!;
+        const marker = `=== end:${prevBlock.name} ===`;
+        const later = spans.slice(idx).find((s) => s.text === marker);
+        if (later) {
+          throw new RawBlockError(
+            `Unexpected content in raw block postlude at line ${line.lineNumber}: raw block "${prevBlock.name}" closed early at line ${prevBlock.closeLine}, and another "${marker}" appears at line ${later.lineNumber} (payload likely contains a literal "${marker}"; rename the block, e.g. === raw:${prevBlock.name}_2 === ... === end:${prevBlock.name}_2 ===)`,
+            line.lineNumber,
+          );
+        }
+      }
       throw new RawBlockError(
         `Unexpected content in raw block postlude at line ${line.lineNumber}: postlude raw blocks must appear at the end of the cell`,
         line.lineNumber,
@@ -542,6 +556,7 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
           // The single line break immediately before the closing marker is a delimiter, not payload.
           rawBlocks[blockName] = source.slice(bodyStart, cur.start - prev.eolLength);
         }
+        closedBlocks.push({ name: blockName, closeLine: cur.lineNumber });
         closed = true;
         idx++;
         break;

@@ -339,4 +339,36 @@ describe("Batch CM-4 review regressions (catalog, loadout, schema, adapters, pos
     expect(normalizeArgsAgainstSchema("hello", intRefSchema, { priority: 1 })).toEqual({ query: "hello", priority: 1 });
   });
 
+  test("mapAdapterArgs supports single-required-string shorthand when no positionalArgs are declared", () => {
+    const adapter = { tool: "custom_note", global: "note", kind: "direct" as const };
+    const singleReqStrSchema = {
+      type: "object",
+      properties: {
+        body: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["body"],
+    };
+    expect(mapAdapterArgs(adapter, ["hello world"], new Set(["body", "tags"]), new Set(["body"]), singleReqStrSchema)).toEqual({
+      body: "hello world",
+    });
+    expect(
+      mapAdapterArgs(adapter, ["hello world", { tags: ["a"] }], new Set(["body", "tags"]), new Set(["body"]), singleReqStrSchema),
+    ).toEqual({
+      body: "hello world",
+      tags: ["a"],
+    });
+    // Existing named object invocation stays untouched
+    expect(mapAdapterArgs(adapter, [{ body: "explicit", tags: ["b"] }], new Set(["body", "tags"]), new Set(["body"]), singleReqStrSchema)).toEqual({
+      body: "explicit",
+      tags: ["b"],
+    });
+    // Multi-required-field schema does NOT guess
+    const multiReqSchema = {
+      type: "object",
+      properties: { a: { type: "string" }, b: { type: "string" } },
+      required: ["a", "b"],
+    };
+    expect(mapAdapterArgs(adapter, ["ambiguous"], new Set(["a", "b"]), new Set(["a", "b"]), multiReqSchema)).toEqual({});
+  });
 });

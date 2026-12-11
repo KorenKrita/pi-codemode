@@ -1,3 +1,5 @@
+import { normalizeArgsAgainstSchema } from "./schema-normalize.ts";
+
 export type ToolInjectMode = "none" | "callMeta" | "cellEvidence";
 export type ToolResponseFormat = "raw" | "dialogEnvelope";
 export type ToolReadOnlyRule = boolean | { readonly whenAbsent: readonly string[] };
@@ -311,6 +313,7 @@ export function mapAdapterArgs(
   callArgs: readonly unknown[],
   schemaProps?: ReadonlySet<string>,
   requiredKeys?: ReadonlySet<string>,
+  parametersSchema?: unknown,
 ): Record<string, unknown> {
   const canPassNamedObject = (first: Record<string, unknown>, keys: readonly string[]): boolean => {
     if (keys.some((k) => k in first)) return true;
@@ -353,7 +356,13 @@ export function mapAdapterArgs(
     return { [key]: wrappedVal };
   }
   const first = callArgs[0];
-  return isPlainObject(first) ? { ...first } : {};
+  if (isPlainObject(first)) return { ...first };
+  if (typeof first === "string" && parametersSchema) {
+    const extra = isPlainObject(callArgs[1]) ? callArgs[1] : undefined;
+    const boxed = normalizeArgsAgainstSchema(first, parametersSchema, extra);
+    if (isPlainObject(boxed)) return { ...boxed };
+  }
+  return {};
 }
 
 export function buildAdapterBindingsPayload(

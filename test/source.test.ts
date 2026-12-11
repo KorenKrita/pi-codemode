@@ -503,4 +503,56 @@ describe("DP1 src/source: CELL_WRAPPER_HASH completeness", () => {
     expect(computeCellWrapperHash({ rawBlocksHash: "0".repeat(64) })).not.toBe(CELL_WRAPPER_HASH);
     expect(computeCellWrapperHash({ helperSources: ["function mutated() {}"] })).not.toBe(CELL_WRAPPER_HASH);
   });
+  test("raw block end-marker collision hints pinpoint early close and unstripped raw markers on syntax errors", () => {
+    const collided = [
+      "return raw.DOC;",
+      "=== raw:DOC ===",
+      "Example usage:",
+      "=== end:DOC ===",
+      "Trailing prose that was meant to stay inside DOC",
+      "=== end:DOC ===",
+    ].join("\n");
+    expect(() => stripPostludeRawBlocks(collided)).toThrow(RawBlockError);
+    try {
+      stripPostludeRawBlocks(collided);
+    } catch (err) {
+      const msg = (err as Error).message;
+      expect(msg).toContain('raw block "DOC" closed early at line 4');
+      expect(msg).toContain('another "=== end:DOC ===" appears at line 6');
+      expect(msg).toContain("DOC_2");
+    }
+
+    // Unclosed template literal before === raw:NAME === prevents postlude stripping; wrapCellSource hints clearly
+    const swallowedRaw = [
+      "const broken = `unclosed template",
+      "=== raw:BODY ===",
+      "hello",
+      "=== end:BODY ===",
+    ].join("\n");
+    try {
+      wrapCellSource(swallowedRaw);
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      const wrapErr = err as CellWrapError;
+      expect(wrapErr.hint).toContain("=== raw:BODY ===");
+      expect(wrapErr.hint).toContain("line 2");
+    }
+
+    // Duplicate === end:NAME === markers inside broken JS trigger collision hint
+    const dupEndInJs = [
+      "const x = `unclosed",
+      "=== end:DOC ===",
+      "more",
+      "=== end:DOC ===",
+    ].join("\n");
+    try {
+      wrapCellSource(dupEndInJs);
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      const wrapErr = err as CellWrapError;
+      expect(wrapErr.hint).toContain('multiple "=== end:DOC ===" markers at lines 2, 4');
+    }
+  });
 });

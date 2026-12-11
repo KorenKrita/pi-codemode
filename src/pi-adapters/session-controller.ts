@@ -2082,7 +2082,7 @@ export class SessionController {
     const termRequiredKeys = Array.isArray(termParams?.required)
       ? new Set(termParams.required.filter((k): k is string => typeof k === "string"))
       : undefined;
-    const payload = mapAdapterArgs(adapter, req.args, termSchemaProps, termRequiredKeys);
+    const payload = mapAdapterArgs(adapter, req.args, termSchemaProps, termRequiredKeys, termParams);
 
     if (adapter.inject === "callMeta") {
       payload.__cmMeta = { processEpoch: this.processEpoch, outerToolCallId, dialogId };

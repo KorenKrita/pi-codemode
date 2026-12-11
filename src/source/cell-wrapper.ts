@@ -34,6 +34,31 @@ export class CellWrapError extends Error {
 }
 
 function buildTemplateSyntaxHint(userLines: string[], line: number): string | undefined {
+  const endLinesByName = new Map<string, number[]>();
+  let firstRawOpen: { name: string; line: number } | undefined;
+  for (let i = 0; i < userLines.length; i++) {
+    const text = userLines[i]!;
+    const openMatch = /^=== raw:([A-Za-z0-9_$-]+) ===$/.exec(text);
+    if (openMatch && !firstRawOpen) {
+      firstRawOpen = { name: openMatch[1]!, line: i + 1 };
+      continue;
+    }
+    const endMatch = /^=== end:([A-Za-z0-9_$-]+) ===$/.exec(text);
+    if (endMatch) {
+      const name = endMatch[1]!;
+      const list = endLinesByName.get(name);
+      if (list) list.push(i + 1);
+      else endLinesByName.set(name, [i + 1]);
+    }
+  }
+  for (const [name, lines] of endLinesByName) {
+    if (lines.length >= 2) {
+      return `Hint: found multiple "=== end:${name} ===" markers at lines ${lines.join(", ")}; a raw block may have closed early due to a colliding end marker — rename the block (e.g. === raw:${name}_2 === ... === end:${name}_2 ===).`;
+    }
+  }
+  if (firstRawOpen) {
+    return `Hint: found "=== raw:${firstRawOpen.name} ===" at line ${firstRawOpen.line} inside JS (not stripped as a postlude raw block) — check for an unclosed string, template literal, or comment before line ${firstRawOpen.line}.`;
+  }
   const errLineText = userLines[line - 1] ?? "";
   const prevText = userLines.slice(0, Math.max(0, line - 1)).join("\n");
   if (errLineText.includes("`") || prevText.includes("`")) {
