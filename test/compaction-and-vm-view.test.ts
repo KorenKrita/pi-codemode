@@ -1053,4 +1053,174 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await rm(dir13, { recursive: true, force: true });
     }
   });
+
+  test("shell and lookup job handles survive Graph v2 compaction (including repeated compaction) while tampered handles stay unportable", async () => {
+    const tailCalls: string[] = [];
+    const vm = new VmClient({
+      bridge: async (op, args) => {
+        if (op === "shell") {
+          return {
+            jobId: "job-shell-1",
+            status: "exited",
+            output: "hello from shell\n",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (op === "job") {
+          return {
+            jobId: String(args[0] ?? "job-lookup-2"),
+            status: "running",
+            output: "partial log",
+          };
+        }
+        if (op === "job_tail") {
+          tailCalls.push(String(args[0]));
+          return { output: `tail:${String(args[0])}` };
+        }
+        return undefined;
+      },
+    });
+    try {
+      await vm.ensureStarted();
+      const setup = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          const sh = await $("echo hi");
+          sh.customTag = "kept-prop";
+          const alias = sh;
+          const lk = await job("job-lookup-2");
+          return { shId: sh.id, lkId: lk.id };
+        `,
+      });
+      expect(setup.ok, setup.error).toBe(true);
+      expect(setup.memoryStats.linearMemoryBytes).toBeGreaterThan(32 * 1024 * 1024);
+
+      const c1 = await vm.compactVm({ maxBytes: 48 * 1024 * 1024 });
+      expect(c1.compacted).toBe(true);
+      expect(c1.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+
+      const verify = await vm.runCell({
+        source: `
+          const shTail = await sh.tail({ lines: 5 });
+          const lkTail = await lk.tail();
+          let shBadMsg = "";
+          try { sh.text(); } catch (e) { shBadMsg = e.message; }
+          let lkBadMsg = "";
+          try { lk.json(); } catch (e) { lkBadMsg = e.message; }
+          return {
+            sameRef: sh === alias,
+            shFields: [sh.jobId, sh.id, sh.state, sh.output, sh.stdout, sh.exitCode, sh.exit_code, sh.customTag],
+            lkFields: [lk.jobId, lk.id, lk.state, lk.output, lk.stdout, "exit_code" in lk],
+            shTail,
+            lkTail,
+            shBadMsg,
+            lkBadMsg,
+          };
+        `,
+      });
+      expect(verify.ok, verify.error).toBe(true);
+      expect(verify.value).toEqual({
+        sameRef: true,
+        shFields: ["job-shell-1", "job-shell-1", "exited", "hello from shell\n", "hello from shell\n", 0, 0, "kept-prop"],
+        lkFields: ["job-lookup-2", "job-lookup-2", "running", "partial log", "partial log", false],
+        shTail: { output: "tail:job-shell-1" },
+        lkTail: { output: "tail:job-lookup-2" },
+        shBadMsg: expect.stringContaining("already-resolved job object"),
+        lkBadMsg: expect.stringContaining("job snapshot object"),
+      });
+      expect(tailCalls).toEqual(["job-shell-1", "job-lookup-2"]);
+
+      // Second compaction after another bloat still succeeds (reattached jobHandleMeta)
+      await vm.runCell({ source: `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 2; } return sh.id;` });
+      const c2 = await vm.compactVm({ maxBytes: 48 * 1024 * 1024 });
+      expect(c2.compacted).toBe(true);
+
+      // Mutating or deleting an attached handle method forces UNPORTABLE instead of silently dropping user edits
+      await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 3; }
+          sh.tail = () => "custom";
+          return 1;
+        `,
+      });
+      const c3 = await vm.compactVm({ maxBytes: 48 * 1024 * 1024 });
+      expect(c3.compacted).toBe(false);
+      expect(c3.reason).toBe("unportable");
+      expect(c3.blockers?.some((b) => b === "alias" || b === "sh")).toBe(true);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("SessionController cools down repeated failing compactions until blocker changes or forget() is called, and loadout hints block scoping", async () => {
+    const loadout = buildCodemodeLoadout({
+      declared: [],
+      callable: [],
+      registered: [],
+      getExposure: () => undefined,
+      getNamespace: () => undefined,
+      getPromptGuidelines: () => [],
+    });
+    expect(loadout.description).toContain("wrap one-off helpers");
+    expect(loadout.description).toContain("{ ... }");
+
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-cooldown-"));
+    const telDir = join(dir, "telemetry");
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        telemetry: { enabled: true, dir: telDir },
+      },
+    };
+    const h = createHarness(dir, settings);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      // Cell 1 bloats linear memory and leaves a stateful closure blocker `inc`
+      const c1 = await ctrl.executeCodemodeCall(
+        "cd1",
+        `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+         let n = 0;
+         const inc = () => ++n;
+         return inc();`,
+        undefined,
+        ctx,
+      );
+      expect(c1.ok, c1.text).toBe(true);
+      expect(c1.cellExec!.memoryStats.linearMemoryBytes).toBeGreaterThan(32 * 1024 * 1024);
+
+      // Next 4 unrelated cells must stay in cooldown without repeating vm_compact_failed
+      for (let i = 2; i <= 5; i++) {
+        const ci = await ctrl.executeCodemodeCall(`cd${i}`, `const x${i} = ${i}; return x${i};`, undefined, ctx);
+        expect(ci.ok, ci.text).toBe(true);
+      }
+
+      // Forgetting the blocker immediately bypasses cooldown and compacts linear memory
+      const cf = await ctrl.executeCodemodeCall("cd6", `forget("inc"); return 1;`, undefined, ctx);
+      expect(cf.ok, cf.text).toBe(true);
+      expect(cf.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+    } finally {
+      await ctrl.shutdown();
+    }
+    try {
+      const { readdir } = await import("node:fs/promises");
+      const files = (await readdir(telDir)).filter((f) => f.endsWith(".jsonl"));
+      expect(files.length).toBeGreaterThan(0);
+      const allLines = (await Promise.all(files.map((f) => Bun.file(join(telDir, f)).text())))
+        .join("\n")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { kind?: string });
+      const compactFailures = allLines.filter((e) => e.kind === "vm_compact_failed");
+      const compactSuccesses = allLines.filter((e) => e.kind === "vm_compact");
+      expect(compactFailures).toHaveLength(1);
+      expect(compactSuccesses).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

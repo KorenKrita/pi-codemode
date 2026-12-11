@@ -78,6 +78,28 @@ const COMPACT_AFTER_FORGET_LINEAR_BYTES = 16 * 1024 * 1024;
 const COMPACT_AUTO_LINEAR_BYTES = 32 * 1024 * 1024;
 const COMPACT_MAX_LIVE_BYTES = 48 * 1024 * 1024;
 const COMPACT_EXPORT_MAX_BYTES = 48 * 1024 * 1024;
+const COMPACT_FAILURE_COOLDOWN_CELLS = 10;
+const COMPACT_RETRY_GROWTH_BYTES = 16 * 1024 * 1024;
+
+function computeBlockerSignature(blockers: readonly string[] | undefined, vars: readonly VarSummary[]): string {
+  if (!blockers || blockers.length === 0) return "";
+  const varMap = new Map(vars.map((v) => [v.name, `${v.kind}:${v.typeSummary}:${v.sizeSummary}`]));
+  return blockers.map((b) => (b === "_" ? "_" : `${b}=${varMap.get(b) ?? "<gone>"}`)).join("|");
+}
+
+function sourceMentionsAnyBlocker(source: string, blockers: readonly string[] | undefined): boolean {
+  if (!blockers || blockers.length === 0) return false;
+  for (const raw of blockers) {
+    if (raw === "_") continue;
+    const ident = raw.startsWith("globalThis.") ? raw.slice("globalThis.".length) : raw;
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(ident)) {
+      if (new RegExp(`\\b${ident.replace(/[$]/g, "\\$")}\\b`).test(source)) return true;
+    } else if (raw.startsWith("globalThis[") && source.includes("globalThis")) {
+      return true;
+    }
+  }
+  return false;
+}
 const PERSISTENT_CHECKPOINT_GAP_REASONS = new Set([
   "key_store_unavailable",
   "snapshot_store_unavailable",
@@ -240,6 +262,9 @@ export class SessionController {
     linearMemoryBytes: number;
     reason?: string;
     blockers?: string[];
+    blockerSignature: string;
+    cellsSinceFailure: number;
+    retriedOnlyLastResult?: boolean;
   } | null = null;
 
   private pendingWakeups: PendingWakeupNotice[] = [];
@@ -1716,7 +1741,43 @@ export class SessionController {
           ((result.forgetUsed && preStats.linearMemoryBytes > COMPACT_AFTER_FORGET_LINEAR_BYTES) ||
             (preStats.linearMemoryBytes > COMPACT_AUTO_LINEAR_BYTES &&
               preStats.postGcAllocatedBytes < preStats.linearMemoryBytes / 2));
-        if (shouldCompact) {
+        const currentVars = vars;
+        let compactionInCooldown = false;
+        const prevFailure = this.lastCompactionFailure;
+        if (shouldCompact && !result.forgetUsed && prevFailure) {
+          prevFailure.cellsSinceFailure += 1;
+          const grewSignificantly = preStats.linearMemoryBytes >= prevFailure.linearMemoryBytes + COMPACT_RETRY_GROWTH_BYTES;
+          const currentSig = computeBlockerSignature(prevFailure.blockers, currentVars);
+          const blockersChanged =
+            prevFailure.reason === "unportable" &&
+            (currentSig !== prevFailure.blockerSignature || sourceMentionsAnyBlocker(code, prevFailure.blockers));
+          const isOnlyLastResult =
+            prevFailure.reason === "unportable" &&
+            prevFailure.blockers?.length === 1 &&
+            prevFailure.blockers[0] === "_";
+          const retryUnderscoreOnce = isOnlyLastResult && !prevFailure.retriedOnlyLastResult;
+          if (!grewSignificantly && !blockersChanged && !retryUnderscoreOnce && prevFailure.cellsSinceFailure < COMPACT_FAILURE_COOLDOWN_CELLS) {
+            compactionInCooldown = true;
+          } else if (retryUnderscoreOnce) {
+            prevFailure.retriedOnlyLastResult = true;
+          }
+        }
+        if (shouldCompact && !compactionInCooldown) {
+          const recordFailure = (reason: string, blockers?: string[]) => {
+            const sameOnlyLastResult =
+              reason === "unportable" &&
+              blockers?.length === 1 &&
+              blockers[0] === "_" &&
+              Boolean(prevFailure?.retriedOnlyLastResult);
+            this.lastCompactionFailure = {
+              linearMemoryBytes: preStats.linearMemoryBytes,
+              reason,
+              blockers,
+              blockerSignature: computeBlockerSignature(blockers, currentVars),
+              cellsSinceFailure: 0,
+              ...(sameOnlyLastResult ? { retriedOnlyLastResult: true } : {}),
+            };
+          };
           const compactT0 = performance.now();
           try {
             const personal = await this.personalLibrary.loadForVm();
@@ -1750,11 +1811,7 @@ export class SessionController {
                     this.buildTelemetryContext(ctx, toolCallId),
                   );
                 } else {
-                  this.lastCompactionFailure = {
-                    linearMemoryBytes: preStats.linearMemoryBytes,
-                    reason: compactRes.reason,
-                    blockers: compactRes.blockers,
-                  };
+                  recordFailure(compactRes.reason ?? "unknown", compactRes.blockers);
                   const mb = +(preStats.linearMemoryBytes / (1024 * 1024)).toFixed(1);
                   const blockerText = compactRes.blockers?.length ? ` blockers=${compactRes.blockers.slice(0, 6).join(",")}` : "";
                   this.telemetry.record(
@@ -1769,6 +1826,7 @@ export class SessionController {
                   );
                 }
               } else {
+                recordFailure("track_a_quarantined");
                 this.telemetry.record(
                   {
                     event: "runtime_lifecycle",
@@ -1781,18 +1839,21 @@ export class SessionController {
                 );
               }
             } else {
+              const pReason = personal.quarantined.length > 0 ? "personal_lib_quarantined" : "personal_lib_hash_mismatch";
+              recordFailure(pReason);
               this.telemetry.record(
                 {
                   event: "runtime_lifecycle",
                   kind: "vm_compact_failed",
                   elapsedMs: Math.max(0, Math.round(performance.now() - compactT0)),
-                  reason: personal.quarantined.length > 0 ? "personal_lib_quarantined" : "personal_lib_hash_mismatch",
+                  reason: pReason,
                 },
                 this.buildTelemetryContext(ctx, toolCallId),
               );
             }
           } catch (err) {
             // Best-effort compaction must never break a completed cell.
+            recordFailure("exception");
             const msg = err instanceof Error ? err.message : String(err);
             this.telemetry.record(
               {

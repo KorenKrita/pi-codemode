@@ -283,6 +283,7 @@ export const PRELUDE_SOURCE = `
   const nativeSetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
   const nativeObjectProto = Object.prototype;
   const mcpProxies = new WeakSet();
+  const jobHandleMeta = new WeakMap();
   const nativeArrayProto = Array.prototype;
   const nativeDateProto = Date.prototype;
   const nativeRegExpProto = RegExp.prototype;
@@ -827,6 +828,54 @@ export const PRELUDE_SOURCE = `
       }
       // Reject live MCP proxy handles created by mcp(serverName) without invoking traps.
       if (mcpProxies.has(val)) return UNPORTABLE;
+      // Portable shell/lookup job handle objects created by makeJobHandleAttach()
+      const jhMeta = jobHandleMeta.get(val);
+      if (jhMeta && proto === nativeObjectProto) {
+        const idDesc = nativeGetOwnPropertyDescriptor(val, "jobId");
+        if (!idDesc || !("value" in idDesc) || !idDesc.enumerable || idDesc.value !== jhMeta.id) return UNPORTABLE;
+        const jKeys = nativeReflectOwnKeys(val);
+        let matchedAttached = 0;
+        const jEntries = [];
+        for (let i = 0; i < jKeys.length; i++) {
+          const k = jKeys[i];
+          if (typeof k !== "string") return UNPORTABLE;
+          const desc = nativeGetOwnPropertyDescriptor(val, k);
+          if (!desc) return UNPORTABLE;
+          const orig = jhMeta.attached.get(k);
+          if (orig) {
+            if (
+              Boolean(desc.enumerable) !== Boolean(orig.enumerable) ||
+              Boolean(desc.configurable) !== Boolean(orig.configurable) ||
+              Boolean(desc.writable) !== Boolean(orig.writable) ||
+              ("value" in desc) !== ("value" in orig) ||
+              !nativeObjectIs(desc.value, orig.value) ||
+              !nativeObjectIs(desc.get, orig.get) ||
+              !nativeObjectIs(desc.set, orig.set)
+            ) {
+              return UNPORTABLE;
+            }
+            matchedAttached++;
+            continue;
+          }
+          if (!("value" in desc) || !desc.enumerable) return UNPORTABLE;
+          const ev = encode(desc.value, depth + 1);
+          if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
+          if (!addBudget(utf8ByteLength(k) + 12)) return BUDGET_EXCEEDED;
+          if (!desc.writable || !desc.configurable) {
+            jEntries.push([k, ev, desc.writable ? 1 : 0, desc.configurable ? 1 : 0]);
+          } else {
+            jEntries.push([k, ev]);
+          }
+        }
+        if (matchedAttached !== jhMeta.attached.size) return UNPORTABLE;
+        placeholder.t = "job";
+        placeholder.jk = jhMeta.kind;
+        if (jhMeta.hasOutput) placeholder.ho = 1;
+        if (jhMeta.hasExitCode) placeholder.he = 1;
+        if (!nativeObjectIsExtensible(val)) placeholder.ne = 1;
+        placeholder.e = jEntries;
+        return makeRef();
+      }
       // Plain / null-prototype object
       if (proto !== nativeObjectProto && proto !== null) return UNPORTABLE;
       const keys = nativeReflectOwnKeys(val);
@@ -932,6 +981,9 @@ export const PRELUDE_SOURCE = `
         case "obj":
           decodedNodes[i] = n.np ? nativeObjectCreate(null) : {};
           break;
+        case "job":
+          decodedNodes[i] = {};
+          break;
         case "arr":
           decodedNodes[i] = new Array(n.v.length);
           break;
@@ -986,7 +1038,7 @@ export const PRELUDE_SOURCE = `
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       const target = decodedNodes[i];
-      if (n.t === "obj") {
+      if (n.t === "obj" || n.t === "job") {
         for (let j = 0; j < n.e.length; j++) {
           const item = n.e[j];
           nativeObjectDefineProperty(target, item[0], {
@@ -995,6 +1047,9 @@ export const PRELUDE_SOURCE = `
             writable: item.length > 2 ? Boolean(item[2]) : true,
             configurable: item.length > 3 ? Boolean(item[3]) : true,
           });
+        }
+        if (n.t === "job") {
+          reattachJobHandle(target, n.jk === "lookup" ? "lookup" : "shell", Boolean(n.ho), Boolean(n.he));
         }
       } else if (n.t === "arr") {
         for (let j = 0; j < n.v.length; j++) {
@@ -1040,7 +1095,7 @@ export const PRELUDE_SOURCE = `
 
     // Pass 3: apply non-extensibility after all cyclic properties are populated.
     for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].t === "obj" && nodes[i].ne) {
+      if ((nodes[i].t === "obj" || nodes[i].t === "job") && nodes[i].ne) {
         nativeObjectPreventExtensions(decodedNodes[i]);
       }
     }
@@ -1490,10 +1545,63 @@ export const PRELUDE_SOURCE = `
     }
     return opts;
   };
-  const makeJobHandleAttach = (badMethodMsg) => {
+  const SHELL_JOB_BAD_METHOD_MSG = (m) =>
+    "Cannot call ." + m + "() on an already-resolved job object; read .output instead, or chain ." + m + "() before awaiting (e.g. await $(cmd)." + m + "())";
+  const LOOKUP_JOB_BAD_METHOD_MSG = (m) =>
+    "Cannot call ." + m + "() on a job snapshot object; read .output or call .tail() instead";
+
+  const attachJobHandleDescriptors = (val, kind, badMethodMsg, attachFn, hasOutput, hasExitCode) => {
+    const id = val.jobId;
+    const attached = new nativeMapCtor();
+    const defineAttached = (k, desc) => {
+      nativeObjectDefineProperty(val, k, desc);
+      attached.set(k, desc);
+    };
+    const methods = {
+      waitFor: async (ms) => {
+        validateJobWaitFor(ms);
+        return attachFn(await callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]));
+      },
+      tail: async (opts) => callHost("job_tail", [id, validateJobTail(opts)]),
+      kill: () => callHost("job_kill", [id]),
+      status: () => callHost("job_status", [id]).then(attachFn),
+      adopt: async (reason) => {
+        if (reason !== undefined && typeof reason !== "string") {
+          throw invalidOptionError("bash", "handle.adopt(reason?) requires a string reason when provided");
+        }
+        return callHost("job_adopt", [id, reason]);
+      },
+    };
+    for (const [mk, mv] of Object.entries(methods)) {
+      defineAttached(mk, { value: mv, enumerable: false, writable: true, configurable: true });
+    }
+    defineAttached("id", { get: () => val.jobId, enumerable: false, configurable: true });
+    if (hasOutput) {
+      defineAttached("stdout", { get: () => val.output, enumerable: false, configurable: true });
+    }
+    if (hasExitCode) {
+      defineAttached("exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
+    }
+    for (const badMethod of ["text", "lines", "json"]) {
+      defineAttached(badMethod, {
+        value: () => {
+          const e = new TypeError(badMethodMsg(badMethod));
+          e.code = "INVALID_OPERATION";
+          e.toolName = "bash";
+          throw e;
+        },
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+    jobHandleMeta.set(val, { kind, id, attached, hasOutput, hasExitCode });
+    return val;
+  };
+
+  const makeJobHandleAttach = (kind, badMethodMsg) => {
     const attach = (val) => {
       if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
-      const id = val.jobId;
       const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
       const output = typeof val.output === "string" ? val.output : (typeof val.tail === "string" ? val.tail : undefined);
       const exitCode =
@@ -1512,54 +1620,18 @@ export const PRELUDE_SOURCE = `
         ...(output !== undefined ? { output } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
-      const methods = {
-        waitFor: async (ms) => {
-          validateJobWaitFor(ms);
-          return attach(await callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]));
-        },
-        tail: async (opts) => callHost("job_tail", [id, validateJobTail(opts)]),
-        kill: () => callHost("job_kill", [id]),
-        status: () => callHost("job_status", [id]).then(attach),
-        adopt: async (reason) => {
-          if (reason !== undefined && typeof reason !== "string") {
-            throw invalidOptionError("bash", "handle.adopt(reason?) requires a string reason when provided");
-          }
-          return callHost("job_adopt", [id, reason]);
-        },
-      };
-      for (const [mk, mv] of Object.entries(methods)) {
-        Object.defineProperty(val, mk, { value: mv, enumerable: false, writable: true, configurable: true });
-      }
-      Object.defineProperty(val, "id", { get: () => val.jobId, enumerable: false, configurable: true });
-      if (output !== undefined) {
-        Object.defineProperty(val, "stdout", { get: () => val.output, enumerable: false, configurable: true });
-      }
-      if (exitCode !== undefined) {
-        Object.defineProperty(val, "exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
-      }
-      for (const badMethod of ["text", "lines", "json"]) {
-        Object.defineProperty(val, badMethod, {
-          value: () => {
-            const e = new TypeError(badMethodMsg(badMethod));
-            e.code = "INVALID_OPERATION";
-            e.toolName = "bash";
-            throw e;
-          },
-          enumerable: false,
-          writable: true,
-          configurable: true,
-        });
-      }
-      return val;
+      return attachJobHandleDescriptors(val, kind, badMethodMsg, attach, output !== undefined, exitCode !== undefined);
     };
     return attach;
   };
-  const attachShellJobMethods = makeJobHandleAttach(
-    (m) => "Cannot call ." + m + "() on an already-resolved job object; read .output instead, or chain ." + m + "() before awaiting (e.g. await $(cmd)." + m + "())",
-  );
-  const attachLookupJobMethods = makeJobHandleAttach(
-    (m) => "Cannot call ." + m + "() on a job snapshot object; read .output or call .tail() instead",
-  );
+  const attachShellJobMethods = makeJobHandleAttach("shell", SHELL_JOB_BAD_METHOD_MSG);
+  const attachLookupJobMethods = makeJobHandleAttach("lookup", LOOKUP_JOB_BAD_METHOD_MSG);
+  const reattachJobHandle = (val, kind, hasOutput, hasExitCode) => {
+    if (kind === "lookup") {
+      return attachJobHandleDescriptors(val, "lookup", LOOKUP_JOB_BAD_METHOD_MSG, attachLookupJobMethods, hasOutput, hasExitCode);
+    }
+    return attachJobHandleDescriptors(val, "shell", SHELL_JOB_BAD_METHOD_MSG, attachShellJobMethods, hasOutput, hasExitCode);
+  };
   const validateDescribeToolOpts = (toolName, _label, opts) => {
     assertPlainOpts(toolName, opts, toolName + " options must be an object");
     if (opts && opts.signatureOnly && opts.argsOnly) {
