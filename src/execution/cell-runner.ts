@@ -3540,10 +3540,12 @@ export class CellRunner {
           const eff = startLedgerInSeg({ toolName: helperName, op: helperName }, initiatedSeg);
           const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
           const startedAt = Date.now();
-          const resolveImageFile: ResolveHelperImageFile = async (filePath, index, toolName) => {
+          const resolveImageFile: ResolveHelperImageFile = async (filePath, index, toolName, resolveSignal) => {
+            const readSignal = resolveSignal ?? helperSignal;
+            const readArgs = { path: filePath, limit: 1 };
             let outcome: NestedToolOutcome;
             try {
-              outcome = await this.deps.nestedTools.executeTool("read", { path: filePath, limit: 1 }, helperSignal);
+              outcome = await this.deps.nestedTools.executeTool("read", readArgs, readSignal);
             } catch (err) {
               const rawCode = err instanceof Error ? (err as { code?: unknown }).code : undefined;
               const rawMsg = err instanceof Error ? err.message : String(err);
@@ -3557,9 +3559,17 @@ export class CellRunner {
               });
             }
             if (outcome.isError) {
+              let immediateCode: string | undefined;
+              if (outcome.immediate) {
+                const hooks = this.deps.nestedTools.getValidationHooks("read");
+                const cls = classifyImmediateToolError(readArgs, hooks, Boolean(readSignal?.aborted));
+                if (cls.status === "blocked") {
+                  immediateCode = "EACCES";
+                }
+              }
               const scCode =
                 typeof outcome.structuredContent?.code === "string" ? outcome.structuredContent.code : undefined;
-              const code = scCode ?? classifyFileToolErrorCode(outcome.text) ?? "INVALID_OPTION";
+              const code = immediateCode ?? scCode ?? classifyFileToolErrorCode(outcome.text) ?? "INVALID_OPTION";
               throw Object.assign(new Error(`${toolName}(): images[${index}] failed to read "${filePath}": ${outcome.text}`), {
                 code,
                 toolName,
@@ -3572,6 +3582,16 @@ export class CellRunner {
                 toolName,
               });
             }
+            const safePath = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => resolvePath(filePath));
+            touchedPaths.add(safePath);
+            const readHash =
+              typeof outcome.structuredContent?.hash === "string"
+                ? outcome.structuredContent.hash
+                : typeof outcome.details?.hash === "string"
+                  ? outcome.details.hash
+                  : undefined;
+            const canonicalKey = await this.deps.staleTracker?.recordRead(safePath, readHash, staleGen);
+            if (canonicalKey) touchedPaths.add(canonicalKey);
             return { type: "image", data: firstImg.data, mimeType: firstImg.mimeType };
           };
           if (helperName === "classify") {

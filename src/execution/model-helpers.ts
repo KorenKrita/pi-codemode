@@ -313,6 +313,7 @@ interface ScopedAbort {
 
 function createScopedAbort(parentSignal: AbortSignal | undefined, timeoutMs: number): ScopedAbort {
   const controller = new AbortController();
+  const deadline = Date.now() + timeoutMs;
   let timedOut = false;
   let externalAborted = false;
 
@@ -330,19 +331,26 @@ function createScopedAbort(parentSignal: AbortSignal | undefined, timeoutMs: num
     }
   }
 
-  const timer = setTimeout(() => {
+  const triggerTimeout = () => {
     if (!controller.signal.aborted) {
       timedOut = true;
       controller.abort(new Error(`Timed out after ${timeoutMs}ms`));
     }
-  }, timeoutMs);
+  };
+
+  const timer = setTimeout(triggerTimeout, timeoutMs);
   if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
     timer.unref();
   }
 
   return {
     signal: controller.signal,
-    isTimedOut: () => timedOut,
+    isTimedOut: () => {
+      if (!timedOut && !externalAborted && !parentSignal?.aborted && Date.now() >= deadline) {
+        triggerTimeout();
+      }
+      return timedOut;
+    },
     isExternalAbort: () => externalAborted || Boolean(parentSignal?.aborted),
     dispose: () => {
       clearTimeout(timer);
@@ -373,6 +381,7 @@ export type ResolveHelperImageFile = (
   filePath: string,
   index: number,
   toolName: "classify" | "llm",
+  signal?: AbortSignal,
 ) => Promise<ImageContent>;
 
 const ALLOWED_IMAGE_OBJECT_KEYS = new Set([
@@ -401,6 +410,69 @@ type ParsedImageSpec =
   | { kind: "resolved"; image: ImageContent }
   | { kind: "path"; path: string; index: number };
 
+/** Lightweight JPEG marker/scan/EOI check for data URL validation (no pixel decoding). */
+function isCompleteJpegBuffer(data: Buffer): boolean {
+  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return false;
+  let offset = 2;
+  let sawSof = false;
+  let sawSos = false;
+  while (offset < data.length) {
+    if (data[offset] !== 0xff) return false;
+    while (offset < data.length && data[offset] === 0xff) offset++;
+    if (offset >= data.length) return false;
+    const marker = data[offset++]!;
+    if (marker === 0x00 || marker === 0xd8) return false;
+    if (marker === 0xd9) return sawSof && sawSos;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > data.length) return false;
+    const segLen = data.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > data.length) return false;
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      sawSof = true;
+    }
+    offset += segLen;
+    if (marker === 0xda) {
+      if (!sawSof) return false;
+      sawSos = true;
+      let scanBytes = 0;
+      let foundNextMarker = false;
+      while (offset < data.length) {
+        if (data[offset] !== 0xff) {
+          offset++;
+          scanBytes++;
+          continue;
+        }
+        if (offset + 1 >= data.length) return false;
+        if (data[offset + 1] === 0x00) {
+          offset += 2;
+          scanBytes += 2;
+          continue;
+        }
+        let next = offset + 1;
+        while (next < data.length && data[next] === 0xff) next++;
+        if (next >= data.length) return false;
+        const nextMarker = data[next]!;
+        if (nextMarker === 0x00) return false;
+        if (nextMarker >= 0xd0 && nextMarker <= 0xd7) {
+          offset = next + 1;
+          continue;
+        }
+        if (scanBytes === 0) return false;
+        offset = next - 1;
+        foundNextMarker = true;
+        break;
+      }
+      if (!foundNextMarker) return false;
+    }
+  }
+  return false;
+}
+
 function parseImageDataUrl(raw: string, index: number, toolName: "classify" | "llm"): ImageContent {
   const m = /^data:([^;]+);base64,([\s\S]+)$/.exec(raw);
   if (!m) {
@@ -428,7 +500,7 @@ function parseImageDataUrl(raw: string, index: number, toolName: "classify" | "l
     );
   }
   const buf = Buffer.from(cleanB64, "base64");
-  if (!validateImageStructure(mimeType, buf)) {
+  if (!validateImageStructure(mimeType, buf) || (mimeType === "image/jpeg" && !isCompleteJpegBuffer(buf))) {
     throw makeHelperError(
       toolName,
       "INVALID_OPTION",
@@ -526,12 +598,20 @@ async function resolveImageSpecs(
   specs: ParsedImageSpec[],
   toolName: "classify" | "llm",
   resolveImageFile?: ResolveHelperImageFile,
+  scoped?: ScopedAbort,
+  timeoutMs?: number,
 ): Promise<ImageContent[]> {
   const out: ImageContent[] = [];
   for (const spec of specs) {
     if (spec.kind === "resolved") {
       out.push(spec.image);
       continue;
+    }
+    if (scoped?.isTimedOut()) {
+      throw makeHelperError(toolName, "ETIMEDOUT", `${toolName}(): timed out after ${timeoutMs}ms`);
+    }
+    if (scoped?.isExternalAbort()) {
+      throw makeHelperError(toolName, "ECANCELLED", `${toolName}(): request aborted`);
     }
     if (!resolveImageFile) {
       throw makeHelperError(
@@ -540,7 +620,24 @@ async function resolveImageSpecs(
         `${toolName}(): images[${spec.index}] local file path resolution is unavailable in this runtime`,
       );
     }
-    const loaded = await resolveImageFile(spec.path, spec.index, toolName);
+    let loaded: ImageContent;
+    try {
+      loaded = await resolveImageFile(spec.path, spec.index, toolName, scoped?.signal);
+    } catch (err) {
+      if (scoped?.isTimedOut()) {
+        throw makeHelperError(toolName, "ETIMEDOUT", `${toolName}(): timed out after ${timeoutMs}ms`);
+      }
+      if (scoped?.isExternalAbort()) {
+        throw makeHelperError(toolName, "ECANCELLED", `${toolName}(): request aborted`);
+      }
+      throw err;
+    }
+    if (scoped?.isTimedOut()) {
+      throw makeHelperError(toolName, "ETIMEDOUT", `${toolName}(): timed out after ${timeoutMs}ms`);
+    }
+    if (scoped?.isExternalAbort()) {
+      throw makeHelperError(toolName, "ECANCELLED", `${toolName}(): request aborted`);
+    }
     const rawMime = loaded.mimeType.trim().toLowerCase();
     out.push({
       type: "image",
@@ -742,19 +839,12 @@ export async function executeClassify(
         (v.type === "choice" || v.type === "score" || v.type === "bool"),
     );
   };
-  const isContextObject = (obj: unknown): boolean =>
-    isPlainObject(obj) &&
-    "state" in obj &&
-    "questions" in obj &&
-    looksLikeQuestionsMap(obj.questions) &&
-    Object.keys(obj).every((k) => k === "state" || k === "questions" || k === "images");
   const isPositionalForm =
     rawArgs.length === 3
       ? isPlainObject(first) && isPlainObject(second)
       : rawArgs.length === 2 &&
         isPlainObject(first) &&
         isPlainObject(second) &&
-        !isContextObject(first) &&
         looksLikeQuestionsMap(second);
 
   if (isPositionalForm) {
@@ -838,34 +928,41 @@ export async function executeClassify(
     }
   }
 
-  const images = await resolveImageSpecs(imageSpecs, "classify", deps.resolveImageFile);
-
-  if (images.length > 0) {
-    if (Array.isArray(model.input) && !model.input.includes("image")) {
-      throw makeHelperError(
-        "classify",
-        "INVALID_OPTION",
-        `classify(): model "${model.provider}/${model.id}" does not support image inputs`,
-      );
-    }
-    if (model.api === "typesafe-system-one") {
-      for (let i = 0; i < images.length; i++) {
-        const mime = images[i]!.mimeType;
-        if (!TYPESAFE_ALLOWED_IMAGE_MIMES.has(mime)) {
-          throw makeHelperError(
-            "classify",
-            "INVALID_OPTION",
-            `classify(): typesafe-system-one only supports image/png and image/jpeg (images[${i}] has "${mime}")`,
-          );
-        }
-      }
-    }
-  }
-
-  deps.tracker.reserveClassifyCall();
   const scoped = createScopedAbort(deps.signal, timeoutMs);
   let release: (() => void) | undefined;
   try {
+    const images = await resolveImageSpecs(imageSpecs, "classify", deps.resolveImageFile, scoped, timeoutMs);
+
+    if (images.length > 0) {
+      if (Array.isArray(model.input) && !model.input.includes("image")) {
+        throw makeHelperError(
+          "classify",
+          "INVALID_OPTION",
+          `classify(): model "${model.provider}/${model.id}" does not support image inputs`,
+        );
+      }
+      if (model.api === "typesafe-system-one") {
+        for (let i = 0; i < images.length; i++) {
+          const mime = images[i]!.mimeType;
+          if (!TYPESAFE_ALLOWED_IMAGE_MIMES.has(mime)) {
+            throw makeHelperError(
+              "classify",
+              "INVALID_OPTION",
+              `classify(): typesafe-system-one only supports image/png and image/jpeg (images[${i}] has "${mime}")`,
+            );
+          }
+        }
+      }
+    }
+
+    if (scoped.isTimedOut()) {
+      throw makeHelperError("classify", "ETIMEDOUT", `classify(): timed out after ${timeoutMs}ms`);
+    }
+    if (scoped.isExternalAbort()) {
+      throw makeHelperError("classify", "ECANCELLED", "classify(): request aborted");
+    }
+
+    deps.tracker.reserveClassifyCall();
     try {
       release = await deps.tracker.acquireClassify(scoped.signal);
     } catch (err) {
@@ -873,6 +970,13 @@ export async function executeClassify(
         throw makeHelperError("classify", "ETIMEDOUT", `classify(): timed out after ${timeoutMs}ms waiting for slot`);
       }
       throw err;
+    }
+
+    if (scoped.isTimedOut()) {
+      throw makeHelperError("classify", "ETIMEDOUT", `classify(): timed out after ${timeoutMs}ms`);
+    }
+    if (scoped.isExternalAbort()) {
+      throw makeHelperError("classify", "ECANCELLED", "classify(): request aborted");
     }
 
     const context: ClassifierContext = {
@@ -1590,16 +1694,6 @@ export async function executeLlm(
     }
   }
 
-  const images = await resolveImageSpecs(imageSpecs, "llm", deps.resolveImageFile);
-
-  if (images.length > 0 && (!Array.isArray(model.input) || !model.input.includes("image"))) {
-    throw makeHelperError(
-      "llm",
-      "INVALID_OPTION",
-      `llm(): model "${model.provider}/${model.id}" does not support image inputs`,
-    );
-  }
-
   const systemParts: string[] = [];
   if (typeof opts.system === "string" && opts.system.trim().length > 0) {
     systemParts.push(opts.system.trim());
@@ -1623,13 +1717,6 @@ export async function executeLlm(
       ? `${promptRaw}\n\n<input_data>\n${escapeInputDataFence(serializedInput)}\n</input_data>`
       : promptRaw;
 
-  const initialUserMsg = {
-    role: "user" as const,
-    content: images.length > 0 ? [{ type: "text" as const, text: userText }, ...images] : userText,
-    timestamp: Date.now(),
-  };
-
-  deps.tracker.reserveLlmCall();
   const scoped = createScopedAbort(deps.signal, timeoutMs);
   let release: (() => void) | undefined;
 
@@ -1676,6 +1763,30 @@ export async function executeLlm(
   };
 
   try {
+    const images = await resolveImageSpecs(imageSpecs, "llm", deps.resolveImageFile, scoped, timeoutMs);
+
+    if (images.length > 0 && (!Array.isArray(model.input) || !model.input.includes("image"))) {
+      throw makeHelperError(
+        "llm",
+        "INVALID_OPTION",
+        `llm(): model "${model.provider}/${model.id}" does not support image inputs`,
+      );
+    }
+
+    if (scoped.isTimedOut()) {
+      throw makeHelperError("llm", "ETIMEDOUT", `llm(): timed out after ${timeoutMs}ms`);
+    }
+    if (scoped.isExternalAbort()) {
+      throw makeHelperError("llm", "ECANCELLED", "llm(): request aborted");
+    }
+
+    const initialUserMsg = {
+      role: "user" as const,
+      content: images.length > 0 ? [{ type: "text" as const, text: userText }, ...images] : userText,
+      timestamp: Date.now(),
+    };
+
+    deps.tracker.reserveLlmCall();
     try {
       release = await deps.tracker.acquireLlm(scoped.signal);
     } catch (err) {
@@ -1683,6 +1794,13 @@ export async function executeLlm(
         throw makeHelperError("llm", "ETIMEDOUT", `llm(): timed out after ${timeoutMs}ms waiting for slot`);
       }
       throw err;
+    }
+
+    if (scoped.isTimedOut()) {
+      throw makeHelperError("llm", "ETIMEDOUT", `llm(): timed out after ${timeoutMs}ms`);
+    }
+    if (scoped.isExternalAbort()) {
+      throw makeHelperError("llm", "ECANCELLED", "llm(): request aborted");
     }
 
     const firstMsg = await registry.streamSimple(

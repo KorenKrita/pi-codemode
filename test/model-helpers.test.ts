@@ -36,7 +36,7 @@ import {
   validateJsonAgainstSchema,
   type ModelHelperRegistry,
 } from "../src/execution/index.ts";
-import { FileMutationQueue, UndoStore } from "../src/files/index.ts";
+import { FileMutationQueue, StaleFileTracker, UndoStore } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { resolveCodemodeConfig } from "../src/pi-adapters/config.ts";
 import { registerToolOverrides } from "../src/pi-adapters/tool-overrides.ts";
@@ -1083,6 +1083,239 @@ describe("End-to-end QuickJS CellRunner integration + redacted ledger & telemetr
       await jobManager.disposeAllAttached();
       await vm1.dispose();
       await vm2.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("round-2 review regressions: A4/A9/A17/INC1", async () => {
+    const snap: CatalogSnapshot = { callable: [], helpers: { classify: true, llm: true } };
+    const dir = await mkdtemp(join(tmpdir(), "pi-codemode-mh-r2-"));
+    // Valid 1x1 PNG (two distinct versions for A17)
+    const pngV1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+    const pngV2 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    // Real 1x1 baseline JPEG (SOI + APP0/EXIF + DQT + SOF0 + DHT + SOS + entropy scan + EOI)
+    const completeJpeg = Buffer.from("/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+mKKKK/Kz/QA/9k=", "base64");
+    const truncatedHeaderJpeg = completeJpeg.subarray(0, 20);
+    const truncatedScanJpeg = completeJpeg.subarray(0, completeJpeg.length - 4);
+
+    const picPath = join(dir, "picture.png");
+    await writeFile(picPath, pngV1);
+
+    const ovJobManager = new JobManager({ runDir: join(dir, "ov-run"), receiptDir: join(dir, "ov-rec") });
+    const ovUndo = new UndoStore({ storageMode: "memory" });
+    const ovConfig = resolveCodemodeConfig({ images: { autoResize: false, blockImages: false } }, {});
+    const fileOverrides = new Map<string, any>();
+    registerToolOverrides(
+      { registerTool: (def: any) => fileOverrides.set(def.name, def) } as any,
+      {
+        getSessionId: () => "sess-r2-ov",
+        getBranchId: () => "br-1",
+        getUndoStore: () => ovUndo,
+        getJobManager: () => ovJobManager,
+        fileQueue: new FileMutationQueue(),
+        config: ovConfig,
+        ownToolMarker: Symbol("test-r2-own"),
+      },
+    );
+
+    let blockNextRead = false;
+    const nestedTools: any = {
+      executeTool: async (name: string, args: any, signal?: AbortSignal) => {
+        if (name === "read" && blockNextRead) {
+          return { isError: true, immediate: true, text: "Tool call blocked: not approved" };
+        }
+        const tool = fileOverrides.get(name);
+        if (!tool) return { isError: true, text: `unknown tool ${name}` };
+        try {
+          const out = await tool.execute("tc-nested", args, signal, undefined, { cwd: dir });
+          const textParts: string[] = [];
+          const imageParts: Array<{ data: string; mimeType: string }> = [];
+          for (const block of out.content ?? []) {
+            if (block.type === "text" && typeof block.text === "string") textParts.push(block.text);
+            else if (block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
+              imageParts.push({ data: block.data, mimeType: block.mimeType });
+            }
+          }
+          return {
+            isError: false,
+            text: textParts.join("\n"),
+            ...(imageParts.length ? { images: imageParts } : {}),
+            ...(out.structuredContent ? { structuredContent: out.structuredContent } : {}),
+            ...(out.details ? { details: out.details } : {}),
+          };
+        } catch (err: any) {
+          return { isError: true, text: err?.message ?? String(err) };
+        }
+      },
+      getValidationHooks: (name: string) =>
+        name === "read"
+          ? { exists: true, validateArguments: () => ({ valid: true }) }
+          : { exists: false, validateArguments: () => ({ valid: true }) },
+      getToolSchema: () => undefined,
+      isOwnFileOverrideActive: () => true,
+    };
+
+    let classifyDispatches = 0;
+    let llmDispatches = 0;
+    const registry = createMockRegistry({
+      onClassify: async (model) => {
+        classifyDispatches++;
+        return {
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          answers: { urgent: { type: "bool", probability: 0.85 } },
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+      onStreamSimple: async () => {
+        llmDispatches++;
+        return makeAssistantMessage("ok");
+      },
+    });
+
+    const staleTracker = new StaleFileTracker();
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const runner = new CellRunner({
+      sessionId: "sess-r2",
+      branchId: "br-1",
+      cwd: dir,
+      vm,
+      staleTracker,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: new Map(),
+      getCatalogSnapshot: () => snap,
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      modelRegistry: registry,
+      classifyConfig: DEFAULT_CLASSIFY_CONFIG,
+      llmConfig: DEFAULT_LLM_CONFIG,
+      nestedTools,
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // A4 (+ A3): 2-arg positional classify with form-shaped circular object fails with INVALID_OPTION/classify;
+      // non-cyclic form-shaped record succeeds positionally; object-form opts still work.
+      const resA4 = await runner.run({
+        toolCallId: "tc-r2-a4",
+        assistantEntryId: "a-r2-a4",
+        source: `
+          const q = { urgent: { type: "bool", instructions: "urgent?", criteria: { true: "y", false: "n" } } };
+          const form = { state: "draft", questions: { approval: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } } };
+          form.questions.approval.form = form;
+          let cycErr;
+          try { await classify(form, q); } catch (e) { cycErr = { code: e.code, toolName: e.toolName }; }
+
+          const prior = { state: { id: 1 }, questions: { approval: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } } };
+          const posOk = await classify(prior, q);
+          const objOk = await classify({ state: { id: 2 }, questions: q }, { timeoutMs: 5000 });
+          return { cycErr, posOk, objOk };
+        `,
+      });
+      expect(resA4.ok, resA4.text).toBe(true);
+      const outA4 = JSON.parse(resA4.text);
+      expect(outA4.cycErr).toEqual({ code: "INVALID_OPTION", toolName: "classify" });
+      expect(outA4.posOk.urgent.probability).toBe(0.85);
+      expect(outA4.objOk.urgent.probability).toBe(0.85);
+      expect(classifyDispatches).toBe(2);
+
+      // A9: complete JPEG data URL succeeds; truncated JPEG header & truncated scan fail locally with 0 dispatches
+      const cBeforeA9 = classifyDispatches;
+      const lBeforeA9 = llmDispatches;
+      const validUrl = `data:image/jpeg;base64,${completeJpeg.toString("base64")}`;
+      const hdrUrl = `data:image/jpeg;base64,${truncatedHeaderJpeg.toString("base64")}`;
+      const halfUrl = `data:image/jpeg;base64,${truncatedScanJpeg.toString("base64")}`;
+      const resA9 = await runner.run({
+        toolCallId: "tc-r2-a9",
+        assistantEntryId: "a-r2-a9",
+        source: `
+          const q = { urgent: { type: "bool", instructions: "urgent?", criteria: { true: "y", false: "n" } } };
+          const cValid = await classify({ state: { a: 1 }, questions: q, images: [${JSON.stringify(validUrl)}] });
+          const lValid = await llm("ok", { images: [${JSON.stringify(validUrl)}] });
+          const errs = [];
+          for (const url of [${JSON.stringify(hdrUrl)}, ${JSON.stringify(halfUrl)}]) {
+            try { await classify({ state: { a: 1 }, questions: q, images: [url] }); } catch (e) { errs.push({ fn: "c", code: e.code, toolName: e.toolName }); }
+            try { await llm("ok", { images: [url] }); } catch (e) { errs.push({ fn: "l", code: e.code, toolName: e.toolName }); }
+          }
+          return { cValid, lValid, errs };
+        `,
+      });
+      expect(resA9.ok, resA9.text).toBe(true);
+      const outA9 = JSON.parse(resA9.text);
+      expect(outA9.cValid.urgent.probability).toBe(0.85);
+      expect(outA9.lValid).toBe("ok");
+      expect(outA9.errs).toEqual([
+        { fn: "c", code: "INVALID_OPTION", toolName: "classify" },
+        { fn: "l", code: "INVALID_OPTION", toolName: "llm" },
+        { fn: "c", code: "INVALID_OPTION", toolName: "classify" },
+        { fn: "l", code: "INVALID_OPTION", toolName: "llm" },
+      ]);
+      expect(classifyDispatches).toBe(cBeforeA9 + 1);
+      expect(llmDispatches).toBe(lBeforeA9 + 1);
+
+      // A17: explicit read -> external overwrite -> helper path read updates stale baseline (no false stale notice)
+      const rRead1 = await runner.run({
+        toolCallId: "tc-r2-a17-0",
+        assistantEntryId: "a-r2-a17-0",
+        source: `await read("picture.png", { attach: false }); return "ok";`,
+      });
+      expect(rRead1.ok, rRead1.text).toBe(true);
+      await writeFile(picPath, pngV2);
+      const rLlmReread = await runner.run({
+        toolCallId: "tc-r2-a17-1",
+        assistantEntryId: "a-r2-a17-1",
+        source: `return await llm("inspect", { images: ["picture.png"] });`,
+      });
+      expect(rLlmReread.ok, rLlmReread.text).toBe(true);
+      expect(await staleTracker.checkStale()).toEqual([]);
+
+      await writeFile(picPath, pngV1);
+      const rClsReread = await runner.run({
+        toolCallId: "tc-r2-a17-2",
+        assistantEntryId: "a-r2-a17-2",
+        source: `
+          const q = { urgent: { type: "bool", instructions: "urgent?", criteria: { true: "y", false: "n" } } };
+          return await classify({ state: { a: 1 }, questions: q, images: ["picture.png"] });
+        `,
+      });
+      expect(rClsReread.ok, rClsReread.text).toBe(true);
+      expect(await staleTracker.checkStale()).toEqual([]);
+
+      // INC1: immediate blocked read maps to EACCES preserving helper toolName and 0 dispatches
+      const cBeforeInc1 = classifyDispatches;
+      const lBeforeInc1 = llmDispatches;
+      blockNextRead = true;
+      const resInc1 = await runner.run({
+        toolCallId: "tc-r2-inc1",
+        assistantEntryId: "a-r2-inc1",
+        source: `
+          const q = { urgent: { type: "bool", instructions: "urgent?", criteria: { true: "y", false: "n" } } };
+          let cErr, lErr;
+          try { await classify({ state: { a: 1 }, questions: q, images: ["picture.png"] }); } catch (e) { cErr = { code: e.code, toolName: e.toolName }; }
+          try { await llm("inspect", { images: ["picture.png"] }); } catch (e) { lErr = { code: e.code, toolName: e.toolName }; }
+          return { cErr, lErr };
+        `,
+      });
+      blockNextRead = false;
+      expect(resInc1.ok, resInc1.text).toBe(true);
+      expect(JSON.parse(resInc1.text)).toEqual({
+        cErr: { code: "EACCES", toolName: "classify" },
+        lErr: { code: "EACCES", toolName: "llm" },
+      });
+      expect(classifyDispatches).toBe(cBeforeInc1);
+      expect(llmDispatches).toBe(lBeforeInc1);
+    } finally {
+      await ovJobManager.disposeAllAttached();
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

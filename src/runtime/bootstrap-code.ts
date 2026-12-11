@@ -2727,12 +2727,9 @@ export const PRELUDE_SOURCE = `
         const isPlain = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
         const looksLikeQuestions = (o) =>
           isPlain(o) && Object.values(o).some((v) => isPlain(v) && (v.type === "choice" || v.type === "score" || v.type === "bool"));
-        const isContextObj = (o) =>
-          isPlain(o) && "state" in o && "questions" in o && looksLikeQuestions(o.questions) &&
-          Object.keys(o).every((k) => k === "state" || k === "questions" || k === "images");
         const isPositional =
           (args.length === 3 && isPlain(args[0]) && isPlain(args[1])) ||
-          (args.length === 2 && isPlain(args[0]) && isPlain(args[1]) && !isContextObj(args[0]) && looksLikeQuestions(args[1]));
+          (args.length === 2 && isPlain(args[0]) && isPlain(args[1]) && looksLikeQuestions(args[1]));
         if (isPositional) {
           checkJsonSafe(args[0], "state");
         } else if (isPlain(args[0]) && "state" in args[0] && isPlain(args[0].state)) {
