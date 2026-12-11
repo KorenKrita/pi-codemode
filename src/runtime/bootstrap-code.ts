@@ -2330,6 +2330,7 @@ export const PRELUDE_SOURCE = `
       ns[name] = wrappedKept;
       meta[name] = "const";
       keptBindings[name] = true;
+      if (activeCellScope) activeCellScope.syncKept(name, wrappedKept);
       if (!Object.hasOwn(globalThis, name) || Object.hasOwn(keptGlobals, name)) {
         keptGlobals[name] = true;
         Object.defineProperty(globalThis, name, {
@@ -3015,6 +3016,30 @@ export const PRELUDE_SOURCE = `
             slot.dirty = false;
           }
         },
+        rebindKept() {
+          for (const [name, slot] of slots) {
+            if (slot.state !== "cleared") continue;
+            if (!Object.hasOwn(keptBindings, name)) continue;
+            slot.state = "init";
+            slot.value = ns[name];
+            slot.origValue = ns[name];
+            slot.kind = meta[name] || "const";
+            slot.origin = "import";
+            slot.dirty = false;
+          }
+        },
+        syncKept(name, val) {
+          const slot = slots.get(name);
+          if (!slot) return;
+          if (slot.state === "cleared" || slot.origin === "import") {
+            slot.state = "init";
+            slot.value = val;
+            slot.origValue = val;
+            slot.kind = "const";
+            slot.origin = "import";
+            slot.dirty = false;
+          }
+        },
         dirtyImports() {
           const out = [];
           for (const [name, slot] of slots) {
@@ -3210,6 +3235,15 @@ export const PRELUDE_SOURCE = `
       if (typeof globalThis.__cellSnapshotPreBarrier === "function") {
         try { globalThis.__cellSnapshotPreBarrier(); } catch {}
       }
+      return true;
+    },
+    false,
+  );
+  defineLocked(
+    globalThis,
+    "__cm_barrier_rebind_kept",
+    () => {
+      if (activeCellScope) activeCellScope.rebindKept();
       return true;
     },
     false,

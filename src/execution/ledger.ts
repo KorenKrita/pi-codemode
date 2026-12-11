@@ -51,8 +51,8 @@ const SECRET_PATTERNS = [
   // Quoted values (e.g. JSON "password": "abc" or "blue \"green\"") redact the entire quoted string including short passwords.
   new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)[ \\t]*[:=][ \\t]*")((?:[^"\\\\\\r\\n]|\\\\.){1,})`, "gi"),
   new RegExp(`((?:["']?)${SECRET_KEY_GROUP}(?:["']?)[ \\t]*[:=][ \\t]*')((?:[^'\\\\\\r\\n]|\\\\.){1,})`, "gi"),
-  // Unquoted values stop at whitespace or delimiters and never cross line boundaries.
-  new RegExp(`(${SECRET_KEY_GROUP}[ \\t]*[:=][ \\t]*)([^\\s"',}]{1,})`, "gi"),
+  // Unquoted values (including JSON numbers like "password": 583104) stop at whitespace or delimiters and never cross line boundaries.
+  new RegExp(`((?:\\\\"|["'])?${SECRET_KEY_GROUP}(?:\\\\"|["'])?[ \\t]*[:=][ \\t]*)([^\\s"',}\\\\]{1,})`, "gi"),
 ];
 
 export function isSensitiveKeyName(key: string): boolean {
@@ -86,9 +86,14 @@ export function redactTextWithSecrets(raw: string, secretValues: ReadonlySet<str
   if (secretValues.size > 0) {
     const sorted = Array.from(secretValues).filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
     for (const secret of sorted) {
-      if (out.includes(secret)) out = out.replaceAll(secret, "[REDACTED]");
-      const jsonEsc = JSON.stringify(secret).slice(1, -1);
-      if (jsonEsc !== secret && out.includes(jsonEsc)) out = out.replaceAll(jsonEsc, "[REDACTED]");
+      if (/^-?\d+(?:\.\d+)?$/.test(secret)) {
+        const escaped = secret.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+        out = out.replace(new RegExp(`(?<![0-9.])${escaped}(?![0-9.])`, "g"), "[REDACTED]");
+      } else {
+        if (out.includes(secret)) out = out.replaceAll(secret, "[REDACTED]");
+        const jsonEsc = JSON.stringify(secret).slice(1, -1);
+        if (jsonEsc !== secret && out.includes(jsonEsc)) out = out.replaceAll(jsonEsc, "[REDACTED]");
+      }
     }
   }
   if (out.length > maxChars) {
@@ -129,14 +134,19 @@ export function redactStructuredValue(
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const sensitiveByKey = isSensitiveKeyName(k);
+      const scalarSecret =
+        typeof v === "string" && v.length > 0
+          ? v
+          : typeof v === "number" && Number.isFinite(v)
+            ? String(v)
+            : null;
       const sensitiveByAlias =
         !sensitiveByKey &&
-        typeof v === "string" &&
-        v.length > 0 &&
-        Boolean(opts?.extraSecretValues?.has(v)) &&
+        scalarSecret !== null &&
+        Boolean(opts?.extraSecretValues?.has(scalarSecret)) &&
         !opts?.nonSensitiveKeepKeys?.has(k);
       if (sensitiveByKey || sensitiveByAlias) {
-        if (typeof v === "string" && v.length > 0) opts?.secretValuesOut?.add(v);
+        if (scalarSecret !== null) opts?.secretValuesOut?.add(scalarSecret);
         out[k] = typeof v === "object" && v !== null ? redactStructuredValue(v, opts, depth + 1) : "[REDACTED]";
       } else {
         out[k] = redactStructuredValue(v, opts, depth + 1);

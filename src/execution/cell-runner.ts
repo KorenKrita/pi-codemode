@@ -1064,8 +1064,9 @@ export class CellRunner {
             }
             recordRepairTel("not_replayed");
             if (repair.action === "suggest" && repair.repairedArgs !== undefined) {
-              const suggestedJson = summarizeArgsRedacted(repair.repairedArgs, 1200);
-              const safeChanges = (repair.changes ?? []).map((c) => redactLedgerDetail(c, 200));
+              const suggestPair = redactArgRepairPair(validationArgsSnapshot, repair.repairedArgs, 1200);
+              const suggestedJson = suggestPair.repairedSummary ?? summarizeArgsRedacted(repair.repairedArgs, 1200);
+              const safeChanges = (repair.changes ?? []).map((c) => redactTextWithSecrets(c, suggestPair.secretValues, 200));
               const changesLine = safeChanges.length > 0 ? `\nChanges: ${safeChanges.join("; ")}` : "";
               suggestBlock = `\n\nSuggested repaired arguments (NOT auto-executed because "${toolName}" is not read-only):\n${suggestedJson}${changesLine}`;
             }
@@ -1282,7 +1283,11 @@ export class CellRunner {
       const paths: string[] = [];
       let cursor: string | undefined;
       const detailsTrunc = details?.truncation as { truncated?: boolean } | undefined;
-      let truncated = typeof details?.resultLimitReached === "number" || Boolean(detailsTrunc?.truncated);
+      let truncated =
+        typeof details?.resultLimitReached === "number" ||
+        details?.hasMore === true ||
+        details?.truncated === true ||
+        Boolean(detailsTrunc?.truncated);
       if (text !== FIND_NO_MATCH) {
         for (const rawLine of text.split(/\r?\n/)) {
           const trimmed = rawLine.trim();
@@ -1299,7 +1304,13 @@ export class CellRunner {
             /^\[(?:\d+\s+(?:more match|results?\s+limit\s+reached)|[0-9.]+(?:B|KB|MB|GB)\s+limit\s+reached|Query "|Showing\s|Truncated\s)[^\]]*\]$/i.test(trimmed) ||
             /^(?:Showing|Truncated)\s/i.test(trimmed)
           ) {
-            if (/more match|truncated|limit reached/i.test(trimmed)) truncated = true;
+            const cappedMatch = /\bOutput capped at (\d+)\/(\d+)\b/i.exec(trimmed);
+            if (
+              /more match|truncated|limit reached/i.test(trimmed) ||
+              (cappedMatch !== null && Number(cappedMatch[1]) < Number(cappedMatch[2]))
+            ) {
+              truncated = true;
+            }
             continue;
           }
           paths.push(resolvePathLine ? resolvePathLine(trimmed) : trimmed);
@@ -2752,7 +2763,10 @@ export class CellRunner {
           if (exactFile && exactArgs && typeof exactArgs.pattern === "string") {
             if (!fileMatchesSearchFilters(exactFile, this.deps.cwd, requestedGlob, exactArgs.exclude)) {
               if (localCursor) throw new Error(exactGrepCursorError);
-              return wantStructured ? { matches: [], truncated: false, ...(includeRaw ? { raw: "No matches found" } : {}) } : "No matches found";
+              return trackGrepReturn(
+                wantStructured ? { matches: [], truncated: false, ...(includeRaw ? { raw: "No matches found" } : {}) } : "No matches found",
+                false,
+              );
             }
             const pattern = exactArgs.pattern;
             const literal = typeof exactArgs.literal === "boolean" ? exactArgs.literal
@@ -2768,7 +2782,10 @@ export class CellRunner {
               limit: Math.max(1, Math.min(50, Math.floor(Number(exactArgs.limit ?? 20)))),
               context: Math.max(0, Math.min(20, Math.floor(Number(exactArgs.context ?? 0)))),
             }, signal);
-            return wantStructured ? { ...exact, ...(includeRaw ? { raw: exactText } : {}) } : exactText;
+            return trackGrepReturn(
+              wantStructured ? { ...exact, ...(includeRaw ? { raw: exactText } : {}) } : exactText,
+              exact.truncated,
+            );
           }
           const external = isFff ? externalFffScope(raw.path, this.deps.cwd) : undefined;
           const collisions = new Map<string, string>();
@@ -2913,12 +2930,13 @@ export class CellRunner {
           const findUpstreamTruncated = Boolean(
             outcome.details?.resultLimitReached !== undefined ||
               outcome.details?.truncated === true ||
+              outcome.details?.hasMore === true ||
               findDetailsTrunc?.truncated === true ||
               (wantStructured &&
                 finalized &&
                 typeof finalized === "object" &&
                 (finalized as { truncated?: unknown }).truncated === true) ||
-              (wantPaths && parseStructuredFindOutput(outcome.text, false, outcome.details).truncated),
+              (!wantStructured && parseStructuredFindOutput(outcome.text, false, outcome.details).truncated),
           );
           if (typeof finalized === "string") {
             recordSearchOutput(findSeg, finalized, findUpstreamTruncated);

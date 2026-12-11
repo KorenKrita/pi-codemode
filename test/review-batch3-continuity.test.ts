@@ -2080,4 +2080,210 @@ return [triple(7), closureFn(17)];`,
       await ctrl.shutdown();
     }
   });
+
+  test("R1 A15 + R2 A9: FFF find hasMore/Output capped and exact-file grep text() preserve truncatedUpstream on auto-page", async () => {
+    const dir = makeTmp("cm3-a15-a9-");
+    const logLines = Array.from({ length: 13 }, (_, i) => `line-${String(i + 1).padStart(2, "0")}: handling request payload ${"x".repeat(40)}`).join("\n");
+    writeFileSync(join(dir, "services.log"), logLines + "\n");
+
+    const entries: any[] = [];
+    const config = resolveCodemodeConfig({
+      codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") },
+    });
+    const pi = {
+      appendEntry: () => {},
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+
+    const makeFffCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [
+          {
+            name: "find",
+            description: "FFF find",
+            parameters: {
+              type: "object",
+              properties: { pattern: { type: "string" }, path: { type: "string" }, limit: { type: "number" }, cursor: { type: "string" } },
+            },
+          },
+          {
+            name: "grep",
+            description: "FFF grep",
+            parameters: {
+              type: "object",
+              properties: { pattern: { type: "string" }, path: { type: "string" }, limit: { type: "number" }, cursor: { type: "string" }, regex: { type: "boolean" }, caseSensitive: { type: "boolean" } },
+            },
+          },
+        ],
+        executeTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === "find") {
+            const pat = String(args.pattern ?? "");
+            if (pat === "report") {
+              const body = Array.from({ length: 8 }, (_, i) => `reports/report-item-long-name-${i + 1}.txt`).join("\n") +
+                '\n\n[37 more matches available. cursor="4" to continue]';
+              return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: body }], details: { totalMatched: 45, pageIndex: 0, hasMore: true } } };
+            }
+            if (pat === "weakcap") {
+              const body = Array.from({ length: 5 }, (_, i) => `weak/archive/2026/reconciliation-scattered-fuzzy-candidate-record-long-filename-${i + 1}.txt`).join("\n") +
+                '\n\n[Query "weakcap" produced only weak scattered fuzzy matches. Output capped at 5/45.]';
+              return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: body }], details: { totalMatched: 45, pageIndex: 0, hasMore: false } } };
+            }
+            const body = Array.from({ length: 3 }, (_, i) => `weak/archive/2026/reconciliation-small-complete-fuzzy-candidate-record-long-filename-${i + 1}.txt`).join("\n") +
+              '\n\n[Query "weakfull" produced only weak scattered fuzzy matches. Output capped at 3/3.]';
+            return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: body }], details: { totalMatched: 3, pageIndex: 0, hasMore: false } } };
+          }
+          if (name === "read") {
+            const raw = readFileSync(String(args.path), "utf8");
+            return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: raw }], structuredContent: { content: raw }, details: { content: raw } } };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "services.log:1: handling request" }], details: { mode: "plain" } } };
+        },
+        sessionManager: {
+          getSessionId: () => "sess-a15-a9",
+          getLeafId: () => entries.at(-1)?.id ?? null,
+          getBranch: () => entries,
+          getEntries: () => entries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
+    const runAndCheckPage = async (id: string, code: string, expectTrunc: boolean) => {
+      entries.push({ id: `a-${id}`, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "codemode" }] } });
+      const res = await ctrl.executeCodemodeCall(id, `// @options: {"max_output_tokens": 50}\n${code}`, undefined, makeFffCtx());
+      expect(res.ok, res.text).toBe(true);
+      expect(res.pageId, res.text).toBeTruthy();
+      expect(res.text).toContain(expectTrunc ? "received output paged as @" : "full output paged as @");
+      entries.push({ id: `tr-${id}`, type: "message", message: { role: "toolResult", toolCallId: id, toolName: "codemode", details: { pageIds: [res.pageId!] } } });
+      const checkId = `${id}-chk`;
+      entries.push({ id: `a-${checkId}`, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: checkId, name: "codemode" }] } });
+      const metaRes = await ctrl.executeCodemodeCall(checkId, `return (await page(${JSON.stringify(res.pageId)})).truncatedUpstream ?? false;`, undefined, makeFffCtx());
+      expect(metaRes.cellExec?.value).toBe(expectTrunc);
+    };
+
+    try {
+      await runAndCheckPage("p-hasmore-txt", `return await find({ pattern: "report", limit: 8 });`, true);
+      await runAndCheckPage("p-weak-txt", `return await find({ pattern: "weakcap", limit: 8 });`, true);
+      await runAndCheckPage("p-weak-paths", `return await ffind.paths({ pattern: "weakcap", limit: 8 });`, true);
+      await runAndCheckPage("p-weak-full", `return await find({ pattern: "weakfull", limit: 8 });`, false);
+      await runAndCheckPage(
+        "p-exact-grep",
+        `const hit = await grep("handling request", { path: "services.log", structured: true, literal: true, limit: 12, includeRaw: false }); text(hit); return;`,
+        true,
+      );
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
+  test("R2 A1: clearVm graft rebinds activeCellScope slots so post-barrier bare-name calls invoke target kept helpers", async () => {
+    const dir = makeTmp("cm3-r2a1-");
+    const ks = makeKeyStore();
+    const allEntries: any[] = [];
+    let leafId: string | null = null;
+    const appendRaw = (entry: Record<string, unknown>) => {
+      const id = (entry.id as string) ?? `e-${allEntries.length + 1}`;
+      const parentId = "parentId" in entry ? (entry.parentId as string | null) : leafId;
+      const full = { ...entry, id, parentId };
+      allEntries.push(full);
+      leafId = id;
+      return full;
+    };
+    const getBranch = (fromId?: string) => {
+      const byId = new Map<string, any>();
+      for (const e of allEntries) byId.set(e.id, e);
+      const chain: any[] = [];
+      let cur = fromId ?? leafId;
+      while (cur) {
+        const node = byId.get(cur);
+        if (!node) break;
+        chain.push(node);
+        cur = node.parentId ?? null;
+      }
+      return chain.reverse();
+    };
+    appendRaw({ id: "u0", parentId: null, type: "message", message: { role: "user", content: "hi" } });
+
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier", positionalArgs: ["to", "headline", "payload"] },
+        ],
+      },
+    });
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => {
+        appendRaw({ type: "custom", customType, data });
+      },
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const ctrl = new SessionController(pi, config, { keyStore: ks });
+    let targetAnchorId = "u0";
+    const makeCtx = (): ExtensionToolContext =>
+      ({
+        cwd: dir,
+        tools: [{ name: "acm_graft", description: "barrier", parameters: { type: "object", properties: {} } }],
+        executeTool: async (name: string) => {
+          if (name === "acm_graft") {
+            return {
+              isError: false,
+              durationMs: 1,
+              result: { content: [{ type: "text", text: "staged" }], details: { targetId: targetAnchorId, preserveVm: false } },
+            };
+          }
+          return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "" }] } };
+        },
+        sessionManager: {
+          getSessionId: () => "sess-r2a1",
+          getLeafId: () => leafId,
+          getBranch,
+          getEntries: () => allEntries,
+        },
+      }) as unknown as ExtensionToolContext;
+
+    try {
+      const a0 = appendRaw({ id: "a0", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c0", name: "codemode" }] } });
+      const r0 = await ctrl.executeCodemodeCall(
+        "c0",
+        `await keep("base", () => 11); await keep("dependent", () => base() + 1); return [base(), dependent()];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r0.ok, r0.text).toBe(true);
+      expect(r0.cellExec?.value).toEqual([11, 12]);
+      const tr0 = appendRaw({ id: "tr0", type: "message", message: { role: "toolResult", toolCallId: "c0", toolName: "codemode", details: {} } });
+      targetAnchorId = tr0.id;
+      await ctrl.handleTurnEnd([tr0.id], makeCtx(), a0.id);
+
+      const aDep = appendRaw({ id: "aDep", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "cDep", name: "codemode" }] } });
+      const rDep = await ctrl.executeCodemodeCall(
+        "cDep",
+        `await keep("base", () => 99); await keep("departOnly", () => 7); return [base(), dependent(), departOnly()];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(rDep.ok, rDep.text).toBe(true);
+      expect(rDep.cellExec?.value).toEqual([99, 100, 7]);
+      const trDep = appendRaw({ id: "trDep", type: "message", message: { role: "toolResult", toolCallId: "cDep", toolName: "codemode", details: {} } });
+      await ctrl.handleTurnEnd([trDep.id], makeCtx(), aDep.id);
+
+      appendRaw({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `await acm.graft(${JSON.stringify(targetAnchorId)}, "departed", "summary"); return [base(), dependent(), typeof departOnly];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(r1.postBarrier?.ok, r1.postBarrier?.text).toBe(true);
+      expect(r1.cellExec?.value).toEqual([11, 12, "undefined"]);
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
 });

@@ -1597,6 +1597,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
                 // Skip quarantined target helper so barrier crossing still completes.
               }
             }
+            vm.evalCode("globalThis.__cm_barrier_rebind_kept();").dispose();
           }
         }
         respond(cmd.reqId, true, { marked: true, outputIndex });

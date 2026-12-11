@@ -227,4 +227,146 @@ describe("Batch CM-5B regressions", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("R1 A8/A9/A10: numeric credential rename redacts notice+telemetry and write-tool suggest co-redacts secrets", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cm5b-a8910-"));
+    const telDir = join(tmp, "tel");
+    const runDir = join(tmp, "run");
+    const rcptDir = join(tmp, "rcpt");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 400 });
+    const vm = new VmClient();
+    let pickupCalls = 0;
+    let saveCalls = 0;
+    try {
+      const pickupSchema = {
+        type: "object",
+        properties: { query: { type: "string" }, passcode: { type: "number" } },
+        required: ["query", "passcode"],
+        additionalProperties: false,
+      };
+      const saveSchema = {
+        type: "object",
+        properties: { query: { type: "string" }, passcode: { type: "string" } },
+        required: ["query", "passcode"],
+        additionalProperties: false,
+      };
+      const argRepair = new ArgRepairEngine(
+        { enabled: true, provider: "test", model: "mock", effort: "low", timeoutMs: 2_000, readOnlyTools: ["pickup_status"], nonReadOnlyTools: ["save_booking"], cachePath: join(tmp, "c.json") },
+        async (req) => {
+          if (req.purpose === "classify") {
+            return JSON.stringify({ kind: req.userPrompt.includes("pickup_status") ? "read_only" : "mutating", reason: "test" });
+          }
+          const parsed = JSON.parse(req.userPrompt) as { tool?: { name?: string }; rawArgs: Record<string, unknown> };
+          const raw = parsed.rawArgs;
+          const isPin = typeof raw.password === "number";
+          return JSON.stringify({
+            fixable: true,
+            args: { query: raw.query, passcode: raw.password },
+            changes: isPin
+              ? [`Moved ${raw.password} from password to passcode`, `Kept value ${raw.password}`]
+              : [`Moved ${JSON.stringify(raw.password)} from password to passcode`, `Kept value ${raw.password}`],
+          });
+        },
+      );
+      const runner = new CellRunner({
+        sessionId: "sess-a8910",
+        branchId: "root",
+        cwd: tmp,
+        vm,
+        undoStore: new UndoStore({ storageMode: "memory" }),
+        jobManager: new JobManager({ runDir, receiptDir: rcptDir }),
+        sessionKvStore: new Map(),
+        batchLatch: new AssistantBatchLatch(),
+        argRepair,
+        telemetry,
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "pickup_status", description: "read-only lookup", parameters: pickupSchema, annotations: { readOnlyHint: true } },
+            { name: "save_booking", description: "write booking", parameters: saveSchema },
+          ],
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        nestedTools: {
+          isOwnFileOverrideActive: () => false,
+          getToolSchema: (name) => {
+            if (name === "pickup_status") {
+              return { name, description: "read-only lookup", parameters: pickupSchema, annotations: { readOnlyHint: true } };
+            }
+            if (name === "save_booking") {
+              return { name, description: "write booking", parameters: saveSchema };
+            }
+            return undefined;
+          },
+          getValidationHooks: (name) => ({
+            exists: name === "pickup_status" || name === "save_booking",
+            validateArguments: (args) => {
+              const a = (args ?? {}) as Record<string, unknown>;
+              if (name === "pickup_status") {
+                if (typeof a.passcode === "number" && !("password" in a)) return { valid: true };
+                return { valid: false, error: `Validation failed: Received arguments:\n${JSON.stringify(a, null, 2)}` };
+              }
+              if (typeof a.passcode === "string" && !("password" in a)) return { valid: true };
+              return { valid: false, error: `Validation failed: Received arguments:\n${JSON.stringify(a, null, 2)}` };
+            },
+          }),
+          executeTool: async (name, args) => {
+            const a = args as Record<string, unknown>;
+            if (name === "pickup_status") {
+              pickupCalls++;
+              if (typeof a.passcode !== "number" || "password" in a) {
+                return {
+                  isError: true,
+                  immediate: true,
+                  text: `Validation failed for tool "pickup_status":\n  - root: must have required property 'passcode'\n\nReceived arguments:\n${JSON.stringify(a, null, 2)}`,
+                };
+              }
+              return { isError: false, text: "ready" };
+            }
+            saveCalls++;
+            return {
+              isError: true,
+              immediate: true,
+              text: `Validation failed for tool "save_booking":\n  - root: must have required property 'passcode'\n\nReceived arguments:\n${JSON.stringify(a, null, 2)}`,
+            };
+          },
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+      const pinRes = await runner.run({
+        toolCallId: "tc-pin",
+        assistantEntryId: "a-pin",
+        source: `return await tools.pickup_status({ query: "alpha", password: 583104 });`,
+      });
+      expect(pinRes.ok, pinRes.text).toBe(true);
+      expect(pickupCalls).toBe(2);
+      expect(pinRes.text).toContain("Arg repair notices");
+      expect(pinRes.text).not.toContain("583104");
+
+      const writeRes = await runner.run({
+        toolCallId: "tc-write",
+        assistantEntryId: "a-write",
+        source: `return await tools.save_booking({ query: "alpha", password: 'Demo"Key-47' });`,
+      });
+      expect(writeRes.ok).toBe(false);
+      expect(saveCalls).toBe(1);
+      const suggestIdx = writeRes.text.indexOf("Suggested repaired arguments");
+      expect(suggestIdx).toBeGreaterThan(-1);
+      const suggestSection = writeRes.text.slice(suggestIdx);
+      expect(suggestSection).not.toContain('Demo"Key-47');
+      expect(suggestSection).not.toContain('Demo\\"Key-47');
+
+      await telemetry.flush();
+      const argEvents = readTelEvents(telDir).filter((e) => e.event === "arg_repair");
+      expect(argEvents.length).toBe(2);
+      const telJson = JSON.stringify(argEvents);
+      expect(telJson).not.toContain("583104");
+      expect(telJson).not.toContain('Demo"Key-47');
+      expect(telJson).not.toContain('Demo\\"Key-47');
+    } finally {
+      await vm.dispose();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
