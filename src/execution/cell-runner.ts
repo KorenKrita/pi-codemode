@@ -1929,18 +1929,30 @@ export class CellRunner {
             const useMap = typeof toolArgs === "string" || extraOpts !== undefined;
             return runBarrierControl(barrierKey, barrierCallArgs, boundAdapter, useMap ? undefined : toolArgs, callMeta);
           }
-          const outcome = await runNestedToolAtCall(toolName, "tool", toolArgs, undefined, extraOpts);
-          if (
-            toolName === "bash" &&
-            toolArgs &&
-            typeof toolArgs === "object" &&
-            (toolArgs as Record<string, unknown>).quiet === true
-          ) {
+          const toolSeg = currentSegment();
+          const isPreBashTool = toolName === "bash" && toolSeg === "pre";
+          if (isPreBashTool) activePreShellCalls++;
+          let outcome: NestedToolOutcome;
+          try {
+            outcome = await runNestedToolAtCall(toolName, "tool", toolArgs, undefined, extraOpts);
+          } finally {
+            if (isPreBashTool) activePreShellCalls--;
+          }
+          if (toolName === "bash") {
             const sc = outcome.structuredContent;
             const det = outcome.details;
             const jid =
               typeof sc?.jobId === "string" ? sc.jobId : typeof det?.jobId === "string" ? det.jobId : undefined;
-            if (jid) markQuietJob(jid);
+            if (jid && !launchedJobIds.includes(jid)) launchedJobIds.push(jid);
+            if (jid && toolSeg === "post") recordPostBarrierJob(jid);
+            if (
+              jid &&
+              toolArgs &&
+              typeof toolArgs === "object" &&
+              (toolArgs as Record<string, unknown>).quiet === true
+            ) {
+              markQuietJob(jid);
+            }
           }
           return unwrapToolOutcome(outcome);
         }

@@ -1436,14 +1436,20 @@ describe("generic kind: barrier tool adapter", () => {
         "c1",
         {
           code: `
-            const pre = await $("sleep 5").background({ wake: false });
-            text("PRE_JOB=" + pre.jobId);
-            await acm.graft("root", "switch branch");
-            const postCtrl = await $("echo POST_LIVE && sleep 5").background({ wake: false });
-            const postWake = await $("sleep 0.35 && echo POST_HOT_WAKE").background({ wake: true });
-            const postFastWake = await $("echo POST_FAST_WAKE").background({ wake: true });
-            await sleep(120);
-            return { postCtrlId: postCtrl.jobId, postWakeId: postWake.jobId, postFastWakeId: postFastWake.jobId };
+            return await (async () => {
+              const pre = await $("sleep 5").background({ wake: false });
+              text("PRE_JOB=" + pre.jobId);
+              const preSpanP = $("echo PRE_SPAN && sleep 5").waitFor(300).then((r) => r);
+              await sleep(40);
+              await acm.graft("root", "switch branch");
+              const postRaw = await tools.bash({ command: "echo POST_RAW && sleep 5", mode: "job", waitForMs: 50 });
+              const preSpan = await preSpanP;
+              const postCtrl = await $("echo POST_LIVE && sleep 5").background({ wake: false });
+              const postWake = await $("sleep 0.35 && echo POST_HOT_WAKE").background({ wake: true });
+              const postFastWake = await $("echo POST_FAST_WAKE").background({ wake: true });
+              await sleep(120);
+              return { preSpanId: preSpan.jobId, postRawId: postRaw.jobId, postCtrlId: postCtrl.jobId, postWakeId: postWake.jobId, postFastWakeId: postFastWake.jobId };
+            })();
           `,
         },
         undefined,
@@ -1456,6 +1462,8 @@ describe("generic kind: barrier tool adapter", () => {
       expect(preMatch).not.toBeNull();
       const postText = r1.details.postBarrier.text as string;
       const postIds = JSON.parse(postText.split("\n\nEffect ledger:")[0]!) as {
+        preSpanId: string;
+        postRawId: string;
         postCtrlId: string;
         postWakeId: string;
         postFastWakeId: string;
@@ -1485,12 +1493,19 @@ describe("generic kind: barrier tool adapter", () => {
             const preSnap = await job(${JSON.stringify(ids.preId)}).status();
             let preTailErr = "";
             try { await job(${JSON.stringify(ids.preId)}).tail(); } catch (e) { preTailErr = e.message; }
+            let preSpanTailErr = "";
+            try { await job(${JSON.stringify(ids.preSpanId)}).tail(); } catch (e) { preSpanTailErr = e.message; }
+            const postRawTail = await job(${JSON.stringify(ids.postRawId)}).tail();
+            const postRawKill = await job(${JSON.stringify(ids.postRawId)}).kill();
             const postSnap = await job(${JSON.stringify(ids.postCtrlId)}).status();
             const postTail = await job(${JSON.stringify(ids.postCtrlId)}).tail();
             const postKill = await job(${JSON.stringify(ids.postCtrlId)}).kill();
             return {
               preSummary: preSnap.commandSummary,
               preTailErr,
+              preSpanTailErr,
+              postRawTail,
+              postRawKilled: postRawKill.killed,
               postSummary: postSnap.commandSummary,
               postReachable: postSnap.reachable,
               postTail,
@@ -1506,6 +1521,9 @@ describe("generic kind: barrier tool adapter", () => {
       const parsed2 = JSON.parse(r2.content[0].text.split("\n\nEffect ledger:")[0]);
       expect(parsed2.preSummary).toBe("Shell command");
       expect(parsed2.preTailErr).toContain("another branch");
+      expect(parsed2.preSpanTailErr).toContain("another branch");
+      expect(parsed2.postRawTail).toContain("POST_RAW");
+      expect(parsed2.postRawKilled).toBe(true);
       expect(parsed2.postSummary).toContain("POST_LIVE");
       expect(parsed2.postReachable).toBe(true);
       expect(parsed2.postTail).toContain("POST_LIVE");
@@ -1526,8 +1544,9 @@ describe("generic kind: barrier tool adapter", () => {
       expect(exitPath).not.toBeNull();
       expect(JSON.parse(readFileSync(exitPath!, "utf8")).ownerBranchId).toBe("pb1");
 
-      // Clean up pre-barrier job on its departed branch
+      // Clean up pre-barrier jobs on departed branch
       await hot.controller.getJobManager().kill(ids.preId, "a1").catch(() => {});
+      await hot.controller.getJobManager().kill(ids.preSpanId, "a1").catch(() => {});
     } finally {
       await hot.controller.shutdown();
     }
