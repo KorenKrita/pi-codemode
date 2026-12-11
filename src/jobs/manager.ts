@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -8,10 +8,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
   checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
-  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, validateKillAfterMs,
-  writeReceipt,
+  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
+  tryClaimWakeupMarker, validateKillAfterMs, writeReceipt, writeWakeupMarkerAtomic,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
-  type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions,
+  type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions, type WakeupMarkerReason,
 } from "./protocol.ts";
 
 function summarizeCommand(command: string): string {
@@ -909,10 +909,46 @@ export class JobManager {
     return this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds);
   }
 
-  isWakeupConsumed(jobId: string): boolean {
+  readWakeupState(jobId: string): WakeupMarkerReason | "absent" | "unknown" {
     const existing = this.jobs.get(jobId);
     const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
-    return existsSync(join(receiptDir, "wakeup.done"));
+    return readWakeupMarkerReason(join(receiptDir, "wakeup.done"));
+  }
+
+  isWakeupConsumed(jobId: string): boolean {
+    const state = this.readWakeupState(jobId);
+    return state === "delivered" || state === "suppressed" || state === "unknown";
+  }
+
+  private resolveWakeupMarkerIfOwned(
+    jobId: string,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): string | null {
+    const existing = this.jobs.get(jobId);
+    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
+    if (!existsSync(receiptDir)) return null;
+    if (branchId !== undefined) {
+      const ownerBranchId =
+        existing?.ownerBranchId ??
+        readReceipt<ExitReceipt>(join(receiptDir, "exit.json"), jobId)?.ownerBranchId ??
+        readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId)?.ownerBranchId;
+      if (ownerBranchId !== undefined && !this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds)) {
+        return null;
+      }
+    }
+    return join(receiptDir, "wakeup.done");
+  }
+
+  tryClaimWakeup(
+    jobId: string,
+    reason: "delivered" | "hot_pending" | "suppressed",
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): boolean {
+    const markerPath = this.resolveWakeupMarkerIfOwned(jobId, branchId, branchAncestorIds);
+    if (!markerPath) return false;
+    return tryClaimWakeupMarker(markerPath, reason);
   }
 
   markWakeupConsumed(
@@ -921,25 +957,14 @@ export class JobManager {
     branchId?: string,
     branchAncestorIds?: ReadonlySet<string>,
   ): void {
-    const existing = this.jobs.get(jobId);
-    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
-    if (!existsSync(receiptDir)) return;
-    if (branchId !== undefined) {
-      const ownerBranchId =
-        existing?.ownerBranchId ??
-        readReceipt<ExitReceipt>(join(receiptDir, "exit.json"), jobId)?.ownerBranchId ??
-        readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId)?.ownerBranchId;
-      if (ownerBranchId !== undefined && !this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds)) {
-        return;
-      }
-    }
-    try {
-      writeFileSync(join(receiptDir, "wakeup.done"), JSON.stringify({ reason, at: Date.now() }) + "\n", {
-        mode: 0o600,
-        flag: "wx",
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+    const markerPath = this.resolveWakeupMarkerIfOwned(jobId, branchId, branchAncestorIds);
+    if (!markerPath) return;
+    if (tryClaimWakeupMarker(markerPath, reason)) return;
+    const current = readWakeupMarkerReason(markerPath);
+    if (current === "cold_dispatched" || current === "hot_pending") {
+      try {
+        writeWakeupMarkerAtomic(markerPath, reason);
+      } catch {
         // Best-effort persistence; never break control flow if directory is gone.
       }
     }

@@ -10,6 +10,7 @@ import {
   parseColdWakeEnvelope,
   resolveCodemodeConfig,
   T3_MCP_TOOL_WRAPPER_PREFIX,
+  tryClaimWakeupMarker,
 } from "../src/index.ts";
 
 async function createMockT3Cli(
@@ -85,7 +86,7 @@ async function waitForLogLines(
   }
 }
 
-function createHarness(cwd: string, initialBranch = "branch-1") {
+function createHarness(cwd: string, initialBranch = "branch-1", opts: { isIdle?: () => boolean } = {}) {
   const tools = new Map<string, ToolDefinition>();
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   const sentMessages: Array<{ msg: any; opts: any }> = [];
@@ -121,6 +122,7 @@ function createHarness(cwd: string, initialBranch = "branch-1") {
 
   const makeCtx = () => ({
     cwd,
+    ...(opts.isIdle ? { isIdle: opts.isIdle } : {}),
     sessionManager: {
       getSessionId: () => "sess-cold-wake",
       getLeafId: () => leafId,
@@ -540,7 +542,7 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       expect(harness.sentMessages[0]!.msg.customType).toBe("pi-codemode:job-done");
       expect(harness.sentMessages[0]!.msg.content).toContain("FROM_COLD_WAKE_LOCAL_LOG");
       expect(harness.sentMessages[0]!.msg.details).toEqual({ jobId, coldWake: true });
-      expect(harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+      expect(harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
 
       // Duplicate delivery in same process -> silently handled, no second sendMessage
       expect(await runInput({ text: envelopeText, source: "rpc" })).toEqual({ action: "handled" });
@@ -610,6 +612,337 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       expect(await defaultInput({ text: envelopeText, source: "rpc" })).toEqual({ action: "continue" });
       expect(defaultHarness.sentMessages.length).toBe(0);
       await defaultCtrl.shutdown();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("busy Pi delivers coldWake job via in-process hot steer and suppresses T3 CLI cold-wake without starting keepalive", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-hot-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, ".run"),
+          t3KeepAliveMs: 80,
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+
+      let idle = false;
+      const harness = createHarness(dir, "branch-1", { isIdle: () => idle });
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller } = ext(harness.pi) as { controller: any };
+      const ctx = harness.makeCtx();
+      for (const fn of harness.handlers.get("session_start") ?? []) {
+        await fn({ reason: "new" }, ctx);
+      }
+      for (const fn of harness.handlers.get("agent_start") ?? []) {
+        await fn({ type: "agent_start" }, ctx);
+      }
+      try {
+        const codemodeTool = harness.tools.get("codemode")!;
+        const res = await codemodeTool.execute(
+          "call-hot-1",
+          {
+            code: `const h = await $("sleep 0.12 && echo HOT_STEER_OUTPUT").background({ wake: true }); return { jobId: h.jobId, detached: h.detached };`,
+          },
+          undefined,
+          undefined,
+          ctx as any,
+        );
+        const match = /"jobId":\s*"([a-f0-9]+)"/.exec((res.content[0] as { text: string }).text);
+        expect(match).not.toBeNull();
+        const jobId = match![1]!;
+        expect(controller.keepAliveTimer).toBeNull();
+
+        const deadline = Date.now() + 3000;
+        while (harness.sentMessages.length === 0 && Date.now() < deadline) {
+          await Bun.sleep(20);
+        }
+        expect(harness.sentMessages.length).toBe(1);
+        expect(harness.sentMessages[0]!.msg.customType).toBe("pi-codemode:job-done");
+        expect(harness.sentMessages[0]!.msg.content).toContain("HOT_STEER_OUTPUT");
+        expect(harness.sentMessages[0]!.msg.details).toEqual({ jobId });
+        expect(harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(controller.getJobManager().readWakeupState(jobId)).toBe("delivered");
+
+        // Wait past supervisor grace window and confirm ZERO T3 CLI calls were made.
+        await Bun.sleep(450);
+        const cliCalls = await waitForLogLines(logPath, 1, 100);
+        expect(cliCalls.length).toBe(0);
+
+        // Even if a stale RPC envelope somehow arrives later, it is silently swallowed (zero double delivery).
+        const lateEnvelope = formatColdWakeEnvelope({
+          jobId,
+          exitCode: 0,
+          signal: null,
+          killedBy: null,
+          elapsedMs: 120,
+        });
+        const inputHandler = (harness.handlers.get("input") ?? [])[0]!;
+        expect(await inputHandler({ text: lateEnvelope, source: "rpc" }, harness.makeCtx())).toEqual({
+          action: "handled",
+        });
+        expect(harness.sentMessages.length).toBe(1);
+
+        // Now settle to idle and launch a second cold-wake job: must yield to supervisor cold-wake.
+        idle = true;
+        for (const fn of harness.handlers.get("agent_settled") ?? []) {
+          await fn({ type: "agent_settled" }, harness.makeCtx());
+        }
+        const resIdle = await codemodeTool.execute(
+          "call-idle-2",
+          {
+            code: `const h = await $("sleep 0.12 && echo IDLE_COLD_OUTPUT").background({ wake: true }); return { jobId: h.jobId };`,
+          },
+          undefined,
+          undefined,
+          harness.makeCtx() as any,
+        );
+        const idleJobId = /"jobId":\s*"([a-f0-9]+)"/.exec((resIdle.content[0] as { text: string }).text)![1]!;
+        const idleCalls = await waitForLogLines(logPath, 3, 5000);
+        expect(idleCalls.length).toBe(3);
+        expect(idleCalls[2]!.args.at(-2)).toContain(`[pi-codemode:job-done] job=${idleJobId}`);
+        expect(harness.sentMessages.length).toBe(1);
+        expect(controller.getJobManager().readWakeupState(idleJobId)).toBe("cold_dispatched");
+        expect(controller.getJobManager().isWakeupConsumed(idleJobId)).toBe(false);
+
+        // Deliver the cold-wake RPC envelope -> upgrades cold_dispatched to delivered with steer.
+        expect(await inputHandler({ text: idleCalls[2]!.args.at(-2)!, source: "rpc" }, harness.makeCtx())).toEqual({
+          action: "handled",
+        });
+        expect(harness.sentMessages.length).toBe(2);
+        expect(harness.sentMessages[1]!.msg.content).toContain("IDLE_COLD_OUTPUT");
+        expect(harness.sentMessages[1]!.msg.details).toEqual({ jobId: idleJobId, coldWake: true });
+        expect(harness.sentMessages[1]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(controller.getJobManager().readWakeupState(idleJobId)).toBe("delivered");
+      } finally {
+        await controller.shutdown();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("coldWake job finishing mid-cell claims hot_pending to suppress cold-wake, then delivers once on cell exit or cancels if observed", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-cell-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, ".run"),
+          t3KeepAliveMs: 80,
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+
+      const harness = createHarness(dir, "branch-1", { isIdle: () => false });
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller } = ext(harness.pi) as { controller: any };
+      const ctx = harness.makeCtx();
+      for (const fn of harness.handlers.get("session_start") ?? []) {
+        await fn({ reason: "new" }, ctx);
+      }
+      for (const fn of harness.handlers.get("agent_start") ?? []) {
+        await fn({ type: "agent_start" }, ctx);
+      }
+      try {
+        const codemodeTool = harness.tools.get("codemode")!;
+
+        // Case 1: Job finishes while cell is still busy doing other work (longer than supervisor grace window).
+        const res1 = await codemodeTool.execute(
+          "call-mid-1",
+          {
+            code: `const h = await $("sleep 0.05 && echo MID_CELL_DONE").background({ wake: true }); await sleep(420); return { jobId: h.jobId };`,
+          },
+          undefined,
+          undefined,
+          ctx as any,
+        );
+        const jobId1 = /"jobId":\s*"([a-f0-9]+)"/.exec((res1.content[0] as { text: string }).text)![1]!;
+        expect(harness.sentMessages.length).toBe(1);
+        expect(harness.sentMessages[0]!.msg.content).toContain("MID_CELL_DONE");
+        expect(harness.sentMessages[0]!.msg.details).toEqual({ jobId: jobId1 });
+        expect(harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(controller.getJobManager().readWakeupState(jobId1)).toBe("delivered");
+
+        // Case 2: Job finishes mid-cell AND the same cell observes it via waitFor -> upgraded to suppressed, zero wakeups.
+        const res2 = await codemodeTool.execute(
+          "call-mid-2",
+          {
+            code: `const h = await $("sleep 0.05 && echo MID_CELL_OBSERVED").background({ wake: true }); await sleep(220); const r = await h.waitFor(1000); return { jobId: h.jobId, outcome: r.outcome };`,
+          },
+          undefined,
+          undefined,
+          ctx as any,
+        );
+        const jobId2 = /"jobId":\s*"([a-f0-9]+)"/.exec((res2.content[0] as { text: string }).text)![1]!;
+        expect(controller.getJobManager().readWakeupState(jobId2)).toBe("suppressed");
+        await Bun.sleep(350);
+        expect(harness.sentMessages.length).toBe(1);
+        const cliCalls = await waitForLogLines(logPath, 1, 100);
+        expect(cliCalls.length).toBe(0);
+      } finally {
+        await controller.shutdown();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("strict mutual exclusion: when supervisor wins cold_dispatched first, busy Pi hot watcher yields and RPC input delivers exactly once; sibling branch never claims owner wakeup", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-mutex-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, ".run"),
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+
+      const harness = createHarness(dir, "branch-1", { isIdle: () => false });
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const { controller } = ext(harness.pi) as { controller: any };
+      const ctx = harness.makeCtx();
+      for (const fn of harness.handlers.get("session_start") ?? []) {
+        await fn({ reason: "new" }, ctx);
+      }
+      for (const fn of harness.handlers.get("agent_start") ?? []) {
+        await fn({ type: "agent_start" }, ctx);
+      }
+      try {
+        const codemodeTool = harness.tools.get("codemode")!;
+        // 1) Simulate supervisor winning the atomic cold_dispatched lock before hot watcher sees exit.
+        const res = await codemodeTool.execute(
+          "call-mutex-1",
+          {
+            code: `const h = await $("sleep 0.15 && echo MUTEX_ONCE").background({ wake: true }); return { jobId: h.jobId };`,
+          },
+          undefined,
+          undefined,
+          ctx as any,
+        );
+        const jobId = /"jobId":\s*"([a-f0-9]+)"/.exec((res.content[0] as { text: string }).text)![1]!;
+        const markerPath = join(controller.getJobManager().receiptDir, jobId, "wakeup.done");
+        expect(tryClaimWakeupMarker(markerPath, "cold_dispatched")).toBe(true);
+
+        // Wait for job to exit; hot watcher must see EEXIST and emit ZERO hot messages.
+        await controller.getJobManager().waitFor(jobId, 3000, undefined, "branch-1");
+        await Bun.sleep(250);
+        expect(harness.sentMessages.length).toBe(0);
+        expect(controller.getJobManager().readWakeupState(jobId)).toBe("cold_dispatched");
+
+        // Now deliver the cold-wake RPC envelope -> delivers exactly once with steer.
+        const inputHandler = (harness.handlers.get("input") ?? [])[0]!;
+        const envelope = formatColdWakeEnvelope({
+          jobId,
+          exitCode: 0,
+          signal: null,
+          killedBy: null,
+          elapsedMs: 150,
+        });
+        expect(await inputHandler({ text: envelope, source: "rpc" }, harness.makeCtx())).toEqual({
+          action: "handled",
+        });
+        expect(harness.sentMessages.length).toBe(1);
+        expect(harness.sentMessages[0]!.msg.content).toContain("MUTEX_ONCE");
+        expect(harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(controller.getJobManager().readWakeupState(jobId)).toBe("delivered");
+
+        // 2) Sibling branch busy while owner branch's coldWake job finishes: sibling must NOT claim wakeup.done.
+        const resSib = await codemodeTool.execute(
+          "call-sib-1",
+          {
+            code: `const h = await $("sleep 0.18 && echo SIBLING_SAFE").background({ wake: true }); return { jobId: h.jobId };`,
+          },
+          undefined,
+          undefined,
+          ctx as any,
+        );
+        const sibJobId = /"jobId":\s*"([a-f0-9]+)"/.exec((resSib.content[0] as { text: string }).text)![1]!;
+        harness.setBranch("other-branch", [{ id: "other-branch", type: "message", message: { role: "user", content: [] } }]);
+        controller.syncSessionMeta(harness.makeCtx());
+
+        // Supervisor should deliver cold-wake (and write cold_dispatched), NOT hot-delivered by sibling branch.
+        const sibCalls = await waitForLogLines(logPath, 3, 5000);
+        expect(sibCalls.length).toBe(3);
+        expect(sibCalls[2]!.args.at(-2)).toContain(`[pi-codemode:job-done] job=${sibJobId}`);
+        expect(harness.sentMessages.length).toBe(1);
+        expect(controller.getJobManager().readWakeupState(sibJobId)).toBe("cold_dispatched");
+      } finally {
+        await controller.shutdown();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("supervisor skips hot-wake grace wait immediately when hostPid is no longer alive", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-dead-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const mgr = new JobManager({ runDir: join(dir, "r"), receiptDir: join(dir, "j") });
+      // Spawn and await a short-lived process to obtain a guaranteed-dead PID.
+      const deadProc = Bun.spawn(["/bin/sh", "-c", "exit 0"]);
+      const deadPid = deadProc.pid;
+      await deadProc.exited;
+
+      const t0 = performance.now();
+      await mgr.launch({
+        command: "echo dead-host",
+        cwd: dir,
+        branchId: "b1",
+        waitForMs: 0,
+        survive: true,
+        coldWake: {
+          threadId: "mcp:test-thread-1",
+          t3BinPath: binPath,
+          homeDir: dir,
+          hostPid: deadPid,
+          hotWakeGraceMs: 5_000,
+        },
+      });
+      const calls = await waitForLogLines(logPath, 3, 4000);
+      const elapsed = performance.now() - t0;
+      expect(calls.length).toBe(3);
+      // Must finish well under the 5_000ms grace period since hostPid is dead.
+      expect(elapsed).toBeLessThan(3_000);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

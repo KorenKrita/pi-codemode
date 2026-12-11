@@ -2717,7 +2717,7 @@ export class CellRunner {
             const coldWakeActive = sc.coldWake === true;
             if (cfg.backgroundWake && pending) {
               if (coldWakeActive) this.deps.onJobRegisteredColdWake?.(jobId);
-              else this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
+              this.deps.onJobWatchForWakeup?.(jobId, cfg.quiet ? { quiet: true } : undefined);
             } else {
               this.deps.onJobCancelWakeup?.(jobId);
             }

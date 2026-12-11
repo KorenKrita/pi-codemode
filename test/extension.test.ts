@@ -371,7 +371,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(settled.ok, settled.text).toBe(true);
       await mock.emitEvent("agent_settled", {}, mock.makeCtx());
       expect(mock.sentMessages).toHaveLength(1);
-      expect(mock.sentMessages[0]).toMatchObject({msg:{customType:"pi-codemode:job-done",details:{jobId:ids.notify}},opts:{triggerTurn:true,deliverAs:"followUp"}});
+      expect(mock.sentMessages[0]).toMatchObject({msg:{customType:"pi-codemode:job-done",details:{jobId:ids.notify}},opts:{triggerTurn:true,deliverAs:"steer"}});
       expect(mock.sentMessages[0]!.msg.content).toContain("exit_code=7");
     } finally {
       await controller.shutdown();

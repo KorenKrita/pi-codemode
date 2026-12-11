@@ -134,6 +134,8 @@ export interface PendingWakeupNotice {
   text: string;
   sessionId?: string;
   ownerBranchId?: string;
+  coldWake?: boolean;
+  hotClaimed?: boolean;
 }
 
 function sanitizeSessionSegment(sessionId: string): string {
@@ -254,6 +256,8 @@ export class SessionController {
   private shutdownAbort = new AbortController();
   private sessionWakeupAbort = new AbortController();
   private disposed = false;
+  private agentRunActive = false;
+  private hostIsIdle: (() => boolean) | null = null;
   private activeCodemodeCallId: string | null = null;
   private activeJobLaunchListener: ((jobId: string) => void) | null = null;
   private currentActiveKeepMap: Map<string, ActiveKeepHelper> | null = null;
@@ -347,6 +351,31 @@ export class SessionController {
 
   touchActivity(): void {
     this.lastActivityAt = Date.now();
+  }
+
+  private captureHostIdle(ctx?: ExtensionContext): void {
+    const candidate = (ctx as { isIdle?: unknown } | undefined)?.isIdle;
+    if (typeof candidate === "function") {
+      this.hostIsIdle = candidate as () => boolean;
+    }
+  }
+
+  isAgentBusy(): boolean {
+    if (this.activeCodemodeCallId !== null) return true;
+    if (this.hostIsIdle !== null) {
+      try {
+        return !this.hostIsIdle();
+      } catch {
+        // Fall back to lifecycle flag when host callback fails.
+      }
+    }
+    return this.agentRunActive;
+  }
+
+  handleAgentStart(ctx?: ExtensionContext): void {
+    this.agentRunActive = true;
+    this.captureHostIdle(ctx);
+    this.touchActivity();
   }
 
   private stopKeepAliveTimer(): void {
@@ -539,8 +568,6 @@ export class SessionController {
     const watchedAncestors = new Set<string>(opts?.ownerAncestors ?? this.getBranchAncestorIds());
     if (
       !this.disposed &&
-      !this.coldWakeJobs.has(jobId) &&
-      !this.jobManager.isColdWakeJob(jobId) &&
       !this.suppressedWakeupJobs.has(jobId) &&
       !this.jobManager.isWakeupConsumed(jobId)
     ) {
@@ -553,8 +580,6 @@ export class SessionController {
     }
     if (
       this.disposed ||
-      this.coldWakeJobs.has(jobId) ||
-      this.jobManager.isColdWakeJob(jobId) ||
       this.watchedWakeupJobs.has(jobId) ||
       this.suppressedWakeupJobs.has(jobId) ||
       this.shutdownAbort.signal.aborted
@@ -594,6 +619,51 @@ export class SessionController {
                   exitCode !== undefined && exitCode !== null ? `, exit_code=${exitCode}` : ""
                 }).${res.tail ? `\n${res.tail.slice(-500)}` : ""}`;
             const summary = rawSummary.endsWith("\n") ? rawSummary : `${rawSummary}\n`;
+            const isColdWake = this.coldWakeJobs.has(jobId) || watchedJobManager.isColdWakeJob(jobId);
+            if (isColdWake) {
+              const killedBy = res.receipt?.killedBy ?? null;
+              if (
+                this.sessionId !== watchedSessionId ||
+                this.suppressedWakeupJobs.has(jobId) ||
+                (killedBy !== null && killedBy !== "timeout")
+              ) {
+                this.registeredWakeupJobs.delete(jobId);
+                return;
+              }
+              if (!this.isAgentBusy()) {
+                // Idle Pi yields to supervisor T3 cold-wake so T3 initiates a fresh turn cleanly.
+                this.registeredWakeupJobs.delete(jobId);
+                return;
+              }
+              const currentAncestors = this.getBranchAncestorIds();
+              if (!currentAncestors.has(watchedBranchId)) {
+                // Never claim wakeup.done from a non-owner sibling branch.
+                return;
+              }
+              if (this.activeCodemodeCallId !== null) {
+                if (!watchedJobManager.tryClaimWakeup(jobId, "hot_pending", this.branchId, currentAncestors)) {
+                  this.registeredWakeupJobs.delete(jobId);
+                  return;
+                }
+                this.enqueueJobWakeup({
+                  jobId,
+                  text: summary,
+                  sessionId: watchedSessionId,
+                  ownerBranchId: watchedBranchId,
+                  coldWake: true,
+                  hotClaimed: true,
+                });
+                return;
+              }
+              this.enqueueJobWakeup({
+                jobId,
+                text: summary,
+                sessionId: watchedSessionId,
+                ownerBranchId: watchedBranchId,
+                coldWake: true,
+              });
+              return;
+            }
             this.enqueueJobWakeup({
               jobId,
               text: summary,
@@ -665,10 +735,11 @@ export class SessionController {
     if (!envelope) return { action: "continue" };
     this.syncSessionMeta(ctx);
     const { jobId } = envelope;
+    const wakeupState = this.jobManager.readWakeupState(jobId);
     if (
       this.suppressedWakeupJobs.has(jobId) ||
       this.deliveredColdWakeJobs.has(jobId) ||
-      this.jobManager.isWakeupConsumed(jobId)
+      (wakeupState !== "absent" && wakeupState !== "cold_dispatched")
     ) {
       return { action: "handled" };
     }
@@ -701,7 +772,7 @@ export class SessionController {
         display: true,
         details: { jobId, coldWake: true },
       },
-      { triggerTurn: true, deliverAs: "followUp" },
+      { triggerTurn: true, deliverAs: "steer" },
     );
     this.telemetry.record(
       { event: "runtime_lifecycle", kind: "job_wakeup_delivered", detail: "cold_wake=1" },
@@ -738,6 +809,7 @@ export class SessionController {
     const ancestors = this.getBranchAncestorIds();
     const deferred: PendingWakeupNotice[] = [];
     let delivered = 0;
+    let hotSteerDelivered = 0;
     for (const notice of batch) {
       if (notice.sessionId !== undefined && notice.sessionId !== this.sessionId) continue;
       if (this.suppressedWakeupJobs.has(notice.jobId) || this.jobManager.isWakeupConsumed(notice.jobId)) {
@@ -748,8 +820,21 @@ export class SessionController {
         deferred.push(notice);
         continue;
       }
+      if (notice.coldWake && !notice.hotClaimed) {
+        if (!this.isAgentBusy()) {
+          // Became idle before claiming: yield to supervisor cold-wake.
+          this.registeredWakeupJobs.delete(notice.jobId);
+          continue;
+        }
+        if (!this.jobManager.tryClaimWakeup(notice.jobId, "delivered", this.branchId, ancestors)) {
+          // Supervisor (cold_dispatched) or cancel (suppressed) already won the atomic claim.
+          this.registeredWakeupJobs.delete(notice.jobId);
+          continue;
+        }
+      } else {
+        this.jobManager.markWakeupConsumed(notice.jobId, "delivered", this.branchId, ancestors);
+      }
       this.registeredWakeupJobs.delete(notice.jobId);
-      this.jobManager.markWakeupConsumed(notice.jobId, "delivered", this.branchId, ancestors);
       this.pi.sendMessage(
         {
           customType: "pi-codemode:job-done",
@@ -757,16 +842,21 @@ export class SessionController {
           display: true,
           details: { jobId: notice.jobId },
         },
-        { triggerTurn: true, deliverAs: "followUp" },
+        { triggerTurn: true, deliverAs: "steer" },
       );
       delivered++;
+      if (notice.coldWake) hotSteerDelivered++;
     }
     if (deferred.length > 0) {
       this.pendingWakeups.push(...deferred);
     }
     if (delivered > 0) {
       this.telemetry.record(
-        { event: "runtime_lifecycle", kind: "job_wakeup_delivered", detail: `count=${delivered}` },
+        {
+          event: "runtime_lifecycle",
+          kind: "job_wakeup_delivered",
+          detail: hotSteerDelivered > 0 ? `count=${delivered},hot_steer=${hotSteerDelivered}` : `count=${delivered}`,
+        },
         this.buildTelemetryContext(),
       );
     }
@@ -825,6 +915,7 @@ export class SessionController {
       getEntries?: () => RawBranchEntry[];
     };
     this.sessionManagerRef = sm;
+    this.captureHostIdle(ctx);
     const mr = (ctx as { modelRegistry?: ModelHelperRegistry } | undefined)?.modelRegistry;
     if (mr) {
       this.modelRegistryRef = mr;
@@ -2530,7 +2621,9 @@ export class SessionController {
     }
   }
 
-  async handleAgentSettled(): Promise<void> {
+  async handleAgentSettled(ctx?: ExtensionContext): Promise<void> {
+    this.agentRunActive = false;
+    this.captureHostIdle(ctx);
     // An interrupted run may settle without emitting turn_end for every batch.
     this.batchLatch.pruneExcept();
     this.refreshBranchFromSessionManager();
@@ -2877,6 +2970,8 @@ export class SessionController {
     this.stopKeepAliveTimer();
     await this.flushPendingBarrierCheckpoints(true).catch(() => {});
     this.disposed = true;
+    this.agentRunActive = false;
+    this.hostIsIdle = null;
     this.barrierHasPostState = false;
     this.staleTracker.clear();
     this.shutdownAbort.abort();

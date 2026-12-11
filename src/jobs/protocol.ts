@@ -36,6 +36,63 @@ export interface ColdWakeConfig {
   t3BinPath: string;
   homeDir: string;
   t3HomeDir?: string;
+  /** PID of the launching Pi host process, used to yield briefly for hot steer when alive. */
+  hostPid?: number;
+  /** Maximum ms supervisor waits for an alive host to atomically claim wakeup.done (default 200ms). */
+  hotWakeGraceMs?: number;
+}
+
+export const DEFAULT_HOT_WAKE_GRACE_MS = 200;
+
+export type WakeupMarkerReason = "delivered" | "suppressed" | "cold_dispatched" | "hot_pending";
+
+const WAKEUP_MARKER_REASONS = new Set<WakeupMarkerReason>([
+  "delivered",
+  "suppressed",
+  "cold_dispatched",
+  "hot_pending",
+]);
+
+export function readWakeupMarkerReason(markerPath: string): WakeupMarkerReason | "absent" | "unknown" {
+  let raw: string;
+  try {
+    raw = readFileSync(markerPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    return "unknown";
+  }
+  try {
+    const parsed = JSON.parse(raw) as { reason?: unknown };
+    if (typeof parsed?.reason === "string" && WAKEUP_MARKER_REASONS.has(parsed.reason as WakeupMarkerReason)) {
+      return parsed.reason as WakeupMarkerReason;
+    }
+  } catch {
+    // Unparseable marker fails closed as unknown/consumed.
+  }
+  return "unknown";
+}
+
+export function tryClaimWakeupMarker(markerPath: string, reason: WakeupMarkerReason): boolean {
+  try {
+    writeFileSync(markerPath, JSON.stringify({ reason, at: Date.now() }) + "\n", {
+      mode: 0o600,
+      flag: "wx",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function writeWakeupMarkerAtomic(markerPath: string, reason: WakeupMarkerReason): void {
+  const temp = `${markerPath}.${randomUUID()}.tmp`;
+  writeFileSync(temp, JSON.stringify({ reason, at: Date.now() }) + "\n", { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(temp, markerPath);
+  } catch (error) {
+    try { unlinkSync(temp); } catch {}
+    throw error;
+  }
 }
 
 export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {

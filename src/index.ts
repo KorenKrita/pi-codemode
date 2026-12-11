@@ -148,8 +148,12 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       });
     });
 
-    pi.on("agent_settled", async () => {
-      await controller.handleAgentSettled();
+    pi.on("agent_start", (_event, ctx) => {
+      controller.handleAgentStart(ctx);
+    });
+
+    pi.on("agent_settled", async (_event, ctx) => {
+      await controller.handleAgentSettled(ctx);
     });
 
     pi.on("session_start", async (event, ctx) => {

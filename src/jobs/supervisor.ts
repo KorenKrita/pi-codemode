@@ -5,8 +5,9 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  checkSurviveSupport, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES,
-  readJsonLines, resolveControlEndpoint, sliceTail, validateKillAfterMs, writeReceipt,
+  checkSurviveSupport, DEFAULT_HOT_WAKE_GRACE_MS, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES,
+  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, tryClaimWakeupMarker,
+  validateKillAfterMs, writeReceipt,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
   type JobMetadata, type KillReason, type ParentMessage, type Policy, type SupervisorInit, type SupervisorMessage,
 } from "./protocol.ts";
@@ -29,7 +30,40 @@ function execFileAsync(
   });
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitForHotWakeGrace(coldWake: ColdWakeConfig, wakeupMarkerPath: string): Promise<boolean> {
+  if (coldWake.hostPid === undefined) return false;
+  const graceMs =
+    typeof coldWake.hotWakeGraceMs === "number" && Number.isFinite(coldWake.hotWakeGraceMs)
+      ? Math.max(0, Math.trunc(coldWake.hotWakeGraceMs))
+      : DEFAULT_HOT_WAKE_GRACE_MS;
+  if (graceMs === 0) return existsSync(wakeupMarkerPath);
+  const deadline = performance.now() + graceMs;
+  while (performance.now() < deadline) {
+    if (existsSync(wakeupMarkerPath)) return true;
+    if (!isProcessAlive(coldWake.hostPid)) return existsSync(wakeupMarkerPath);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(15, remaining));
+  }
+  return existsSync(wakeupMarkerPath);
+}
+
 async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, wakeupMarkerPath: string): Promise<void> {
+  // Yield briefly while the launching Pi process is alive so an active turn can claim hot steer
+  // and suppress T3 CLI cold-wake without spawning t3 thread show/send.
+  if (await waitForHotWakeGrace(coldWake, wakeupMarkerPath)) {
+    return;
+  }
   const baseDirArgs = coldWake.t3HomeDir ? ["--base-dir", coldWake.t3HomeDir] : [];
   const cliEnv: Record<string, string> = {
     ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
@@ -71,6 +105,11 @@ async function deliverColdWake(coldWake: ColdWakeConfig, receipt: ExitReceipt, w
     process.stderr.write(
       `cold-wake delivery skipped for ${receipt.jobId}: pendingRequestCount=${String(thread.pendingRequestCount)} and t3 CLI lacks --no-answer\n`,
     );
+    return;
+  }
+  // Atomically claim wakeup.done before invoking t3 thread send so hot steer and cold wake
+  // are strictly mutually exclusive (at-most-once across processes).
+  if (!tryClaimWakeupMarker(wakeupMarkerPath, "cold_dispatched")) {
     return;
   }
   const envelope = formatColdWakeEnvelope(receipt);
