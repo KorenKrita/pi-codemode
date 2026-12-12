@@ -1104,4 +1104,76 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
     expect(compactFail!.reason).toBeTruthy();
     expect(String(compactFail!.detail)).toContain("blockerFn");
   });
+
+  test("A7: telemetry-stats separates caught probing read:ENOENT from uncaught read:ENOENT in the same cell via failureCallId", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-codemode-tel-a7-"));
+    const telDir = join(dir, "telemetry");
+    const pi = {
+      on() {},
+      registerTool() {},
+      appendEntry() {},
+      sendMessage() {},
+      getAllTools: () => [],
+      getActiveTools: () => ["codemode"],
+    } as any;
+    const entries = [{ id: "e1", parentId: null, type: "message", message: { role: "user", content: "hi" } }];
+    const sessionManager = {
+      getSessionId: () => "sess-a7",
+      getSessionFile: () => join(dir, "sess-a7.jsonl"),
+      isPersisted: () => true,
+      getLeafId: () => "e1",
+      getBranch: () => entries,
+      getEntries: () => entries,
+    };
+    const ctx = {
+      cwd: dir,
+      sessionManager,
+      model: { provider: "google", id: "gemini-4-neon" },
+      tools: [],
+      async executeTool(name: string, args: any) {
+        if (name === "read") {
+          const target = join(dir, String(args?.path ?? ""));
+          try {
+            const text = readFileSync(target, "utf8");
+            return { isError: false, durationMs: 1, result: { content: [{ type: "text", text }], details: { structuredContent: { content: text } } } };
+          } catch (err: any) {
+            return { isError: true, durationMs: 1, result: { content: [{ type: "text", text: String(err?.message ?? err) }] } };
+          }
+        }
+        return { isError: false, durationMs: 1, result: { content: [{ type: "text", text: "ok" }] } };
+      },
+      ui: { notify() {}, async confirm() { return true; } },
+    } as any;
+    const cfg = resolveCodemodeConfig(
+      { codemode: { baseDir: join(dir, "cm"), snapshots: "off", telemetry: { enabled: true, dir: telDir } } },
+      {},
+    );
+    const keyStore = {
+      available: true,
+      backendName: "memory",
+      async getOrCreateKey() { return Buffer.alloc(32, 7); },
+      async readKey() { return Buffer.alloc(32, 7); },
+      async deleteKey() {},
+    };
+    const controller = new SessionController(pi, cfg, { keyStore });
+    try {
+      const res = await controller.executeCodemodeCall(
+        "tc-a7-mixed",
+        `try { await read("optional-missing.json"); } catch {}
+         await read("required-missing.json");`,
+        undefined,
+        ctx,
+      );
+      expect(res.ok).toBe(false);
+      await controller.shutdown();
+    } finally {
+      await controller.shutdown().catch(() => {});
+    }
+
+    const statsOut = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", telDir], {
+      cwd: join(import.meta.dir, ".."),
+      encoding: "utf8",
+    });
+    expect(statsOut).toContain("Nested tool_failure events: 2 total | 1 uncaught | 1 caught (incl. 1 probing read:ENOENT)");
+  });
 });

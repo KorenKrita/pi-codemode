@@ -1060,7 +1060,7 @@ function stripValidationErrorEcho(validationError: string): string {
 }
 
 const PURE_BOUNDS_MESSAGE_RE =
-  /^(?:expected\s+(?:<=|>=|<|>)\s+-?\d+(?:\.\d+)?|must\s+be\s+(?:<=|>=|<|>)\s+-?\d+(?:\.\d+)?|must\s+be\s+multiple\s+of\s+-?\d+(?:\.\d+)?|must\s+NOT\s+have\s+(?:more|fewer)\s+than\s+\d+\s+(?:characters|items|properties))$/i;
+  /^(?:(?:expected|must\s+be)\s+(?:<=|>=|<|>)\s+-?\d+(?:\.\d+)?|(?:expected\s+a|must\s+be)\s+multiple\s+of\s+-?\d+(?:\.\d+)?|expected\s+at\s+(?:least|most)\s+\d+\s+(?:characters|bytes|items|properties)|must\s+NOT\s+have\s+(?:more|fewer)\s+than\s+\d+\s+(?:characters|bytes|items|properties))$/i;
 
 /**
  * Returns true when every reported schema validation issue is a pure numeric/size bounds

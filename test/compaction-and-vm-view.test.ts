@@ -1858,4 +1858,33 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("A8: switch discriminant write to captured outer let is tracked outside case lexical scope and blocks compaction", async () => {
+    const vm = new VmClient();
+    try {
+      const r1 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          let scale = 1;
+          const getScale = () => scale;
+          switch (scale = 3) {
+            case 3:
+              let scale = 99;
+              void scale;
+              break;
+          }
+          return [scale, getScale()];
+        `,
+      });
+      expect(r1.ok, r1.error).toBe(true);
+      expect(r1.value).toEqual([3, 3]);
+
+      const comp = await vm.compactVm();
+      expect(comp.compacted).toBe(false);
+      expect(comp.reason).toBe("unportable");
+      expect(comp.blockers).toContain("getScale");
+    } finally {
+      await vm.dispose();
+    }
+  });
 });

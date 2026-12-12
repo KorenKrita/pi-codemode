@@ -1153,8 +1153,10 @@ export class CellRunner {
                     : classifyFileToolErrorCode(msg);
                 const replayErrHead = msg.split(/\r?\n/, 1)[0] ?? "";
                 recordRepairTel(effectiveSignal?.aborted ? "aborted" : "error", replayErrHead);
+                const replayFailCallId = String(replayEffectId);
                 emitTel({
                   event: "tool_failure",
+                  failureCallId: replayFailCallId,
                   toolName,
                   op: `${op}:repaired`,
                   immediate: false,
@@ -1164,12 +1166,12 @@ export class CellRunner {
                   elapsedMs: replayEntry?.elapsedMs ?? 0,
                 });
                 const annotatedMsg = `${msg}\n\n[arg-repair attempted with: ${usedSummary}]`;
-                if (replayErr instanceof Error) {
-                  const wrapped = new Error(annotatedMsg);
-                  Object.assign(wrapped, replayErr, { toolName: (replayErr as { toolName?: string }).toolName ?? toolName });
-                  throw wrapped;
-                }
-                throw Object.assign(new Error(annotatedMsg), { toolName });
+                const outErr =
+                  replayErr instanceof Error
+                    ? Object.assign(new Error(annotatedMsg), replayErr, { toolName: (replayErr as { toolName?: string }).toolName ?? toolName })
+                    : Object.assign(new Error(annotatedMsg), { toolName });
+                Object.defineProperty(outErr, "__cmFailureCallId", { value: replayFailCallId, enumerable: false, configurable: true });
+                throw outErr;
               }
               if (replayOutcome.images?.length && !runOpts?.suppressImageAttach) {
                 for (const img of replayOutcome.images) images.push({ ...img, seg: initiatedSeg });
@@ -1229,8 +1231,10 @@ export class CellRunner {
                   : undefined;
               const replayErrHead = replayOutcome.text.split(/\r?\n/, 1)[0] ?? "";
               recordRepairTel(replayStatus === "killed" ? "aborted" : "error", replayErrHead);
+              const replayFailCallId = String(replayEffectId);
               emitTel({
                 event: "tool_failure",
+                failureCallId: replayFailCallId,
                 toolName,
                 op: `${op}:repaired`,
                 immediate: false,
@@ -1239,6 +1243,7 @@ export class CellRunner {
                 errorHead: replayErrHead,
                 elapsedMs: replayFailEntry?.elapsedMs ?? 0,
               });
+              Object.defineProperty(replayErrObj, "__cmFailureCallId", { value: replayFailCallId, enumerable: false, configurable: true });
               throw replayErrObj;
             }
             recordRepairTel("not_replayed");
@@ -1259,8 +1264,14 @@ export class CellRunner {
         });
         lastFailedToolName = toolName;
         lastFailedErrorCode = immediateCode;
+        const immFailCallId = String(effectId);
+        const stampImmFail = (err: Error): Error => {
+          Object.defineProperty(err, "__cmFailureCallId", { value: immFailCallId, enumerable: false, configurable: true });
+          return err;
+        };
         emitTel({
           event: "tool_failure",
+          failureCallId: immFailCallId,
           toolName,
           op,
           immediate: true,
@@ -1288,7 +1299,7 @@ export class CellRunner {
               preferImmediateCode,
             );
             if (suggestions.length > 0) Object.assign(err, { suggestions });
-            throw err;
+            throw stampImmFail(err);
           }
           if (WRAPPED_BUILTIN_HELP_NAMES.has(toolName)) {
             const wrappedSig = help(toolName, liveCatalog());
@@ -1303,7 +1314,7 @@ export class CellRunner {
               preferImmediateCode,
             );
             if (argSug.suggestions.length > 0) Object.assign(err, { suggestions: argSug.suggestions });
-            throw err;
+            throw stampImmFail(err);
           }
           const schema = this.deps.nestedTools.getToolSchema(toolName);
           if (schema) {
@@ -1318,10 +1329,10 @@ export class CellRunner {
               preferImmediateCode,
             );
             if (argSug.suggestions.length > 0) Object.assign(err, { suggestions: argSug.suggestions });
-            throw err;
+            throw stampImmFail(err);
           }
         }
-        throw makeStructuredOutcomeError(toolName, outcome, `${outcome.text}${suggestBlock}`, immediateCode, preferImmediateCode);
+        throw stampImmFail(makeStructuredOutcomeError(toolName, outcome, `${outcome.text}${suggestBlock}`, immediateCode, preferImmediateCode));
       }
 
       const errSc = outcome.structuredContent;
@@ -1370,8 +1381,11 @@ export class CellRunner {
       }
       lastFailedToolName = toolName;
       lastFailedErrorCode = errCode;
+      const bodyFailCallId = String(effectId);
+      Object.defineProperty(structuredErr, "__cmFailureCallId", { value: bodyFailCallId, enumerable: false, configurable: true });
       emitTel({
         event: "tool_failure",
+        failureCallId: bodyFailCallId,
         toolName,
         op,
         immediate: false,
@@ -4206,6 +4220,7 @@ export class CellRunner {
         : "";
       const effectiveErrorCode = !opts.ok ? cellExec.errorCode : undefined;
       const effectiveFailedToolName = !opts.ok ? cellExec.errorToolName : undefined;
+      const effectiveFailedCallId = !opts.ok ? cellExec.errorFailureCallId : undefined;
       const bm = opts.boundMeta;
       const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
       const truncationDetail =
@@ -4218,6 +4233,7 @@ export class CellRunner {
         ...(!opts.ok && cellExec.errorKind ? { errorKind: cellExec.errorKind } : {}),
         ...(!opts.ok && effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
         ...(!opts.ok && effectiveFailedToolName ? { failedToolName: effectiveFailedToolName } : {}),
+        ...(!opts.ok && effectiveFailedCallId ? { failedCallId: effectiveFailedCallId } : {}),
         ...(head ? { errorHead: head } : {}),
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledgerEntries.length,

@@ -894,18 +894,25 @@ function formatGuestErrorHandle(
   wrappedSource: string,
   sourceMap?: CellSourceMap,
   cellFilename = "cell.js",
-): { message: string; errorCode?: string; errorToolName?: string } {
+): { message: string; errorCode?: string; errorToolName?: string; errorFailureCallId?: string } {
   const base = errHandle.toString() || "Unknown guest error";
   let errorCode: string | undefined;
   let errorToolName: string | undefined;
+  let errorFailureCallId: string | undefined;
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", errHandle);
     const raw = targetVm
       .evalCode(
-        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify([e && typeof e.name === 'string' ? e.name : '', e && typeof e.stack === 'string' ? e.stack : '', e && typeof e.code === 'string' ? e.code : '', e && typeof e.toolName === 'string' ? e.toolName : '']); })()",
+        "(() => { const e = globalThis.__cm_tmp_err; delete globalThis.__cm_tmp_err; return JSON.stringify([e && typeof e.name === 'string' ? e.name : '', e && typeof e.stack === 'string' ? e.stack : '', e && typeof e.code === 'string' ? e.code : '', e && typeof e.toolName === 'string' ? e.toolName : '', e && typeof e.__cmFailureCallId === 'string' ? e.__cmFailureCallId : '']); })()",
       )
       .consume((h) => h.toString());
-    const [errName = "", stack = "", errCodeProp = "", errToolProp = ""] = JSON.parse(raw) as [string, string, string, string];
+    const [errName = "", stack = "", errCodeProp = "", errToolProp = "", errFailCallIdProp = ""] = JSON.parse(raw) as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
     if (errCodeProp) {
       errorCode = errCodeProp;
     } else if (errName === "SyntaxError" && isNativeJsonParseStack(stack)) {
@@ -914,9 +921,17 @@ function formatGuestErrorHandle(
     if (errToolProp) {
       errorToolName = errToolProp;
     }
+    if (errFailCallIdProp) {
+      errorFailureCallId = errFailCallIdProp;
+    }
     const loc = extractCellLocation(stack, wrappedSource, sourceMap, cellFilename);
     if (loc && !/ \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\)$/.test(base)) {
-      return { message: `${base} (${loc})`, ...(errorCode ? { errorCode } : {}), ...(errorToolName ? { errorToolName } : {}) };
+      return {
+        message: `${base} (${loc})`,
+        ...(errorCode ? { errorCode } : {}),
+        ...(errorToolName ? { errorToolName } : {}),
+        ...(errorFailureCallId ? { errorFailureCallId } : {}),
+      };
     }
   } catch {
     try {
@@ -925,7 +940,12 @@ function formatGuestErrorHandle(
       // Ignore cleanup failure on OOM/disposed VM.
     }
   }
-  return { message: base, ...(errorCode ? { errorCode } : {}), ...(errorToolName ? { errorToolName } : {}) };
+  return {
+    message: base,
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorToolName ? { errorToolName } : {}),
+    ...(errorFailureCallId ? { errorFailureCallId } : {}),
+  };
 }
 
 function safeDeletePublish(targetVm: QuickJSType): void {
@@ -1153,6 +1173,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   let errText = "Cell rejected";
   let errCode: string | undefined;
   let errToolName: string | undefined;
+  let errFailureCallId: string | undefined;
   try {
     targetVm.setProp(targetVm.global, "__cm_tmp_err", settled.error);
     isExit = targetVm.evalCode("Boolean(globalThis.__cm_is_exit_sentinel(globalThis.__cm_tmp_err))").consume((h) => h.toBoolean());
@@ -1162,6 +1183,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       errText = formatted.message;
       errCode = formatted.errorCode;
       errToolName = formatted.errorToolName;
+      errFailureCallId = formatted.errorFailureCallId;
     }
   } finally {
     settled.error.dispose();
@@ -1222,6 +1244,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
     errorKind: isOom ? "oom" : "runtime",
     ...(errCode ? { errorCode: errCode } : {}),
     ...(errToolName ? { errorToolName: errToolName } : {}),
+    ...(errFailureCallId ? { errorFailureCallId: errFailureCallId } : {}),
     publishedBindings: [],
     discardedBindings,
     outputs: cell.outputs,
@@ -1519,6 +1542,18 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
                   }
                 } catch {
                   // Ignore malformed structured error properties.
+                }
+              }
+              if (cmd.failureCallId) {
+                try {
+                  vm.setProp(vm.global, "__cm_tmp_err", errHandle);
+                  vm.evalCode(
+                    `Object.defineProperty(globalThis.__cm_tmp_err, "__cmFailureCallId", { value: ${JSON.stringify(cmd.failureCallId)}, enumerable: false, configurable: true, writable: false }); delete globalThis.__cm_tmp_err;`,
+                  ).dispose();
+                } catch {
+                  try {
+                    vm.evalCode("delete globalThis.__cm_tmp_err;").dispose();
+                  } catch {}
                 }
               }
               deferred.reject(errHandle);

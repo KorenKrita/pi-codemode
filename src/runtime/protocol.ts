@@ -86,6 +86,7 @@ export interface CellExecResult {
   errorKind?: "syntax" | "runtime" | "oom" | "cancelled" | "timeout" | "cpu_budget" | "sealed" | "host_error";
   errorCode?: string;
   errorToolName?: string;
+  errorFailureCallId?: string;
   publishedBindings: string[];
   discardedBindings: string[];
   outputs: CellOutputEvent[];
@@ -147,7 +148,7 @@ export type WorkerCommand =
       sourceMap?: CellSourceMap;
       cellSeq?: number;
     }
-  | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string; errorPropsJson?: string }
+  | { type: "host_result"; callId: string; ok: boolean; valueJson?: string; error?: string; errorPropsJson?: string; failureCallId?: string }
   | { type: "seal_cell"; reqId: string; reason: string }
   | { type: "abort_cell"; reqId: string; error: string; errorCode?: string; errorToolName?: string; errorKind?: CellExecResult["errorKind"]; callId?: string }
   | { type: "barrier_cross"; reqId: string; clearVm: boolean; barrierHostReqId?: number; trackAScripts?: string[] }

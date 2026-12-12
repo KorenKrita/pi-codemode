@@ -810,6 +810,10 @@ export class VmClient {
                 }
               }
             }
+            const failureCallId =
+              err && typeof err === "object" && typeof (err as Record<string, unknown>).__cmFailureCallId === "string"
+                ? ((err as Record<string, unknown>).__cmFailureCallId as string)
+                : undefined;
             const hasProps = Object.keys(errorProps).length > 0;
             sourceChild.send({
               type: "host_result",
@@ -817,6 +821,7 @@ export class VmClient {
               ok: false,
               error: err instanceof Error ? err.message : String(err),
               ...(hasProps ? { errorPropsJson: JSON.stringify(errorProps) } : {}),
+              ...(failureCallId ? { failureCallId } : {}),
             } satisfies ParentToHostMessage);
           }
         }

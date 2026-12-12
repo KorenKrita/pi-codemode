@@ -640,10 +640,20 @@ export function wrapCellSource(
         }
       }
     } else if (node.type === "SwitchStatement") {
-      pushedWrite = new Set<string>();
+      walkForKeepScopes(node.discriminant as AcornNode, nestedStack, writeShadowStack, nextInFunction, false);
+      const swWrite = new Set<string>();
       for (const c of (node.cases as AcornNode[]) ?? []) {
-        collectDirectScopeDecls((c.consequent as AcornNode[]) ?? [], pushedWrite, true);
+        collectDirectScopeDecls((c.consequent as AcornNode[]) ?? [], swWrite, true);
       }
+      writeShadowStack.push(swWrite);
+      try {
+        for (const c of (node.cases as AcornNode[]) ?? []) {
+          walkForKeepScopes(c, nestedStack, writeShadowStack, nextInFunction, false);
+        }
+      } finally {
+        writeShadowStack.pop();
+      }
+      return;
     } else if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
       if (node.id && typeof (node.id as AcornNode).name === "string") {
         pushedWrite = new Set<string>([String((node.id as AcornNode).name)]);

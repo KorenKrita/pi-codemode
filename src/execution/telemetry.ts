@@ -70,6 +70,7 @@ export type TelemetryEvent =
       errorKind?: string;
       errorCode?: string;
       failedToolName?: string;
+      failedCallId?: string;
       errorHead?: string;
       elapsedMs: number;
       nestedCallCount: number;
@@ -88,6 +89,7 @@ export type TelemetryEvent =
     }
   | {
       event: "tool_failure";
+      failureCallId?: string;
       toolName: string;
       op: string;
       immediate: boolean;

@@ -157,8 +157,10 @@ for (const f of toolFails) {
   const likelyUncaught =
     cell !== undefined &&
     !cell.ok &&
-    (!cell.failedToolName || cell.failedToolName === f.toolName) &&
-    (!cell.errorCode || cell.errorCode === f.errorCode);
+    (typeof f.failureCallId === "string"
+      ? cell.failedCallId === f.failureCallId
+      : (!cell.failedToolName || cell.failedToolName === f.toolName) &&
+        (!cell.errorCode || cell.errorCode === f.errorCode));
   if (likelyUncaught) {
     uncaughtToolFails.push(f);
   } else {
