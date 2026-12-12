@@ -1625,4 +1625,237 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await vm.dispose();
     }
   });
+
+  test("2A: pure top-level functions capturing read-only persisted bindings & sibling pure functions survive repeated compaction (including mutual recursion, shared objects, and barrierAware)", async () => {
+    const vm = new VmClient();
+    try {
+      // Cell 1: define immutable constants, shared mutable object, hoisted/arrow helpers, mutual recursion, and self-referencing module
+      const c1 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          const tDec03 = Date.parse("2026-12-03T00:00:00Z");
+          const cfg = { scale: 2 };
+          function bucketDiff(a, b) {
+            return runUtcMs(a) - runUtcMs(b);
+          }
+          const runUtcMs = (r) => Date.parse(r.ts);
+          const eraOf = (r) => (runUtcMs(r) >= tDec03 ? "after" : "before");
+          const diffTable = (rows) => rows.map((r) => ({ era: eraOf(r), delta: bucketDiff(r, { ts: new Date(tDec03).toISOString() }) * cfg.scale }));
+          function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+          function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+          const mod = { factor: 3, mul: (x) => x * mod.factor };
+          let snapX = 10;
+          const getSnapX = () => snapX;
+          return "ok";
+        `,
+      });
+      expect(c1.ok, c1.error).toBe(true);
+
+      // Cell 2: cross-cell pure function capturing Cell 1 bindings, plus reassigning snapX in Cell 2 (must not affect Cell 1's getSnapX lexical binding)
+      const c2 = await vm.runCell({
+        source: `
+          snapX = 99;
+          const labelRow = (r) => eraOf(r) + ":" + mod.mul(cfg.scale);
+          return [labelRow({ ts: "2026-12-04T00:00:00Z" }), getSnapX(), snapX];
+        `,
+      });
+      expect(c2.ok, c2.error).toBe(true);
+      expect(c2.value).toEqual(["after:6", 10, 99]);
+
+      // 1st compaction
+      const comp1 = await vm.compactVm();
+      expect(comp1.compacted, JSON.stringify(comp1)).toBe(true);
+      expect(comp1.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+
+      // Verify behavior, shared object identity (mutating cfg.scale affects diffTable & labelRow), mutual recursion, and snapX lexical semantics
+      const check1 = await vm.runCell({
+        source: `
+          cfg.scale = 5;
+          mod.factor = 4;
+          const rows = [{ ts: "2026-12-02T00:00:00Z" }, { ts: "2026-12-04T00:00:00Z" }];
+          return {
+            table: diffTable(rows),
+            even6: isEven(6),
+            odd6: isOdd(6),
+            odd5: isOdd(5),
+            modMul: mod.mul(7),
+            label: labelRow(rows[1]),
+            snap: [getSnapX(), snapX],
+            names: [bucketDiff.name, eraOf.name, diffTable.name, labelRow.name],
+          };
+        `,
+      });
+      expect(check1.ok, check1.error).toBe(true);
+      expect(check1.value).toEqual({
+        table: [
+          { era: "before", delta: -86400000 * 5 },
+          { era: "after", delta: 86400000 * 5 },
+        ],
+        even6: true,
+        odd6: false,
+        odd5: true,
+        modMul: 28,
+        label: "after:20",
+        snap: [10, 99],
+        names: ["bucketDiff", "eraOf", "diffTable", "labelRow"],
+      });
+
+      // 2nd compaction after re-bloating verifies re-recorded depNames/getDeps survive repeatedly
+      const bloat2 = await vm.runCell({
+        source: `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 2; } return labelRow({ ts: "2026-12-01T00:00:00Z" });`,
+      });
+      expect(bloat2.ok, bloat2.error).toBe(true);
+      expect(bloat2.value).toBe("before:20");
+
+      const comp2 = await vm.compactVm();
+      expect(comp2.compacted, JSON.stringify(comp2)).toBe(true);
+
+      const check2 = await vm.runCell({
+        source: `cfg.scale = 1; return [labelRow({ ts: "2026-12-05T00:00:00Z" }), isEven(8), getSnapX()];`,
+      });
+      expect(check2.ok, check2.error).toBe(true);
+      expect(check2.value).toEqual(["after:4", true, 10]);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
+  test("2A: rejects mutable captures, same-cell reassignments, unportable dep values (with clean blocker rollback), direct eval cells, and invalid validatePureFunctionSource deps", async () => {
+    // 1. Mutable capture / same-cell reassignment / unportable dep value
+    const vm = new VmClient();
+    try {
+      const r1 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          let counter = 0;
+          const inc = () => ++counter;
+          let reassigned = 1;
+          const readReassigned = () => reassigned;
+          reassigned = 2;
+          const sym = Symbol("unportable");
+          const readSym = () => sym;
+          const boxOfReadSym = { fn: readSym };
+          return [inc(), readReassigned(), typeof readSym()];
+        `,
+      });
+      expect(r1.ok, r1.error).toBe(true);
+      const comp = await vm.compactVm();
+      expect(comp.compacted).toBe(false);
+      expect(comp.reason).toBe("unportable");
+      expect(comp.blockers).toContain("inc");
+      expect(comp.blockers).toContain("readReassigned");
+      // Transactional rollback prevents readSym from polluting objToId when checking boxOfReadSym
+      expect(comp.blockers).toContain("boxOfReadSym");
+    } finally {
+      await vm.dispose();
+    }
+
+    // 2. Direct eval in defining cell disables captured top-level bindings for functions in that cell
+    const vmEval = new VmClient();
+    try {
+      const rEval = await vmEval.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          let secret = 1;
+          const readSecret = () => secret;
+          eval("1 + 1");
+          return readSecret();
+        `,
+      });
+      expect(rEval.ok, rEval.error).toBe(true);
+      expect(rEval.value).toBe(1);
+      const compEval = await vmEval.compactVm();
+      expect(compEval.compacted).toBe(false);
+      expect(compEval.reason).toBe("unportable");
+      expect(compEval.blockers).toContain("readSecret");
+    } finally {
+      await vmEval.dispose();
+    }
+
+    // 3. validatePureFunctionSource checks depNames strictly
+    expect(validatePureFunctionSource("(x) => x + base", "", undefined, ["base"]).ok).toBe(true);
+    expect(validatePureFunctionSource("(x) => { base = x; }", "", undefined, ["base"]).ok).toBe(false);
+    expect(validatePureFunctionSource("(x) => { for (base of x) {} }", "", undefined, ["base"]).ok).toBe(false);
+    expect(validatePureFunctionSource("(x) => x + base", "", undefined, ["__cm_bad"]).ok).toBe(false);
+    expect(validatePureFunctionSource("(x) => x + Math.abs(x)", "", undefined, ["Math"]).ok).toBe(false);
+    expect(validatePureFunctionSource("(x) => x + base", "base", undefined, ["base"]).ok).toBe(false);
+    expect(validatePureFunctionSource("(x) => x + base", "", undefined, ["base", "base"]).ok).toBe(false);
+  });
+
+  test("2A: high-memory unportable early warning surfaces in <codemode_vm> at 40-64 MiB before hard cap and clears after forget()", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-early-warn-"));
+    const telDir = join(dir, "telemetry");
+    const settings = {
+      codemode: {
+        snapshots: "off",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        telemetry: { enabled: true, dir: telDir },
+      },
+    };
+    const h = createHarness(dir, settings);
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      // Allocate ~44 MiB linear memory with ~4 MiB live so neither exceedsHardCap (>64 MiB) nor bloatDetected (live < 2 MiB) triggers,
+      // while auto-compaction fails due to unportable closure `inc`.
+      const r1 = await ctrl.executeCodemodeCall(
+        "ew1",
+        `{ const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+         const liveBuf = new Uint8Array(4 * 1024 * 1024); liveBuf[0] = 7;
+         let n = 0;
+         const inc = () => ++n;
+         return inc();`,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      const st1 = r1.cellExec!.memoryStats;
+      expect(st1.linearMemoryBytes).toBeGreaterThanOrEqual(40 * 1024 * 1024);
+      expect(st1.exceedsHardCap).toBe(false);
+      expect(st1.bloatDetected).toBe(false);
+
+      // Ephemeral <codemode_vm> must warn early with exact blocker name
+      const proj1 = ctrl.projectEphemeralContext([{ role: "user", content: "next" }], ctx);
+      expect(proj1).toBeDefined();
+      const text1 = String((proj1!.messages[0] as any).content);
+      expect(text1).toContain("<codemode_vm>");
+      expect(text1).toContain("VM memory warning:");
+      expect(text1).toContain("Auto-compaction blocked by non-portable bindings: inc");
+
+      // Unrelated cell during cooldown keeps showing the early warning
+      const r2 = await ctrl.executeCodemodeCall("ew2", `return liveBuf[0];`, undefined, ctx);
+      expect(r2.ok, r2.text).toBe(true);
+      const proj2 = ctrl.projectEphemeralContext([{ role: "user", content: "next2" }], ctx);
+      expect(proj2).toBeDefined();
+      expect(String((proj2!.messages[0] as any).content)).toContain("Auto-compaction blocked by non-portable bindings: inc");
+
+      // Forgetting the blocker compacts VM and clears <codemode_vm>
+      const r3 = await ctrl.executeCodemodeCall("ew3", `forget("inc"); return liveBuf[0];`, undefined, ctx);
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(24 * 1024 * 1024);
+      expect(r3.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(st1.linearMemoryBytes - 20 * 1024 * 1024);
+      const proj3 = ctrl.projectEphemeralContext([{ role: "user", content: "next3" }], ctx);
+      expect(proj3).toBeUndefined();
+    } finally {
+      await ctrl.shutdown();
+    }
+
+    try {
+      const { readdir } = await import("node:fs/promises");
+      const files = (await readdir(telDir)).filter((f) => f.endsWith(".jsonl"));
+      const events = (await Promise.all(files.map((f) => Bun.file(join(telDir, f)).text())))
+        .join("\n")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { kind?: string });
+      // Must not emit spurious vm_hard_cap or vm_memory_bloat for early warning
+      expect(events.filter((e) => e.kind === "vm_hard_cap" || e.kind === "vm_memory_bloat")).toHaveLength(0);
+      expect(events.filter((e) => e.kind === "vm_compact_failed")).toHaveLength(1);
+      expect(events.filter((e) => e.kind === "vm_compact")).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

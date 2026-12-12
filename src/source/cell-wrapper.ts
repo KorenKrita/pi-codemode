@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as acorn from "acorn";
-import { analyzePureTopLevelFunction } from "../continuity/keep-ast.ts";
+import { analyzePureTopLevelFunction, isSafePureCaptureIdentifier } from "../continuity/keep-ast.ts";
 import { RAW_BLOCKS_HASH, stripPostludeRawBlocks } from "./raw-blocks.ts";
 import { HOST_GLOBAL_NAMES, isReservedHostName } from "./reserved.ts";
 
@@ -515,6 +515,7 @@ export function wrapCellSource(
   };
 
   const topLevelMutated = new Set<string>();
+  let cellHasDirectEval = false;
   const markTopWrite = (pat: AcornNode | null | undefined, writeShadowStack: Set<string>[]): void => {
     const ids: AcornNode[] = [];
     collectPatternIdentifiers(pat, ids);
@@ -542,10 +543,14 @@ export function wrapCellSource(
     if (
       node.type === "CallExpression" &&
       node.callee &&
-      (node.callee as AcornNode).type === "Identifier" &&
-      (node.callee as AcornNode).name === "keep"
+      (node.callee as AcornNode).type === "Identifier"
     ) {
-      recordKeepCallAt(node, nestedStack);
+      const calleeName = (node.callee as AcornNode).name;
+      if (calleeName === "keep") {
+        recordKeepCallAt(node, nestedStack);
+      } else if (calleeName === "eval") {
+        cellHasDirectEval = true;
+      }
     }
 
     // Track writes to top-level bindings (including nested block `var` initializers/loops)
@@ -1793,11 +1798,17 @@ export function wrapCellSource(
     }
   }
 
-  // Identify pure top-level functions (aligned with keep() purity rules) so Graph v2
-  // compaction and portable export can safely recompile them in a fresh VM.
-  const pureFnDecls = new Map<AcornNode, { canonicalSource: string; name: string; selfName: string }>();
-  const pureExprNodes: Array<{ node: AcornNode; canonicalSource: string; inferredName: string; selfName: string }> = [];
-  const pureComputedProps: Array<{ prop: AcornNode; key: AcornNode; value: AcornNode; canonicalSource: string }> = [];
+  // Identify pure top-level functions (aligned with keep() purity rules, plus read-only
+  // captures of unmutated top-level persisted bindings) so Graph v2 compaction and
+  // portable export can safely recompile them in a fresh VM.
+  const pureFnDecls = new Map<AcornNode, { canonicalSource: string; name: string; selfName: string; capturedDeps: string[] }>();
+  const pureExprNodes: Array<{ node: AcornNode; canonicalSource: string; inferredName: string; selfName: string; capturedDeps: string[] }> = [];
+  const pureComputedProps: Array<{ prop: AcornNode; key: AcornNode; value: AcornNode; canonicalSource: string; capturedDeps: string[] }> = [];
+  const formatPureDepArgs = (deps: readonly string[]): string => {
+    if (deps.length === 0) return "";
+    const exprs = deps.map((d) => (scopedNames.has(d) ? `__cm_s.${d}` : d));
+    return `,${JSON.stringify(deps)},()=>[${exprs.join(",")}]`;
+  };
   {
     const topDeclCounts = new Map<string, number>();
     const bumpDecl = (name: string) => topDeclCounts.set(name, (topDeclCounts.get(name) ?? 0) + 1);
@@ -1822,6 +1833,19 @@ export function wrapCellSource(
       ...topScopeDecls,
     ]);
     const allowedGlobals = opts.protectedGlobalNames;
+    const immutableTopBindings = new Set<string>();
+    if (!cellHasDirectEval) {
+      for (const [name] of importedEntries) {
+        if (!topLevelMutated.has(name) && !topDeclCounts.has(name) && isSafePureCaptureIdentifier(name, allowedGlobals)) {
+          immutableTopBindings.add(name);
+        }
+      }
+      for (const name of declaredMap.keys()) {
+        if (topDeclCounts.get(name) === 1 && !topLevelMutated.has(name) && isSafePureCaptureIdentifier(name, allowedGlobals)) {
+          immutableTopBindings.add(name);
+        }
+      }
+    }
 
     const tryRecordPureExpr = (node: AcornNode | null | undefined, inferredName: string, allowSelfName?: string) => {
       if (!node || (node.type !== "FunctionExpression" && node.type !== "ArrowFunctionExpression")) return;
@@ -1833,6 +1857,7 @@ export function wrapCellSource(
         ...(allowSelfName ? { selfName: allowSelfName } : {}),
         shadowedNames: topShadowedNames,
         ...(allowedGlobals ? { allowedGlobals } : {}),
+        ...(immutableTopBindings.size > 0 ? { allowedCapturedBindings: immutableTopBindings } : {}),
       });
       if (res.ok) {
         pureExprNodes.push({
@@ -1840,6 +1865,7 @@ export function wrapCellSource(
           canonicalSource: res.canonicalSource,
           inferredName,
           selfName: res.usesSelf && allowSelfName ? allowSelfName : "",
+          capturedDeps: res.capturedDeps,
         });
       }
     };
@@ -1856,9 +1882,10 @@ export function wrapCellSource(
           selfName: name,
           shadowedNames: topShadowedNames,
           ...(allowedGlobals ? { allowedGlobals } : {}),
+          ...(immutableTopBindings.size > 0 ? { allowedCapturedBindings: immutableTopBindings } : {}),
         });
         if (res.ok) {
-          pureFnDecls.set(stmt, { canonicalSource: res.canonicalSource, name, selfName: "" });
+          pureFnDecls.set(stmt, { canonicalSource: res.canonicalSource, name, selfName: "", capturedDeps: res.capturedDeps });
         }
       } else if (stmt.type === "VariableDeclaration") {
         for (const decl of (stmt.declarations as AcornNode[]) ?? []) {
@@ -1882,6 +1909,7 @@ export function wrapCellSource(
                 const res = analyzePureTopLevelFunction(valNode, rawSrc, {
                   shadowedNames: topShadowedNames,
                   ...(allowedGlobals ? { allowedGlobals } : {}),
+                  ...(immutableTopBindings.size > 0 ? { allowedCapturedBindings: immutableTopBindings } : {}),
                 });
                 if (res.ok) {
                   pureComputedProps.push({
@@ -1889,6 +1917,7 @@ export function wrapCellSource(
                     key: prop.key as AcornNode,
                     value: valNode,
                     canonicalSource: res.canonicalSource,
+                    capturedDeps: res.capturedDeps,
                   });
                 }
                 continue;
@@ -1930,7 +1959,7 @@ export function wrapCellSource(
       bodyPatches.pushBefore(s, "__cm_pure((", s, false);
       bodyPatches.pushAfter(
         e,
-        `),${JSON.stringify(item.canonicalSource)},${JSON.stringify(item.selfName)},${JSON.stringify(item.inferredName)})`,
+        `),${JSON.stringify(item.canonicalSource)},${JSON.stringify(item.selfName)},${JSON.stringify(item.inferredName)}${formatPureDepArgs(item.capturedDeps)})`,
         e,
         false,
       );
@@ -1946,7 +1975,7 @@ export function wrapCellSource(
       if (pStart < 0 || kStart < pStart || kEnd > vStart || vEnd <= vStart || pEnd < vEnd) continue;
       bodyPatches.addReplace(pStart, kStart, "...__cm_pure_prop((", pStart);
       bodyPatches.addReplace(kEnd, vStart, "),(", kEnd);
-      const closeText = `),${JSON.stringify(cp.canonicalSource)},"")`;
+      const closeText = `),${JSON.stringify(cp.canonicalSource)},""${formatPureDepArgs(cp.capturedDeps)})`;
       if (pEnd > vEnd) {
         bodyPatches.addReplace(vEnd, pEnd, closeText, vEnd);
       } else {
@@ -2078,7 +2107,7 @@ export function wrapCellSource(
   for (const [fnStmt, info] of pureFnDecls) {
     if (!rewrittenFnStmtIndex.has(fnStmt)) {
       nonRewrittenPureDeclStmts.push(
-        `__cm_pure(${info.name},${JSON.stringify(info.canonicalSource)},${JSON.stringify(info.selfName)},${JSON.stringify(info.name)});`,
+        `__cm_pure(${info.name},${JSON.stringify(info.canonicalSource)},${JSON.stringify(info.selfName)},${JSON.stringify(info.name)}${formatPureDepArgs(info.capturedDeps)});`,
       );
     }
   }
@@ -2111,7 +2140,7 @@ export function wrapCellSource(
 
     const pureInfo = pureFnDecls.get(fnStmt);
     const pureMark = pureInfo
-      ? `__cm_pure(__f,${JSON.stringify(pureInfo.canonicalSource)},${JSON.stringify(pureInfo.selfName)},${JSON.stringify(pureInfo.name)});`
+      ? `__cm_pure(__f,${JSON.stringify(pureInfo.canonicalSource)},${JSON.stringify(pureInfo.selfName)},${JSON.stringify(pureInfo.name)}${formatPureDepArgs(pureInfo.capturedDeps)});`
       : "";
     const close = `);try{__cm_def(__f,"name",{value:${JSON.stringify(name)},configurable:true});}catch{}${pureMark}__cm_fn[${fnIdx}]=[${JSON.stringify(name)},__f];__cm_c.i(${JSON.stringify(name)},"function",__f);}\n`;
     segments.push({ genStart: genCursor, genEnd: genCursor + close.length, origStart: fnEnd, origEnd: fnEnd });
@@ -2182,6 +2211,7 @@ export function computeCellWrapperHash(overrides?: Partial<CellWrapperHashInputs
       inspectTemplateLiteralEscapes.toString(),
       collectEscapeLintWarnings.toString(),
       tryStripTypeScriptBody.toString(),
+      isSafePureCaptureIdentifier.toString(),
       analyzePureTopLevelFunction.toString(),
       wrapCellSource.toString(),
     ],

@@ -77,6 +77,7 @@ export const KEEP_BRANCH_ENTRY_TYPE = "pi-codemode:keep";
 const CM_VM_VIEW_INJECTED = "__cmVmViewInjected";
 const COMPACT_AFTER_FORGET_LINEAR_BYTES = 16 * 1024 * 1024;
 const COMPACT_AUTO_LINEAR_BYTES = 32 * 1024 * 1024;
+const COMPACT_EARLY_WARN_LINEAR_BYTES = 40 * 1024 * 1024;
 const COMPACT_MAX_LIVE_BYTES = 48 * 1024 * 1024;
 const COMPACT_EXPORT_MAX_BYTES = 48 * 1024 * 1024;
 const COMPACT_FAILURE_COOLDOWN_CELLS = 10;
@@ -2325,27 +2326,39 @@ export class SessionController {
           : memStats.bloatDetected
             ? "bloat"
             : "none";
-        if (memLevel !== "none") {
-          if (
-            memLevel !== this.lastMemoryNoticeLevel &&
-            !(memLevel === "bloat" && this.lastMemoryNoticeLevel === "hard_cap")
-          ) {
-            this.lastMemoryNoticeLevel = memLevel;
-            const mb = Math.round(memStats.linearMemoryBytes / (1024 * 1024));
-            this.telemetry.record(
-              {
-                event: "runtime_lifecycle",
-                kind: memLevel === "hard_cap" ? "vm_hard_cap" : "vm_memory_bloat",
-                detail: `${mb}MiB`,
-              },
-              this.buildTelemetryContext(ctx, toolCallId),
-            );
+        const activeFailure =
+          this.lastCompactionFailure &&
+          memStats.linearMemoryBytes >= this.lastCompactionFailure.linearMemoryBytes &&
+          (this.lastCompactionFailure.reason !== "unportable" ||
+            computeBlockerSignature(this.lastCompactionFailure.blockers, vars) ===
+              this.lastCompactionFailure.blockerSignature)
+            ? this.lastCompactionFailure
+            : null;
+        const earlyUnportableWarn =
+          memLevel === "none" &&
+          memStats.linearMemoryBytes >= COMPACT_EARLY_WARN_LINEAR_BYTES &&
+          activeFailure?.reason === "unportable" &&
+          Boolean(activeFailure.blockers && activeFailure.blockers.length > 0);
+        if (memLevel !== "none" || earlyUnportableWarn) {
+          if (memLevel !== "none") {
+            if (
+              memLevel !== this.lastMemoryNoticeLevel &&
+              !(memLevel === "bloat" && this.lastMemoryNoticeLevel === "hard_cap")
+            ) {
+              this.lastMemoryNoticeLevel = memLevel;
+              const mb = Math.round(memStats.linearMemoryBytes / (1024 * 1024));
+              this.telemetry.record(
+                {
+                  event: "runtime_lifecycle",
+                  kind: memLevel === "hard_cap" ? "vm_hard_cap" : "vm_memory_bloat",
+                  detail: `${mb}MiB`,
+                },
+                this.buildTelemetryContext(ctx, toolCallId),
+              );
+            }
+          } else {
+            this.lastMemoryNoticeLevel = "none";
           }
-          const activeFailure =
-            this.lastCompactionFailure &&
-            this.lastCompactionFailure.linearMemoryBytes === memStats.linearMemoryBytes
-              ? this.lastCompactionFailure
-              : null;
           this.persistentVmDegradation = {
             kind: "memory",
             text: buildMemoryDegradationLine(
@@ -3284,7 +3297,9 @@ function buildMemoryDegradationLine(
   const liveMb = +(stats.postGcAllocatedBytes / (1024 * 1024)).toFixed(1);
   const head = stats.exceedsHardCap
     ? `VM memory: ${linearMb} MiB linear (live ~${liveMb} MiB, >64 MiB cap)${snapshotsOn ? "; checkpoints paused" : ""}.`
-    : `VM memory bloat: ${linearMb} MiB linear (live ~${liveMb} MiB)${snapshotsOn ? "; checkpoints paused" : ""}.`;
+    : stats.bloatDetected
+      ? `VM memory bloat: ${linearMb} MiB linear (live ~${liveMb} MiB)${snapshotsOn ? "; checkpoints paused" : ""}.`
+      : `VM memory warning: ${linearMb} MiB linear (live ~${liveMb} MiB; 64 MiB cap).`;
   if (compactFailure?.reason === "unportable" && compactFailure.blockers && compactFailure.blockers.length > 0) {
     return `${head} Auto-compaction blocked by non-portable bindings: ${compactFailure.blockers.join(", ")}. Call forget(name) or forget.all() to reclaim.`;
   }

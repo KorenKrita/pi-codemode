@@ -288,7 +288,7 @@ export const PRELUDE_SOURCE = `
   const nativeAsyncFnProto = Object.getPrototypeOf(async function () {});
   const nativeGenFnProto = Object.getPrototypeOf(function* () {});
   const nativeAsyncGenFnProto = Object.getPrototypeOf(async function* () {});
-  const recordPureFn = (fn, src, selfName, inferredName) => {
+  const recordPureFn = (fn, src, selfName, inferredName, depNames, getDeps) => {
     if (typeof fn !== "function" || typeof src !== "string" || !src) return fn;
     try {
       if (typeof inferredName === "string" && inferredName) {
@@ -314,9 +314,16 @@ export const PRELUDE_SOURCE = `
         hasProtoProp && protoPropObj && typeof protoPropObj === "object"
           ? nativeReflectOwnKeys(protoPropObj).length
           : 0;
+      const cleanDepNames =
+        nativeIsArray(depNames) && depNames.length > 0 && typeof getDeps === "function"
+          ? depNames.filter((d) => typeof d === "string" && d.length > 0)
+          : null;
+      const validDeps = cleanDepNames && cleanDepNames.length === depNames.length ? cleanDepNames : null;
       pureFnMeta.set(fn, {
         src,
         selfName: typeof selfName === "string" && selfName ? selfName : "",
+        depNames: validDeps,
+        getDeps: validDeps ? getDeps : null,
         proto,
         name: nameDesc && "value" in nameDesc ? nameDesc.value : "",
         nameW: Boolean(nameDesc?.writable),
@@ -337,7 +344,7 @@ export const PRELUDE_SOURCE = `
     } catch {}
     return fn;
   };
-  const recordComputedPureProp = (key, fn, src, selfName) => {
+  const recordComputedPureProp = (key, fn, src, selfName, depNames, getDeps) => {
     const holder = { [key]: fn };
     const propKey = nativeReflectOwnKeys(holder)[0];
     if (typeof fn === "function") {
@@ -356,7 +363,7 @@ export const PRELUDE_SOURCE = `
           });
         }
       } catch {}
-      recordPureFn(fn, src, selfName, "");
+      recordPureFn(fn, src, selfName, "", depNames, getDeps);
     }
     return holder;
   };
@@ -772,7 +779,14 @@ export const PRELUDE_SOURCE = `
           const r = nativeObjectCreate(null); r[PORTABLE_TAG] = "ref"; r.id = existingFnId; return r;
         }
         if (!isPureFnIntact(val, fm)) return UNPORTABLE;
-        if (!addBudget(utf8ByteLength(fm.src) + utf8ByteLength(fm.name) + utf8ByteLength(fm.selfName) + 48)) {
+        let depBudget = 0;
+        if (fm.depNames && fm.depNames.length > 0) {
+          depBudget = 16;
+          for (let i = 0; i < fm.depNames.length; i++) {
+            depBudget += utf8ByteLength(fm.depNames[i]) + 4;
+          }
+        }
+        if (!addBudget(utf8ByteLength(fm.src) + utf8ByteLength(fm.name) + utf8ByteLength(fm.selfName) + depBudget + 48)) {
           return BUDGET_EXCEEDED;
         }
         const fnId = nodes.length;
@@ -784,6 +798,23 @@ export const PRELUDE_SOURCE = `
         nodes.push(fnNode);
         objToId.set(val, fnId);
         if (addedObjs) addedObjs.push(val);
+        if (fm.depNames && fm.depNames.length > 0) {
+          let depVals;
+          try {
+            depVals = fm.getDeps();
+          } catch {
+            return UNPORTABLE;
+          }
+          if (!nativeIsArray(depVals) || depVals.length !== fm.depNames.length) return UNPORTABLE;
+          const encodedDeps = new Array(depVals.length);
+          for (let i = 0; i < depVals.length; i++) {
+            const ev = encode(depVals[i], depth + 1);
+            if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
+            encodedDeps[i] = ev;
+          }
+          fnNode.dn = fm.depNames.slice();
+          fnNode.dv = encodedDeps;
+        }
         const r = nativeObjectCreate(null);
         r[PORTABLE_TAG] = "ref";
         r.id = fnId;
@@ -1136,6 +1167,7 @@ export const PRELUDE_SOURCE = `
     }
     const decodedNodes = new Array(nodes.length);
     const failedNodes = new Set();
+    const fnDepBinders = new Map();
     // Pass 1: pre-allocate all containers so cycles & shared refs resolve cleanly.
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
@@ -1154,12 +1186,31 @@ export const PRELUDE_SOURCE = `
             }
             const fnName = typeof n.n === "string" ? n.n : "";
             const fnSelf = typeof n.sn === "string" ? n.sn : "";
-            const compiled = globalThis.__cm_compile_pure(n.s, fnName, fnSelf);
-            if (typeof compiled !== "function") {
-              throw new Error("Pure function recompilation did not return a function");
+            const hasDeps = n.dn !== undefined || n.dv !== undefined;
+            if (hasDeps) {
+              if (!nativeIsArray(n.dn) || !nativeIsArray(n.dv) || n.dn.length === 0 || n.dn.length !== n.dv.length) {
+                throw new Error("Invalid captured dependency metadata on pure function node");
+              }
+              const compiledPair = globalThis.__cm_compile_pure(n.s, fnName, fnSelf, n.dn);
+              if (!nativeIsArray(compiledPair) || typeof compiledPair[0] !== "function" || typeof compiledPair[1] !== "function") {
+                throw new Error("Pure function recompilation with dependencies did not return [fn, binder]");
+              }
+              fnDepBinders.set(i, {
+                binder: compiledPair[1],
+                src: n.s,
+                fnSelf,
+                fnName,
+                depNames: n.dn.slice(),
+              });
+              decodedNodes[i] = compiledPair[0];
+            } else {
+              const compiled = globalThis.__cm_compile_pure(n.s, fnName, fnSelf);
+              if (typeof compiled !== "function") {
+                throw new Error("Pure function recompilation did not return a function");
+              }
+              recordPureFn(compiled, n.s, fnSelf, fnName);
+              decodedNodes[i] = compiled;
             }
-            recordPureFn(compiled, n.s, fnSelf, fnName);
-            decodedNodes[i] = compiled;
           } catch (err) {
             if (strict) throw err;
             failedNodes.add(i);
@@ -1228,6 +1279,8 @@ export const PRELUDE_SOURCE = `
           } else if (n.t === "err") {
             for (let j = 0; j < n.std.length; j++) if (valIsFailed(n.std[j][1])) { tainted = true; break; }
             if (!tainted) for (let j = 0; j < n.p.length; j++) if (valIsFailed(n.p[j][1])) { tainted = true; break; }
+          } else if (n.t === "fn" && nativeIsArray(n.dv)) {
+            for (let j = 0; j < n.dv.length; j++) if (valIsFailed(n.dv[j])) { tainted = true; break; }
           }
           if (tainted) {
             failedNodes.add(i);
@@ -1306,6 +1359,15 @@ export const PRELUDE_SOURCE = `
             writable: item.length > 2 ? Boolean(item[2]) : true,
             configurable: item.length > 3 ? Boolean(item[3]) : true,
           });
+        }
+      } else if (n.t === "fn") {
+        const pending = fnDepBinders.get(i);
+        if (pending) {
+          const resolvedDeps = new Array(n.dv.length);
+          for (let j = 0; j < n.dv.length; j++) resolvedDeps[j] = resolve(n.dv[j]);
+          pending.binder(resolvedDeps);
+          recordPureFn(target, pending.src, pending.fnSelf, pending.fnName, pending.depNames, () => resolvedDeps);
+          fnDepBinders.delete(i);
         }
       }
     }
@@ -1412,7 +1474,7 @@ export const PRELUDE_SOURCE = `
       const name = names[i];
       if (nativeObjectHasOwn(keptBindings, name)) continue;
       if (failReason === "budget_exceeded") break;
-      const encoded = failReason === null ? enc.encode(ns[name], 0) : enc.encodeTransactional(ns[name]);
+      const encoded = enc.encodeTransactional(ns[name]);
       if (encoded === UNPORTABLE) {
         failReason = "unportable";
         addBlocker(name);
@@ -1431,7 +1493,7 @@ export const PRELUDE_SOURCE = `
 
     let encodedLastResult = null;
     if (failReason !== "budget_exceeded") {
-      const lr = failReason === null ? enc.encode(lastResult, 0) : enc.encodeTransactional(lastResult);
+      const lr = enc.encodeTransactional(lastResult);
       if (lr === UNPORTABLE) {
         failReason = "unportable";
         addBlocker("_");
@@ -1464,7 +1526,7 @@ export const PRELUDE_SOURCE = `
           addBlocker("globalThis." + k);
           continue;
         }
-        const gv = failReason === null ? enc.encode(desc.value, 0) : enc.encodeTransactional(desc.value);
+        const gv = enc.encodeTransactional(desc.value);
         if (gv === UNPORTABLE) {
           failReason = "unportable";
           addBlocker("globalThis." + k);

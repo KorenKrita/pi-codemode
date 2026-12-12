@@ -499,16 +499,37 @@ function registerHostCallbacks(targetVm: QuickJSType, isRestore: boolean): void 
     return targetVm.evalCode(`(${fnSource})`, `kept:${safeName}.js`, EvalFlags.TYPE_GLOBAL);
   };
 
-  const compilePureHandler = (srcHandle?: JSValueHandle, nameHandle?: JSValueHandle, selfNameHandle?: JSValueHandle) => {
+  const compilePureHandler = (
+    srcHandle?: JSValueHandle,
+    nameHandle?: JSValueHandle,
+    selfNameHandle?: JSValueHandle,
+    depNamesHandle?: JSValueHandle,
+  ) => {
     const rawSrc = srcHandle ? targetVm.dump(srcHandle) : "";
     const rawName = nameHandle ? targetVm.dump(nameHandle) : "";
     const rawSelf = selfNameHandle ? targetVm.dump(selfNameHandle) : "";
+    const rawDeps = depNamesHandle ? targetVm.dump(depNamesHandle) : undefined;
     const fnSource = typeof rawSrc === "string" ? rawSrc : "";
     const safeName = typeof rawName === "string" && rawName ? rawName : "pure";
     const selfName = typeof rawSelf === "string" ? rawSelf : "";
-    const validated = validatePureFunctionSource(fnSource, selfName, activeAdapterGlobalNames);
+    const depNames = rawDeps === undefined ? undefined : Array.isArray(rawDeps) ? rawDeps : [null];
+    const validated = validatePureFunctionSource(
+      fnSource,
+      selfName,
+      activeAdapterGlobalNames,
+      depNames as readonly string[] | undefined,
+    );
     if (!validated.ok) {
       throw new Error(validated.error);
+    }
+    if (validated.depNames.length > 0) {
+      const decls = validated.depNames.join(", ");
+      const assigns = validated.depNames.map((n, idx) => `${n} = __cm_v[${idx}];`).join(" ");
+      const fnExpr = validated.selfName
+        ? `const ${validated.selfName} = (\n${validated.canonicalSource}\n); return [${validated.selfName}, (__cm_v) => { if (__cm_b) return; __cm_b = true; ${assigns} }];`
+        : `return [(\n${validated.canonicalSource}\n), (__cm_v) => { if (__cm_b) return; __cm_b = true; ${assigns} }];`;
+      const compiledCode = `"use strict"; (() => { let ${decls}; let __cm_b = false; ${fnExpr} })()`;
+      return targetVm.evalCode(compiledCode, `pure:${safeName}.js`, EvalFlags.TYPE_GLOBAL);
     }
     const compiledCode = validated.selfName
       ? `"use strict"; (() => { const ${validated.selfName} = (\n${validated.canonicalSource}\n); return ${validated.selfName}; })()`
