@@ -76,7 +76,7 @@ const TOPICS = {
   ].join("\n"),
   options: [
     '// @options: { "timeout_ms"?: number, "max_output_tokens"?: number }',
-    "Optional line-1 directive (exact `// @options: {...}` on line 1 only; lines 2+ are ignored; block `/* @options: */` fails). timeout_ms is a positive integer in 1..2147483647 (default 120000 ms); max_output_tokens is a positive integer controlling the approximate display output budget.",
+    "Optional line-1 directive (exact `// @options: {...}` on line 1 only; lines 2+ are ignored; block `/* @options: */` fails). timeout_ms is a positive integer in 1..2147483647 (default 120000 ms); max_output_tokens is a positive integer controlling the display output cap at 4 chars/token (default 48000 chars / 12000 tokens).",
   ].join("\n"),
 } as const;
 
