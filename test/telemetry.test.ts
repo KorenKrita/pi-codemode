@@ -532,6 +532,58 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
     expect(summaries[4]).toMatchObject({ ok: false, errorKind: "runtime" });
     expect(summaries[4]!.errorCode).toBeUndefined();
   });
+
+  test("emits deduplicated Lint hints only when a cell fails, not on successful cells", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const runner = new CellRunner({
+      cwd: dir,
+      sessionId: "sess-lint",
+      branchId: "br-lint",
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: latch,
+      sessionKvStore: new Map(),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      getCatalogSnapshot: () => ({ callable: [] }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => true,
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: true }) }),
+        executeTool: async () => ({ isError: false, text: "ok" }),
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      const okRes = await runner.run({
+        toolCallId: "tc-lint-ok",
+        assistantEntryId: "a-lint-ok",
+        source: 'await write("sample.txt", `line1\\nline2`);\nawait write("sample.txt", `line3\\nline4`);\nreturn "done";',
+      });
+      expect(okRes.ok).toBe(true);
+      expect(okRes.text).not.toContain("Lint hints:");
+
+      const failRes = await runner.run({
+        toolCallId: "tc-lint-fail",
+        assistantEntryId: "a-lint-fail",
+        source: 'await edit("sample.txt", [[`missing1\\nfoo`, `bar`], [`missing2\\nbaz`, `qux`]]);',
+      });
+      expect(failRes.ok).toBe(false);
+      expect(failRes.text).toContain("Lint hints:");
+      expect(failRes.text).toContain("2 occurrences in this cell");
+      const hintLines = failRes.text.split("\n").filter((l) => l.startsWith("- Template literal passed to edit()"));
+      expect(hintLines).toHaveLength(1);
+    } finally {
+      await vm.dispose();
+    }
+  });
 });
 
 describe("Unified session anchors, truncation telemetry, lifecycle gaps & ephemeral_vm_view", () => {

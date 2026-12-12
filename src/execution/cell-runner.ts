@@ -4779,11 +4779,6 @@ export class CellRunner {
           `Note: cell-local variables shadowing built-in globals were not persisted: ${cellExec.shadowedHostGlobals.join(", ")}`,
         );
       }
-      if (cellExec.lintWarnings.length > 0) {
-        sections.push(
-          `Lint hints:\n${cellExec.lintWarnings.map((w) => `- ${w.message}`).join("\n")}`,
-        );
-      }
     } else {
       const rawErrMsg = cellExec.error ?? "unknown error";
       const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(rawErrMsg);

@@ -692,10 +692,30 @@ export function wrapCellSource(
   };
   const skipImport = new Set(declaredMap.keys());
 
-  // 3. Advisory escape lint on edit/write/modify template literals.
-  const lintWarnings: EscapeLintWarning[] = [];
+  // 3. Advisory escape lint on edit/write/modify template literals (deduplicated per callee).
+  const rawLintWarnings: EscapeLintWarning[] = [];
   for (const stmt of userStmts) {
-    collectEscapeLintWarnings(stmt, lintWarnings);
+    collectEscapeLintWarnings(stmt, rawLintWarnings);
+  }
+  const lintWarningsByCallee = new Map<string, { first: EscapeLintWarning; count: number }>();
+  for (const w of rawLintWarnings) {
+    const existing = lintWarningsByCallee.get(w.callee);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      lintWarningsByCallee.set(w.callee, { first: w, count: 1 });
+    }
+  }
+  const lintWarnings: EscapeLintWarning[] = [];
+  for (const { first, count } of lintWarningsByCallee.values()) {
+    lintWarnings.push(
+      count === 1
+        ? first
+        : {
+            ...first,
+            message: `Template literal passed to ${first.callee}() contains backslash escapes (raw !== cooked) at line ${first.line}:${first.column} (${count} occurrences in this cell); consider a postlude raw block (=== raw:NAME ===) to avoid double-escaping.`,
+          },
+    );
   }
 
   // 4. Body rewrites (per-cell barrier-clearable scope + tail ExpressionStatement + exact offset map).

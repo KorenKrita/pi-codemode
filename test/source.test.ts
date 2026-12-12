@@ -336,6 +336,15 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
     expect(escaped.lintWarnings).toHaveLength(1);
     expect(escaped.lintWarnings[0]!.callee).toBe("edit");
     expect(escaped.lintWarnings[0]!.line).toBe(1);
+
+    const multi = wrapCellSource(
+      "edit('a.ts', [[`a\\nb`, `c\\nd`], [`e\\nf`, `ok`]]);\nwrite('b.ts', `x\\ny`);",
+    );
+    expect(multi.lintWarnings).toHaveLength(2);
+    expect(multi.lintWarnings[0]!.callee).toBe("edit");
+    expect(multi.lintWarnings[0]!.message).toContain("3 occurrences in this cell");
+    expect(multi.lintWarnings[1]!.callee).toBe("write");
+    expect(multi.lintWarnings[1]!.message).not.toContain("occurrences");
   });
 
   test("executes full adversarial lexical scope corpus on real quickjs-wasi@3.7.0", async () => {
