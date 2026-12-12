@@ -140,6 +140,13 @@ interface WaitTail {
 
 class ControlUnavailable extends Error {}
 
+function branchOwnershipError(): Error & { code: string; toolName: string } {
+  return Object.assign(new Error("Job belongs to another branch"), {
+    code: "JOB_WRONG_BRANCH",
+    toolName: "job",
+  });
+}
+
 function readReceipt<T extends HandoffReceipt | ExitReceipt>(path: string, jobId: string): T | undefined {
   try {
     const receipt = JSON.parse(readFileSync(path, "utf8")) as T;
@@ -338,6 +345,7 @@ export class JobManager {
       readJsonLines(socket, value => {
         const response = value as ControlResponse;
         if (response.ok) resolve(response);
+        else if (response.error === "Job belongs to another branch") reject(branchOwnershipError());
         else reject(new Error(response.error));
         socket.destroy();
       }, error => fail(error.message));
@@ -613,12 +621,17 @@ export class JobManager {
     opts?: TailOptions & { branchId?: string; branchAncestorIds?: ReadonlySet<string> },
   ): Promise<string> {
     const entry = this.requireJob(jobId);
-    if (opts?.branchId === undefined) throw new Error("Branch ID required to read job output");
+    if (opts?.branchId === undefined) {
+      throw Object.assign(new Error("Branch ID required to read job output"), {
+        code: "INVALID_OPTION",
+        toolName: "job",
+      });
+    }
     const branchId = opts.branchId;
     const branchAncestorIds = opts.branchAncestorIds;
     const terminalTail = (receipt: ExitReceipt) => {
       if (!this.isBranchOwned(receipt.ownerBranchId, branchId, branchAncestorIds)) {
-        throw new Error("Job belongs to another branch");
+        throw branchOwnershipError();
       }
       return this.readOutputLog(entry, opts);
     };
@@ -758,7 +771,7 @@ export class JobManager {
     const existingExit = this.exit(entry);
     if (existingExit) {
       if (!this.isBranchOwned(existingExit.ownerBranchId, branchId, branchAncestorIds)) {
-        throw new Error("Job belongs to another branch");
+        throw branchOwnershipError();
       }
       return { receipt: existingExit, disposition: "already_terminal" };
     }
@@ -784,7 +797,7 @@ export class JobManager {
       const racedExit = this.exit(entry);
       if (error instanceof ControlUnavailable && racedExit) {
         if (!this.isBranchOwned(racedExit.ownerBranchId, branchId, branchAncestorIds)) {
-          throw new Error("Job belongs to another branch");
+          throw branchOwnershipError();
         }
         return { receipt: racedExit, disposition: "already_terminal" };
       }

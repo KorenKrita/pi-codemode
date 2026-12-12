@@ -485,3 +485,59 @@ posix("long runDir falls back to a short /tmp control socket path under 100 byte
     await deepMgr.disposeAllAttached();
   }
 });
+
+posix("branch ownership rejections attach structured JOB_WRONG_BRANCH code and toolName for both live and exited jobs", async () => {
+  const live = await jobs.launch({
+    command: "sleep 30",
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 0,
+  });
+  try {
+    let tailErr: any;
+    try {
+      await jobs.tail(live.jobId, { branchId: "B" });
+    } catch (err) {
+      tailErr = err;
+    }
+    expect(tailErr?.message).toBe("Job belongs to another branch");
+    expect(tailErr?.code).toBe("JOB_WRONG_BRANCH");
+    expect(tailErr?.toolName).toBe("job");
+
+    let killErr: any;
+    try {
+      await jobs.kill(live.jobId, "B");
+    } catch (err) {
+      killErr = err;
+    }
+    expect(killErr?.message).toBe("Job belongs to another branch");
+    expect(killErr?.code).toBe("JOB_WRONG_BRANCH");
+    expect(killErr?.toolName).toBe("job");
+  } finally {
+    await jobs.kill(live.jobId, "A").catch(() => {});
+  }
+
+  const done = await jobs.launch({
+    command: "printf 'done\\n'",
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 3000,
+  });
+  let exitedTailErr: any;
+  try {
+    await jobs.tail(done.jobId, { branchId: "B" });
+  } catch (err) {
+    exitedTailErr = err;
+  }
+  expect(exitedTailErr?.code).toBe("JOB_WRONG_BRANCH");
+  expect(exitedTailErr?.toolName).toBe("job");
+
+  let exitedKillErr: any;
+  try {
+    await jobs.kill(done.jobId, "B");
+  } catch (err) {
+    exitedKillErr = err;
+  }
+  expect(exitedKillErr?.code).toBe("JOB_WRONG_BRANCH");
+  expect(exitedKillErr?.toolName).toBe("job");
+});

@@ -1760,6 +1760,11 @@ export const PRELUDE_SOURCE = `
   const validateJobTail = (opts) => {
     assertPlainOpts("bash", opts, "handle.tail(opts?) requires an object ({ bytes?, lines? })");
     if (opts) {
+      for (const k of Object.keys(opts)) {
+        if (k !== "bytes" && k !== "lines") {
+          throw invalidOptionError("bash", 'handle.tail(opts): unknown option "' + k + '" (allowed: bytes, lines)');
+        }
+      }
       for (const k of ["bytes", "lines"]) {
         if (opts[k] !== undefined && (typeof opts[k] !== "number" || !Number.isFinite(opts[k]) || opts[k] < 0)) {
           throw invalidOptionError("bash", "handle.tail(opts): " + k + " must be a non-negative finite number");
@@ -2913,6 +2918,11 @@ export const PRELUDE_SOURCE = `
     jobs: async (opts) => {
       assertPlainOpts("jobs", opts, "jobs(opts?) requires an object ({ running?, status? })");
       if (opts) {
+        for (const k of Object.keys(opts)) {
+          if (k !== "running" && k !== "status") {
+            throw invalidOptionError("jobs", 'jobs(opts): unknown option "' + k + '" (allowed: running, status)');
+          }
+        }
         if (opts.running !== undefined && typeof opts.running !== "boolean") {
           throw invalidOptionError("jobs", "jobs(opts): running must be a boolean");
         }

@@ -584,6 +584,83 @@ describe("cell_summary errorHead & wrap-error telemetry", () => {
       await vm.dispose();
     }
   });
+
+  test("attaches structured errorCode and toolName for jobs/tail unknown options and cross-branch job errors", async () => {
+    const dir = makeTmpDir();
+    const telDir = join(dir, "telemetry");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipt") });
+    const latch = new AssistantBatchLatch();
+
+    const makeRunner = (branchId: string) =>
+      new CellRunner({
+        cwd: dir,
+        sessionId: "sess-errcode",
+        branchId,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: latch,
+        telemetry,
+        sessionKvStore: new Map(),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        getCatalogSnapshot: () => ({ callable: [] }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => true,
+          getToolSchema: () => undefined,
+          getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: true }) }),
+          executeTool: async () => ({ isError: false, text: "ok" }),
+        },
+        onTerminalControl: async () => ({ text: "ok" }),
+      });
+
+    try {
+      const rJobsOpt = await makeRunner("br-a").run({
+        toolCallId: "tc-jobs-opt",
+        assistantEntryId: "a-jobs-opt",
+        source: 'await jobs({ state: "running" });',
+      });
+      expect(rJobsOpt.ok).toBe(false);
+
+      const rTailOpt = await makeRunner("br-a").run({
+        toolCallId: "tc-tail-opt",
+        assistantEntryId: "a-tail-opt",
+        source: 'const h = job("deadbeef"); await h.tail({ limit: 10 });',
+      });
+      expect(rTailOpt.ok).toBe(false);
+
+      const launched = await jobManager.launch({
+        command: "printf 'hi\\n'",
+        cwd: dir,
+        branchId: "br-a",
+        waitForMs: 3000,
+      });
+      const rWrongBranch = await makeRunner("br-b").run({
+        toolCallId: "tc-wrong-branch",
+        assistantEntryId: "a-wrong-branch",
+        source: `await job(${JSON.stringify(launched.jobId)}).tail();`,
+      });
+      expect(rWrongBranch.ok).toBe(false);
+
+      await telemetry.flush();
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+    }
+
+    const files = readdirSync(telDir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f));
+    const summaries = readFileSync(join(telDir, files[0]!), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>)
+      .filter((e) => e.event === "cell_summary");
+    expect(summaries[0]).toMatchObject({ ok: false, errorCode: "INVALID_OPTION", failedToolName: "jobs" });
+    expect(summaries[1]).toMatchObject({ ok: false, errorCode: "INVALID_OPTION", failedToolName: "bash" });
+    expect(summaries[2]).toMatchObject({ ok: false, errorCode: "JOB_WRONG_BRANCH", failedToolName: "job" });
+  });
 });
 
 describe("Unified session anchors, truncation telemetry, lifecycle gaps & ephemeral_vm_view", () => {
