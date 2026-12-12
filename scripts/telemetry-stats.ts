@@ -41,6 +41,16 @@ function topCounts(items: string[], limit = 8): Array<[string, number]> {
   return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
 }
 
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))]!;
+}
+
+function formatLatencySummary(values: number[]): string {
+  return `p50=${percentile(values, 0.5)}ms | p95=${percentile(values, 0.95)}ms | p99=${percentile(values, 0.99)}ms`;
+}
+
 const cells = events.filter((e) => e.event === "cell_summary");
 const repairs = events.filter((e) => e.event === "arg_repair");
 const norms = events.filter((e) => e.event === "schema_normalize");
@@ -48,6 +58,7 @@ const toolFails = events.filter((e) => e.event === "tool_failure");
 const lookups = events.filter((e) => e.event === "discovery_lookup");
 const life = events.filter((e) => e.event === "runtime_lifecycle");
 const vmViews = events.filter((e) => e.event === "ephemeral_vm_view");
+const modelHelpers = events.filter((e) => e.event === "model_helper");
 
 const okCells = cells.filter((c) => c.ok).length;
 const truncCells = cells.filter((c) => c.truncated).length;
@@ -57,6 +68,17 @@ console.log(`=== pi-codemode telemetry (last ${days}d | ${events.length} events 
 console.log(
   `\n[1] Cells: ${cells.length} total | ${okCells} ok (${cells.length ? ((okCells / cells.length) * 100).toFixed(1) : "0.0"}%) | ${truncCells} truncated | ${compactedCells} lossless-compacted`,
 );
+const normalCells = cells.filter((c) => !c.terminalControl && typeof c.elapsedMs === "number");
+const terminalCells = cells.filter((c) => Boolean(c.terminalControl) && typeof c.elapsedMs === "number");
+if (normalCells.length > 0) {
+  console.log(`    Latency (normal n=${normalCells.length}): ${formatLatencySummary(normalCells.map((c) => c.elapsedMs))}`);
+}
+if (terminalCells.length > 0) {
+  console.log(
+    `    Latency (terminalControl n=${terminalCells.length}): ${formatLatencySummary(terminalCells.map((c) => c.elapsedMs))}`,
+  );
+  console.log("    By terminalControl:", topCounts(terminalCells.map((c) => String(c.terminalControl))));
+}
 const truncBreakdown = cells
   .filter((c) => typeof c.truncationMode === "string")
   .map((c) => `${c.truncationMode}${c.truncationDetail ? `:${c.truncationDetail}` : ""}${c.autoPaged ? "[paged]" : ""}`);
@@ -121,12 +143,40 @@ if (norms.length > 0) {
   console.log("    Top tools:", topCounts(norms.map((n) => `${n.toolName}(${n.rawKind})`)));
 }
 
-console.log(`\n[4] Nested tool_failure events (incl. caught): ${toolFails.length}`);
-if (toolFails.length > 0) {
-  console.log(
-    "    Top failures:",
-    topCounts(toolFails.map((f) => `${f.toolName}${f.errorCode ? `:${f.errorCode}` : ""}${f.immediate ? "[imm]" : ""}`)),
-  );
+const cellByToolCallId = new Map<string, Record<string, any>>();
+for (const c of cells) {
+  if (typeof c.toolCallId === "string" && c.toolCallId) {
+    cellByToolCallId.set(c.toolCallId, c);
+  }
+}
+const uncaughtToolFails: Array<Record<string, any>> = [];
+const caughtToolFails: Array<Record<string, any>> = [];
+let probingReadEnoent = 0;
+for (const f of toolFails) {
+  const cell = typeof f.toolCallId === "string" ? cellByToolCallId.get(f.toolCallId) : undefined;
+  const likelyUncaught =
+    cell !== undefined &&
+    !cell.ok &&
+    (!cell.failedToolName || cell.failedToolName === f.toolName) &&
+    (!cell.errorCode || cell.errorCode === f.errorCode);
+  if (likelyUncaught) {
+    uncaughtToolFails.push(f);
+  } else {
+    caughtToolFails.push(f);
+    if (f.toolName === "read" && f.errorCode === "ENOENT") probingReadEnoent += 1;
+  }
+}
+const formatToolFailKey = (f: Record<string, any>) =>
+  `${f.toolName}${f.errorCode ? `:${f.errorCode}` : ""}${f.immediate ? "[imm]" : ""}`;
+console.log(
+  `\n[4] Nested tool_failure events: ${toolFails.length} total | ${uncaughtToolFails.length} uncaught | ${caughtToolFails.length} caught (incl. ${probingReadEnoent} probing read:ENOENT)`,
+);
+if (uncaughtToolFails.length > 0) {
+  console.log("    Top uncaught failures:", topCounts(uncaughtToolFails.map(formatToolFailKey)));
+}
+const nonProbingCaught = caughtToolFails.filter((f) => !(f.toolName === "read" && f.errorCode === "ENOENT"));
+if (nonProbingCaught.length > 0) {
+  console.log("    Top caught failures (excl. probing read:ENOENT):", topCounts(nonProbingCaught.map(formatToolFailKey)));
 }
 
 console.log(`\n[5] Discovery lookups: ${lookups.length}`);
@@ -155,4 +205,20 @@ if (vmViews.length > 0) {
     "    Breakdown:",
     topCounts(vmViews.map((v) => `${v.hasOneShot ? "oneShot" : "noOneShot"}+${v.degradationKind ?? "none"}`)),
   );
+}
+
+console.log(`\n[8] Model helpers (classify / llm): ${modelHelpers.length} calls`);
+if (modelHelpers.length > 0) {
+  const mhOk = modelHelpers.filter((m) => m.ok).length;
+  const mhRetried = modelHelpers.filter((m) => m.retried).length;
+  const mhTotalTokens = modelHelpers.reduce((sum, m) => sum + (Number(m.usage?.totalTokens) || 0), 0);
+  const mhLatencies = modelHelpers.filter((m) => typeof m.elapsedMs === "number").map((m) => m.elapsedMs);
+  console.log(
+    `    ${mhOk}/${modelHelpers.length} ok (${((mhOk / modelHelpers.length) * 100).toFixed(1)}%) | ${mhRetried} retried | totalTokens=${mhTotalTokens} | ${formatLatencySummary(mhLatencies)}`,
+  );
+  console.log("    By helper:model:", topCounts(modelHelpers.map((m) => `${m.helper}:${m.model}`)));
+  const mhErrs = modelHelpers.filter((m) => !m.ok);
+  if (mhErrs.length > 0) {
+    console.log("    Errors:", topCounts(mhErrs.map((m) => `${m.helper}:${m.errorCode ?? "unknown"}`)));
+  }
 }
