@@ -387,6 +387,18 @@ describe("generic kind: barrier tool adapter", () => {
       expect(r5.postBarrier?.text).toContain("BEFORE_BOOM");
       expect(r5.postBarrier?.text).toContain("post-barrier kaboom");
 
+      // Turn 5b: post-barrier failure with template-literal escape warnings includes Lint hints in postBarrier.text
+      const r5Lint = await ctrl.executeCodemodeCall(
+        "c5b",
+        'await acm.graft("root", "h5b", "p5b");\nawait write("lint-post.txt", `a\\nb`);\nawait edit("lint-post.txt", `missing\\nline`, `x`);',
+        undefined,
+        makeCtx(),
+      );
+      expect(r5Lint.ok).toBe(true);
+      expect(r5Lint.postBarrier?.ok).toBe(false);
+      expect(r5Lint.postBarrier?.text).toContain("Lint hints:");
+      expect(r5Lint.postBarrier?.text).toContain("Template literal passed to edit()");
+
       // Turn 6: double barrier call -> first commits, second throws BARRIER_ALREADY_CROSSED in postBarrier
       activeBranch.push({ id: "tr5", type: "message", message: { role: "toolResult", toolCallId: "c5", toolName: "codemode" } });
       activeBranch.push({ id: "a6", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c6", name: "codemode" }] } });

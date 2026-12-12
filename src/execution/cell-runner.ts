@@ -4577,6 +4577,11 @@ export class CellRunner {
             `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
           );
         }
+        if (cellExec.lintWarnings.length > 0) {
+          postSections.push(
+            `Lint hints:\n${cellExec.lintWarnings.map((w) => `- ${w.message}`).join("\n")}`,
+          );
+        }
         const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
         if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         postDeliveredText = postSections.join("\n\n");
