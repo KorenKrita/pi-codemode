@@ -8,6 +8,7 @@ import {
   AssistantBatchLatch,
   CellRunner,
   checkBidirectionalValueConservation,
+  isPureBoundsValidationError,
   defaultLlmCaller,
   resolveModelsConfigSecret,
   type ArgRepairConfig,
@@ -1655,5 +1656,129 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
       schema,
     );
     expect(dupDrop.ok).toBe(false);
+  });
+
+  test("fast-skips pure bounds validation errors in 0ms without calling LLM", async () => {
+    expect(
+      isPureBoundsValidationError(
+        'Validation failed for tool "session_read":\n  - context: expected <= 10\n\nReceived arguments:\n{"line":10,"context":15}',
+      ),
+    ).toBe(true);
+    expect(
+      isPureBoundsValidationError(
+        'Validation failed for tool "history":\n  - limit: expected <= 100\n  - offset: expected >= 0',
+      ),
+    ).toBe(true);
+    expect(
+      isPureBoundsValidationError(
+        'Validation failed for tool "session_read":\n  - session: missing\n  - context: expected <= 10',
+      ),
+    ).toBe(false);
+    expect(
+      isPureBoundsValidationError('Validation failed for tool "acm_search":\n  - scope: expected "all"'),
+    ).toBe(false);
+
+    let llmCalls = 0;
+    const repairer = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "test",
+        model: "test-model",
+        effort: "low",
+        timeoutMs: 5000,
+        readOnlyTools: ["session_read"],
+        nonReadOnlyTools: [],
+      },
+      async () => {
+        llmCalls += 1;
+        return JSON.stringify({ fixable: false, reason: "should not be called" });
+      },
+    );
+
+    const res = await repairer.attemptRepair({
+      meta: {
+        name: "session_read",
+        description: "Read session lines",
+        parameters: {
+          type: "object",
+          properties: {
+            session: { type: "string" },
+            line: { type: "integer" },
+            context: { type: "integer", maximum: 10 },
+          },
+        },
+      },
+      rawArgs: { session: "a.jsonl", line: 10, context: 15 },
+      validationError:
+        'Validation failed for tool "session_read":\n  - context: expected <= 10\n\nReceived arguments:\n{"session":"a.jsonl","line":10,"context":15}',
+      hooks: {
+        exists: true,
+        validateArguments: () => ({ valid: false, error: "context: expected <= 10" }),
+      },
+      adapters: [],
+    });
+
+    expect(llmCalls).toBe(0);
+    expect(res.action).toBe("none");
+    expect(res.decision).toBe("skipped");
+    expect(res.elapsedMs).toBe(0);
+    expect(res.reason).toContain("out-of-bounds");
+  });
+
+  test("allows unique morphological enum normalization while rejecting ambiguous or unrelated suffixes", () => {
+    const acmSchema = {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        scope: { anyOf: [{ const: "all" }, { const: "active" }, { const: "archive" }] },
+        limit: { type: "integer" },
+      },
+    };
+    expect(
+      checkBidirectionalValueConservation(
+        { query: "mid-turn", scope: "archived", limit: 15 },
+        { query: "mid-turn", scope: "archive", limit: 15 },
+        acmSchema,
+      ),
+    ).toEqual({ ok: true });
+
+    const pluralSchema = {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["entry", "branch", "message"] },
+      },
+    };
+    expect(
+      checkBidirectionalValueConservation({ kind: "entries" }, { kind: "entry" }, pluralSchema),
+    ).toEqual({ ok: true });
+    expect(
+      checkBidirectionalValueConservation({ kind: "branches" }, { kind: "branch" }, pluralSchema),
+    ).toEqual({ ok: true });
+
+    // Reject unrelated compound suffixes (e.g. "readonly" -> "read", "all_files" -> "all")
+    const modeSchema = {
+      type: "object",
+      properties: {
+        access: { type: "string", enum: ["read", "write"] },
+        scope: { type: "string", enum: ["all", "active"] },
+      },
+    };
+    expect(
+      checkBidirectionalValueConservation({ access: "readonly" }, { access: "read" }, modeSchema).ok,
+    ).toBe(false);
+    expect(
+      checkBidirectionalValueConservation({ scope: "all_files" }, { scope: "all" }, modeSchema).ok,
+    ).toBe(false);
+
+    // Reject ambiguous enum sets where both base and inflected forms exist
+    const ambiguousSchema = {
+      type: "object",
+      properties: {
+        state: { type: "string", enum: ["archive", "archived"] },
+      },
+    };
+    expect(
+      checkBidirectionalValueConservation({ state: "archived" }, { state: "archive" }, ambiguousSchema).ok,
+    ).toBe(false);
   });
 });

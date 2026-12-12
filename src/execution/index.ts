@@ -40,6 +40,7 @@ export {
 export {
   ArgRepairEngine,
   checkBidirectionalValueConservation,
+  isPureBoundsValidationError,
   defaultLlmCaller,
   formatArgRepairNotice,
   hasRepairableInput,

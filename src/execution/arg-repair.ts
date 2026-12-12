@@ -108,7 +108,7 @@ const REPAIR_SYSTEM_PROMPT = [
   "2. Never drop any non-duplicate input field (including overwrite, recursive, readOnly, requireConfirm, branch, forceWithLease, noNetwork, caseSensitive, headers, exclude, timezone, softOnly, thinking, note, or comment). Only collapse an exact duplicate alias holding the identical value.",
   "3. Never guess when two fields conflict or compete (e.g. env='staging' vs environment='prod', acct1/acct2 for fromAccount/toAccount).",
   "4. Never coerce out-of-bounds values (limit=0, line=-5), ambiguous bare unit numbers (timeout=5000 when unit is unspecified), lossy sub-second rounding (ms=250 -> 1s), or non-synonym invalid enums.",
-  "5. Allowed repairs: rename clear synonyms (including Chinese keys), pack/unwrap nesting (e.g. flat runAt -> schedule:{type:'once',runAt}, flat Task/Next -> sections:{...}, flat query -> search_query:[{q}]), parse JSON-encoded object strings, wrap a single item into an array, split structured anchors (file.jsonl#L88 -> session+line), convert explicit lossless units (timeoutMs:15000 -> timeoutSeconds:15, intervalSeconds:120 -> everyMs:120000), expand unambiguous enum abbreviations (asc -> ascending), coerce stringified numbers/booleans, and invert exact benign boolean antonyms (excludeHidden:true -> showHidden:false).",
+  "5. Allowed repairs: rename clear synonyms (including Chinese keys), pack/unwrap nesting (e.g. flat runAt -> schedule:{type:'once',runAt}, flat Task/Next -> sections:{...}, flat query -> search_query:[{q}]), parse JSON-encoded object strings, wrap a single item into an array, split structured anchors (file.jsonl#L88 -> session+line), convert explicit lossless units (timeoutMs:15000 -> timeoutSeconds:15, intervalSeconds:120 -> everyMs:120000), expand unambiguous enum abbreviations (asc -> ascending) or normalize unambiguous enum inflections (archived -> archive), coerce stringified numbers/booleans, and invert exact benign boolean antonyms (excludeHidden:true -> showHidden:false).",
   "6. Preserve every string value (UUIDs, URLs, query params, Chinese text) byte-for-byte unless explicitly splitting an anchor.",
   "7. Any token matching __CM_FOLDED_STRING_<index>__ is an opaque placeholder for a long string omitted for brevity. Keep every placeholder token verbatim in its target field (you may rename or move the field holding it, but do not alter, split, truncate, or drop the token).",
   'Respond with a raw JSON object (no markdown fences): {"fixable": true, "args": {...}, "changes": ["..."]} or {"fixable": false, "reason": "..."}.',
@@ -369,6 +369,27 @@ function collectSchemaEnumInfo(
   }
 }
 
+const SIMPLE_ASCII_WORD_RE = /^[a-z]{3,}$/;
+
+function isEnumInflectionMatch(inputLower: string, allowedLower: string): boolean {
+  if (inputLower.length <= allowedLower.length) return false;
+  if (!SIMPLE_ASCII_WORD_RE.test(inputLower) || !SIMPLE_ASCII_WORD_RE.test(allowedLower)) {
+    return false;
+  }
+  if (inputLower === `${allowedLower}s` || inputLower === `${allowedLower}es` || inputLower === `${allowedLower}ed` || inputLower === `${allowedLower}ing`) {
+    return true;
+  }
+  if (allowedLower.endsWith("e")) {
+    if (inputLower === `${allowedLower}d`) return true;
+    if (inputLower === `${allowedLower.slice(0, -1)}ing`) return true;
+  }
+  if (allowedLower.endsWith("y")) {
+    const stem = allowedLower.slice(0, -1);
+    if (inputLower === `${stem}ies` || inputLower === `${stem}ied`) return true;
+  }
+  return false;
+}
+
 function isSameNormalizedValue(a: LeafValue, b: LeafValue): boolean {
   if (a === b) return true;
   if (typeof a === "string" && typeof b === "number") {
@@ -485,13 +506,25 @@ function nonBooleanLeavesMatch(
   // 2. Exact value preservation or lossless string <-> number coercion
   if (isSameNormalizedValue(a, b)) return true;
 
-  // 3. Unambiguous enum abbreviation expansion (e.g. "asc" -> "ascending", case-insensitive prefix match)
+  // 3. Unambiguous enum abbreviation expansion (e.g. "asc" -> "ascending")
+  //    or unique English inflection normalization (e.g. "archived" -> "archive").
   if (typeof a === "string" && typeof b === "string") {
     const allowed = enumInfo.propertyEnums.get(outLeaf.key);
     if (allowed && allowed.has(b)) {
       const al = a.trim().toLowerCase();
       const bl = b.toLowerCase();
       if (al.length >= 2 && (bl === al || bl.startsWith(al))) return true;
+      if (isEnumInflectionMatch(al, bl)) {
+        let matchCount = 0;
+        for (const cand of allowed) {
+          const cl = cand.toLowerCase();
+          if (cl === al || cl.startsWith(al) || isEnumInflectionMatch(al, cl)) {
+            matchCount += 1;
+            if (matchCount > 1) break;
+          }
+        }
+        if (matchCount === 1) return true;
+      }
     }
   }
 
@@ -1026,6 +1059,30 @@ function stripValidationErrorEcho(validationError: string): string {
   return head.trim();
 }
 
+const PURE_BOUNDS_MESSAGE_RE =
+  /^(?:expected\s+(?:<=|>=|<|>)\s+-?\d+(?:\.\d+)?|must\s+be\s+(?:<=|>=|<|>)\s+-?\d+(?:\.\d+)?|must\s+be\s+multiple\s+of\s+-?\d+(?:\.\d+)?|must\s+NOT\s+have\s+(?:more|fewer)\s+than\s+\d+\s+(?:characters|items|properties))$/i;
+
+/**
+ * Returns true when every reported schema validation issue is a pure numeric/size bounds
+ * violation (e.g. `- context: expected <= 10`), which cannot be repaired without mutating
+ * caller-provided values and violating conservation.
+ */
+export function isPureBoundsValidationError(validationError: string): boolean {
+  const stripped = stripValidationErrorEcho(validationError);
+  if (!stripped) return false;
+  const lines = stripped
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^Validation failed for tool\b.*:$/i.test(line));
+  if (lines.length === 0) return false;
+  for (const line of lines) {
+    const m = /^-\s+[^:]+:\s*(.+)$/.exec(line);
+    if (!m) return false;
+    if (!PURE_BOUNDS_MESSAGE_RE.test(m[1]!.trim())) return false;
+  }
+  return true;
+}
+
 function normalizeErrorPathCore(cleaned: string): string {
   if (cleaned.startsWith("/")) {
     return cleaned
@@ -1509,6 +1566,15 @@ export class ArgRepairEngine {
     }
     if (!input.meta.parameters || !hasRepairableInput(input.rawArgs)) {
       return { action: "none", decision: "skipped", ...baseMeta, elapsedMs: 0, reason: "nothing in rawArgs to repair" };
+    }
+    if (isPureBoundsValidationError(input.validationError)) {
+      return {
+        action: "none",
+        decision: "skipped",
+        ...baseMeta,
+        elapsedMs: 0,
+        reason: "out-of-bounds validation error is not repairable",
+      };
     }
 
     // Check schema/raw/folded size bounds BEFORE launching cold LLM risk classification.
