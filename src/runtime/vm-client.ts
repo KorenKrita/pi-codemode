@@ -125,12 +125,7 @@ export class VmClient {
   private startingPromise: Promise<VmInitInfo> | null = null;
   private reqSeq = 1;
   private disposed = false;
-  private _hasLiveJobHandles = true;
   private activeWallExtender: ((minRemainingMs: number) => boolean) | null = null;
-
-  get hasLiveJobHandles(): boolean {
-    return this._hasLiveJobHandles;
-  }
 
   constructor(options: VmClientOptions = {}) {
     this.execPath = options.execPath ?? process.execPath;
@@ -268,7 +263,6 @@ export class VmClient {
           throw new Error(this.disposed ? "VmClient has been disposed" : "vm-host was replaced during startup");
         }
         this.initInfo = info;
-        this._hasLiveJobHandles = true;
         this.cachedMeta = {};
         this.lastAllToolsJson = null;
         this.lastAdapterGlobalsJson = null;
@@ -437,7 +431,6 @@ export class VmClient {
         armWallTimer(wallTimeoutMs);
       }
 
-      this._hasLiveJobHandles = true;
       const result = await execPromise;
       this.cachedMeta = result.meta ? { ...result.meta } : null;
       const adjusted =
@@ -555,9 +548,6 @@ export class VmClient {
       meta?: Record<string, BindingKind>;
       vars?: VarSummary[];
     };
-    if (res.restored) {
-      this._hasLiveJobHandles = true;
-    }
     if (res.restored && res.meta) {
       this.cachedMeta = { ...res.meta };
     }
@@ -593,7 +583,6 @@ export class VmClient {
       ...(options?.metadataHashHex ? { metadataHashHex: options.metadataHashHex } : {}),
       ...(options?.reuseLastStats ? { reuseLastStats: true } : {}),
     })) as SnapshotExportResult;
-    this._hasLiveJobHandles = typeof res.hasLiveJobHandles === "boolean" ? res.hasLiveJobHandles : true;
     return res;
   }
 
@@ -634,7 +623,6 @@ export class VmClient {
       ...(this.memoryLimitBytes !== undefined ? { memoryLimitBytes: this.memoryLimitBytes } : {}),
     })) as CompactVmResult;
     if (res.compacted) {
-      this._hasLiveJobHandles = true;
       this.cachedMeta = res.meta ? { ...res.meta } : null;
     }
     return res;
@@ -682,7 +670,6 @@ export class VmClient {
           memoryStats: res.memoryStats,
         };
       }
-      this._hasLiveJobHandles = true;
       this.cachedMeta = res.meta ? { ...res.meta } : null;
       return { fingerprints: res.fingerprints, memoryStats: res.memoryStats, vars: res.vars };
     } catch (err) {

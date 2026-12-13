@@ -284,20 +284,6 @@ export const PRELUDE_SOURCE = `
   const nativeObjectProto = Object.prototype;
   const mcpProxies = new WeakSet();
   const jobHandleMeta = new WeakMap();
-  const nativeWeakRefCtor = WeakRef;
-  const nativeWeakRefDeref = WeakRef.prototype.deref;
-  const liveJobHandleRefs = [];
-  defineLocked(globalThis, "__cm_has_live_job_handles", () => {
-    let write = 0;
-    for (let i = 0; i < liveJobHandleRefs.length; i++) {
-      const ref = liveJobHandleRefs[i];
-      if (nativeWeakRefDeref.call(ref) !== undefined) {
-        liveJobHandleRefs[write++] = ref;
-      }
-    }
-    liveJobHandleRefs.length = write;
-    return write > 0;
-  }, false);
   const pureFnMeta = new WeakMap();
   const nativeAsyncFnProto = Object.getPrototypeOf(async function () {});
   const nativeGenFnProto = Object.getPrototypeOf(function* () {});
@@ -1900,7 +1886,6 @@ export const PRELUDE_SOURCE = `
       });
     }
     jobHandleMeta.set(val, { kind, id, attached, hasOutput, hasExitCode });
-    liveJobHandleRefs.push(new nativeWeakRefCtor(val));
     return val;
   };
 

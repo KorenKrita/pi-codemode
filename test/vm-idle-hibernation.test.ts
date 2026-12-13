@@ -325,8 +325,8 @@ describe("Guarded VM idle hibernation", () => {
     }
   });
 
-  test("blocks hibernation while a background job is running (A6) or a live job handle remains in the VM (INC3)", async () => {
-    const dir = makeTmp("cm-hib-a6-inc3-");
+  test("blocks hibernation while a background job is running (A6), then hibernates cleanly even with retained terminal shell/job handles", async () => {
+    const dir = makeTmp("cm-hib-a6-terminal-handles-");
     const { ctrl, runCommittedCell } = makeHarness(dir, { snapshots: "on", vmIdleHibernateMs: 120 });
     const internal = ctrl as unknown as { vm: { isRunning: boolean } | null; vmHibernated: boolean };
 
@@ -341,21 +341,30 @@ describe("Guarded VM idle hibernation", () => {
       expect(internal.vm?.isRunning).toBe(true);
       expect(internal.vmHibernated).toBe(false);
 
-      // INC3: retained job handle blocks hibernation even after the job reaches terminal exited state.
+      // Retained completed $() result + terminal job(jid) handle must NOT block hibernation:
+      // all JobHandle methods dispatch via callHost() to JobManager receipts and survive binary restore losslessly.
       const { res: waitRes } = await runCommittedCell(
         "j2",
-        'const h = await job(jid); return (await h.waitFor(5000)).state;',
+        'const dl = await $("echo shell_ok").nothrow(); const h = await job(jid); return { state: (await h.waitFor(5000)).state, out: dl.output.trim() };',
       );
       expect(waitRes.ok, waitRes.text).toBe(true);
       expect(waitRes.text).toContain("exited");
-      await Bun.sleep(260);
-      expect(internal.vm?.isRunning).toBe(true);
-      expect(internal.vmHibernated).toBe(false);
+      expect(waitRes.text).toContain("shell_ok");
 
-      // Once all handle bindings (including `_`) are dropped, VM can hibernate cleanly.
-      const { res: dropRes } = await runCommittedCell("j3", 'forget("h"); return "clear";');
-      expect(dropRes.ok, dropRes.text).toBe(true);
       expect(await waitFor(() => internal.vm === null && internal.vmHibernated === true, 4000)).toBe(true);
+
+      // Wake from hibernated snapshot and verify both retained handles work losslessly.
+      const { res: wakeRes } = await runCommittedCell(
+        "j3",
+        'const st = await h.status(); const t = await h.tail(); return { dlOut: dl.output.trim(), dlCode: dl.exitCode, stState: st.state, tail: (typeof t === "string" ? t : t.output ?? t.text ?? "").trim() };',
+      );
+      expect(wakeRes.ok, wakeRes.text).toBe(true);
+      expect(wakeRes.cellExec?.value).toEqual({
+        dlOut: "shell_ok",
+        dlCode: 0,
+        stState: "exited",
+        tail: "done",
+      });
     } finally {
       await ctrl.shutdown();
     }

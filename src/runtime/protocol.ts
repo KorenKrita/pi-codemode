@@ -115,7 +115,6 @@ export interface SnapshotExportResult {
   memoryStats: VmMemoryStats;
   fingerprints: VmArtifactFingerprints;
   vars: VarSummary[];
-  hasLiveJobHandles?: boolean;
 }
 
 export interface VmInitInfo {

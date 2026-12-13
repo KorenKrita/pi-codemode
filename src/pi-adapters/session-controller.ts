@@ -474,7 +474,6 @@ export class SessionController {
     if (this.coordinator.snapshotMode !== "on") return false;
     if (this.persistentVmDegradation?.kind === "checkpoint") return false;
     if (!this.vm || !this.vm.isRunning) return false;
-    if (this.vm.hasLiveJobHandles) return false;
     if (this.activeCodemodeCallId !== null) return false;
     if (this.agentRunActive || this.isAgentBusy() || this.isHostBusyForHibernate()) return false;
     if (this.jobManager.hasNonTerminalJobs()) return false;

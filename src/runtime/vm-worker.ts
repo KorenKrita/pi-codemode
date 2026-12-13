@@ -124,16 +124,6 @@ function readPortableDataSafe(targetVm: QuickJSType, maxBytes = 4 * 1024 * 1024)
   }
 }
 
-function readHasLiveJobHandles(targetVm: QuickJSType): boolean {
-  try {
-    return targetVm
-      .evalCode("Boolean(globalThis.__cm_has_live_job_handles && globalThis.__cm_has_live_job_handles())")
-      .consume((h) => h.toBoolean());
-  } catch {
-    return true;
-  }
-}
-
 function sampleMemoryStatsTracked(targetVm: QuickJSType): VmMemoryStats {
   const stats = sampleMemoryStats(targetVm);
   lastSampledMemoryStats = stats;
@@ -1864,7 +1854,6 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             memoryStats,
             fingerprints: fingerprints!,
             vars,
-            hasLiveJobHandles: readHasLiveJobHandles(vm),
           });
           return;
         }
@@ -1874,7 +1863,6 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           memoryStats,
           fingerprints: fingerprints!,
           vars,
-          hasLiveJobHandles: readHasLiveJobHandles(vm),
         });
         return;
       }
