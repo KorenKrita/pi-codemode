@@ -11,7 +11,8 @@
   },
   "files": ["src", "README.md", "SPEC.md"],
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./src/index.ts"],
+    "messages": "read-only"
   },
   "dependencies": {
     "acorn": "^8.14.0",
