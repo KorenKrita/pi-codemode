@@ -946,6 +946,14 @@ export class JobManager {
     return out;
   }
 
+  hasNonTerminalJobs(): boolean {
+    this.scanReceipts();
+    for (const entry of this.jobs.values()) {
+      if (this.exit(entry) === undefined) return true;
+    }
+    return false;
+  }
+
   readWakeupState(jobId: string): WakeupMarkerReason | "absent" | "unknown" {
     const existing = this.jobs.get(jobId);
     const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);

@@ -10,10 +10,10 @@ export {
 export {
   SnapshotStore, resolveEffectiveSnapshotMode,
   type BranchMessageRef, type CommitSnapshotMappingOptions, type ExactCheckpointOptions, type ExactCheckpointResult,
-  type SnapshotContext, type SnapshotMetadata, type SnapshotMode, type SnapshotStoreOptions, type StageSnapshotOptions,
+  type PinnedExactCheckpoint, type SnapshotContext, type SnapshotMetadata, type SnapshotMode, type SnapshotStoreOptions, type StageSnapshotOptions,
 } from "./snapshot-store.ts";
 export {
   ContinuityCoordinator, formatBannerVarList, cleanCellCheck,
   type CellQuiescence, type CheckpointGap, type ContinuityCoordinatorOptions, type ContinuityInitResult,
-  type InitializeContinuityOptions, type PrepareCheckpointOptions, type PreparedCheckpoint, type ReusableCheckpoint,
+  type InitializeContinuityOptions, type PinnedHibernationCheckpoint, type PrepareCheckpointOptions, type PreparedCheckpoint, type ReusableCheckpoint,
 } from "./coordinator.ts";

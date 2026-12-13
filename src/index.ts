@@ -202,14 +202,24 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       await controller.shutdown();
     });
 
-    pi.on("session_before_tree", async (event) => {
+    pi.on("session_before_tree", async (event, ctx) => {
+      controller.noteHostActivity(ctx, (event as { signal?: AbortSignal })?.signal);
       const inv = await controller.getVarsInventoryLine();
       if (!inv) return undefined;
       const existing = (event as { preparation?: { customInstructions?: string } })?.preparation?.customInstructions;
       return { customInstructions: existing ? `${existing}\n\n${inv}` : inv };
     });
 
-    pi.on("session_before_compact", async (event) => {
+    pi.on("session_compact", (_event, ctx) => {
+      controller.noteHostActivity(ctx);
+    });
+
+    pi.on("session_compact_failed", (_event, ctx) => {
+      controller.noteHostActivity(ctx);
+    });
+
+    pi.on("session_before_compact", async (event, ctx) => {
+      controller.noteHostActivity(ctx, (event as { signal?: AbortSignal })?.signal);
       const inv = await controller.getVarsInventoryLine();
       if (!inv) return undefined;
       const prep = (event as {

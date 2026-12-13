@@ -7,8 +7,8 @@ import {
 } from "./branch-helpers.ts";
 import { PersonalLibraryStore } from "./library.ts";
 import {
-  computeSnapshotMetadataHash, resolveEffectiveSnapshotMode, type BranchMessageRef, type SessionTreeEntryLike, type SnapshotContext, type SnapshotMetadata,
-  type SnapshotMode, type SnapshotStore,
+  computeSnapshotMetadataHash, resolveEffectiveSnapshotMode, type BranchMessageRef, type PinnedExactCheckpoint,
+  type SessionTreeEntryLike, type SnapshotContext, type SnapshotMetadata, type SnapshotMode, type SnapshotStore,
 } from "./snapshot-store.ts";
 
 type ContinuityQuarantine = QuarantinedHelper | { track: "personal"; scope: "index"; name?: undefined; error: string };
@@ -32,6 +32,24 @@ export interface ContinuityCoordinatorOptions {
   personalLibrary?: PersonalLibraryStore;
 }
 
+export interface PinnedHibernationCheckpoint {
+  readonly storePinned: PinnedExactCheckpoint;
+  readonly personalHelpers: ReadonlyMap<string, string>;
+  readonly personalLibHash: string;
+  release(): Promise<void>;
+}
+
+function isAppendOnlyPersonalLibraryChange(
+  pinned: PinnedHibernationCheckpoint,
+  currentHelpers: ReadonlyArray<{ name: string; sha256: string }>,
+): boolean {
+  const currentByName = new Map(currentHelpers.map((h) => [h.name, h.sha256]));
+  for (const [name, sha256] of pinned.personalHelpers) {
+    if (currentByName.get(name) !== sha256) return false;
+  }
+  return true;
+}
+
 export interface InitializeContinuityOptions {
   sessionId: string;
   keepEntries: readonly KeepBranchEntry[];
@@ -45,6 +63,8 @@ export interface InitializeContinuityOptions {
   skipSnapshotRestore?: boolean;
   /** Active adapter globals to sync onto a fresh VM before importing portable data. */
   adapterGlobals?: Parameters<VmClient["setAdapterGlobals"]>[0];
+  /** Same-instance hibernation pin used if disk retention evicted the blob or personal library grew append-only. */
+  pinnedCheckpoint?: PinnedHibernationCheckpoint;
 }
 
 export interface ReusableCheckpoint {
@@ -160,22 +180,22 @@ export class ContinuityCoordinator {
     this._degradedReason = reason;
   }
 
-  async canRestoreExactCheckpoint(options: {
+  async pinExactCheckpoint(options: {
     sessionId: string;
     keepEntries: readonly KeepBranchEntry[];
     snapshotKeepEntries?: readonly KeepBranchEntry[];
     branchEntries: readonly BranchMessageRef[];
     context: SnapshotContext;
-  }): Promise<boolean> {
-    if (this.snapshotMode !== "on" || !this.store) return false;
+  }): Promise<PinnedHibernationCheckpoint | null> {
+    if (this.snapshotMode !== "on" || !this.store) return null;
     const personal = await this.library.loadForVm();
-    if (personal.quarantined.length > 0 || personal.hash === undefined) return false;
-    if (personal.hash !== options.context.personalLibHash) return false;
+    if (personal.quarantined.length > 0 || personal.hash === undefined) return null;
+    if (personal.hash !== options.context.personalLibHash) return null;
     const branchHash = computeBranchHelpersHash(
       projectActiveKeepHelpers(options.snapshotKeepEntries ?? options.keepEntries),
     );
-    if (branchHash !== options.context.branchHelpersHash) return false;
-    return this.store.hasExactRestorableCheckpoint({
+    if (branchHash !== options.context.branchHelpersHash) return null;
+    const storePinned = await this.store.pinExactRestorableCheckpoint({
       branchEntries: options.branchEntries,
       sessionId: options.sessionId,
       expectedFingerprints: options.context.fingerprints,
@@ -184,12 +204,25 @@ export class ContinuityCoordinator {
       expectedPersonalLibHash: personal.hash,
       expectedTrustContext: options.context.trustContext,
     });
+    if (!storePinned) return null;
+    const personalHelpers = new Map(personal.helpers.map((h) => [h.name, h.sha256]));
+    return {
+      storePinned,
+      personalHelpers,
+      personalLibHash: personal.hash,
+      release: () => storePinned.release(),
+    };
+  }
+
+  async isPersonalLibraryMatching(expectedHash: string): Promise<boolean> {
+    const personal = await this.library.loadForVm();
+    return personal.quarantined.length === 0 && personal.hash !== undefined && personal.hash === expectedHash;
   }
 
   async initialize(options: InitializeContinuityOptions): Promise<ContinuityInitResult> {
     const { createVm = () => new VmClient(), sessionId, rewriterHash, trustContext } = options;
     const branch = projectActiveKeepHelpers(options.keepEntries);
-    const personal = await this.library.loadForVm();
+    let personal = await this.library.loadForVm();
     let vm = createVm();
     try {
       let info = await vm.ensureStarted();
@@ -212,17 +245,71 @@ export class ContinuityCoordinator {
           const snapshotBranchHash = options.snapshotKeepEntries
             ? computeBranchHelpersHash(projectActiveKeepHelpers(options.snapshotKeepEntries))
             : context.branchHelpersHash;
-          const checkpoint = await this.store.findExactRestorableCheckpoint({
+          let checkpoint = await this.store.findExactRestorableCheckpoint({
             branchEntries: options.branchEntries, sessionId,
             expectedFingerprints: context.fingerprints, expectedRewriterHash: rewriterHash,
             expectedBranchHelpersHash: snapshotBranchHash, expectedPersonalLibHash: context.personalLibHash,
             expectedTrustContext: trustContext,
           });
+          let restoredPersonalLibHash = context.personalLibHash;
+          if (!checkpoint.ok && options.pinnedCheckpoint && personal.hash !== undefined) {
+            const pinned = options.pinnedCheckpoint;
+            const canReusePinnedPersonalHash =
+              personal.hash === pinned.personalLibHash ||
+              isAppendOnlyPersonalLibraryChange(pinned, personal.helpers);
+            if (canReusePinnedPersonalHash) {
+              const pinnedResult = await this.store.restorePinnedExactCheckpoint(pinned.storePinned, {
+                branchEntries: options.branchEntries, sessionId,
+                expectedFingerprints: context.fingerprints, expectedRewriterHash: rewriterHash,
+                expectedBranchHelpersHash: snapshotBranchHash, expectedPersonalLibHash: pinned.personalLibHash,
+                expectedTrustContext: trustContext,
+              });
+              if (pinnedResult.ok) {
+                checkpoint = pinnedResult;
+                restoredPersonalLibHash = pinned.personalLibHash;
+              } else if (
+                pinnedResult.reason === "checkpoint_expired" &&
+                checkpoint.reason === "mapping_missing" &&
+                checkpoint.lostVarNames.length === 0
+              ) {
+                checkpoint = pinnedResult;
+              }
+            }
+          }
+          if (checkpoint.ok && options.pinnedCheckpoint) {
+            // Re-verify personal library right before importing exact bytes on same-instance hibernation wake.
+            const freshPersonal = await this.library.loadForVm();
+            const pinned = options.pinnedCheckpoint;
+            const libraryEligible =
+              freshPersonal.quarantined.length === 0 &&
+              freshPersonal.hash !== undefined &&
+              (freshPersonal.hash === pinned.personalLibHash ||
+                isAppendOnlyPersonalLibraryChange(pinned, freshPersonal.helpers));
+            if (!libraryEligible) {
+              personal = freshPersonal;
+              context.personalLibHash =
+                freshPersonal.quarantined.length > 0 || freshPersonal.hash === undefined
+                  ? personalLibraryIntegrityFailed
+                  : freshPersonal.hash;
+              if (freshPersonal.quarantined.length > 0) unknownLoss = true;
+              checkpoint = {
+                ok: false,
+                reason:
+                  freshPersonal.quarantined.length > 0 || freshPersonal.hash === undefined
+                    ? personalLibraryIntegrityFailed
+                    : "personal_lib_mismatch",
+                lostVarNames: checkpoint.vars.map((v) => v.name),
+              };
+            }
+          }
           if (checkpoint.ok) {
             try {
               // VmClient restore rebinds host callbacks. Track A must not run on this path.
               const restored = await vm.restoreSnapshot(checkpoint.snapshotBytes);
-              return { kind: "restored", vm, info: { ...info, ...restored }, context,
+              return { kind: "restored", vm, info: { ...info, ...restored },
+                context: restoredPersonalLibHash === context.personalLibHash
+                  ? context
+                  : { ...context, personalLibHash: restoredPersonalLibHash },
                 branchEntryId: checkpoint.branchEntryId, checkpoint,
                 banner: `checkpoint restored; retained variables: ${formatBannerVarList(restored.vars.map((v) => v.name), { live: true })}.` };
             } catch (err) {

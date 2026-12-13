@@ -22,7 +22,7 @@ export type UndoStorageMode = "memory" | "encrypted-disk";
 
 export const DEFAULT_T3_KEEPALIVE_MS = 25 * 60 * 1000;
 export const T3_IDLE_CUTOFF_MS = 30 * 60 * 1000;
-export const DEFAULT_VM_IDLE_HIBERNATE_MS = 5 * 60 * 1000;
+export const DEFAULT_VM_IDLE_HIBERNATE_MS = 3 * 60 * 1000;
 
 export interface CodemodeConfig {
   snapshots: SnapshotMode;
@@ -355,7 +355,7 @@ export function resolveCodemodeConfig(
       typeof cm.defaultCpuBudgetMs === "number" && cm.defaultCpuBudgetMs > 0
         ? cm.defaultCpuBudgetMs
         : 30_000,
-    vmIdleHibernateMs: parseVmIdleHibernateMs(env.PI_CODEMODE_VM_IDLE_MS, cm.vmIdleHibernateMs),
+    vmIdleHibernateMs: parseVmIdleHibernateMs(env.PI_CODEMODE_IDLE_HIBERNATE_MS, cm.vmIdleHibernateMs),
     t3KeepAliveMs: parseKeepAliveMs(env.PI_CODEMODE_KEEPALIVE_MS, cm.t3KeepAliveMs),
     t3ColdWake: boolVal(env.PI_CODEMODE_T3_COLD_WAKE, cm.t3ColdWake),
     ...(typeof env.T3CODE_THREAD_ID === "string" && env.T3CODE_THREAD_ID.trim()

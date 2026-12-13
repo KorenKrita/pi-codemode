@@ -124,6 +124,16 @@ function readPortableDataSafe(targetVm: QuickJSType, maxBytes = 4 * 1024 * 1024)
   }
 }
 
+function readHasLiveJobHandles(targetVm: QuickJSType): boolean {
+  try {
+    return targetVm
+      .evalCode("Boolean(globalThis.__cm_has_live_job_handles && globalThis.__cm_has_live_job_handles())")
+      .consume((h) => h.toBoolean());
+  } catch {
+    return true;
+  }
+}
+
 function sampleMemoryStatsTracked(targetVm: QuickJSType): VmMemoryStats {
   const stats = sampleMemoryStats(targetVm);
   lastSampledMemoryStats = stats;
@@ -221,6 +231,7 @@ interface ActiveCell {
 }
 
 let activeCell: ActiveCell | null = null;
+const workerInstanceId = randomBytes(4).toString("hex");
 let nextCallSeq = 1;
 let nextCellSeq = 1;
 let lastCellHadUnsettledHostCalls = false;
@@ -1385,7 +1396,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           vm.evalCode("globalThis.__cm_begin_cell();").dispose();
         }
 
-        const cellFilename = `cell#${nextCellSeq++}/cell.js`;
+        const cellFilename = `cell#${workerInstanceId}-${nextCellSeq++}/cell.js`;
         const cell: ActiveCell = {
           reqId: cmd.reqId,
           cellFilename,
@@ -1853,6 +1864,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             memoryStats,
             fingerprints: fingerprints!,
             vars,
+            hasLiveJobHandles: readHasLiveJobHandles(vm),
           });
           return;
         }
@@ -1862,6 +1874,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           memoryStats,
           fingerprints: fingerprints!,
           vars,
+          hasLiveJobHandles: readHasLiveJobHandles(vm),
         });
         return;
       }

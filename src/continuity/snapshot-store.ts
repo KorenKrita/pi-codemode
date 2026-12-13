@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { open, readFile, readdir, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -73,6 +73,53 @@ export interface PortableFallbackCheckpoint {
   payloadJson: string;
   branchEntryId: string;
   invocationNonce: string;
+}
+
+export interface PinnedExactCheckpoint {
+  release(): Promise<void>;
+}
+
+interface InternalPinnedExactCheckpoint extends PinnedExactCheckpoint {
+  readonly _mapping: Mapping;
+  readonly _purgeEpoch: string;
+  _blobHandle: FileHandle | null;
+  _released: boolean;
+}
+
+async function readAllFromHandle(handle: FileHandle): Promise<Buffer> {
+  const { size } = await handle.stat();
+  const buf = Buffer.allocUnsafe(size);
+  let offset = 0;
+  while (offset < size) {
+    const { bytesRead } = await handle.read(buf, offset, size - offset, offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return offset === size ? buf : buf.subarray(0, offset);
+}
+
+function resolveBranchCodemodeResults(branchEntries: readonly BranchMessageRef[]): {
+  results: Array<Extract<BranchMessageRef, { role: "toolResult" }>>;
+  unpaired: boolean;
+} {
+  const waiting = new Set<string>();
+  const calls = new Set<string>();
+  const results: Array<Extract<BranchMessageRef, { role: "toolResult" }>> = [];
+  let ambiguous = false;
+  for (const entry of branchEntries) {
+    if (entry.role === "assistant") {
+      for (const call of entry.toolCalls) {
+        if (call.name !== "codemode") continue;
+        if (calls.has(call.toolCallId)) ambiguous = true;
+        calls.add(call.toolCallId);
+        waiting.add(call.toolCallId);
+      }
+    } else if (calls.has(entry.toolCallId)) {
+      if (!waiting.delete(entry.toolCallId)) ambiguous = true;
+      results.push(entry);
+    }
+  }
+  return { results, unpaired: waiting.size > 0 || ambiguous };
 }
 
 export type ExactCheckpointResult =
@@ -456,44 +503,192 @@ export class SnapshotStore {
     return this.serialize(async () => {
       // Do not create baseDir or lock files on read-only probes when no snapshot store exists or keystore is unavailable.
       if (!(await fileExists(this.baseDir)) || !this.keyStore.available) {
-        return this.findExactRestorableCheckpointLocked(options, false);
+        return this.findExactRestorableCheckpointLocked(options);
       }
-      return withCrossProcessDirLock(this.baseDir, async () => this.findExactRestorableCheckpointLocked(options, false));
+      return withCrossProcessDirLock(this.baseDir, async () => this.findExactRestorableCheckpointLocked(options));
     }, false);
   }
 
-  hasExactRestorableCheckpoint(options: ExactCheckpointOptions): Promise<boolean> {
+  pinExactRestorableCheckpoint(options: ExactCheckpointOptions): Promise<PinnedExactCheckpoint | null> {
     return this.serialize(async () => {
       if (!(await fileExists(this.baseDir)) || !this.keyStore.available) {
-        return false;
+        return null;
       }
-      const res = await withCrossProcessDirLock(this.baseDir, async () =>
-        this.findExactRestorableCheckpointLocked(options, true),
-      );
-      return res.ok;
+      return withCrossProcessDirLock(this.baseDir, async () => this.pinExactRestorableCheckpointLocked(options));
     }, false);
   }
 
-  private async findExactRestorableCheckpointLocked(options: ExactCheckpointOptions, probeOnly: boolean): Promise<ExactCheckpointResult> {
-      const { branchEntries, sessionId } = options;
-      const waiting = new Set<string>();
-      const calls = new Set<string>();
-      const results: Array<Extract<BranchMessageRef, { role: "toolResult" }>> = [];
-      let ambiguous = false;
-      for (const entry of branchEntries) {
-        if (entry.role === "assistant") {
-          for (const call of entry.toolCalls) {
-            if (call.name !== "codemode") continue;
-            if (calls.has(call.toolCallId)) ambiguous = true;
-            calls.add(call.toolCallId);
-            waiting.add(call.toolCallId);
-          }
-        } else if (calls.has(entry.toolCallId)) {
-          if (!waiting.delete(entry.toolCallId)) ambiguous = true;
-          results.push(entry);
+  private purgeEpochPath(): string {
+    return join(this.baseDir, "purge-epoch");
+  }
+
+  private async readPurgeEpoch(): Promise<string> {
+    try {
+      return (await readFile(this.purgeEpochPath(), "utf8")).trim();
+    } catch (err) {
+      if (isMissing(err)) return "";
+      throw err;
+    }
+  }
+
+  private async bumpPurgeEpoch(): Promise<void> {
+    const tmp = join(this.baseDir, `.tmp-purge-epoch-${randomBytes(8).toString("hex")}`);
+    const fd = await open(tmp, "w", 0o600);
+    try {
+      await fd.writeFile(`${randomBytes(16).toString("hex")}\n`, "utf8");
+    } finally {
+      await fd.close().catch(() => {});
+    }
+    await rename(tmp, this.purgeEpochPath());
+  }
+
+  restorePinnedExactCheckpoint(
+    pinned: PinnedExactCheckpoint,
+    options: ExactCheckpointOptions,
+  ): Promise<ExactCheckpointResult> {
+    return this.serialize(async () => {
+      const run = async (): Promise<ExactCheckpointResult> => {
+        const internal = pinned as InternalPinnedExactCheckpoint;
+        const mapping = internal._mapping;
+        const fail = (reason: string, includeVars = true): ExactCheckpointResult => ({
+          ok: false,
+          reason,
+          lostVarNames: includeVars && mapping ? mapping.vars.map((v) => v.name) : [],
+        });
+        if (!mapping || internal._released || !internal._blobHandle) {
+          return fail("pinned_checkpoint_released");
         }
+        const currentEpoch = await this.readPurgeEpoch();
+        if (currentEpoch !== internal._purgeEpoch) {
+          return fail("mapping_missing", false);
+        }
+        const { results, unpaired } = resolveBranchCodemodeResults(options.branchEntries);
+        const latest = results.at(-1);
+        if (unpaired) return fail("unpaired_codemode_call");
+        if (!latest) return fail("no_codemode_result");
+        if (
+          options.sessionId !== mapping.sessionId ||
+          latest.entryId !== mapping.branchEntryId ||
+          latest.toolCallId !== mapping.cellCallId
+        ) {
+          return fail("mapping_identity_mismatch");
+        }
+        const changed = mismatch(mapping, {
+          fingerprints: options.expectedFingerprints,
+          rewriterHash: options.expectedRewriterHash,
+          branchHelpersHash: options.expectedBranchHelpersHash,
+          personalLibHash: options.expectedPersonalLibHash,
+          trustContext: options.expectedTrustContext,
+        });
+        if (changed) return fail(`${changed}_mismatch`);
+        let key: Buffer;
+        try {
+          key = await this.key();
+        } catch {
+          return fail("key_store_unavailable");
+        }
+        try {
+          const now = Date.now();
+          const st = await internal._blobHandle.stat();
+          if (Math.min(mapping.committedAt, mapping.blobCreatedAt, st.mtimeMs) <= now - TTL_MS) {
+            return fail("checkpoint_expired");
+          }
+          const bytes = await readAllFromHandle(internal._blobHandle);
+          const bound = this.openBlob(bytes, key, mapping.sessionId, mapping.blobNonce);
+          if (bound.subarray(0, DIGEST_BYTES).toString("hex") !== mapping.blobMetadataHash) {
+            return fail("blob_authentication_failed");
+          }
+          return {
+            ok: true,
+            snapshotBytes: bound.subarray(DIGEST_BYTES),
+            vars: mapping.vars,
+            branchEntryId: mapping.branchEntryId,
+            invocationNonce: mapping.invocationNonce,
+            memoryStats: mapping.memoryStats,
+          };
+        } catch (err) {
+          return fail(isMissing(err) ? "blob_missing" : "blob_authentication_failed");
+        }
+      };
+      if (!(await fileExists(this.baseDir))) return run();
+      return withCrossProcessDirLock(this.baseDir, run);
+    }, false);
+  }
+
+  private async pinExactRestorableCheckpointLocked(options: ExactCheckpointOptions): Promise<PinnedExactCheckpoint | null> {
+    const { branchEntries, sessionId } = options;
+    const { results, unpaired } = resolveBranchCodemodeResults(branchEntries);
+    const latest = results.at(-1);
+    if (unpaired || !latest) return null;
+    let key: Buffer;
+    try {
+      key = await this.key();
+    } catch {
+      return null;
+    }
+    let mapping: Mapping;
+    try {
+      mapping = await this.readMapping(this.mappingName(sessionId, latest.entryId), key);
+    } catch {
+      return null;
+    }
+    if (
+      mapping.sessionId !== sessionId ||
+      mapping.cellCallId !== latest.toolCallId ||
+      mapping.branchEntryId !== latest.entryId ||
+      mapping.dataOnly
+    ) {
+      return null;
+    }
+    const changed = mismatch(mapping, {
+      fingerprints: options.expectedFingerprints,
+      rewriterHash: options.expectedRewriterHash,
+      branchHelpersHash: options.expectedBranchHelpersHash,
+      personalLibHash: options.expectedPersonalLibHash,
+      trustContext: options.expectedTrustContext,
+    });
+    if (changed) return null;
+    const cut = Date.now() - TTL_MS;
+    if (Math.min(mapping.committedAt, mapping.blobCreatedAt) <= cut) return null;
+    const blobPath = join(this.baseDir, "blobs", this.blobName(mapping.sessionId, mapping.blobNonce));
+    let blobHandle: FileHandle | null = null;
+    try {
+      blobHandle = await open(blobPath, "r");
+      const blobStat = await blobHandle.stat();
+      if (blobStat.mtimeMs <= cut) {
+        await blobHandle.close().catch(() => {});
+        return null;
       }
-      const unpaired = waiting.size > 0 || ambiguous;
+      const bytes = await readAllFromHandle(blobHandle);
+      const bound = this.openBlob(bytes, key, mapping.sessionId, mapping.blobNonce);
+      if (bound.subarray(0, DIGEST_BYTES).toString("hex") !== mapping.blobMetadataHash) {
+        await blobHandle.close().catch(() => {});
+        return null;
+      }
+      const purgeEpoch = await this.readPurgeEpoch();
+      const pinned: InternalPinnedExactCheckpoint = {
+        _mapping: mapping,
+        _purgeEpoch: purgeEpoch,
+        _blobHandle: blobHandle,
+        _released: false,
+        async release() {
+          if (pinned._released) return;
+          pinned._released = true;
+          const bh = pinned._blobHandle;
+          pinned._blobHandle = null;
+          if (bh) await bh.close().catch(() => {});
+        },
+      };
+      return pinned;
+    } catch {
+      if (blobHandle) await blobHandle.close().catch(() => {});
+      return null;
+    }
+  }
+
+  private async findExactRestorableCheckpointLocked(options: ExactCheckpointOptions): Promise<ExactCheckpointResult> {
+      const { branchEntries, sessionId } = options;
+      const { results, unpaired } = resolveBranchCodemodeResults(branchEntries);
       const fail = (reason: string, vars: readonly VarSummary[] = []): ExactCheckpointResult => ({
         ok: false, reason: unpaired ? "unpaired_codemode_call" : reason, lostVarNames: vars.map((v) => v.name),
       });
@@ -553,10 +748,6 @@ export class SnapshotStore {
         }
         try {
           if (await this.blobExpired(mapping)) return fail("checkpoint_expired", mapping.vars);
-          if (probeOnly) {
-            return { ok: true, snapshotBytes: new Uint8Array(0), vars: mapping.vars, branchEntryId: mapping.branchEntryId,
-              invocationNonce: mapping.invocationNonce, memoryStats: mapping.memoryStats };
-          }
           const snapshotBytes = await this.readBlob(mapping, key);
           const portableDataJson = await this.readPortableData(mapping, key);
           return { ok: true, snapshotBytes, vars: mapping.vars, branchEntryId: mapping.branchEntryId,
@@ -776,6 +967,7 @@ export class SnapshotStore {
       for (const dir of ["staged", "blobs", "mappings", join("portable", "staged"), join("portable", "blobs")]) {
         for (const filePath of await this.allDirFiles(dir)) await removeFile(filePath);
       }
+      await this.bumpPurgeEpoch();
     });
   }
 
