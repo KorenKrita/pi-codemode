@@ -12,7 +12,9 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
       AWS_SECRET_ACCESS_KEY: "secret",
     });
     expect(clean.BUN_BE_BUN).toBe("1");
+    expect(clean.BUN_JSC_useOMGJIT).toBe("0");
     expect(clean.PATH).toBe("/usr/bin");
+    expect(scrubVmChildEnv({ BUN_JSC_useOMGJIT: "1" }).BUN_JSC_useOMGJIT).toBe("1");
     expect(clean.NODE_OPTIONS).toBeUndefined();
     expect(clean.BUN_OPTIONS).toBeUndefined();
     expect(clean.DYLD_INSERT_LIBRARIES).toBeUndefined();

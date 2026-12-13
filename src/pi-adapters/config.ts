@@ -2,6 +2,8 @@ import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { resolveAgentDir } from "../agent-dir.ts";
+export { resolveAgentDir };
 import { parseToolAdapters, type FallbackConfig, type ToolAdapterSpec } from "../catalog/index.ts";
 import type { SnapshotMode } from "../continuity/index.ts";
 import {
@@ -277,15 +279,6 @@ function resolveT3BinPath(env: NodeJS.ProcessEnv, settingVal: unknown): string |
     }
   }
   return undefined;
-}
-
-export function resolveAgentDir(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  const home = (typeof env.HOME === "string" && env.HOME.length > 0 ? env.HOME : undefined) ?? homedir();
-  if (!raw) return join(home, ".pi", "agent");
-  if (raw === "~") return home;
-  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(home, raw.slice(2));
-  return raw;
 }
 
 export function resolveCodemodeConfig(

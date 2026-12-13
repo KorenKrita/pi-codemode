@@ -71,6 +71,10 @@ export function scrubVmChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJ
     clean[key] = value;
   }
   clean.BUN_BE_BUN = "1";
+  // Disable JSC tier-2 Wasm OMG compiler by default to cut resident/peak footprint while keeping tier-1 BBQ JIT.
+  if (clean.BUN_JSC_useOMGJIT === undefined) {
+    clean.BUN_JSC_useOMGJIT = "0";
+  }
   return clean;
 }
 

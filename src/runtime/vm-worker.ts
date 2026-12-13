@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { resolveAgentDir } from "../pi-adapters/config.ts";
+import { resolveAgentDir } from "../agent-dir.ts";
 import { parentPort, workerData } from "node:worker_threads";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { Deferred, JSValueHandle, QuickJS as QuickJSType, QuickJSOptions } from "quickjs-wasi";
@@ -87,7 +87,6 @@ let vm: QuickJSType | null = null;
 let fingerprints: VmArtifactFingerprints | null = null;
 let peakAllocatedBytes = 0;
 let cachedAllToolsJson = "[]";
-let cachedBaseSnap: Uint8Array | null = null;
 let currentMemoryLimitBytes = DEFAULT_MEMORY_LIMIT_BYTES;
 let lastAdapterGlobalsSpecJson: string | null = null;
 let lastSampledMemoryStats: VmMemoryStats | null = null;
@@ -349,11 +348,9 @@ function sampleMemoryStats(targetVm: QuickJSType): VmMemoryStats {
 }
 
 async function ensureBasePreludeSnapshot(memoryLimitBytes: number): Promise<Uint8Array> {
-  if (cachedBaseSnap) return cachedBaseSnap;
   const cachePath = getPreludeCachePath();
   const fromDisk = cachePath ? tryReadVerifiedPreludeCache(cachePath) : null;
   if (fromDisk) {
-    cachedBaseSnap = fromDisk;
     return fromDisk;
   }
   const tmpVm = await QuickJS.create({
@@ -366,7 +363,6 @@ async function ensureBasePreludeSnapshot(memoryLimitBytes: number): Promise<Uint
     registerHostCallbacks(tmpVm, false);
     tmpVm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
     const snapBytes = QuickJS.serializeSnapshot(tmpVm.snapshot());
-    cachedBaseSnap = snapBytes;
     if (cachePath) {
       try {
         tryWriteVerifiedPreludeCache(cachePath, snapBytes);
@@ -1279,7 +1275,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         Atomics.store(ctrl, CTRL_INTERRUPT_REASON_SLOT, INTERRUPT_NONE);
 
         const cachePath = getPreludeCachePath();
-        const cachedSnapBytes = cachedBaseSnap ?? (cachePath ? tryReadVerifiedPreludeCache(cachePath) : null);
+        const cachedSnapBytes = cachePath ? tryReadVerifiedPreludeCache(cachePath) : null;
         let restoredFromCache = false;
         if (cachedSnapBytes) {
           try {
@@ -1290,11 +1286,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
               interruptHandler: createInterruptHandler(),
             });
             registerHostCallbacks(vm, true);
-            cachedBaseSnap = cachedSnapBytes;
             restoredFromCache = true;
           } catch {
             vm = null;
-            cachedBaseSnap = null;
           }
         }
         if (!restoredFromCache || !vm) {
@@ -1307,9 +1301,8 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           registerHostCallbacks(vm, false);
           vm.evalCode(PRELUDE_SOURCE, "bootstrap.js", EvalFlags.TYPE_GLOBAL).dispose();
           try {
-            const baseSnap = QuickJS.serializeSnapshot(vm.snapshot());
-            cachedBaseSnap = baseSnap;
             if (cachePath) {
+              const baseSnap = QuickJS.serializeSnapshot(vm.snapshot());
               tryWriteVerifiedPreludeCache(cachePath, baseSnap);
             }
           } catch {
@@ -1342,6 +1335,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           fingerprints,
           memoryStats,
         });
+        if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+          Bun.gc(false);
+        }
         return;
       }
 
@@ -2120,6 +2116,9 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         prevCellHadRawBlocks = true;
         const memoryStats = sampleMemoryStatsTracked(vm);
         respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVarsSafe(vm) ?? [], meta: readMetaSafe(vm) });
+        if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+          Bun.gc(false);
+        }
         return;
       }
 
