@@ -219,6 +219,161 @@ describe("Batch CM-5C review regressions (lifecycle, barrier rollback, ask, boun
     }
   });
 
+  test("A8: aborted post-barrier cell rolls back cleared/mutated VM bindings, KV overlay, and post-barrier forget.all()", async () => {
+    const dir = makeTmp("cm5c-a8-abort-");
+    const config = resolveCodemodeConfig({
+      codemode: {
+        snapshots: "on",
+        baseDir: join(dir, "cm"),
+        jobRunDir: join(dir, "run"),
+        toolAdapters: [
+          { tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier" },
+        ],
+      },
+    });
+    const branch: Array<Record<string, unknown>> = [];
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => {
+        branch.push({ id: `e-${branch.length + 1}`, type: "custom", customType, data });
+      },
+      sendMessage: () => {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+
+    const makeCtx = (signal?: AbortSignal) =>
+      ({
+        cwd: dir,
+        ...(signal ? { signal } : {}),
+        sessionManager: {
+          getSessionId: () => "sess-a8-abort",
+          getLeafId: () => (branch.at(-1)?.id as string) ?? null,
+          getBranch: () => branch,
+          getEntries: () => branch,
+        },
+        tools: [{ name: "acm_graft", description: "graft" }],
+        executeTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === "acm_graft") {
+            return {
+              isError: false,
+              result: {
+                content: [{ type: "text", text: "Graft staged" }],
+                details: { to: args.to, targetId: null, preserveVm: args.preserveVm === true },
+              },
+              durationMs: 1,
+            };
+          }
+          return { isError: true, result: { content: [{ type: "text", text: "unknown" }] }, durationMs: 1 };
+        },
+      }) as unknown as ExtensionToolContext;
+
+    const ctrl = new SessionController(pi, config, { keyStore: makeKeyStore() });
+    try {
+      // Turn 1: seed original branch VM state + KV
+      branch.push({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
+      const r1 = await ctrl.executeCodemodeCall(
+        "c1",
+        `const orig = 42; let count = 7; await keep("origFn", () => 99); await store("k", "ORIG_KV"); return orig;`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      branch.push({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode" } });
+      await ctrl.handleTurnEnd(["tr1"], makeCtx(), "a1", { outcome: "completed", anyToolError: false });
+      const getVmPid = () => (ctrl as unknown as { vm?: { child?: { pid?: number } } }).vm?.child?.pid;
+      const hotPid = getVmPid();
+      expect(typeof hotPid).toBe("number");
+
+      // Case 1 (abort-hot, default preserveVm: false): abort during post-barrier sleep after VM was cleared
+      branch.push({ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "codemode" }] } });
+      const ac1 = new AbortController();
+      setTimeout(() => ac1.abort(), 80);
+      const r2 = await ctrl.executeCodemodeCall(
+        "c2",
+        `await acm.graft({ to: "root", headline: "h1", payload: "p1" }); const post = "LEAK"; await store("k", "LEAK_KV"); await sleep(5000); return post;`,
+        ac1.signal,
+        makeCtx(ac1.signal),
+      );
+      expect(r2.ok).toBe(false);
+      expect(r2.barrierCrossed).toBeUndefined();
+      expect(r2.postBarrier).toBeUndefined();
+      expect(getVmPid()).toBe(hotPid);
+      expect(ctrl.getCachedVarsInventoryLine()).toContain("orig");
+
+      branch.push({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode", isError: true } });
+      await ctrl.handleTurnEnd(["tr2"], makeCtx(ac1.signal), "a2", { outcome: "completed", anyToolError: true });
+
+      branch.push({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } });
+      const r3 = await ctrl.executeCodemodeCall(
+        "c3",
+        `return [typeof orig === "undefined" ? "undefined" : orig, typeof post === "undefined" ? "undefined" : post, count, origFn(), await load("k")];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.cellExec?.value).toEqual([42, "undefined", 7, 99, "ORIG_KV"]);
+      branch.push({ id: "tr3", type: "message", message: { role: "toolResult", toolCallId: "c3", toolName: "codemode" } });
+      await ctrl.handleTurnEnd(["tr3"], makeCtx(), "a3", { outcome: "completed", anyToolError: false });
+
+      // Case 2 (abort-preserve + post-barrier forget.all / globalThis / keep): preserveVm: true still rolls back post-barrier mutations
+      branch.push({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c4", name: "codemode" }] } });
+      const ac2 = new AbortController();
+      setTimeout(() => ac2.abort(), 80);
+      const r4 = await ctrl.executeCodemodeCall(
+        "c4",
+        `await acm.graft({ to: "root", headline: "h2", payload: "p2", preserveVm: true }); globalThis.leakedG = "BAD"; await keep("postBad", () => 1); forget.all(); await sleep(5000);`,
+        ac2.signal,
+        makeCtx(ac2.signal),
+      );
+      expect(r4.ok).toBe(false);
+      expect(r4.forgetAllRequested).toBe(false);
+      expect(getVmPid()).toBe(hotPid);
+
+      branch.push({ id: "tr4", type: "message", message: { role: "toolResult", toolCallId: "c4", toolName: "codemode", isError: true } });
+      await ctrl.handleTurnEnd(["tr4"], makeCtx(ac2.signal), "a4", { outcome: "completed", anyToolError: true });
+
+      branch.push({ id: "a5", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c5", name: "codemode" }] } });
+      const r5 = await ctrl.executeCodemodeCall(
+        "c5",
+        `return [orig, count, origFn(), typeof globalThis.leakedG, typeof postBad];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r5.ok, r5.text).toBe(true);
+      expect(r5.cellExec?.value).toEqual([42, 7, 99, "undefined", "undefined"]);
+      branch.push({ id: "tr5", type: "message", message: { role: "toolResult", toolCallId: "c5", toolName: "codemode" } });
+      await ctrl.handleTurnEnd(["tr5"], makeCtx(), "a5", { outcome: "completed", anyToolError: false });
+
+      // Case 3: barrier cell finishes before abort, then ctx.signal aborts before turn_end (dropped_aborted with outcome=completed, anyToolError=false)
+      branch.push({ id: "a6", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c6", name: "codemode" }] } });
+      const r6 = await ctrl.executeCodemodeCall(
+        "c6",
+        `await acm.graft({ to: "root", headline: "h3", payload: "p3" }); const lateLeak = 123; return lateLeak;`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r6.ok, r6.text).toBe(true);
+      expect(r6.barrierCrossed).toBeDefined();
+      const ac3 = new AbortController();
+      ac3.abort();
+      branch.push({ id: "tr6", type: "message", message: { role: "toolResult", toolCallId: "c6", toolName: "codemode", details: { postBarrier: r6.postBarrier } } });
+      await ctrl.handleTurnEnd(["tr6"], makeCtx(ac3.signal), "a6", { outcome: "completed", anyToolError: false });
+
+      // Must already be rolled back right after handleTurnEnd (even before next cell or agent_settled)
+      expect(ctrl.getCachedVarsInventoryLine()).toContain("orig");
+      branch.push({ id: "a7", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c7", name: "codemode" }] } });
+      const r7 = await ctrl.executeCodemodeCall(
+        "c7",
+        `return [orig, typeof lateLeak];`,
+        undefined,
+        makeCtx(),
+      );
+      expect(r7.ok, r7.text).toBe(true);
+      expect(r7.cellExec?.value).toEqual([42, "undefined"]);
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
 
   test("CM-037: multi-text companion + pretty JSON compacts losslessly without truncation notice or auto-page", async () => {
     const dir = makeTmp("cm5c-cm037-");

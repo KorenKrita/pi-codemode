@@ -255,6 +255,7 @@ export interface RunCodemodeCellResult {
   outputs: CellOutputEvent[];
   terminalControl?: { kind: TerminalControlKind; outcome: TerminalControlOutcome };
   barrierCrossed?: { tool: string; callKey: string; preserveVm: boolean; targetId?: string | null };
+  barrierBackupPending?: boolean;
   postBarrier?: BarrierPostResult;
   postBarrierKeepEntries?: KeepBranchEntry[];
   postBarrierKvEntries?: KvBranchEntry[];
@@ -501,6 +502,7 @@ export class CellRunner {
       else searchOutputsBySeg.set(seg, [{ text, truncated }]);
     };
     let barrierState: ActiveBarrierState | null = null;
+    let barrierBackupArmed = false;
     let barrierSlot: { settled: Promise<"crossed" | "failed"> } | null = null;
     let barrierHandoffJobIds: string[] = [];
     const currentSegment = (): BarrierSegment => (barrierState !== null ? "post" : "pre");
@@ -1784,6 +1786,9 @@ export class CellRunner {
           barrierHostReqId: callMeta?.hostReqId,
           ...(trackAScripts && trackAScripts.length > 0 ? { trackAScripts } : {}),
         });
+        if (mark.marked) {
+          barrierBackupArmed = true;
+        }
         // Barrier governs the new branch: clear any pre-barrier forget.all() rebuild request
         // (keep forgetUsed intact so post-cell auto-compaction can still shrink linear memory).
         forgetAllRequested = false;
@@ -1804,7 +1809,9 @@ export class CellRunner {
           ...(handedOffPageIds !== undefined ? { handedOffPageIds } : {}),
         };
         barrierHandoffJobIds = this.deps.snapshotBarrierHandoffJobs?.() ?? [];
-        this.deps.onBarrierCrossKv?.(targetId);
+        if (mark.marked) {
+          this.deps.onBarrierCrossKv?.(targetId);
+        }
         resolveSlot("crossed");
         return resultValue;
       } catch (err) {
@@ -4643,6 +4650,24 @@ export class CellRunner {
       };
     }
 
+    // Aborted after crossing a barrier: never commit post-barrier work or terminal controls,
+    // and signal SessionController to roll back the armed in-VM barrier backup.
+    if (crossedBarrier && signal?.aborted) {
+      if (cellExec.ok) {
+        cellExec = {
+          ...cellExec,
+          ok: false,
+          value: undefined,
+          error: "Cell execution cancelled",
+          errorKind: "cancelled",
+        };
+      }
+      pendingTerminal = null;
+      jobPendingSeal = false;
+      forgetAllRequested = false;
+      forgetAllIncludeKept = false;
+    }
+
     // Execute terminal control AFTER guest cell ends (still within outer codemode call, SPEC §1.2.3)
     if (pendingTerminal) {
       const { kind, adapter, args } = pendingTerminal as {
@@ -4893,6 +4918,7 @@ export class CellRunner {
       images: plainFinalImages,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
+      ...(barrierBackupArmed ? { barrierBackupPending: true } : {}),
       forgetUsed,
       forgetAllRequested,
       forgetAllIncludeKept,

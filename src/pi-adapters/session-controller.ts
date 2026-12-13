@@ -2361,7 +2361,30 @@ export class SessionController {
     }
 
     let postVm: VmClient | null = vm;
-    if (result.forgetAllRequested) {
+    if (result.barrierBackupPending) {
+      this.sessionKvStore.resetOverlay();
+      if (postVm && postVm.isRunning) {
+        const rolled = await postVm.rollbackBarrierBackup().catch(() => ({ restored: false, vars: [] as VarSummary[] }));
+        if (rolled.restored) {
+          this.lastCheckpoint =
+            this.activeContextHash.context?.branchHelpersHash === preCellBranchHelpersHash
+              ? preCellCheckpoint
+              : undefined;
+          this.cachedVarsInventoryLine = formatVarsInventoryLine(rolled.vars) ?? preCellVarsInventoryLine;
+          if (result.cellExec) {
+            result.cellExec.vars = rolled.vars;
+          }
+        } else {
+          this.vmGeneration++;
+          this.latestCellCallId = null;
+          await postVm.dispose().catch(() => {});
+          this.vm = null;
+          this.lastCheckpoint = undefined;
+          this.cachedVarsInventoryLine = null;
+        }
+      }
+      postVm = null;
+    } else if (result.forgetAllRequested) {
       const barrierTargetKeepBase =
         result.barrierCrossed && result.barrierCrossed.targetId !== undefined
           ? result.barrierCrossed.targetId === null
@@ -3040,8 +3063,12 @@ export class SessionController {
       }
     }
 
+    const turnAborted = Boolean(
+      (ctx as { signal?: AbortSignal } | undefined)?.signal?.aborted ||
+        turnInfo?.stopReason === "aborted",
+    );
     const barrierCannotCommit = Boolean(
-      turnInfo?.anyToolError || (turnInfo?.outcome && turnInfo.outcome !== "completed"),
+      turnAborted || turnInfo?.anyToolError || (turnInfo?.outcome && turnInfo.outcome !== "completed"),
     );
     await this.flushPendingBarrierCheckpoints(barrierCannotCommit, ctx);
     if (this.oneShotVmNotice) {
@@ -3103,6 +3130,7 @@ export class SessionController {
     this.captureHostIdle(ctx);
     // An interrupted run may settle without emitting turn_end for every batch.
     this.batchLatch.pruneExcept();
+    this.sessionKvStore.resetOverlay();
     this.refreshBranchFromSessionManager();
     await this.flushPendingBarrierCheckpoints(true, undefined, { rollbackUnbound: true });
     this.touchActivity();
