@@ -160,6 +160,32 @@ export class ContinuityCoordinator {
     this._degradedReason = reason;
   }
 
+  async canRestoreExactCheckpoint(options: {
+    sessionId: string;
+    keepEntries: readonly KeepBranchEntry[];
+    snapshotKeepEntries?: readonly KeepBranchEntry[];
+    branchEntries: readonly BranchMessageRef[];
+    context: SnapshotContext;
+  }): Promise<boolean> {
+    if (this.snapshotMode !== "on" || !this.store) return false;
+    const personal = await this.library.loadForVm();
+    if (personal.quarantined.length > 0 || personal.hash === undefined) return false;
+    if (personal.hash !== options.context.personalLibHash) return false;
+    const branchHash = computeBranchHelpersHash(
+      projectActiveKeepHelpers(options.snapshotKeepEntries ?? options.keepEntries),
+    );
+    if (branchHash !== options.context.branchHelpersHash) return false;
+    return this.store.hasExactRestorableCheckpoint({
+      branchEntries: options.branchEntries,
+      sessionId: options.sessionId,
+      expectedFingerprints: options.context.fingerprints,
+      expectedRewriterHash: options.context.rewriterHash,
+      expectedBranchHelpersHash: branchHash,
+      expectedPersonalLibHash: personal.hash,
+      expectedTrustContext: options.context.trustContext,
+    });
+  }
+
   async initialize(options: InitializeContinuityOptions): Promise<ContinuityInitResult> {
     const { createVm = () => new VmClient(), sessionId, rewriterHash, trustContext } = options;
     const branch = projectActiveKeepHelpers(options.keepEntries);

@@ -109,6 +109,7 @@ export type TelemetryEvent =
       kind:
         | "vm_cold_start"
         | "vm_recycle"
+        | "vm_hibernated"
         | "vm_compact"
         | "vm_compact_failed"
         | "vm_branch_switch"

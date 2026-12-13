@@ -280,6 +280,11 @@ export class SessionController {
   private pendingWakeups: PendingWakeupNotice[] = [];
   // T3 25-minute idle keepalive while background jobs are running (SPEC §6.4)
   private lastActivityAt = Date.now();
+  private vmActivitySeq = 0;
+  private vmIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private vmIdleCheckInFlight = false;
+  private vmHibernated = false;
+  private hibernateDisposePromise: Promise<void> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private keepAliveInFlight = false;
   private storagePruneScheduled = false;
@@ -354,6 +359,7 @@ export class SessionController {
 
   touchActivity(): void {
     this.lastActivityAt = Date.now();
+    this.vmActivitySeq++;
   }
 
   private captureHostIdle(ctx?: ExtensionContext): void {
@@ -378,8 +384,134 @@ export class SessionController {
 
   handleAgentStart(ctx?: ExtensionContext): void {
     this.agentRunActive = true;
+    this.stopVmIdleTimer();
     this.captureHostIdle(ctx);
     this.touchActivity();
+  }
+
+  private stopVmIdleTimer(): void {
+    if (this.vmIdleTimer !== null) {
+      clearTimeout(this.vmIdleTimer);
+      this.vmIdleTimer = null;
+    }
+  }
+
+  private async awaitHibernateDispose(): Promise<void> {
+    if (this.hibernateDisposePromise) {
+      await this.hibernateDisposePromise.catch(() => {});
+    }
+  }
+
+  private scheduleVmIdleTimer(delayOverrideMs?: number): void {
+    this.stopVmIdleTimer();
+    if (
+      this.disposed ||
+      this.shutdownAbort.signal.aborted ||
+      !(this.config.vmIdleHibernateMs > 0) ||
+      !this.vm ||
+      !this.vm.isRunning ||
+      this.coordinator.snapshotMode !== "on"
+    ) {
+      return;
+    }
+    const delayMs = Math.max(1, Math.min(delayOverrideMs ?? this.config.vmIdleHibernateMs, 2_147_483_647));
+    const timer = setTimeout(() => {
+      this.vmIdleTimer = null;
+      void this.tryHibernateIdleVm();
+    }, delayMs);
+    timer.unref?.();
+    this.vmIdleTimer = timer;
+  }
+
+  private canHibernateVmSync(liveBranch: readonly RawBranchEntry[]): boolean {
+    if (this.disposed || this.shutdownAbort.signal.aborted) return false;
+    if (!(this.config.vmIdleHibernateMs > 0)) return false;
+    if (this.coordinator.snapshotMode !== "on") return false;
+    if (this.persistentVmDegradation?.kind === "checkpoint") return false;
+    if (!this.vm || !this.vm.isRunning) return false;
+    if (this.activeCodemodeCallId !== null) return false;
+    if (this.agentRunActive || this.isAgentBusy()) return false;
+    if (this.pendingStagedByCallId.size > 0) return false;
+    if (this.pendingBarrierCheckpoints.size > 0 || this.pendingBarrierVmState !== null || this.barrierHasPostState) {
+      return false;
+    }
+    if (!this.lastCheckpoint || !this.activeContextHash.context) return false;
+    if (
+      this.vmBranchLeafId &&
+      liveBranch.length > 0 &&
+      !this.isSameBranchUninterrupted(liveBranch, this.vmBranchLeafId)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private async tryHibernateIdleVm(): Promise<void> {
+    if (this.vmIdleCheckInFlight) return;
+    const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    if (!this.canHibernateVmSync(liveBranch)) return;
+    const remainingMs = this.config.vmIdleHibernateMs - (Date.now() - this.lastActivityAt);
+    if (remainingMs > 0) {
+      this.scheduleVmIdleTimer(remainingMs);
+      return;
+    }
+    const targetVm = this.vm!;
+    const startSeq = this.vmActivitySeq;
+    const startSessionId = this.sessionId;
+    const startContext = this.activeContextHash.context!;
+    const continuityBranch = this.resolveColdContinuityBranch(liveBranch);
+    const crossedBranch = continuityBranch !== liveBranch;
+    const activeKeepEntries = this.extractKeepEntries(liveBranch);
+    const snapshotKeepEntries = crossedBranch ? this.extractKeepEntries(continuityBranch) : undefined;
+    if (
+      crossedBranch &&
+      computeBranchHelpersHash(projectActiveKeepHelpers(activeKeepEntries)) !== startContext.branchHelpersHash
+    ) {
+      return;
+    }
+    const branchRefs = this.extractBranchMessageRefs(continuityBranch);
+    this.vmIdleCheckInFlight = true;
+    let restorable = false;
+    try {
+      restorable = await this.coordinator.canRestoreExactCheckpoint({
+        sessionId: startSessionId,
+        keepEntries: activeKeepEntries,
+        ...(snapshotKeepEntries ? { snapshotKeepEntries } : {}),
+        branchEntries: branchRefs,
+        context: startContext,
+      });
+    } catch {
+      restorable = false;
+    } finally {
+      this.vmIdleCheckInFlight = false;
+    }
+    if (!restorable) return;
+    const freshBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    if (
+      this.vmActivitySeq !== startSeq ||
+      this.sessionId !== startSessionId ||
+      this.vm !== targetVm ||
+      !this.canHibernateVmSync(freshBranch)
+    ) {
+      return;
+    }
+    // Detach synchronously before awaiting dispose so a concurrent wake can never be clobbered.
+    this.vm = null;
+    this.vmGeneration++;
+    this.vmHibernated = true;
+    this.stopVmIdleTimer();
+    this.telemetry.record(
+      { event: "runtime_lifecycle", kind: "vm_hibernated", detail: "idle_snapshot_verified" },
+      this.buildTelemetryContext(undefined, this.latestCellCallId ?? undefined),
+    );
+    const prev = this.hibernateDisposePromise ?? Promise.resolve();
+    const next = prev.then(() => targetVm.dispose().catch(() => {}));
+    this.hibernateDisposePromise = next;
+    void next.finally(() => {
+      if (this.hibernateDisposePromise === next) {
+        this.hibernateDisposePromise = null;
+      }
+    });
   }
 
   private stopKeepAliveTimer(): void {
@@ -733,6 +865,8 @@ export class SessionController {
     ctx: ExtensionContext,
   ): { action: "continue" } | { action: "handled" } {
     if (this.disposed || this.shutdownAbort.signal.aborted) return { action: "continue" };
+    this.stopVmIdleTimer();
+    this.vmActivitySeq++;
     if (!this.config.t3ColdWake) return { action: "continue" };
     if (event.source !== "rpc" || typeof event.text !== "string") return { action: "continue" };
     const envelope = parseColdWakeEnvelope(event.text);
@@ -1600,6 +1734,8 @@ export class SessionController {
         },
         this.buildTelemetryContext(ctx, callId),
       );
+      this.stopVmIdleTimer();
+      this.vmHibernated = false;
       this.barrierHasPostState = false;
       this.vmGeneration++;
       this.latestCellCallId = null;
@@ -1660,6 +1796,7 @@ export class SessionController {
     });
 
     this.vm = init.vm;
+    this.vmHibernated = false;
     opts.onInitMemoryStats?.(init.info.memoryStats);
     const keepHashChanged =
       crossedBranch &&
@@ -1716,6 +1853,8 @@ export class SessionController {
     ctx: ExtensionToolContext,
     description?: string,
   ): Promise<RunCodemodeCellResult> {
+    this.touchActivity();
+    this.stopVmIdleTimer();
     this.syncSessionMeta(ctx);
     const assistantEntryId =
       findAssistantEntryIdForToolCall(this.latestBranchEntries, toolCallId) ??
@@ -2784,6 +2923,7 @@ export class SessionController {
         }
       }
     }
+    this.scheduleVmIdleTimer();
   }
 
   /**
@@ -2808,6 +2948,8 @@ export class SessionController {
       this.batchLatch.latch(assistantId, kind, toolCallId);
     }
     if (adapter.kind === "barrier") {
+      this.stopVmIdleTimer();
+      this.vmHibernated = false;
       const handoffJobIds = this.collectBarrierHandoffJobIds();
       this.pendingStagedByCallId.set(toolCallId, {
         vmGeneration: this.vmGeneration,
@@ -2826,6 +2968,7 @@ export class SessionController {
     await this.flushPendingBarrierCheckpoints(true, undefined, { rollbackUnbound: true });
     this.touchActivity();
     this.flushJobWakeups();
+    this.scheduleVmIdleTimer();
   }
 
   /**
@@ -2971,14 +3114,34 @@ export class SessionController {
     return false;
   }
 
+  private getHibernatedVarsInventoryLine(): string | null {
+    if (!this.vmHibernated || !this.lastCheckpoint) return null;
+    const liveBranch = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
+    if (
+      this.vmBranchLeafId &&
+      liveBranch.length > 0 &&
+      !this.isSameBranchUninterrupted(liveBranch, this.vmBranchLeafId)
+    ) {
+      return null;
+    }
+    return this.cachedVarsInventoryLine ?? formatVarsInventoryLine(this.lastCheckpoint.vars);
+  }
+
   getCachedVarsInventoryLine(): string | null {
-    if (!this.vm || !this.vm.isRunning) return null;
+    if (!this.vm || !this.vm.isRunning) {
+      return this.getHibernatedVarsInventoryLine();
+    }
     return this.cachedVarsInventoryLine;
   }
 
   async getVarsInventoryLine(): Promise<string | null> {
     await this.flushPendingBarrierCheckpoints(true);
     if (!this.vm || !this.vm.isRunning) {
+      const hibernated = this.getHibernatedVarsInventoryLine();
+      if (hibernated !== null) {
+        this.cachedVarsInventoryLine = hibernated;
+        return hibernated;
+      }
       this.cachedVarsInventoryLine = null;
       return null;
     }
@@ -3065,6 +3228,9 @@ export class SessionController {
     extraKeepEntries?: KeepBranchEntry[],
     baseKeepEntries?: KeepBranchEntry[],
   ): Promise<VmMemoryStats | undefined> {
+    this.stopVmIdleTimer();
+    this.vmHibernated = false;
+    this.vmActivitySeq++;
     this.vmGeneration++;
     this.latestCellCallId = null;
     if (this.vm) {
@@ -3103,6 +3269,9 @@ export class SessionController {
   }
 
   async resetForBranchOrSession(ctx: ExtensionContext): Promise<void> {
+    this.stopVmIdleTimer();
+    this.vmHibernated = false;
+    this.vmActivitySeq++;
     this.syncSessionMeta(ctx);
     await this.flushPendingBarrierCheckpoints(false, ctx);
     this.vmGeneration++;
@@ -3111,6 +3280,7 @@ export class SessionController {
       await this.vm.dispose();
       this.vm = null;
     }
+    await this.awaitHibernateDispose();
     this.lastCheckpoint = undefined;
     this.cachedVarsInventoryLine = null;
     this.lastMemoryNoticeLevel = "none";
@@ -3203,6 +3373,9 @@ export class SessionController {
 
   async shutdown(): Promise<void> {
     this.stopKeepAliveTimer();
+    this.stopVmIdleTimer();
+    this.vmHibernated = false;
+    this.vmActivitySeq++;
     await this.flushPendingBarrierCheckpoints(true).catch(() => {});
     this.disposed = true;
     this.agentRunActive = false;
@@ -3222,6 +3395,7 @@ export class SessionController {
       await this.vm.dispose();
       this.vm = null;
     }
+    await this.awaitHibernateDispose();
     await this.jobManager.disposeAllAttached();
     await this.telemetry.flush();
   }

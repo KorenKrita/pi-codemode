@@ -456,13 +456,25 @@ export class SnapshotStore {
     return this.serialize(async () => {
       // Do not create baseDir or lock files on read-only probes when no snapshot store exists or keystore is unavailable.
       if (!(await fileExists(this.baseDir)) || !this.keyStore.available) {
-        return this.findExactRestorableCheckpointLocked(options);
+        return this.findExactRestorableCheckpointLocked(options, false);
       }
-      return withCrossProcessDirLock(this.baseDir, async () => this.findExactRestorableCheckpointLocked(options));
+      return withCrossProcessDirLock(this.baseDir, async () => this.findExactRestorableCheckpointLocked(options, false));
     }, false);
   }
 
-  private async findExactRestorableCheckpointLocked(options: ExactCheckpointOptions): Promise<ExactCheckpointResult> {
+  hasExactRestorableCheckpoint(options: ExactCheckpointOptions): Promise<boolean> {
+    return this.serialize(async () => {
+      if (!(await fileExists(this.baseDir)) || !this.keyStore.available) {
+        return false;
+      }
+      const res = await withCrossProcessDirLock(this.baseDir, async () =>
+        this.findExactRestorableCheckpointLocked(options, true),
+      );
+      return res.ok;
+    }, false);
+  }
+
+  private async findExactRestorableCheckpointLocked(options: ExactCheckpointOptions, probeOnly: boolean): Promise<ExactCheckpointResult> {
       const { branchEntries, sessionId } = options;
       const waiting = new Set<string>();
       const calls = new Set<string>();
@@ -541,6 +553,10 @@ export class SnapshotStore {
         }
         try {
           if (await this.blobExpired(mapping)) return fail("checkpoint_expired", mapping.vars);
+          if (probeOnly) {
+            return { ok: true, snapshotBytes: new Uint8Array(0), vars: mapping.vars, branchEntryId: mapping.branchEntryId,
+              invocationNonce: mapping.invocationNonce, memoryStats: mapping.memoryStats };
+          }
           const snapshotBytes = await this.readBlob(mapping, key);
           const portableDataJson = await this.readPortableData(mapping, key);
           return { ok: true, snapshotBytes, vars: mapping.vars, branchEntryId: mapping.branchEntryId,

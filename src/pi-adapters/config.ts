@@ -22,6 +22,7 @@ export type UndoStorageMode = "memory" | "encrypted-disk";
 
 export const DEFAULT_T3_KEEPALIVE_MS = 25 * 60 * 1000;
 export const T3_IDLE_CUTOFF_MS = 30 * 60 * 1000;
+export const DEFAULT_VM_IDLE_HIBERNATE_MS = 5 * 60 * 1000;
 
 export interface CodemodeConfig {
   snapshots: SnapshotMode;
@@ -34,6 +35,7 @@ export interface CodemodeConfig {
   jobRunDir: string;
   defaultWaitForMs: number;
   defaultCpuBudgetMs: number;
+  vmIdleHibernateMs: number;
   t3KeepAliveMs: number;
   t3ColdWake: boolean;
   t3ThreadId?: string;
@@ -69,6 +71,7 @@ export interface RawSettingsLike {
     jobRunDir?: unknown;
     defaultWaitForMs?: unknown;
     defaultCpuBudgetMs?: unknown;
+    vmIdleHibernateMs?: unknown;
     t3KeepAliveMs?: unknown;
     t3ColdWake?: unknown;
     t3BinPath?: unknown;
@@ -246,6 +249,17 @@ function parseKeepAliveMs(envVal: string | undefined, settingVal: unknown): numb
   return DEFAULT_T3_KEEPALIVE_MS;
 }
 
+function parseVmIdleHibernateMs(envVal: string | undefined, settingVal: unknown): number {
+  if (envVal !== undefined && envVal.trim() !== "") {
+    const parsed = Number(envVal);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.trunc(parsed), 2_147_483_647) : 0;
+  }
+  if (typeof settingVal === "number") {
+    return Number.isFinite(settingVal) && settingVal > 0 ? Math.min(Math.trunc(settingVal), 2_147_483_647) : 0;
+  }
+  return DEFAULT_VM_IDLE_HIBERNATE_MS;
+}
+
 function isExecutableFile(path: string): boolean {
   try {
     if (!statSync(path).isFile()) return false;
@@ -341,6 +355,7 @@ export function resolveCodemodeConfig(
       typeof cm.defaultCpuBudgetMs === "number" && cm.defaultCpuBudgetMs > 0
         ? cm.defaultCpuBudgetMs
         : 30_000,
+    vmIdleHibernateMs: parseVmIdleHibernateMs(env.PI_CODEMODE_VM_IDLE_MS, cm.vmIdleHibernateMs),
     t3KeepAliveMs: parseKeepAliveMs(env.PI_CODEMODE_KEEPALIVE_MS, cm.t3KeepAliveMs),
     t3ColdWake: boolVal(env.PI_CODEMODE_T3_COLD_WAKE, cm.t3ColdWake),
     ...(typeof env.T3CODE_THREAD_ID === "string" && env.T3CODE_THREAD_ID.trim()
