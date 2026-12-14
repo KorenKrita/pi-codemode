@@ -439,6 +439,22 @@ export class CellRunner {
     const ledger = new EffectLedger();
     const ledgerSegmentById = new Map<string, BarrierSegment>();
     const editPreflightFailures = new Map<string, { seg: BarrierSegment; hint?: string }>();
+    const postFailureReceipts = new Map<string, { effectId?: string; code?: string; message: string }>();
+    const stampFailure = (err: Error, effectId?: string, seg = effectId ? ledgerSegmentById.get(effectId) : undefined): Error => {
+      // Ledger IDs are predictable. Use a per-error token in the guest, and resolve against host receipts only.
+      let stamp = effectId;
+      if (seg === "post") {
+        const code = (err as Error & { code?: unknown }).code;
+        stamp = randomUUID();
+        postFailureReceipts.set(stamp, {
+          effectId,
+          code: typeof code === "string" && /^[A-Z][A-Z0-9_.:-]{0,63}$/.test(code) ? code : undefined,
+          message: err.message ? `Error: ${err.message}` : "Error",
+        });
+      }
+      if (stamp) Object.defineProperty(err, "__cmFailureCallId", { value: stamp, enumerable: false, configurable: true });
+      return err;
+    };
     const truncationContinuations = new Map<string, TruncationContinuationIdentity>();
     const recordTruncationContinuation = (
       id: string,
@@ -1229,8 +1245,7 @@ export class CellRunner {
                   replayErr instanceof Error
                     ? Object.assign(new Error(annotatedMsg), replayErr, { toolName: (replayErr as { toolName?: string }).toolName ?? toolName })
                     : Object.assign(new Error(annotatedMsg), { toolName });
-                Object.defineProperty(outErr, "__cmFailureCallId", { value: replayFailCallId, enumerable: false, configurable: true });
-                throw outErr;
+                throw stampFailure(outErr, replayFailCallId);
               }
               if (replayOutcome.images?.length && !runOpts?.suppressImageAttach) {
                 for (const img of replayOutcome.images) images.push({ ...img, seg: initiatedSeg });
@@ -1302,8 +1317,7 @@ export class CellRunner {
                 errorHead: replayErrHead,
                 elapsedMs: replayFailEntry?.elapsedMs ?? 0,
               });
-              Object.defineProperty(replayErrObj, "__cmFailureCallId", { value: replayFailCallId, enumerable: false, configurable: true });
-              throw replayErrObj;
+              throw stampFailure(replayErrObj, replayFailCallId);
             }
             recordRepairTel("not_replayed");
             if (repair.action === "suggest" && repair.repairedArgs !== undefined) {
@@ -1324,10 +1338,7 @@ export class CellRunner {
         lastFailedToolName = toolName;
         lastFailedErrorCode = immediateCode;
         const immFailCallId = String(effectId);
-        const stampImmFail = (err: Error): Error => {
-          Object.defineProperty(err, "__cmFailureCallId", { value: immFailCallId, enumerable: false, configurable: true });
-          return err;
-        };
+        const stampImmFail = (err: Error): Error => stampFailure(err, immFailCallId);
         emitTel({
           event: "tool_failure",
           failureCallId: immFailCallId,
@@ -1441,7 +1452,7 @@ export class CellRunner {
       lastFailedToolName = toolName;
       lastFailedErrorCode = errCode;
       const bodyFailCallId = String(effectId);
-      Object.defineProperty(structuredErr, "__cmFailureCallId", { value: bodyFailCallId, enumerable: false, configurable: true });
+      stampFailure(structuredErr, bodyFailCallId);
       emitTel({
         event: "tool_failure",
         failureCallId: bodyFailCallId,
@@ -1758,20 +1769,14 @@ export class CellRunner {
       callMeta?: { callId: string; hostReqId?: number },
     ): Promise<unknown> => {
       checkAdmission(adapter.tool, callKey);
-      if (barrierState !== null) {
-        throw Object.assign(
-          new Error(`Barrier control "${callKey}" cannot be called more than once in the same cell`),
-          { code: "BARRIER_ALREADY_CROSSED", toolName: callKey },
-        );
-      }
+      const rejectDuplicate = (): never => {
+        throw stampFailure(taggedError(`Barrier control "${callKey}" cannot be called more than once in the same cell`,
+          "BARRIER_ALREADY_CROSSED", callKey), undefined, "post");
+      };
+      if (barrierState !== null) rejectDuplicate();
       if (barrierSlot !== null) {
         const firstOutcome = await barrierSlot.settled;
-        if (firstOutcome === "crossed") {
-          throw Object.assign(
-            new Error(`Barrier control "${callKey}" cannot be called more than once in the same cell`),
-            { code: "BARRIER_ALREADY_CROSSED", toolName: callKey },
-          );
-        }
+        if (firstOutcome === "crossed") rejectDuplicate();
         throw Object.assign(
           new Error(`Barrier control "${callKey}" aborted because an earlier barrier call failed`),
           { code: "BARRIER_ABORTED", toolName: callKey },
@@ -2480,8 +2485,7 @@ export class CellRunner {
               : code === "EDIT_NOT_UNIQUE" ? " Use a larger exact old-text block to identify one replacement." : "";
             const guestDetail = matchDetails ? `${(err as Error).message} (${matchDetails}) for ${pathLabel}. ${noWrite}` : detail;
             const failureErr = taggedError(`${guestDetail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
-            Object.defineProperty(failureErr, "__cmFailureCallId", { value: id, enumerable: false, configurable: true });
-            throw failureErr;
+            throw stampFailure(failureErr, id);
           }
           const outcome = await runNestedToolAtCall(
             "edit",
@@ -4321,7 +4325,16 @@ export class CellRunner {
       if (signal) signal.removeEventListener("abort", onAbort);
     }
 
-    const escapedEditPreflight = cellExec.errorFailureCallId ? editPreflightFailures.get(cellExec.errorFailureCallId) : undefined;
+    const guestFailureStamp = cellExec.errorFailureCallId;
+    const postReceipt = guestFailureStamp ? postFailureReceipts.get(guestFailureStamp) : undefined;
+    // Reject a receipt copied onto a different error; the worker may append a mapped source location.
+    const escapedPostReceipt = postReceipt && cellExec.error?.startsWith(postReceipt.message) &&
+      /^(?: \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\))?$/.test(cellExec.error.slice(postReceipt.message.length))
+      ? postReceipt : undefined;
+    const preEditFailure = guestFailureStamp ? editPreflightFailures.get(guestFailureStamp) : undefined;
+    const escapedEditPreflight = escapedPostReceipt?.effectId
+      ? editPreflightFailures.get(escapedPostReceipt.effectId)
+      : preEditFailure?.seg === "pre" ? preEditFailure : undefined;
     if (ledger.inFlightCount > 0) {
       ledger.abandonAllInFlight(
         cellExec.ok ? "cell returned while call still in flight" :
@@ -4356,9 +4369,24 @@ export class CellRunner {
         : "";
       const effectiveErrorCode = !opts.ok ? cellExec.errorCode : undefined;
       const effectiveFailedToolName = !opts.ok ? cellExec.errorToolName : undefined;
-      const effectiveFailedCallId = !opts.ok ? cellExec.errorFailureCallId : undefined;
+      const effectiveFailedCallId = !opts.ok ? (postReceipt ? escapedPostReceipt?.effectId : guestFailureStamp) : undefined;
       const post = opts.postBarrier;
-      const postRuntimeFailed = post?.ok === false && post.errorKind !== undefined;
+      const postRuntimeFailed = post?.ok === false && post.errorKind === "runtime";
+      const postEffect = postRuntimeFailed && escapedPostReceipt?.effectId
+        ? ledgerEntries.find((e) => e.id === escapedPostReceipt.effectId && ledgerSegmentById.get(e.id) === "post" &&
+            (e.status === "failed" || e.status === "blocked" || e.status === "killed"))
+        : undefined;
+      const postFailedTool = postEffect && /^[A-Za-z0-9_.:-]{1,120}$/.test(postEffect.toolName) &&
+          (editPreflightFailures.has(postEffect.id) || liveCatalog().callable.some((t) => t.name === postEffect.toolName))
+        ? postEffect.toolName : undefined;
+      let postCode: string | undefined;
+      if (postRuntimeFailed && escapedPostReceipt && (postEffect || !escapedPostReceipt.effectId)) {
+        postCode = escapedPostReceipt.code;
+      } else if (postRuntimeFailed && !guestFailureStamp && !cellExec.errorToolName &&
+          post.errorCode === "JSON_PARSE" && cellExec.error?.startsWith("SyntaxError:")) {
+        // The worker classifies native JSON.parse without a host receipt. Emit only this fixed category, not guest code.
+        postCode = "JSON_PARSE";
+      }
       const bm = opts.boundMeta;
       const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
       const truncationDetail =
@@ -4380,9 +4408,9 @@ export class CellRunner {
           postBarrierOk: post.ok,
           postBarrierOutputChars: post.text.length,
           ...(post.errorKind ? { postBarrierErrorKind: post.errorKind } : {}),
-          ...(post.errorCode ? { postBarrierErrorCode: post.errorCode } : {}),
-          ...(postRuntimeFailed && cellExec.errorToolName ? { postBarrierFailedToolName: cellExec.errorToolName } : {}),
-          ...(postRuntimeFailed && cellExec.errorFailureCallId ? { postBarrierFailedCallId: cellExec.errorFailureCallId } : {}),
+          ...(postCode ? { postBarrierErrorCode: postCode } : {}),
+          ...(postFailedTool ? { postBarrierFailedToolName: postFailedTool } : {}),
+          ...(postEffect ? { postBarrierFailedCallId: postEffect.id } : {}),
         } : {}),
         ...(rawOutputChars !== undefined ? { rawOutputChars } : {}),
         truncated: opts.truncated,

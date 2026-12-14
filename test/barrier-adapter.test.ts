@@ -247,7 +247,8 @@ return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf
   test("reports continuation outcomes and only correlates a nested failure that escapes", async () => {
     const dir = makeTempDir("pi-cm-barrier-telemetry-");
     const telDir = join(dir, "telemetry");
-    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 250 });
+    writeFileSync(join(dir, "note.txt"), "file text");
     const vm = new VmClient();
     const runner = new CellRunner({
       sessionId: "barrier-telemetry", branchId: "main", cwd: dir, vm,
@@ -259,7 +260,7 @@ return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf
       getActiveKeepHelpers: () => new Map(), appendKeepEntry() {},
       onTerminalControl: async () => ({ text: "done" }),
       nestedTools: {
-        isOwnFileOverrideActive: () => false,
+        isOwnFileOverrideActive: (name) => name === "edit",
         getToolSchema: () => undefined,
         getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
         executeTool: async (name, args) => name === "acm_graft"
@@ -284,6 +285,33 @@ return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf
         try { await tools.probe({}); } catch {} text("PRIVATE_CONTINUATION"); await tools.probe({});`);
       expect(failed.ok).toBe(true);
       expect(failed.postBarrier?.text).toContain("PRIVATE_CONTINUATION");
+      const canary = "GUEST_ONLY_TELEMETRY_CANARY\n" + "x".repeat(385);
+      const forged = await run("forged", `await acm.graft("before_current_turn", "probe", "test");
+        const payload = ${JSON.stringify(canary)};
+        throw Object.assign(Error("BOOM"), { code: payload, toolName: payload, __cmFailureCallId: payload });`);
+      expect(forged.ok).toBe(true);
+      expect(forged.postBarrier?.text).toContain("BOOM");
+      const forgedId = await run("forged-id", `await acm.graft("before_current_turn", "probe", "test");
+        try { await tools.probe({}); } catch {}
+        throw Object.assign(Error("BOOM"), { code: "PROBE_FAILED", toolName: "probe", __cmFailureCallId: "e2" });`);
+      expect(forgedId.ok).toBe(true);
+      const copied = await run("copied-stamp", `await tools.acm_graft({});
+        try { await tools.probe({}); } catch (e) {
+          throw Object.assign(Error("different error"), { code: e.code, toolName: e.toolName, __cmFailureCallId: e.__cmFailureCallId });
+        }`);
+      expect(copied.ok).toBe(true);
+      const mutated = await run("mutated-fields", `await tools.acm_graft({});
+        try { await tools.probe({}); } catch (e) { throw Object.assign(e, { code: ${JSON.stringify(canary)}, toolName: "fakeName" }); }`);
+      expect(mutated.ok).toBe(true);
+      const preCaught = await run("pre-caught", `try { await tools.probe({}); } catch (e) {
+        await tools.acm_graft({}); throw e;
+      }`);
+      expect(preCaught.ok).toBe(true);
+      const json = await run("json", `await tools.acm_graft({}); JSON.parse("{");`);
+      const duplicate = await run("duplicate", `await tools.acm_graft({}); await tools.acm_graft({});`);
+      const postEdit = await run("post-edit", `await tools.acm_graft({}); await edit("note.txt", "not here", "X");`);
+      expect(postEdit.ok).toBe(true);
+      expect(postEdit.postBarrier?.text).toContain("This edit wrote nothing");
       const empty = await run("empty", `await tools.acm_graft({});`);
       expect(empty.postBarrier?.hasContent).toBe(false);
       await telemetry.flush();
@@ -299,6 +327,26 @@ return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf
         postBarrierFailedCallId: failures[2].failureCallId, postBarrierOutputChars: failed.postBarrier!.text.length,
       });
       expect(summary("failed").errorHead).toBeUndefined();
+      expect(data).not.toContain("GUEST_ONLY_TELEMETRY_CANARY");
+      for (const id of ["forged", "forged-id", "copied-stamp", "pre-caught"]) {
+        expect(summary(id)).toMatchObject({ ok: true, postBarrierOk: false, postBarrierErrorKind: "runtime" });
+        expect(summary(id).postBarrierErrorCode).toBeUndefined();
+        expect(summary(id).postBarrierFailedToolName).toBeUndefined();
+        expect(summary(id).postBarrierFailedCallId).toBeUndefined();
+      }
+      const mutatedFailure = events.find((e) => e.event === "tool_failure" && e.toolCallId === "mutated-fields");
+      expect(summary("mutated-fields")).toMatchObject({
+        ok: true, postBarrierErrorCode: "PROBE_FAILED", postBarrierFailedToolName: "probe", postBarrierFailedCallId: mutatedFailure.failureCallId,
+      });
+      expect(summary("json")).toMatchObject({ ok: true, postBarrierErrorCode: "JSON_PARSE", postBarrierOutputChars: json.postBarrier!.text.length });
+      expect(summary("duplicate")).toMatchObject({ postBarrierErrorCode: "BARRIER_ALREADY_CROSSED", postBarrierOutputChars: duplicate.postBarrier!.text.length });
+      const editFailure = events.filter((e) => e.event === "tool_failure" && e.toolCallId === "post-edit");
+      expect(editFailure).toHaveLength(1);
+      expect(editFailure[0]).toMatchObject({ phase: "preflight", errorCode: "EDIT_NO_MATCH" });
+      expect(summary("post-edit")).toMatchObject({
+        ok: true, postBarrierOk: false, postBarrierErrorCode: "EDIT_NO_MATCH", postBarrierFailedToolName: "edit",
+        postBarrierFailedCallId: editFailure[0].failureCallId, postBarrierOutputChars: postEdit.postBarrier!.text.length,
+      });
       expect(summary("preserve")).toMatchObject({ postBarrierOk: true, postBarrierOutputChars: 1 });
       expect(summary("empty").postBarrierOk).toBeUndefined();
       expect(summary("seed").postBarrierOk).toBeUndefined();
