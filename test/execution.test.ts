@@ -114,11 +114,26 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     expect(calls).toEqual(["edit"]);
     expect(await readFile(abs, "utf8")).toBe(original.replace("heading", "new heading"));
     await writeFile(abs, original);
-    const crlf = await run("crlf", `await edit("sample.txt", "heading\\n  const", "replacement")`);
+    const crlfMiss = `await edit("sample.txt", "heading\\n  const", "replacement")`;
+    const crlf = await run("crlf", crlfMiss);
     expect(crlf.text).toContain("match using \\r\\n");
+    expect(crlf.text.match(/match using/g)).toHaveLength(1);
     expect(calls).toEqual(["read"]);
+    const catchCrlf = `try { ${crlfMiss}; } catch (e) { return String(e); }`;
+    const crlfCaught = await run("crlf-caught", catchCrlf);
+    expect(crlfCaught.ok).toBe(true);
+    expect(crlfCaught.text).toContain("match using \\r\\n for the CRLF lines");
+    expect(crlfCaught.text).not.toMatch(/first difference|File excerpt|SYNTHETIC_FILE_ONLY/);
+    expect(calls).toEqual(["read"]);
+    const nearCaught = await run("near-caught", `try { ${miss}; } catch (e) { return String(e); }`);
+    expect(nearCaught.text).not.toMatch(/first difference|File excerpt|SYNTHETIC_FILE_ONLY|CRLF/);
     mode = "block";
-    expect((await run("crlf-block", `await edit("sample.txt", "heading\\n  const", "replacement")`)).text).not.toContain("match using \\r\\n");
+    expect((await run("crlf-block", crlfMiss)).text).not.toContain("match using \\r\\n");
+    const crlfDenied = await run("crlf-caught-block", catchCrlf);
+    expect(crlfDenied.ok).toBe(true);
+    expect(crlfDenied.text).toContain("no match in original text");
+    expect(crlfDenied.text).not.toMatch(/CRLF|match using|Policy does not allow/);
+    expect(calls).toEqual(["read"]);
 
     mode = "allow";
     const manyLines = "filler\n".repeat(20_000);

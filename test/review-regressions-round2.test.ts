@@ -1258,8 +1258,12 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           executeTool: async (name, rawArgs) => {
             const a = (rawArgs ?? {}) as Record<string, unknown>;
             if (name === "read") {
-              const content = readFileSync(join(tmpDir, String(a.path)), "utf8");
-              return { isError: false, text: content, structuredContent: { content } };
+              const path = String(a.path);
+              const bytes = readFileSync(join(tmpDir, path));
+              const content = bytes.toString("utf8");
+              const hash = computeContentHash(bytes);
+              const lineCount = content.split(/\r?\n/).length;
+              return { isError: false, text: content, structuredContent: { content, hash, lineCount }, details: { path, hash, lineCount } };
             }
             if (name === "write" || name === "edit") {
               writeFileSync(join(tmpDir, String(a.path)), String(a.content), "utf8");

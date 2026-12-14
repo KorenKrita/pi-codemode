@@ -311,9 +311,6 @@ const MAX_EDIT_DIAGNOSTIC_BYTES = 512 * 1024;
 
 // Call only with unchanged raw text returned by the authorized read, never with the local preflight bytes.
 function describeEditNearMatch(content: string, oldText: string): string | undefined {
-  if (content.includes("\r\n") && !oldText.includes("\r\n") && content.replaceAll("\r\n", "\n").includes(oldText)) {
-    return "Line endings differ: match using \\r\\n for the CRLF lines.";
-  }
   const substantive = oldText.search(/\S/);
   if (substantive === -1) return undefined;
   const anchor = oldText.slice(0, Math.max(8, substantive + 4));
@@ -2456,6 +2453,7 @@ export class CellRunner {
               : "";
             const oldText = editIndex !== undefined ? edits[editIndex - 1]?.[0] : undefined;
             let matchDetails: string | undefined;
+            let crlfMatch = false;
             if ((code === "EDIT_NO_MATCH" || code === "EDIT_NOT_UNIQUE") && oldText &&
                 oldText.length <= 4096 && pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES) {
               const readSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
@@ -2472,8 +2470,13 @@ export class CellRunner {
                       raw && Object.keys(raw).length === 3 && raw.hash === pre.hash && raw.content === original &&
                       outcome.text === raw.content && typeof raw.lineCount === "number" &&
                       meta && Object.keys(meta).length === 3 && meta.path === filePath && meta.hash === raw.hash && meta.lineCount === raw.lineCount) {
-                    if (code === "EDIT_NOT_UNIQUE") matchDetails = describeEditMatches(raw.content, oldText);
-                    else failure.hint = describeEditNearMatch(raw.content, oldText);
+                    if (code === "EDIT_NOT_UNIQUE") {
+                      matchDetails = describeEditMatches(raw.content, oldText);
+                    } else {
+                      crlfMatch = raw.content.includes("\r\n") && !oldText.includes("\r\n") &&
+                        raw.content.replaceAll("\r\n", "\n").includes(oldText);
+                      if (!crlfMatch) failure.hint = describeEditNearMatch(raw.content, oldText);
+                    }
                   }
                 }
               } catch {
@@ -2481,7 +2484,9 @@ export class CellRunner {
               }
             }
             const guidance = code === "EDIT_NO_MATCH"
-              ? " Use an authorized read to copy the exact old text; check whitespace and line endings before building a corrected edit."
+              ? (crlfMatch
+                  ? " Line endings differ: match using \\r\\n for the CRLF lines."
+                  : " Use an authorized read to copy the exact old text; check whitespace and line endings before building a corrected edit.")
               : code === "EDIT_NOT_UNIQUE" ? " Use a larger exact old-text block to identify one replacement." : "";
             const guestDetail = matchDetails ? `${(err as Error).message} (${matchDetails}) for ${pathLabel}. ${noWrite}` : detail;
             const failureErr = taggedError(`${guestDetail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
