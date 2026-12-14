@@ -1103,6 +1103,11 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
     expect(compactFail!.toolCallId).toBe("tc-forget");
     expect(compactFail!.reason).toBeTruthy();
     expect(String(compactFail!.detail)).toContain("blockerFn");
+    const compaction = events.find((e) => e.event === "tool_timing" && e.boundary === "controller" && e.toolCallId === "tc-forget");
+    expect(compaction?.compactionMs).toBeGreaterThan(0);
+    expect(compaction?.checkpointPrepareOutcome).toBe("off");
+    expect(compaction).not.toHaveProperty("checkpointPrepareMs");
+    expect(compaction).not.toHaveProperty("storePruneMs");
   });
 
   test("A7: telemetry-stats separates caught probing read:ENOENT from uncaught read:ENOENT in the same cell via failureCallId", async () => {
@@ -1220,4 +1225,79 @@ test("telemetry-stats separates post-barrier and preflight failures from legacy 
   expect(stats).toContain("runtime:EDIT_NO_MATCH@edit");
   expect(stats).toContain("Nested tool_failure events: 1 total | 1 uncaught | 0 caught");
   expect(stats).toContain("Preflight tool_failure events: 5 total | 1 escaped | 2 caught | 2 unlinked");
+  expect(stats).not.toContain("Tool and checkpoint timing");
+});
+test("controller and Pi receipt timings keep checkpoint commit off the tool path", async () => {
+  const dir = makeTmpDir();
+  const telDir = join(dir, "telemetry");
+  const pi = { on() {}, registerTool() {}, appendEntry() {}, sendMessage() {}, getAllTools: () => [] } as any;
+  const entries: any[] = [{ id: "user", parentId: null, type: "message", message: { role: "user", content: "hi" } }];
+  const sessionManager = {
+    getSessionId: () => "timing-session", getSessionFile: () => join(dir, "session.jsonl"), isPersisted: () => true,
+    getLeafId: () => entries.at(-1)?.id ?? null, getBranch: () => entries, getEntries: () => entries,
+  };
+  const ctx = { cwd: dir, sessionManager, tools: [], ui: { notify() {} } } as any;
+  const key = Buffer.alloc(32, 7);
+  const keyStore = {
+    available: true, backendName: "memory-test",
+    async getOrCreateKey() { return key; }, async readKey() { return key; }, async deleteKey() {},
+  };
+  const controller = new SessionController(pi, resolveCodemodeConfig({
+    codemode: { snapshots: "on", baseDir: join(dir, "cm"), telemetry: { enabled: true, dir: telDir } },
+  }, {}), { keyStore });
+  const readEvents = async () => {
+    await controller.telemetry.flush();
+    return readdirSync(telDir).flatMap((f) => readFileSync(join(telDir, f), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  };
+  try {
+    expect((await controller.executeCodemodeCall("timed", "const answer = 42; return answer;", undefined, ctx)).ok).toBe(true);
+    controller.handleTopLevelTerminalEnd("codemode", "timed", 250, ctx);
+    controller.handleTopLevelTerminalEnd("codemode", "blocked", undefined, ctx);
+    const before = (await readEvents()).filter((e) => e.event === "tool_timing");
+    expect(before.map((e) => e.boundary)).toEqual(["controller", "pi_receipt"]);
+    expect(before[0].vmRunMs).toBeLessThanOrEqual(before[0].runnerWallMs);
+    expect(before[0].runnerWallMs + before[0].afterRunnerMs).toBeLessThanOrEqual(before[0].controllerWallMs);
+    expect(before[0].snapshotSerializeMs).toBeLessThanOrEqual(before[0].snapshotRpcMs);
+    expect(before[0].checkpointPrepareMs).toBeLessThanOrEqual(before[0].afterRunnerMs);
+    expect({ ...before[0] }).toMatchObject({
+      toolCallId: "timed", outcome: "ok", checkpointPrepareOutcome: "staged",
+      controllerWallMs: expect.any(Number), runnerWallMs: expect.any(Number), vmRunMs: expect.any(Number),
+      afterRunnerMs: expect.any(Number), checkpointPrepareMs: expect.any(Number), snapshotRpcMs: expect.any(Number),
+      snapshotSerializeMs: expect.any(Number), portableExportMs: expect.any(Number), snapshotGzipMs: expect.any(Number),
+      storeLockWaitMs: expect.any(Number), storeGzipMs: expect.any(Number), storeEncryptWriteMs: expect.any(Number), storePruneMs: expect.any(Number),
+    });
+    expect(before[0]).not.toHaveProperty("staleCheckMs");
+    expect(before[0]).not.toHaveProperty("compactionMs");
+    expect(before[1]).toMatchObject({ toolCallId: "timed", piExecuteMs: 250 });
+
+    entries.push({ id: "result", parentId: "user", type: "message", message: { role: "toolResult", toolCallId: "timed", toolName: "codemode" } });
+    await controller.handleTurnEnd(["result"], ctx);
+    await controller.handleTurnEnd(["result"], ctx); // a no-op is not another measurement
+    expect((await controller.executeCodemodeCall("gap", 'throw new Error("synthetic failure");', undefined, ctx)).ok).toBe(false);
+    await expect(controller.executeCodemodeCall("wrap", "const bad = ;", undefined, ctx)).rejects.toThrow();
+
+    const events = (await readEvents()).filter((e) => e.event === "tool_timing");
+    expect(events.filter((e) => e.boundary === "turn_end")).toEqual([expect.objectContaining({
+      toolCallId: "timed", outcome: "committed", checkpointCommitMs: expect.any(Number),
+      storeLockWaitMs: expect.any(Number), storeGzipMs: expect.any(Number), storeEncryptWriteMs: expect.any(Number), storePruneMs: expect.any(Number),
+    })]);
+    const gap = events.find((e) => e.toolCallId === "gap");
+    expect(gap).toMatchObject({ outcome: "error", checkpointPrepareOutcome: "gap", vmRunMs: expect.any(Number) });
+    expect(gap).not.toHaveProperty("checkpointPrepareMs");
+    expect(gap).not.toHaveProperty("snapshotSerializeMs");
+    const wrap = events.find((e) => e.toolCallId === "wrap");
+    expect(wrap).toMatchObject({ outcome: "threw", runnerWallMs: expect.any(Number) });
+    expect(wrap).not.toHaveProperty("vmRunMs");
+    const stats = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", telDir], {
+      cwd: join(import.meta.dir, ".."), encoding: "utf8",
+    });
+    expect(stats).toContain("Controller wall (n=3): p50=");
+    expect(stats).toContain("VM run IPC (n=2): p50=");
+    expect(stats).toContain("Checkpoint prepare (n=1): p50=");
+    expect(stats).toContain("Pi execute (n=1): p50=250ms | p95=250ms");
+    expect(stats).toContain("Pi execute minus cell_summary.elapsedMs (n=1): p50=");
+    expect(stats).toContain("turn_end commits: 1 attempted");
+  } finally {
+    await controller.shutdown();
+  }
 });

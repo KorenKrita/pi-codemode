@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { CheckpointPrepareTimings } from "../continuity/coordinator.ts";
+import type { SnapshotStoreTimings } from "../continuity/snapshot-store.ts";
 import { redactLedgerDetail, redactStructuredValue } from "./ledger.ts";
 
 export interface TelemetryConfig {
@@ -37,6 +39,17 @@ export type ArgRepairTelemetryDecision =
   | "rejected_by_validation"
   | "skipped"
   | "error";
+
+/** Nested wall measurements for the path through SessionController, not additive totals. */
+export interface ControllerTimings extends CheckpointPrepareTimings {
+  runnerWallMs?: number;
+  vmRunMs?: number;
+  afterRunnerMs?: number;
+  checkpointPrepareOutcome?: "staged" | "reuse" | "data_only" | "gap" | "off";
+  checkpointPrepareMs?: number;
+  compactionMs?: number;
+  staleCheckMs?: number;
+}
 
 export type TelemetryEvent =
   | {
@@ -93,6 +106,23 @@ export type TelemetryEvent =
       jobPending: boolean;
       terminalControl?: string;
     }
+  | ({
+      event: "tool_timing";
+      boundary: "controller";
+      outcome: "ok" | "error" | "threw" | "skipped";
+      controllerWallMs: number;
+    } & ControllerTimings)
+  | {
+      event: "tool_timing";
+      boundary: "pi_receipt";
+      piExecuteMs: number;
+    }
+  | ({
+      event: "tool_timing";
+      boundary: "turn_end" | "barrier_flush";
+      outcome: "committed" | "gap";
+      checkpointCommitMs: number;
+    } & SnapshotStoreTimings)
   | {
       event: "tool_failure";
       failureCallId?: string;
@@ -203,6 +233,8 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
         ...(ev.errorHead !== undefined ? { errorHead: sanitizeString(ev.errorHead, cap(240)) } : {}),
         ...(ev.lintWarnings ? { lintWarnings: ev.lintWarnings.slice(0, 10).map((w) => sanitizeString(w, cap(160))) } : {}),
       };
+    case "tool_timing":
+      return ev;
     case "tool_failure":
       return {
         ...ev,

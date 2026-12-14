@@ -32,6 +32,7 @@ import type {
   HostBridgeHandler,
   HostToParentMessage,
   ParentToHostMessage,
+  PortableExportResult,
   RunCellOptions,
   SnapshotExportResult,
   VarSummary,
@@ -432,6 +433,7 @@ export class VmClient {
       }
 
       const result = await execPromise;
+      const vmRunMs = performance.now() - cellStartedAt;
       this.cachedMeta = result.meta ? { ...result.meta } : null;
       const adjusted =
         wallTimedOut && !result.ok && result.errorKind === "cancelled"
@@ -444,6 +446,7 @@ export class VmClient {
       const errorSnippetSource = !adjusted.ok && wrapped.tsTranspiledBody !== undefined ? wrapped.tsTranspiledBody : undefined;
       return {
         ...adjusted,
+        vmRunMs,
         ...(parsedOpts.options.max_output_tokens !== undefined ? { maxOutputTokens: parsedOpts.options.max_output_tokens } : {}),
         lintWarnings: wrapped.lintWarnings,
         ...(wrapped.shadowedHostGlobals.length > 0
@@ -574,7 +577,7 @@ export class VmClient {
     return res.deleted;
   }
 
-  async exportSnapshot(options?: { metadataHashHex?: string; reuseLastStats?: boolean }): Promise<SnapshotExportResult> {
+  async exportSnapshot(options?: { metadataHashHex?: string; reuseLastStats?: boolean; measure?: boolean }): Promise<SnapshotExportResult> {
     if (this.disposed || !this.child || !this.initInfo) {
       throw new Error("Cannot export snapshot: VM is not running");
     }
@@ -582,18 +585,20 @@ export class VmClient {
       type: "export_snapshot",
       ...(options?.metadataHashHex ? { metadataHashHex: options.metadataHashHex } : {}),
       ...(options?.reuseLastStats ? { reuseLastStats: true } : {}),
+      ...(options?.measure ? { measure: true } : {}),
     })) as SnapshotExportResult;
     return res;
   }
 
-  async exportPortableData(maxBytes?: number): Promise<{ payloadJson: string; vars: VarSummary[] }> {
+  async exportPortableData(maxBytes?: number, measure?: boolean): Promise<PortableExportResult> {
     if (this.disposed || !this.child || !this.initInfo) {
       throw new Error("Cannot export portable data: VM is not running");
     }
     return (await this.sendRequest({
       type: "export_portable_data",
       ...(maxBytes !== undefined ? { maxBytes } : {}),
-    })) as { payloadJson: string; vars: VarSummary[] };
+      ...(measure ? { measure: true } : {}),
+    })) as PortableExportResult;
   }
 
   async importPortableData(

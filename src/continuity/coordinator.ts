@@ -1,6 +1,7 @@
 import { gunzipSync } from "node:zlib";
 import { KeyStoreUnavailableError } from "../crypto/index.ts";
-import { VmClient, type VarSummary, type VmInitInfo, type VmMemoryStats } from "../runtime/index.ts";
+import type { PortableExportResult, SnapshotExportTimings } from "../runtime/protocol.ts";
+import { VmClient, type SnapshotExportResult, type VarSummary, type VmInitInfo, type VmMemoryStats } from "../runtime/index.ts";
 import {
   computeBranchHelpersHash, installTrackAIntoVm, projectActiveKeepHelpers,
   type KeepBranchEntry, type QuarantinedHelper,
@@ -8,7 +9,7 @@ import {
 import { PersonalLibraryStore } from "./library.ts";
 import {
   computeSnapshotMetadataHash, resolveEffectiveSnapshotMode, type BranchMessageRef, type PinnedExactCheckpoint,
-  type SessionTreeEntryLike, type SnapshotContext, type SnapshotMetadata, type SnapshotMode, type SnapshotStore,
+  type SessionTreeEntryLike, type SnapshotContext, type SnapshotMetadata, type SnapshotMode, type SnapshotStore, type SnapshotStoreTimings,
 } from "./snapshot-store.ts";
 
 type ContinuityQuarantine = QuarantinedHelper | { track: "personal"; scope: "index"; name?: undefined; error: string };
@@ -83,6 +84,13 @@ export type ContinuityInitResult = InitializedVm & (
   | { kind: "restored"; branchEntryId: string; checkpoint: ReusableCheckpoint }
   | { kind: "fresh"; reason: string; errorDetail?: string; quarantined: ContinuityQuarantine[]; lostVarNames: string[]; unknownLoss?: boolean; migratedVarNames?: string[] }
 );
+
+export interface CheckpointPrepareTimings extends SnapshotExportTimings, SnapshotStoreTimings {
+  snapshotRpcMs?: number;
+  snapshotInflateMs?: number;
+  fallbackPortableRpcMs?: number;
+  fallbackPortableExportMs?: number;
+}
 
 export interface PrepareCheckpointOptions extends CellQuiescence {
   vm: VmClient;
@@ -387,7 +395,7 @@ export class ContinuityCoordinator {
   }
 
   /** Await before allowing another cell to mutate the VM. Publish only after its tool result is durable. */
-  async prepareCheckpoint(options: PrepareCheckpointOptions): Promise<PreparedCheckpoint | CheckpointGap | { kind: "off" }> {
+  async prepareCheckpoint(options: PrepareCheckpointOptions, timings?: CheckpointPrepareTimings): Promise<PreparedCheckpoint | CheckpointGap | { kind: "off" }> {
     if (this.snapshotMode === "off") return { kind: "off" };
     const { vm, sessionId, cellCallId, invocationNonce, memoryStats, vars, context, previousCheckpoint } = options;
     if (!this.store) return gap(cellCallId, vars, "snapshot_store_unavailable");
@@ -395,7 +403,14 @@ export class ContinuityCoordinator {
     const tryStageDataOnlyFallback = async (reason: string, stats: VmMemoryStats, curVars: readonly VarSummary[]): Promise<PreparedCheckpoint | undefined> => {
       if (!options.bridgeSealed || !options.guestQuiescent || !this.store) return undefined;
       try {
-        const portable = await vm.exportPortableData();
+        const rpcStart = timings && performance.now();
+        let portable: PortableExportResult;
+        try {
+          portable = await vm.exportPortableData(undefined, Boolean(timings));
+        } finally {
+          if (timings) timings.fallbackPortableRpcMs = performance.now() - rpcStart!;
+        }
+        if (timings && portable.portableExportMs !== undefined) timings.fallbackPortableExportMs = portable.portableExportMs;
         const fallbackNonce = `${invocationNonce}-data`;
         const metadata: SnapshotMetadata = { ...context, cellCallId, memoryStats: stats, vars: portable.vars.length ? portable.vars : curVars };
         await this.store.stageSnapshot({
@@ -404,7 +419,7 @@ export class ContinuityCoordinator {
           metadata,
           portableDataJson: portable.payloadJson,
           dataOnly: true,
-        });
+        }, timings);
         return { kind: "staged", sessionId, invocationNonce: fallbackNonce, dataOnly: true, dataOnlyReason: reason, metadata };
       } catch (err) {
         if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");
@@ -432,7 +447,14 @@ export class ContinuityCoordinator {
     try {
       const provisional: SnapshotMetadata = { ...context, cellCallId, memoryStats, vars };
       const provisionalHash = computeSnapshotMetadataHash(provisional);
-      const exported = await vm.exportSnapshot({ metadataHashHex: provisionalHash, reuseLastStats: true });
+      const rpcStart = timings && performance.now();
+      let exported: SnapshotExportResult;
+      try {
+        exported = await vm.exportSnapshot({ metadataHashHex: provisionalHash, reuseLastStats: true, measure: Boolean(timings) });
+      } finally {
+        if (timings) timings.snapshotRpcMs = performance.now() - rpcStart!;
+      }
+      if (timings && exported.timings) Object.assign(timings, exported.timings);
       const reason = bloatReason(exported.memoryStats);
       if (reason) {
         const fallbackPrepared = await tryStageDataOnlyFallback(reason, exported.memoryStats, exported.vars);
@@ -457,7 +479,9 @@ export class ContinuityCoordinator {
           precompressed = gzBuf;
         } else {
           // Recover exact raw snapshot bytes by stripping the provisional 32-byte metadataHash prefix.
+          const inflateStart = timings && performance.now();
           const decompressed = gunzipSync(gzBuf);
+          if (timings) timings.snapshotInflateMs = performance.now() - inflateStart!;
           if (decompressed.byteLength <= 32) throw new Error("Invalid precompressed snapshot payload");
           rawSnapshotBytes = decompressed.subarray(32);
         }
@@ -470,7 +494,7 @@ export class ContinuityCoordinator {
         metadata,
         ...(precompressed ? { precompressedBoundGzip: precompressed } : { snapshotBytes: rawSnapshotBytes }),
         ...(exported.portableDataJson ? { portableDataJson: exported.portableDataJson } : {}),
-      });
+      }, timings);
       return { kind: "staged", sessionId, invocationNonce, metadata };
     } catch (err) {
       if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");
@@ -488,6 +512,7 @@ export class ContinuityCoordinator {
     prepared: PreparedCheckpoint,
     branchEntryId: string,
     sessionTreeEntries?: readonly SessionTreeEntryLike[],
+    timings?: SnapshotStoreTimings,
   ): Promise<
     { kind: "committed"; checkpoint: ReusableCheckpoint } | CheckpointGap
   > {
@@ -502,7 +527,7 @@ export class ContinuityCoordinator {
         cleanReuseOfNonce,
         ...(dataOnly ? { dataOnly: true, ...(dataOnlyReason ? { dataOnlyReason } : {}) } : {}),
         ...(sessionTreeEntries ? { sessionTreeEntries } : {}),
-      });
+      }, timings);
       return { kind: "committed", checkpoint: { invocationNonce, vars: metadata.vars } };
     } catch (err) {
       if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");

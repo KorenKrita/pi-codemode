@@ -47,7 +47,9 @@ import {
   type PreparedCheckpoint,
   type ReusableCheckpoint,
 } from "../continuity/index.ts";
+import type { SnapshotStoreTimings } from "../continuity/snapshot-store.ts";
 import { createSystemKeyStore } from "../crypto/index.ts";
+import type { ControllerTimings } from "../execution/telemetry.ts";
 import {
   ArgRepairEngine,
   AssistantBatchLatch,
@@ -1114,6 +1116,14 @@ export class SessionController {
     return delivered;
   }
 
+  private timingContext(toolCallId: string, ctx?: ExtensionContext): TelemetryContext | undefined {
+    if (!this.telemetry.isEnabled()) return undefined;
+    const sm = ctx?.sessionManager ?? this.sessionManagerRef;
+    const isPersisted = sm?.isPersisted?.() ?? (sm?.getSessionFile ? Boolean(sm.getSessionFile()) : undefined);
+    if (!this.telemetry.shouldRecord(isPersisted)) return undefined;
+    return { toolCallId, sessionId: sm?.getSessionId?.() ?? this.sessionId, isPersisted };
+  }
+
   private buildTelemetryContext(ctx?: ExtensionContext, toolCallId?: string): TelemetryContext {
     const sm =
       (ctx?.sessionManager as typeof this.sessionManagerRef | undefined) ?? this.sessionManagerRef;
@@ -1524,7 +1534,7 @@ export class SessionController {
   private async flushPendingBarrierCheckpoints(
     dropIfMissing: boolean,
     ctx?: ExtensionContext,
-    opts: { rollbackUnbound?: boolean; deferWakeupFlush?: boolean } = {},
+    opts: { rollbackUnbound?: boolean; deferWakeupFlush?: boolean; boundary?: "turn_end" } = {},
   ): Promise<void> {
     if (this.pendingBarrierCheckpoints.size === 0 && this.pendingBarrierVmState === null) return;
     this.refreshBranchFromSessionManager();
@@ -1635,10 +1645,8 @@ export class SessionController {
         }
       }
       if (!pending.prepared) continue;
-      const committed = await this.coordinator.commitCheckpoint(
-        pending.prepared,
-        anchorId,
-        this.sessionManagerRef?.getEntries?.(),
+      const committed = await this.commitCheckpointAtBoundary(
+        pending.prepared, anchorId, pending.callId, opts.boundary ?? "barrier_flush", ctx,
       );
       if (committed.kind === "committed") {
         if (
@@ -1991,6 +1999,34 @@ export class SessionController {
     ctx: ExtensionToolContext,
     description?: string,
   ): Promise<RunCodemodeCellResult> {
+    const timingCtx = this.timingContext(toolCallId, ctx);
+    if (!timingCtx) return this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description);
+    const startedAt = performance.now();
+    const timing: ControllerTimings & { runnerFinishedAt?: number } = {};
+    let outcome: "ok" | "error" | "threw" | "skipped" = "threw";
+    try {
+      const result = await this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description, timing);
+      outcome = result.skippedByLatch ? "skipped" : result.ok ? "ok" : "error";
+      return result;
+    } finally {
+      const now = performance.now();
+      const { runnerFinishedAt, ...spans } = timing;
+      this.telemetry.record({
+        event: "tool_timing", boundary: "controller", outcome, controllerWallMs: now - startedAt,
+        ...spans,
+        ...(runnerFinishedAt === undefined ? {} : { afterRunnerMs: now - runnerFinishedAt }),
+      }, timingCtx);
+    }
+  }
+
+  private async executeCodemodeCallInternal(
+    toolCallId: string,
+    code: string,
+    signal: AbortSignal | undefined,
+    ctx: ExtensionToolContext,
+    description?: string,
+    timing?: ControllerTimings & { runnerFinishedAt?: number },
+  ): Promise<RunCodemodeCellResult> {
     this.touchActivity();
     this.stopVmIdleTimer();
     this.syncSessionMeta(ctx);
@@ -2038,6 +2074,7 @@ export class SessionController {
     this.activeCodemodeCallId = toolCallId;
     this.touchActivity();
     let result: RunCodemodeCellResult;
+    let runnerStart: number | undefined;
     let barrierCrossedInCell = false;
     let activeKeepMap: Map<string, ActiveKeepHelper>;
     let preCellCheckpoint = this.lastCheckpoint;
@@ -2298,6 +2335,7 @@ export class SessionController {
     preCellVarsInventoryLine = this.cachedVarsInventoryLine;
     preCellBranchHelpersHash = this.activeContextHash.context?.branchHelpersHash;
     this.currentActiveKeepMap = activeKeepMap;
+    runnerStart = timing && performance.now();
     result = await runner.run({
       toolCallId,
       assistantEntryId,
@@ -2308,6 +2346,11 @@ export class SessionController {
     });
     barrierCrossedInCell = Boolean(result.barrierCrossed);
     } finally {
+      if (timing && runnerStart !== undefined) {
+        const now = performance.now();
+        timing.runnerWallMs = now - runnerStart;
+        timing.runnerFinishedAt = now;
+      }
       this.activeCodemodeCallId = prevOuter;
       this.touchActivity();
       this.currentActiveKeepMap = prevKeepMap;
@@ -2317,6 +2360,7 @@ export class SessionController {
       }
     }
 
+    if (timing && result.cellExec?.vmRunMs !== undefined) timing.vmRunMs = result.cellExec.vmRunMs;
     this.latestCellCallId = toolCallId;
 
     // Stage Track B Phase-1 checkpoint BEFORE returning (commits on turn_end boundary, SPEC §3.3.3)
@@ -2550,6 +2594,8 @@ export class SessionController {
               },
               this.buildTelemetryContext(ctx, toolCallId),
             );
+          } finally {
+            if (timing) timing.compactionMs = performance.now() - compactT0;
           }
         }
       }
@@ -2570,6 +2616,7 @@ export class SessionController {
             branchHelpersHash: computeBranchHelpersHash(postKeepMap),
           };
         }
+        const prepareStart = timing && this.coordinator.snapshotMode !== "off" ? performance.now() : undefined;
         const prep = await this.coordinator.prepareCheckpoint({
           vm: postVm,
           sessionId: this.sessionId,
@@ -2589,7 +2636,13 @@ export class SessionController {
                 : undefined,
           heapUnchanged: false,
           previousCheckpoint: result.forgetAllRequested ? undefined : this.lastCheckpoint,
-        });
+        }, timing);
+        if (timing) {
+          timing.checkpointPrepareOutcome = prep.kind === "gap" && prep.fallbackPrepared?.dataOnly ? "data_only" : prep.kind;
+          if (prepareStart !== undefined && (timing.snapshotRpcMs !== undefined || timing.fallbackPortableRpcMs !== undefined)) {
+            timing.checkpointPrepareMs = performance.now() - prepareStart;
+          }
+        }
         const isBarrierCrossed = Boolean(result.barrierCrossed);
         const mergeStagedBarrier = (prepared: PreparedCheckpoint) => {
           const existing = isBarrierCrossed ? this.pendingStagedByCallId.get(toolCallId) : undefined;
@@ -2720,7 +2773,9 @@ export class SessionController {
     }
 
     if (!result.terminalControl && !result.skippedByLatch && this.staleTracker.size > 0) {
+      const staleStart = timing && performance.now();
       const stale = await this.staleTracker.checkStale(result.touchedPaths);
+      if (timing) timing.staleCheckMs = performance.now() - staleStart!;
       if (stale.length > 0) {
         const notice = formatStaleFilesNotice(stale);
         if (result.postBarrier?.hasContent) {
@@ -2967,6 +3022,25 @@ export class SessionController {
     };
   }
 
+  private async commitCheckpointAtBoundary(
+    prepared: PreparedCheckpoint,
+    entryId: string,
+    callId: string,
+    boundary: "turn_end" | "barrier_flush",
+    ctx?: ExtensionContext,
+  ): ReturnType<ContinuityCoordinator["commitCheckpoint"]> {
+    const entries = this.sessionManagerRef?.getEntries?.();
+    const timingCtx = this.timingContext(callId, ctx);
+    if (!timingCtx) return this.coordinator.commitCheckpoint(prepared, entryId, entries);
+    const startedAt = performance.now();
+    const timings: SnapshotStoreTimings = {};
+    const committed = await this.coordinator.commitCheckpoint(prepared, entryId, entries, timings);
+    this.telemetry.record({
+      event: "tool_timing", boundary, outcome: committed.kind,
+      checkpointCommitMs: performance.now() - startedAt, ...timings,
+    }, timingCtx);
+    return committed;
+  }
   /**
    * Commits Phase-2 Track B checkpoint mappings at Pi's `turn_end` boundary by
    * reading back each `entryId` in `toolResultEntryIds` and pairing on exact
@@ -3024,11 +3098,7 @@ export class SessionController {
         continue;
       }
 
-      const committed = await this.coordinator.commitCheckpoint(
-        stagedEntry.prepared!,
-        entryId,
-        this.sessionManagerRef?.getEntries?.(),
-      );
+      const committed = await this.commitCheckpointAtBoundary(stagedEntry.prepared!, entryId, callId, "turn_end", ctx);
       if (committed.kind === "committed") {
         if (
           liveIds.has(entryId) &&
@@ -3070,7 +3140,7 @@ export class SessionController {
     const barrierCannotCommit = Boolean(
       turnAborted || turnInfo?.anyToolError || (turnInfo?.outcome && turnInfo.outcome !== "completed"),
     );
-    await this.flushPendingBarrierCheckpoints(barrierCannotCommit, ctx);
+    await this.flushPendingBarrierCheckpoints(barrierCannotCommit, ctx, { boundary: "turn_end" });
     if (this.oneShotVmNotice) {
       const liveAfterTurn = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
       const turnFailed =
@@ -3102,6 +3172,10 @@ export class SessionController {
     ctx: ExtensionContext,
   ): void {
     if (durationMs === undefined) return;
+    if (toolName === "codemode" && Number.isFinite(durationMs) && durationMs >= 0) {
+      const timingCtx = this.timingContext(toolCallId, ctx);
+      if (timingCtx) this.telemetry.record({ event: "tool_timing", boundary: "pi_receipt", piExecuteMs: durationMs }, timingCtx);
+    }
     const adapter = findExactAdapterByTool(toolName, this.config.toolAdapters);
     if (!adapter || (adapter.kind !== "terminal" && adapter.kind !== "barrier")) return;
     const kind = adapterCallKey(adapter);

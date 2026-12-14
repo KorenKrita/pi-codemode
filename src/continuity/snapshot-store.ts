@@ -3,7 +3,7 @@ import { open, readFile, readdir, rename, stat, unlink, type FileHandle } from "
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  ensurePrivateDir, KeyStoreUnavailableError, openEncryptedGzip, sealEncryptedGzip,
+  compressGzipLevel1, ensurePrivateDir, KeyStoreUnavailableError, openEncryptedGzip,
   sealEncryptedPrecompressedGzip, withCrossProcessDirLock, writePrivateFileAtomic, type KeyStore,
 } from "../crypto/index.ts";
 import type { VarSummary, VmArtifactFingerprints, VmMemoryStats } from "../runtime/index.ts";
@@ -26,6 +26,15 @@ export interface SnapshotMetadata extends SnapshotContext {
   cellCallId: string;
   memoryStats: VmMemoryStats;
   vars: readonly VarSummary[];
+}
+
+/** Host-side checkpoint spans; passed separately from persisted options/metadata. */
+export interface SnapshotStoreTimings {
+  storeLockWaitMs?: number;
+  storeKeyMs?: number;
+  storeGzipMs?: number;
+  storeEncryptWriteMs?: number;
+  storePruneMs?: number;
 }
 
 export interface StageSnapshotOptions {
@@ -238,22 +247,38 @@ export class SnapshotStore {
     this.keyStore = keyStore;
   }
 
-  private serialize<T>(operation: () => Promise<T>, crossProcess = true): Promise<T> {
+  private serialize<T>(operation: () => Promise<T>, crossProcess = true, timings?: SnapshotStoreTimings): Promise<T> {
+    const queuedAt = timings && performance.now();
     const run = crossProcess
-      ? () => withCrossProcessDirLock(this.baseDir, operation)
+      ? timings
+        ? async () => {
+            try {
+              return await withCrossProcessDirLock(this.baseDir, () => {
+                timings.storeLockWaitMs = performance.now() - queuedAt!;
+                return operation();
+              });
+            } finally {
+              // Even failed lock acquisition consumed time; downstream spans remain absent.
+              timings.storeLockWaitMs ??= performance.now() - queuedAt!;
+            }
+          }
+        : () => withCrossProcessDirLock(this.baseDir, operation)
       : operation;
     const next = this.pending.then(run);
     this.pending = next.catch(() => {});
     return next;
   }
 
-  private async key(store = this.keyStore): Promise<Buffer> {
+  private async key(store = this.keyStore, timings?: SnapshotStoreTimings): Promise<Buffer> {
     if (!store.available) throw new KeyStoreUnavailableError("Snapshots unavailable: refusing plaintext fallback", process.platform);
+    const startedAt = timings && performance.now();
     try {
       return await store.getOrCreateKey();
     } catch (err) {
       if (err instanceof KeyStoreUnavailableError) throw err;
       throw new KeyStoreUnavailableError(`Snapshots unavailable: ${err instanceof Error ? err.message : String(err)}`, process.platform);
+    } finally {
+      if (timings) timings.storeKeyMs = (timings.storeKeyMs ?? 0) + (performance.now() - startedAt!);
     }
   }
 
@@ -305,11 +330,36 @@ export class SnapshotStore {
     }
   }
 
-  stageSnapshot(options: StageSnapshotOptions): Promise<void> {
+  private async writeSealedSnapshot(
+    path: string,
+    payload: Uint8Array,
+    key: Buffer,
+    aad: string,
+    timings?: SnapshotStoreTimings,
+    prefix?: Buffer,
+    precompressed = false,
+  ): Promise<Buffer> {
+    let compressed = payload;
+    if (!precompressed) {
+      const gzipStart = timings && performance.now();
+      compressed = compressGzipLevel1(payload);
+      if (timings) timings.storeGzipMs = (timings.storeGzipMs ?? 0) + (performance.now() - gzipStart!);
+    }
+    const writeStart = timings && performance.now();
+    try {
+      const sealed = sealEncryptedPrecompressedGzip(compressed, key, aad);
+      const fileBytes = prefix ? Buffer.concat([prefix, sealed]) : sealed;
+      await writePrivateFileAtomic(path, fileBytes, { sync: false });
+      return fileBytes;
+    } finally {
+      if (timings) timings.storeEncryptWriteMs = (timings.storeEncryptWriteMs ?? 0) + (performance.now() - writeStart!);
+    }
+  }
+  stageSnapshot(options: StageSnapshotOptions, timings?: SnapshotStoreTimings): Promise<void> {
     return this.serialize(async () => {
       const { sessionId, invocationNonce, metadata, snapshotBytes, precompressedBoundGzip, portableDataJson, dataOnly } = options;
-      const key = await this.key(options.keyStore);
-      if (options.keyStore && options.keyStore !== this.keyStore && !key.equals(await this.key())) {
+      const key = await this.key(options.keyStore, timings);
+      if (options.keyStore && options.keyStore !== this.keyStore && !key.equals(await this.key(undefined, timings))) {
         throw new Error("Staging and mapping must use the same snapshot key");
       }
       await ensurePrivateDir(this.baseDir);
@@ -322,13 +372,9 @@ export class SnapshotStore {
         if (await fileExists(pPath) || await fileExists(this.portableBlobPath(sessionId, invocationNonce))) {
           throw new Error("Snapshot invocation nonce already staged or committed");
         }
-        const pSealed = sealEncryptedGzip(
-          Buffer.concat([mHashBuf, Buffer.from(portableDataJson, "utf8")]),
-          key,
-          json(["snapshot-portable-v1", sessionId, invocationNonce]),
-        );
-        await writePrivateFileAtomic(pPath, Buffer.concat([sessHashBuf, pSealed]), { sync: false });
-        await this.prune(key, pPath);
+        await this.writeSealedSnapshot(pPath, Buffer.concat([mHashBuf, Buffer.from(portableDataJson, "utf8")]),
+          key, json(["snapshot-portable-v1", sessionId, invocationNonce]), timings, sessHashBuf);
+        await this.prune(key, pPath, timings);
         if (!await fileExists(pPath)) throw new Error("Staged snapshot exceeds retention limits");
         return;
       }
@@ -343,25 +389,18 @@ export class SnapshotStore {
         throw new Error("Refusing to stage empty snapshot payload");
       }
       const aad = json(["snapshot-blob-v1", sessionId, invocationNonce]);
-      const sealed = precompressedBoundGzip
-        ? sealEncryptedPrecompressedGzip(precompressedBoundGzip, key, aad)
-        : sealEncryptedGzip(Buffer.concat([mHashBuf, snapshotBytes!]), key, aad);
-      const fileBytes = Buffer.concat([sessHashBuf, sealed]);
-      await writePrivateFileAtomic(path, fileBytes, { sync: false });
+      const fileBytes = await this.writeSealedSnapshot(path,
+        precompressedBoundGzip ?? Buffer.concat([mHashBuf, snapshotBytes!]), key, aad, timings, sessHashBuf, Boolean(precompressedBoundGzip));
       if (portableDataJson) {
         try {
           const pPath = this.portableStaged(invocationNonce);
-          const pSealed = sealEncryptedGzip(
-            Buffer.concat([mHashBuf, Buffer.from(portableDataJson, "utf8")]),
-            key,
-            json(["snapshot-portable-v1", sessionId, invocationNonce]),
-          );
-          await writePrivateFileAtomic(pPath, Buffer.concat([sessHashBuf, pSealed]), { sync: false });
+          await this.writeSealedSnapshot(pPath, Buffer.concat([mHashBuf, Buffer.from(portableDataJson, "utf8")]),
+            key, json(["snapshot-portable-v1", sessionId, invocationNonce]), timings, sessHashBuf);
         } catch {
           // Optional sidecar must never block primary binary snapshot staging.
         }
       }
-      await this.prune(key, path);
+      await this.prune(key, path, timings);
       if (!await fileExists(path)) throw new Error("Staged snapshot exceeds retention limits");
       if (this.stagedReceipts.size >= 32) {
         const oldest = this.stagedReceipts.keys().next().value;
@@ -373,13 +412,13 @@ export class SnapshotStore {
         blobMetadataHash: metadataHash(metadata),
         blobSha256: createHash("sha256").update(fileBytes).digest("hex"),
       });
-    });
+    }, true, timings);
   }
 
-  commitSnapshotMapping(options: CommitSnapshotMappingOptions): Promise<void> {
+  commitSnapshotMapping(options: CommitSnapshotMappingOptions, timings?: SnapshotStoreTimings): Promise<void> {
     return this.serialize(async () => {
       const { sessionId, branchEntryId, invocationNonce, cleanReuseOfNonce, dataOnly, dataOnlyReason, sessionTreeEntries, ...metadata } = options;
-      const key = await this.key();
+      const key = await this.key(undefined, timings);
       const name = this.mappingName(sessionId, branchEntryId);
       const target = join(this.baseDir, "mappings", name);
       const mapping: Mapping = {
@@ -461,11 +500,7 @@ export class SnapshotStore {
         }
       }
       try {
-        await writePrivateFileAtomic(
-          target,
-          sealEncryptedGzip(Buffer.from(json(mapping)), key, json(["snapshot-mapping-v1", name])),
-          { sync: false },
-        );
+        await this.writeSealedSnapshot(target, Buffer.from(json(mapping)), key, json(["snapshot-mapping-v1", name]), timings);
       } catch (err) {
         if (moved) await rename(moved.blob, moved.staged);
         if (movedPortable) await rename(movedPortable.blob, movedPortable.staged).catch(() => {});
@@ -474,9 +509,9 @@ export class SnapshotStore {
       const preferred = dataOnly
         ? this.portableBlobPath(sessionId, mapping.blobNonce)
         : join(this.baseDir, "blobs", this.blobName(sessionId, mapping.blobNonce));
-      await this.prune(key, preferred, target, sessionId, sessionTreeEntries);
+      await this.prune(key, preferred, timings, target, sessionId, sessionTreeEntries);
       if (!await fileExists(target)) throw new Error("Snapshot mapping exceeds retention limits");
-    });
+    }, true, timings);
   }
 
   private async readMapping(name: string, key: Buffer): Promise<Mapping> {
@@ -817,10 +852,12 @@ export class SnapshotStore {
   private async prune(
     key: Buffer,
     preferredImage: string,
+    timings?: SnapshotStoreTimings,
     preferredMapping?: string,
     activeSessionId?: string,
     sessionTreeEntries?: readonly SessionTreeEntryLike[],
   ): Promise<void> {
+    const startedAt = timings && performance.now();
     const now = Date.now();
     const cut = now - TTL_MS;
     const stagedCut = now - STAGED_TTL_MS;
@@ -951,6 +988,7 @@ export class SnapshotStore {
         size += file.size;
       }
     }
+    if (timings) timings.storePruneMs = performance.now() - startedAt!;
   }
 
   private async allDirFiles(dir: string): Promise<string[]> {

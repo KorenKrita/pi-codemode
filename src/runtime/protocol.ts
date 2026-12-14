@@ -81,6 +81,8 @@ export interface RunCellOptions {
 
 export interface CellExecResult {
   ok: boolean;
+  /** Host send-to-response wall time, including any nested host calls. */
+  vmRunMs?: number;
   value?: unknown;
   error?: string;
   errorKind?: "syntax" | "runtime" | "oom" | "cancelled" | "timeout" | "cpu_budget" | "sealed" | "host_error";
@@ -108,7 +110,20 @@ export interface CellExecResult {
   meta?: Record<string, BindingKind>;
 }
 
+export interface SnapshotExportTimings {
+  snapshotSerializeMs?: number;
+  portableExportMs?: number;
+  snapshotGzipMs?: number;
+}
+
+export interface PortableExportResult {
+  payloadJson: string;
+  vars: VarSummary[];
+  portableExportMs?: number;
+}
+
 export interface SnapshotExportResult {
+  timings?: SnapshotExportTimings;
   snapshotBase64: string;
   snapshotGzipBase64?: string;
   portableDataJson?: string;
@@ -160,8 +175,8 @@ export type WorkerCommand =
   | { type: "forget_var"; reqId: string; name: string }
   | { type: "set_all_tools"; reqId: string; toolsJson: string }
   | { type: "set_adapter_globals"; reqId: string; namesJson: string }
-  | { type: "export_snapshot"; reqId: string; metadataHashHex?: string; reuseLastStats?: boolean }
-  | { type: "export_portable_data"; reqId: string; maxBytes?: number }
+  | { type: "export_snapshot"; reqId: string; metadataHashHex?: string; reuseLastStats?: boolean; measure?: boolean }
+  | { type: "export_portable_data"; reqId: string; maxBytes?: number; measure?: boolean }
   | { type: "import_portable_data"; reqId: string; payloadJson: string }
   | { type: "compact_vm"; reqId: string; maxBytes?: number; trackAScripts?: string[]; memoryLimitBytes?: number }
   | { type: "restore_snapshot"; reqId: string; snapshotBase64: string; memoryLimitBytes?: number }

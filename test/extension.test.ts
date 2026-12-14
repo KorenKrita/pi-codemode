@@ -3518,7 +3518,10 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
   test("reports stale files modified or deleted externally once at tail, ignoring own edits, pure mtime touch, terminal dialogs, and branch resets", async () => {
     const { utimes } = await import("node:fs/promises");
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-stale-"));
-    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const telemetryDir = join(dir, "telemetry");
+    const settings = { codemode: {
+      snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run"), telemetry: { enabled: true, dir: telemetryDir },
+    } };
     const mock = createMockPi(dir, settings);
     const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
     const codemodeTool = mock.tools.get("codemode")!;
@@ -3581,6 +3584,21 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await writeFile(aPath, "alpha-after-reset\n", "utf8");
       const r6 = await codemodeTool.execute("st-6", { code: `return "post-reset";` }, undefined, undefined, askCtx);
       expect(r6.content[0]?.type === "text" && r6.content[0].text).toBe("post-reset");
+
+      const receiptEvent = { toolName: "codemode", toolCallId: "st-4", durationMs: 123 };
+      await mock.emitEvent("tool_execution_end", { ...receiptEvent, parentToolCallId: "nested" }, askCtx);
+      await mock.emitEvent("tool_execution_end", receiptEvent, askCtx);
+      await controller.telemetry.flush();
+      const [logFile] = await readdir(telemetryDir);
+      const timingEvents = (await readFile(join(telemetryDir, logFile!), "utf8")).trim().split("\n")
+        .map((line) => JSON.parse(line)).filter((event) => event.event === "tool_timing");
+      const forCall = (id: string) => timingEvents.find((event) => event.boundary === "controller" && event.toolCallId === id);
+      expect(forCall("st-4")?.staleCheckMs).toBeGreaterThan(0);
+      expect(forCall("st-ask")).not.toHaveProperty("staleCheckMs");
+      expect(forCall("st-6")).not.toHaveProperty("staleCheckMs");
+      const receipts = timingEvents.filter((event) => event.boundary === "pi_receipt");
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]).toMatchObject({ toolCallId: "st-4", piExecuteMs: 123 });
 
       // 6. Round-1 review regressions:
       const eqPath = join(dir, "eq.txt");

@@ -19,6 +19,7 @@ import {
   INTERRUPT_NONE,
   type CellOutputEvent,
   type HostBridgeCallLocation,
+  type SnapshotExportTimings,
   type VarSummary,
   type VmArtifactFingerprints,
   type VmMemoryStats,
@@ -1869,15 +1870,23 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         const memoryStats = canReuse ? lastSampledMemoryStats! : sampleMemoryStatsTracked(vm);
         const vars = canReuse ? lastSampledVars! : readVars(vm);
         lastSampledVars = vars;
+        const timings: SnapshotExportTimings | undefined = cmd.measure ? {} : undefined;
+        const serializeStart = timings && performance.now();
         const snapBytes = QuickJS.serializeSnapshot(vm.snapshot());
+        if (timings) timings.snapshotSerializeMs = performance.now() - serializeStart!;
+        const portableStart = timings && performance.now();
         const portableDataJson = readPortableDataSafe(vm);
+        if (timings && portableDataJson) timings.portableExportMs = performance.now() - portableStart!;
         if (canReuse && cmd.metadataHashHex && /^[a-f0-9]{64}$/.test(cmd.metadataHashHex)) {
           const prefix = Buffer.from(cmd.metadataHashHex, "hex");
           const bound = new Uint8Array(prefix.byteLength + snapBytes.byteLength);
           bound.set(prefix, 0);
           bound.set(snapBytes, prefix.byteLength);
+          const gzipStart = timings && performance.now();
           const gz = compressGzipL1(bound);
+          if (timings) timings.snapshotGzipMs = performance.now() - gzipStart!;
           respond(cmd.reqId, true, {
+            ...(timings ? { timings } : {}),
             snapshotBase64: "",
             snapshotGzipBase64: gz.toString("base64"),
             ...(portableDataJson !== undefined ? { portableDataJson } : {}),
@@ -1888,6 +1897,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
           return;
         }
         respond(cmd.reqId, true, {
+          ...(timings ? { timings } : {}),
           snapshotBase64: Buffer.from(snapBytes).toString("base64"),
           ...(portableDataJson !== undefined ? { portableDataJson } : {}),
           memoryStats,
@@ -1903,9 +1913,14 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         if (vm._getExports().qjs_is_job_pending()) {
           throw new Error("Refusing portable export: VM is not quiescent (pending microtasks)");
         }
+        const portableStart = cmd.measure ? performance.now() : undefined;
         const payloadJson = readPortableDataSafe(vm, cmd.maxBytes ?? 4 * 1024 * 1024);
         if (!payloadJson) throw new Error("Failed to export portable VM data");
-        respond(cmd.reqId, true, { payloadJson, vars: readVarsSafe(vm) ?? [] });
+        const portableExportMs = portableStart === undefined ? undefined : performance.now() - portableStart;
+        respond(cmd.reqId, true, {
+          payloadJson, vars: readVarsSafe(vm) ?? [],
+          ...(portableExportMs === undefined ? {} : { portableExportMs }),
+        });
         return;
       }
 

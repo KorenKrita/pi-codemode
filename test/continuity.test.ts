@@ -7,7 +7,9 @@ import {
   PersonalLibraryStore, projectActiveKeepHelpers, resolveEffectiveSnapshotMode, SnapshotStore, validateKeepHelper,
   type BranchMessageRef, type ExactCheckpointOptions, type KeepBranchEntry, type SnapshotMetadata,
 } from "../src/continuity/index.ts";
-import type { KeyStore } from "../src/crypto/index.ts";
+import type { CheckpointPrepareTimings } from "../src/continuity/coordinator.ts";
+import { computeSnapshotMetadataHash, type SnapshotStoreTimings } from "../src/continuity/snapshot-store.ts";
+import { compressGzipLevel1, type KeyStore } from "../src/crypto/index.ts";
 import { VmClient, type VmMemoryStats } from "../src/runtime/index.ts";
 
 const keyStore: KeyStore = {
@@ -321,7 +323,9 @@ describe("Track B", () => {
       const gapBranch = [assistant("A", "B"), result("A"), result("B")];
       expect(await store.findExactRestorableCheckpoint(expected(gapBranch, { ...staged.metadata })))
         .toMatchObject({ ok: false, reason: "mapping_missing" });
-      const reused = await coordinator.prepareCheckpoint(next);
+      const reuseTiming: CheckpointPrepareTimings = {};
+      const reused = await coordinator.prepareCheckpoint(next, reuseTiming);
+      expect(reuseTiming).toEqual({});
       if (reused.kind !== "reuse") throw new Error(JSON.stringify(reused));
       expect(await coordinator.commitCheckpoint(reused, "result-B")).toMatchObject({ kind: "committed" });
       expect(await readdir(join(snapDir, "blobs"))).toHaveLength(1);
@@ -426,6 +430,31 @@ describe("Track B", () => {
     } finally { await init.vm.dispose(); }
   }), 20_000);
 
+  test("measures only the store stages reached and keeps timings outside checkpoint data", async () => withTemp(async (root) => {
+    const store = new SnapshotStore({ baseDir: root, keyStore });
+    const heap = Buffer.from("synthetic heap");
+    const bound = Buffer.concat([Buffer.from(computeSnapshotMetadataHash(metadata), "hex"), heap]);
+    const opts = { sessionId: "session", invocationNonce: "measured", metadata, precompressedBoundGzip: compressGzipLevel1(bound) };
+    const stageTiming: SnapshotStoreTimings = {};
+    await store.stageSnapshot(opts, stageTiming);
+    expect(stageTiming.storeLockWaitMs).toBeGreaterThan(0);
+    expect(stageTiming.storeEncryptWriteMs).toBeGreaterThan(0);
+    expect(stageTiming.storePruneMs).toBeGreaterThan(0);
+    expect(stageTiming).not.toHaveProperty("storeGzipMs"); // precompressed primary, no portable sidecar
+
+    const failedTiming: SnapshotStoreTimings = {};
+    await expect(store.stageSnapshot(opts, failedTiming)).rejects.toThrow("already staged or committed");
+    expect(failedTiming.storeLockWaitMs).toBeGreaterThan(0);
+    expect(failedTiming).not.toHaveProperty("storeEncryptWriteMs");
+    expect(failedTiming).not.toHaveProperty("storePruneMs");
+
+    const commitTiming: SnapshotStoreTimings = {};
+    await store.commitSnapshotMapping({ ...metadata, sessionId: "session", invocationNonce: "measured", branchEntryId: "result-A" }, commitTiming);
+    expect(commitTiming.storeGzipMs).toBeGreaterThan(0); // encrypted mapping, not a re-compressed heap
+    const restored = await store.findExactRestorableCheckpoint(expected([assistant("A"), result("A")]));
+    expect(restored.ok).toBe(true);
+    if (restored.ok) expect(Buffer.from(restored.snapshotBytes)).toEqual(heap);
+  }));
   test("counts encrypted staged files against the global cap", async () => withTemp(async (root) => {
     const store = new SnapshotStore({ baseDir: root, keyStore });
     const stage = (invocationNonce: string) => store.stageSnapshot({ sessionId: "session", invocationNonce, metadata, snapshotBytes: Buffer.from("heap") });
@@ -799,6 +828,7 @@ describe("Track B", () => {
         });
 
         // 3. Simulate memory_hard_cap: prepareCheckpoint returns gap WITH fallbackPrepared; committing & restarting migrates data cleanly
+        const fallbackTiming: CheckpointPrepareTimings = {};
         const hardCapPrep = await coord.prepareCheckpoint({
           vm: init2.vm,
           sessionId: "sess-port",
@@ -809,7 +839,11 @@ describe("Track B", () => {
           vars: check.vars ?? [],
           bridgeSealed: true,
           guestQuiescent: true,
-        });
+        }, fallbackTiming);
+        expect(fallbackTiming.fallbackPortableRpcMs).toBeGreaterThanOrEqual(fallbackTiming.fallbackPortableExportMs!);
+        expect(fallbackTiming.storeGzipMs).toBeGreaterThan(0);
+        expect(fallbackTiming).not.toHaveProperty("snapshotSerializeMs");
+        expect(fallbackTiming).not.toHaveProperty("snapshotGzipMs");
         expect(hardCapPrep.kind).toBe("gap");
         if (hardCapPrep.kind !== "gap" || !hardCapPrep.fallbackPrepared) {
           throw new Error("Expected gap with fallbackPrepared");

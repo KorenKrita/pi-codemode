@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Offline friction & arg-repair telemetry summary for pi-codemode.
+ * Offline friction, arg-repair and stage timing summary for pi-codemode.
  * Usage: bun scripts/telemetry-stats.ts [days=7] [telemetryDir]
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -72,8 +72,8 @@ console.log(`=== pi-codemode telemetry (last ${days}d | ${events.length} events 
 console.log(
   `\n[1] Cells: ${cells.length} total | ${okCells} ok (${cells.length ? ((okCells / cells.length) * 100).toFixed(1) : "0.0"}%) | ${truncCells} truncated | ${compactedCells} lossless-compacted`,
 );
-const normalCells = cells.filter((c) => !c.terminalControl && typeof c.elapsedMs === "number");
-const terminalCells = cells.filter((c) => Boolean(c.terminalControl) && typeof c.elapsedMs === "number");
+const normalCells = cells.filter((c) => !c.terminalControl && !c.skippedByLatch && isMeasurement(c.elapsedMs));
+const terminalCells = cells.filter((c) => Boolean(c.terminalControl) && isMeasurement(c.elapsedMs));
 if (normalCells.length > 0) {
   console.log(`    Latency (normal n=${normalCells.length}): ${formatLatencySummary(normalCells.map((c) => c.elapsedMs))}`);
 }
@@ -262,5 +262,80 @@ if (modelHelpers.length > 0) {
   const mhErrs = modelHelpers.filter((m) => !m.ok);
   if (mhErrs.length > 0) {
     console.log("    Errors:", topCounts(mhErrs.map((m) => `${m.helper}:${m.errorCode ?? "unknown"}`)));
+  }
+}
+
+function timingPercentiles(label: string, samples: number[]): void {
+  if (samples.length === 0) return;
+  const display = (p: number) => {
+    const value = percentile(samples, p);
+    return value > 0 && value < 0.01 ? "<0.01" : Number(value.toFixed(2));
+  };
+  console.log(`    ${label} (n=${samples.length}): p50=${display(0.5)}ms | p95=${display(0.95)}ms`);
+}
+
+const timings = events.filter((e) => e.event === "tool_timing");
+if (timings.length > 0) {
+  console.log("\n[9] Tool and checkpoint timing (nested wall spans; not additive)");
+  const controllers = timings.filter((e) => e.boundary === "controller");
+  const receipts = timings.filter((e) => e.boundary === "pi_receipt");
+  const completed = controllers.filter((e) => e.outcome !== "skipped");
+  console.log(`    Controller calls: ${completed.length} entered | ${controllers.length - completed.length} skipped by latch`);
+  const cellForReceipt = (receipt: Record<string, any>) => {
+    const candidates = cellsByCall.get(receipt.toolCallId)?.get(readId(receipt.sessionId))
+      ?.filter((c) => c.procId === receipt.procId);
+    return candidates?.length === 1 ? candidates[0] : undefined;
+  };
+  const receiptWall: number[] = [];
+  const outsideRunner: number[] = [];
+  for (const receipt of receipts) {
+    if (!isMeasurement(receipt.piExecuteMs)) continue;
+    const cell = cellForReceipt(receipt);
+    if (cell?.skippedByLatch) continue;
+    receiptWall.push(receipt.piExecuteMs);
+    // Compare matched per-call values, not unrelated percentiles. A rounded or
+    // incomplete sample that cannot establish the gap does not contribute.
+    if (cell && isMeasurement(cell.elapsedMs) && receipt.piExecuteMs >= cell.elapsedMs) {
+      outsideRunner.push(receipt.piExecuteMs - cell.elapsedMs);
+    }
+  }
+  timingPercentiles("Pi execute", receiptWall);
+  timingPercentiles("Pi execute minus cell_summary.elapsedMs", outsideRunner);
+
+  const storeFields = [
+    ["storeLockWaitMs", "Store queue + lock acquire"],
+    ["storeKeyMs", "Store key lookup"],
+    ["storeGzipMs", "Store gzip"],
+    ["storeEncryptWriteMs", "Store encryption + atomic write"],
+    ["storePruneMs", "Store prune"],
+  ] as const;
+  for (const [field, label] of [
+    ["controllerWallMs", "Controller wall"],
+    ["runnerWallMs", "Runner wall"],
+    ["vmRunMs", "VM run IPC"],
+    ["afterRunnerMs", "After runner"],
+    ["compactionMs", "Post-cell compaction"],
+    ["staleCheckMs", "Stale check"],
+    ["checkpointPrepareMs", "Checkpoint prepare"],
+    ["snapshotRpcMs", "Snapshot export IPC"],
+    ["snapshotSerializeMs", "VM snapshot capture + serialization"],
+    ["portableExportMs", "VM portable JSON export"],
+    ["snapshotGzipMs", "VM snapshot gzip"],
+    ["snapshotInflateMs", "Host snapshot inflate (hash mismatch)"],
+    ["fallbackPortableRpcMs", "Data-only fallback export IPC"],
+    ["fallbackPortableExportMs", "Data-only fallback portable JSON export"],
+    ...storeFields,
+  ] as const) {
+    timingPercentiles(label, completed.map((e) => e[field]).filter(isMeasurement));
+  }
+  const prepareOutcomes = completed.map((e) => e.checkpointPrepareOutcome).filter((value) => typeof value === "string");
+  if (prepareOutcomes.length > 0) console.log("    Checkpoint prepare outcomes:", topCounts(prepareOutcomes));
+  for (const boundary of ["turn_end", "barrier_flush"]) {
+    const commits = timings.filter((e) => e.boundary === boundary);
+    if (commits.length === 0) continue;
+    const committed = commits.filter((e) => e.outcome === "committed").length;
+    console.log(`    ${boundary} commits: ${commits.length} attempted | ${committed} committed | ${commits.length - committed} gaps`);
+    timingPercentiles("Checkpoint commit", commits.map((e) => e.checkpointCommitMs).filter(isMeasurement));
+    for (const [field, label] of storeFields) timingPercentiles(label, commits.map((e) => e[field]).filter(isMeasurement));
   }
 }
