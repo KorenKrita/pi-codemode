@@ -448,12 +448,7 @@ export class CellRunner {
     const editPreflightFailures = new Map<string, { seg: BarrierSegment; pathLabel: string; hint?: string }>();
     // Proofs are per invocation and per segment. Store only digests, never extra copies of file text.
     const editReadHashes = { pre: new Map<string, string>(), post: new Map<string, string>() };
-    const rememberEditRead = (seg: BarrierSegment, path: string, hash: string): void => {
-      const hashes = editReadHashes[seg];
-      hashes.delete(path);
-      hashes.set(path, hash);
-      if (hashes.size > 64) hashes.delete(hashes.keys().next().value!);
-    };
+
     const failureReceipts = new Map<string, { effectId?: string; code?: string; message: string; seg: BarrierSegment }>();
     const stampFailure = (err: Error, effectId?: string, seg = effectId ? ledgerSegmentById.get(effectId) : undefined): Error => {
       // Ledger IDs are predictable. Use a per-error token in the guest, and resolve against host receipts only.
@@ -950,6 +945,13 @@ export class CellRunner {
       }
     };
 
+    const classifyNestedImmediate = (toolName: string, args: unknown, effectiveSignal?: AbortSignal) => {
+      const hooks = this.deps.nestedTools.getValidationHooks(toolName);
+      const cls = classifyImmediateToolError(args, hooks, Boolean(effectiveSignal?.aborted));
+      const immediateCode = cls.status === "blocked" ? "EACCES"
+        : cls.status === "killed" ? "ABORTED" : !hooks.exists ? "TOOL_NOT_FOUND" : "INVALID_ARGUMENTS";
+      return { hooks, cls, immediateCode };
+    };
     const WRAPPED_BUILTIN_HELP_NAMES = new Set(["read", "write", "edit", "grep", "find", "ffind"]);
     const makeStructuredOutcomeError = (
       toolName: string,
@@ -1128,16 +1130,7 @@ export class CellRunner {
       // Classify error precisely (SPEC §6.5): use Pi's real prepareArguments + validateArguments
       // whenever the tool body never executed (immediate error).
       if (outcome.immediate) {
-        const hooks = this.deps.nestedTools.getValidationHooks(toolName);
-        const cls = classifyImmediateToolError(validationArgsSnapshot, hooks, Boolean(effectiveSignal?.aborted));
-        const immediateCode =
-          cls.status === "blocked"
-            ? "EACCES"
-            : cls.status === "killed"
-              ? "ABORTED"
-              : !hooks.exists
-                ? "TOOL_NOT_FOUND"
-                : "INVALID_ARGUMENTS";
+        const { hooks, cls, immediateCode } = classifyNestedImmediate(toolName, validationArgsSnapshot, effectiveSignal);
         const preferImmediateCode = cls.status === "failed";
 
         // Optional Path 3 LLM-backed argument repair (opt-in via config.argRepair.enabled).
@@ -2276,7 +2269,12 @@ export class CellRunner {
                 meta && Object.keys(meta).length === 3 && meta.path === filePath && meta.hash === raw.hash && meta.lineCount === raw.lineCount &&
                 rawText.length <= MAX_EDIT_DIAGNOSTIC_BYTES && Buffer.byteLength(rawText, "utf8") <= MAX_EDIT_DIAGNOSTIC_BYTES) {
               const hash = computeContentHash(Buffer.from(rawText, "utf8"));
-              if (hash === raw.hash) rememberEditRead(readSeg, filePath, hash);
+              if (hash === raw.hash) {
+                const key = await resolvePathSymlinkSafe(filePath, this.deps.cwd).catch(() => undefined);
+                if (key !== undefined && readSeg === currentSegment() && admission.isOpen && !signal?.aborted && !cellAbort.signal.aborted) {
+                  editReadHashes[readSeg].set(key, hash);
+                }
+              }
             }
             return rawText;
           }
@@ -2345,11 +2343,13 @@ export class CellRunner {
           }
           const eff = ledger.start({ toolName: "read.hex", op: "read.hex", ...(callLoc ? { location: callLoc } : {}) });
           const hexSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
+          const hexArgs = { path: filePath, hex: true, offsetBytes: start, maxBytes };
+          const validationArgsSnapshot = cloneArgsForValidation(hexArgs);
           let outcome: NestedToolOutcome;
           try {
             outcome = await this.deps.nestedTools.executeTool(
               "read",
-              { path: filePath, hex: true, offsetBytes: start, maxBytes },
+              hexArgs,
               hexSignal,
             );
           } catch (err) {
@@ -2366,6 +2366,16 @@ export class CellRunner {
           }
           if (outcome.isError) {
             let detail = outcome.text || `read.hex("${filePath}") failed`;
+            if (outcome.immediate) {
+              const { cls, immediateCode } = classifyNestedImmediate("read", validationArgsSnapshot, hexSignal);
+              const entry = ledger.finish(eff, {
+                status: cls.status, retryAdvice: cls.status === "failed" ? "safe_retry" : undefined, detail: cls.reason ?? detail,
+              });
+              throw reportStampedFailure(taggedError(detail, immediateCode, "read.hex"), {
+                failureCallId: eff, toolName: "read.hex", op: "read.hex", immediate: true, status: cls.status,
+                errorCode: immediateCode, errorHead: "read.hex dispatch failed", elapsedMs: entry?.elapsedMs ?? 0,
+              });
+            }
             const entry = ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
             const errProps: Record<string, unknown> = { toolName: "read.hex" };
             const dCode = outcome.details?.code ?? outcome.structuredContent?.code;
@@ -2381,14 +2391,17 @@ export class CellRunner {
               }
             }
             throw reportStampedFailure(Object.assign(new Error(detail), errProps), {
-              failureCallId: eff, toolName: "read.hex", op: "read.hex", immediate: outcome.immediate === true,
+              failureCallId: eff, toolName: "read.hex", op: "read.hex", immediate: false,
               status: "failed", errorCode: inferredCode, errorHead: "read.hex dispatch failed", elapsedMs: entry?.elapsedMs ?? 0,
             });
           }
           if (!outcome.structuredContent || typeof outcome.structuredContent.hex !== "string") {
             const msg = `Fail-closed read.hex("${filePath}"): structuredContent.hex was missing.`;
-            ledger.finish(eff, { status: "failed", detail: msg });
-            throw Object.assign(new Error(msg), { code: "BACKEND_UNSUPPORTED", toolName: "read.hex" });
+            const entry = ledger.finish(eff, { status: "failed", detail: msg });
+            throw reportStampedFailure(taggedError(msg, "BACKEND_UNSUPPORTED", "read.hex"), {
+              failureCallId: eff, toolName: "read.hex", op: "read.hex", immediate: false, status: "failed",
+              errorCode: "BACKEND_UNSUPPORTED", errorHead: "read.hex dispatch failed", elapsedMs: entry?.elapsedMs ?? 0,
+            });
           }
           const hex = outcome.structuredContent.hex;
           const byteCount = typeof outcome.structuredContent.bytes === "number" ? outcome.structuredContent.bytes : hex.length / 2;
@@ -2458,7 +2471,7 @@ export class CellRunner {
             op === "edit_batch"
               ? (args[1] as Array<[string, string]>)
               : [[String(args[1] ?? ""), String(args[2] ?? "")]];
-          const { pre } = await readPreimageOrFail(filePath, "edit", op, initiatedSeg);
+          const { abs, pre } = await readPreimageOrFail(filePath, "edit", op, initiatedSeg);
           if (!pre.exists || pre.bytes === null) {
             const suggestions = await suggestSiblingPaths(filePath, this.deps.cwd, 5);
             const suffix = suggestions.length > 0 ? ` (did you mean: ${suggestions.join(", ")}?)` : "";
@@ -2501,7 +2514,7 @@ export class CellRunner {
               ? ` ${previousWrites} confirmed file mutation ${previousWrites === 1 ? "receipt" : "receipts"} from earlier calls; inspect those effects instead of replaying the cell.`
               : "";
             const oldText = editIndex !== undefined ? edits[editIndex - 1]?.[0] : undefined;
-            if (editReadHashes[initiatedSeg].get(filePath) === pre.hash && oldText && oldText.length <= 4096 &&
+            if (editReadHashes[initiatedSeg].get(abs) === pre.hash && oldText && oldText.length <= 4096 &&
                 pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES && currentSegment() === initiatedSeg &&
                 admission.isOpen && !signal?.aborted && !cellAbort.signal.aborted) {
               if (code === "EDIT_NOT_UNIQUE") {

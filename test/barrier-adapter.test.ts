@@ -4,7 +4,12 @@ import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { CodemodeTelemetry } from "../src/execution/telemetry.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
+  type ExtensionAPI, type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import {
   AssistantBatchLatch,
   CellRunner,
@@ -55,6 +60,92 @@ const ACM_BARRIER_ADAPTER: ToolAdapterSpec = {
 };
 
 describe("generic kind: barrier tool adapter", () => {
+  test("A9: real Pi preflights direct terminal call arguments on a simple graft assignment", async () => {
+    const submit = async (id: string, label: string) => {
+      const dir = makeTempDir("pi-cm-graft-terminal-assignment-");
+      const marker = join(dir, "marker.txt");
+      const seen: unknown[] = [];
+      const model = fauxProvider();
+      const modelRuntime = await ModelRuntime.create({
+        authPath: join(dir, "auth.json"), modelsPath: null, modelsStorePath: join(dir, "models-store"),
+        allowModelNetwork: false, refreshOnCreate: false,
+      });
+      modelRuntime.registerNativeProvider(model.provider);
+      const settingsManager = SettingsManager.inMemory({
+        compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off",
+        enableAnalytics: false, enableInstallTelemetry: false,
+      });
+      const sessionManager = SessionManager.create(dir, join(dir, "sessions"));
+      const codemode = createPiCodemodeExtension({
+        env: { PI_CODING_AGENT_DIR: dir, PI_CODEMODE_SNAPSHOTS: "off", PI_CODEMODE_UNDO_STORAGE: "memory" },
+        settings: { codemode: { baseDir: dir, snapshots: "off", telemetry: { enabled: false }, toolAdapters: [
+          ACM_BARRIER_ADAPTER, { tool: "review_gate", kind: "terminal", responseFormat: "raw" },
+        ] } },
+      });
+      let controller: SessionController | undefined;
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: dir, agentDir: dir, settingsManager, noExtensions: true, noSkills: true,
+        noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        extensionFactories: [(pi) => {
+          pi.registerTool({
+            name: "acm_graft", label: "Graft", description: "Synthetic barrier fixture",
+            parameters: Type.Object({ to: Type.String(), payload: Type.String() }),
+            async execute(_id, input) {
+              seen.push(["graft", input]);
+              return { content: [{ type: "text", text: "graft receipt" }], details: { targetId: null } };
+            },
+          });
+          pi.registerTool({
+            name: "review_gate", label: "Gate", description: "Synthetic terminal fixture",
+            parameters: Type.Object({ label: Type.String() }),
+            async execute(_id, input) {
+              seen.push(["gate", input]);
+              return { content: [{ type: "text", text: "gate receipt" }], details: {} };
+            },
+          });
+          controller = codemode(pi).controller;
+        }],
+      });
+      await resourceLoader.reload();
+      const { session, extensionsResult } = await createAgentSession({
+        modelRuntime, model: model.getModel(), thinkingLevel: "off", sessionManager,
+        settingsManager, resourceLoader, cwd: dir, agentDir: dir,
+      });
+      try {
+        expect(extensionsResult.errors).toEqual([]);
+        await session.bindExtensions({});
+        const code = [
+          'await write("marker.txt","before cut");', 'const datum = {name:"data"};', 'const literal = "proof";',
+          'await acm.graft("root", "payload");', 'let approval;',
+          `approval = await tools.review_gate({label: ${label}});`, 'return {approval, original: datum.name};',
+        ].join("\n");
+        model.setResponses([fauxAssistantMessage(fauxToolCall("codemode", { code }, { id })), fauxAssistantMessage("done")]);
+        await session.prompt("Run synthetic graft test " + id);
+        for (const entry of sessionManager.getEntries()) {
+          if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === id) {
+            return { result: entry.message, seen, marker };
+          }
+        }
+        throw new Error("Missing persisted codemode result for " + id);
+      } finally {
+        await controller?.shutdown();
+        session.dispose();
+      }
+    };
+
+    const refused = await submit("nonliteral", "datum.name");
+    expect(refused.result).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("datum (declared at 2:7, read at 6:44)") }] });
+    const refusedDetails = refused.result.details;
+    expect(refusedDetails && typeof refusedDetails === "object" ? Reflect.has(refusedDetails, "postBarrier") : false).toBe(false);
+    expect(existsSync(refused.marker)).toBe(false);
+    expect(refused.seen).toEqual([]);
+
+    const delivered = await submit("literal", "literal");
+    expect(delivered.result).toMatchObject({ isError: false, content: [{ type: "text", text: "graft receipt" }], details: { postBarrier: { ok: true, text: "gate receipt" } } });
+    expect(readFileSync(delivered.marker, "utf8")).toBe("before cut");
+    expect(delivered.seen).toEqual([["graft", { to: "root", payload: "payload" }], ["gate", { label: "proof" }]]);
+  });
+
   test("rebuilds only same-cell literal reads across a live clearing ACM graft", async () => {
     const dir = makeTempDir("pi-cm-graft-compile-");
     const tlDir = join(dir, "telemetry");

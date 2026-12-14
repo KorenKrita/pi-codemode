@@ -326,20 +326,22 @@ function collectDiscardedBindings(targetVm: QuickJSType, declaredNames: readonly
 function invokeCellPublish(
   targetVm: QuickJSType,
   declaredNames: readonly string[],
-): { publishedBindings: string[]; discardedBindings: string[] } {
+  checkPreserved = false,
+): { publishedBindings: string[]; discardedBindings: string[]; hasPreservedPostBindings?: boolean } {
   try {
     // Dump directly from QuickJS host API (bypasses guest JSON.stringify / Array.prototype.toJSON tampering).
     const parsed = targetVm
       .evalCode(
-        '(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; delete globalThis.__cellMutatedImports; delete globalThis.__cellSnapshotPreBarrier; const out = typeof fn === "function" ? fn() : []; globalThis.__cm_end_cell(); return out; })()',
+        `(() => { const fn = globalThis.__cellPublish; delete globalThis.__cellPublish; delete globalThis.__cellMutatedImports; delete globalThis.__cellSnapshotPreBarrier; const out = typeof fn === "function" ? fn() : []; ${checkPreserved ? "const hasPost = globalThis.__cm_has_preserved_post_bindings?.() === true;" : ""} globalThis.__cm_end_cell(); return ${checkPreserved ? "[out, hasPost]" : "out"}; })()`,
       )
       .consume((h) => targetVm.dump(h));
-    const published = Array.isArray(parsed)
-      ? parsed.filter((x): x is string => typeof x === "string")
+    const [names, hasPreservedPostBindings] = checkPreserved && Array.isArray(parsed) ? parsed : [parsed, false];
+    const published = Array.isArray(names)
+      ? names.filter((x: unknown): x is string => typeof x === "string")
       : [];
     const pubSet = new Set(published);
     const discarded = declaredNames.filter((n) => !pubSet.has(n));
-    return { publishedBindings: published, discardedBindings: discarded };
+    return { publishedBindings: published, discardedBindings: discarded, hasPreservedPostBindings: hasPreservedPostBindings === true };
   } catch {
     safeDeletePublish(targetVm);
     return { publishedBindings: [], discardedBindings: [...declaredNames] };
@@ -1144,9 +1146,10 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
   const settled = await targetVm.resolvePromise(cell.promiseHandle);
   clearPendingCellHandles(cell);
 
+  const checkPreserved = cell.barrierOutputIndex !== undefined && !cell.barrierCleared;
   if ("value" in settled) {
     let val: unknown;
-    let pubResult: { publishedBindings: string[]; discardedBindings: string[] } = {
+    let pubResult: ReturnType<typeof invokeCellPublish> = {
       publishedBindings: [],
       discardedBindings: [...cell.declaredNames],
     };
@@ -1163,7 +1166,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
           .consume((h) => h.toBoolean());
       }
       // Commit __cellPublish ONLY on fulfillment with zero pump errors (SPEC §2.4).
-      pubResult = invokeCellPublish(targetVm, cell.declaredNames);
+      pubResult = invokeCellPublish(targetVm, cell.declaredNames, checkPreserved);
       const captured = captureReturnHandle(targetVm, settled.value, cell, Boolean(cell.barrierCleared && implicitTail));
       val = captured.value;
       returnUpstreamTruncated = captured.returnUpstreamTruncated;
@@ -1171,8 +1174,9 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       settled.value.dispose();
     }
     const hasPostBarrierState = Boolean(
-      cell.barrierCleared &&
-        (pubResult.publishedBindings.length > 0 || hasPostGlobals || (!implicitTail && val !== undefined)),
+      pubResult.hasPreservedPostBindings ||
+      (cell.barrierCleared &&
+        (pubResult.publishedBindings.length > 0 || hasPostGlobals || (!implicitTail && val !== undefined))),
     );
     respond(cell.reqId, true, {
       ok: true,
@@ -1223,7 +1227,7 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
           .evalCode("Boolean(globalThis.__cm_has_post_globals && globalThis.__cm_has_post_globals())")
           .consume((h) => h.toBoolean())
       : false;
-    const pubResult = invokeCellPublish(targetVm, cell.declaredNames);
+    const pubResult = invokeCellPublish(targetVm, cell.declaredNames, checkPreserved);
     let val: unknown = undefined;
     const hasExitVal = targetVm.evalCode("Boolean(globalThis.__cm_exit_has_value())").consume((h) => h.toBoolean());
     let returnUpstreamTruncated: boolean | undefined;
@@ -1240,7 +1244,8 @@ async function finishActiveCellIfReady(targetVm: QuickJSType): Promise<void> {
       targetVm.evalCode("globalThis.__cm_set_last_result(undefined)").dispose();
     }
     const hasPostBarrierState = Boolean(
-      cell.barrierCleared && (pubResult.publishedBindings.length > 0 || hasPostGlobals || (hasExitVal && val !== undefined)),
+      pubResult.hasPreservedPostBindings ||
+      (cell.barrierCleared && (pubResult.publishedBindings.length > 0 || hasPostGlobals || (hasExitVal && val !== undefined))),
     );
     respond(cell.reqId, true, {
       ok: true,
@@ -1716,7 +1721,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         const outputIndex = activeCell.outputs.length;
         activeCell.barrierOutputIndex = outputIndex;
         vm.evalCode("globalThis.__cm_barrier_save_backup();").dispose();
-        vm.evalCode(`globalThis.__cm_mark_barrier_crossed(${typeof cmd.barrierHostReqId === "number" ? cmd.barrierHostReqId : 0});`).dispose();
+        vm.evalCode(`globalThis.__cm_mark_barrier_crossed(${typeof cmd.barrierHostReqId === "number" ? cmd.barrierHostReqId : 0}, ${!cmd.clearVm});`).dispose();
         if (cmd.clearVm) {
           activeCell.barrierCleared = true;
           guestDirtySinceLastSample = true;

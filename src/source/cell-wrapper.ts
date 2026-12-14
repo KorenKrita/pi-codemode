@@ -1532,8 +1532,18 @@ export function wrapCellSource(
         case "AssignmentExpression": {
           const prev = suppressGraftRead;
           suppressGraftRead = true;
-          walkTargetPattern(node.left as AcornNode, stack);
-          walkExpr(node.right as AcornNode, stack);
+          const left = node.left as AcornNode;
+          const right = node.right as AcornNode;
+          walkTargetPattern(left, stack);
+          // The configured terminal won't return to assign the value, but its arguments
+          // still evaluate. Reuse the recognized call without changing target handling.
+          const call = right.type === "AwaitExpression" ? right.argument as AcornNode : right;
+          if (node.operator === "=" && left.type === "Identifier" && call.type === "CallExpression" &&
+              graftTerminalMembers.has(call.callee as AcornNode) && rootNode.type === "ExpressionStatement" &&
+              rootNode.expression === node && userStmts.includes(rootNode)) {
+            suppressGraftRead = prev;
+          }
+          walkExpr(right, stack);
           suppressGraftRead = prev;
           return;
         }

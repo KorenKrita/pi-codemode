@@ -3181,7 +3181,10 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           policyCtx,
         );
         expect(res.ok, res.text).toBe(true);
-        const parsed = JSON.parse(res.text);
+        const [body, retained] = res.text.split("\n\nEffect ledger (retained facts):");
+        expect(retained).toMatch(/\[blocked\] read\.hex\b[^\n]*retry=do_not_retry/);
+        expect(res.text).not.toContain("TOP_SECRET_DATA");
+        const parsed = JSON.parse(body!);
         expect(parsed.spoofOut).toBe("[object Object]");
         expect(parsed.spoofOut).not.toContain("INJECTED_PWN");
         expect(parsed.rawOut).toBe("RAW_OK");

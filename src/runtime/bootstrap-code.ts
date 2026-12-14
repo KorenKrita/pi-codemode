@@ -134,6 +134,8 @@ export const PRELUDE_SOURCE = `
   let barrierCrossedHostReqId = 0;
   let barrierClearedThisCell = false;
   let postBarrierGlobalKeys = null;
+  let preservedBarrierSlots = null;
+  let hasPreservedPostBindings = false;
   let implicitTailCrossed = false;
   let pendingBarrierBackup = null;
   defineLocked(globalThis, "__cm_begin_cell", () => {
@@ -144,6 +146,8 @@ export const PRELUDE_SOURCE = `
     barrierCrossedHostReqId = 0;
     barrierClearedThisCell = false;
     postBarrierGlobalKeys = null;
+    preservedBarrierSlots = null;
+    hasPreservedPostBindings = false;
     implicitTailCrossed = false;
     keptThisCell = Object.create(null);
     exitHasValue = false;
@@ -153,6 +157,8 @@ export const PRELUDE_SOURCE = `
   let keptThisCell = Object.create(null);
   defineLocked(globalThis, "__cm_end_cell", () => {
     activeCellScope = null;
+    preservedBarrierSlots = null;
+    hasPreservedPostBindings = false;
     activeCellRunning = false;
     keptThisCell = Object.create(null);
   }, false);
@@ -3525,16 +3531,32 @@ export const PRELUDE_SOURCE = `
           }
           return out;
         },
+        snapshotBindings() {
+          const snapshot = nativeObjectCreate(null);
+          for (const [name, slot] of slots) {
+            if (slot.state === "init") snapshot[name] = [slot.value, slot.kind];
+          }
+          return snapshot;
+        },
         pub() {
           const pub = [];
+          const track = preservedBarrierSlots && activeCellScope === ctrl;
+          const publish = (name, slot) => {
+            globalThis.__cm_set(name, slot.value, slot.kind);
+            if (!track || hasPreservedPostBindings || suppressPublishThisCell || nativeObjectHasOwn(keptThisCell, name)) return;
+            const before = preservedBarrierSlots[name];
+            if (!before || !nativeObjectIs(before[0], slot.value) || before[1] !== slot.kind) {
+              hasPreservedPostBindings = true;
+            }
+          };
           for (const [name, slot] of slots) {
             if (slot.state !== "init") continue;
             if (slot.origin === "import") {
               if (slot.kind !== "const" && slot.dirty && Object.hasOwn(meta, name)) {
-                globalThis.__cm_set(name, slot.value, slot.kind);
+                publish(name, slot);
               }
             } else {
-              globalThis.__cm_set(name, slot.value, slot.kind);
+              publish(name, slot);
               pub.push(name);
             }
           }
@@ -3567,13 +3589,21 @@ export const PRELUDE_SOURCE = `
   defineLocked(
     globalThis,
     "__cm_mark_barrier_crossed",
-    (hostReqId) => {
+    (hostReqId, preserveVm) => {
+      // Read the live lexical slots, not the namespace, where pre-cross writes may still be pending.
+      preservedBarrierSlots = null;
+      try {
+        if (preserveVm && activeCellScope) preservedBarrierSlots = activeCellScope.snapshotBindings();
+      } catch {
+        // Missing telemetry evidence must not block a crossing.
+      }
       barrierCrossedHostReqId = typeof hostReqId === "number" ? hostReqId : 0;
       suppressPublishThisCell = false;
       return barrierCrossedHostReqId;
     },
     false,
   );
+  defineLocked(globalThis, "__cm_has_preserved_post_bindings", () => hasPreservedPostBindings, false);
   defineLocked(
     globalThis,
     "__cm_has_post_globals",

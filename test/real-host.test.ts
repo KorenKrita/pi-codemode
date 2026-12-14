@@ -538,17 +538,24 @@ test("real Pi silent and empty barrier continuations are distinct telemetry samp
       { tool: "codemode", id: "silent", args: { code: 'await cross({ preserveVm: false }); const silentValue = 73;' } }, { text: "crossed" },
       { tool: "codemode", id: "read_silent", args: { code: 'return `state=${silentValue}`;' } }, { text: "read" },
       { tool: "codemode", id: "empty", args: { code: 'await cross({ preserveVm: false });' } }, { text: "crossed" },
+      { tool: "codemode", id: "preserve_silent", args: { code: 'await cross({ preserveVm: true }); const preservedValue = 73;' } }, { text: "crossed" },
+      { tool: "codemode", id: "preserve_empty", args: { code: 'const beforeCross = 7; await cross({ preserveVm: true });' } }, { text: "crossed" },
+      { tool: "codemode", id: "read_preserve", args: { code: 'return `state=${preservedValue}`;' } }, { text: "read" },
     ],
   });
   try {
     await host.session.prompt("cross and silently save a binding");
     await host.session.prompt("read the silent binding");
     await host.session.prompt("cross without a continuation");
+    await host.session.prompt("preserve the VM and silently save a binding");
+    await host.session.prompt("preserve the VM with a binding only before the crossing");
+    await host.session.prompt("read the preserved binding");
     await host.assertCleanHost();
     const results = host.sm.getEntries().flatMap((e) =>
       e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "codemode" ? [e.message] : []);
     expect(results.find((r) => r.toolCallId === "read_silent")?.content).toEqual([{ type: "text", text: "state=73" }]);
-    for (const id of ["silent", "empty"]) {
+    expect(results.find((r) => r.toolCallId === "read_preserve")?.content).toEqual([{ type: "text", text: "state=73" }]);
+    for (const id of ["silent", "empty", "preserve_silent", "preserve_empty"]) {
       const result = results.find((r) => r.toolCallId === id);
       expect(result?.isError).toBe(false);
       const details = result?.details as { postBarrier?: unknown } | undefined;
@@ -560,6 +567,13 @@ test("real Pi silent and empty barrier continuations are distinct telemetry samp
     expect(empty).toBeDefined();
     expect(empty).not.toHaveProperty("postBarrierOk");
     expect(empty).not.toHaveProperty("postBarrierOutputChars");
+    const preserved = summaries.filter((e) => e.toolCallId === "preserve_silent");
+    expect(preserved).toHaveLength(1);
+    expect(preserved[0]).toMatchObject({ ok: true, postBarrierOk: true, postBarrierOutputChars: 0 });
+    const preservedEmpty = summaries.filter((e) => e.toolCallId === "preserve_empty");
+    expect(preservedEmpty).toHaveLength(1);
+    expect(preservedEmpty[0]).not.toHaveProperty("postBarrierOk");
+    expect(preservedEmpty[0]).not.toHaveProperty("postBarrierOutputChars");
   } finally {
     await host.dispose();
   }

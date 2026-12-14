@@ -21,12 +21,14 @@ import {
 import { JobManager } from "../src/jobs/index.ts";
 import { VmClient } from "../src/runtime/index.ts";
 
-type EditTestMode = "allow" | "block" | "approval" | "stale" | "stale-ambiguity" | "redact" | "strip";
+type EditTestMode = "allow" | "block" | "approval" | "stale" | "stale-ambiguity" | "redact" | "strip" | "format-hex";
 
 async function withEditPolicyHost(check: (host: {
   dir: string; abs: string; original: string; next: string; calls: string[]; setMode: (mode: EditTestMode) => void; miss: string;
   run: (id: string, code: string) => Promise<{ ok: boolean; text: string; post?: { ok: boolean; text: string }; nested?: unknown }>;
   telemetry: () => Promise<string>;
+  readResults: Array<{ executed: boolean }>;
+  formattedHex: string[];
 }) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "pi-cm-edit-preflight-"));
   const agentDir = join(dir, "agent");
@@ -39,6 +41,8 @@ async function withEditPolicyHost(check: (host: {
   await writeFile(abs, original);
   let mode: EditTestMode = "allow";
   const calls: string[] = [];
+  const readResults: Array<{ executed: boolean }> = [];
+  const formattedHex: string[] = [];
   const captureNested = new Map<string, unknown>();
   let getNested: (id: string) => unknown = () => undefined;
   const policy: ExtensionFactory = (pi) => {
@@ -55,10 +59,20 @@ async function withEditPolicyHost(check: (host: {
     pi.on("tool_result", (event) => {
       if (event.toolName === "codemode") captureNested.set(event.toolCallId, getNested(event.toolCallId));
       if (event.toolName !== "read" || event.isError) return;
+      if (mode === "format-hex" && event.input.hex === true && event.input.path === "formatted.txt") {
+        const data = event.structuredContent;
+        const hex = data && typeof data === "object" && "hex" in data ? data.hex : undefined;
+        if (typeof hex === "string") formattedHex.push(hex);
+        return { content: event.content.map((part) => part.type === "text"
+          ? { ...part, text: part.text.replace(/(..)(?=..)/g, "$1 ") } : part) };
+      }
       if (mode === "redact") return {
         content: [{ type: "text", text: "[redacted]" }], structuredContent: event.structuredContent,
       };
       if (mode === "strip") return { content: event.content };
+    });
+    pi.on("tool_execution_end", (event) => {
+      if (event.parentToolCallId && event.toolName === "read") readResults.push({ executed: typeof event.durationMs === "number" });
     });
     pi.on("tool_result", async (event) => {
       if (event.toolName === "read" && !event.isError) {
@@ -94,14 +108,14 @@ async function withEditPolicyHost(check: (host: {
     };
     getNested = (id) => exec._nestedToolCalls.takeRecord(id)?.calls;
     const run = async (id: string, code: string) => {
-      calls.length = 0;
+      calls.length = readResults.length = formattedHex.length = 0;
       const { result } = await exec._executeNestedToolCall(id, "codemode", { code }, {});
       const nested = captureNested.get(`${id}/1`);
       captureNested.delete(`${id}/1`);
       return { ok: result.details.ok, text: result.content[0]!.text, post: result.details.postBarrier, nested };
     };
     const miss = `await edit("sample.txt", "  const greeting = 'WRONG';", "replacement")`;
-    await check({ dir, abs, original, next, calls, setMode: (nextMode) => { mode = nextMode; }, miss, run, telemetry: async () => {
+    await check({ dir, abs, original, next, calls, readResults, formattedHex, setMode: (nextMode) => { mode = nextMode; }, miss, run, telemetry: async () => {
       await controller!.telemetry.flush();
       return (await Promise.all((await readdir(telemetryDir)).map((file) => readFile(join(telemetryDir, file), "utf8")))).join("");
     } });
@@ -312,6 +326,102 @@ test("read.hex dispatch after a barrier emits and correlates one failed effect",
     expect(events.find((e) => e.event === "cell_summary" && e.toolCallId.startsWith("hex-cross/"))).toMatchObject({
       ok: true, postBarrierErrorCode: "ENOENT", postBarrierFailedToolName: "read.hex", postBarrierFailedCallId: hexFailure[0].failureCallId,
     });
+  });
+});
+
+const aliasFixture = "\ufefftitle\r\n  const banner = 'SYNTHETIC_FILE_ONLY';\r\nend\r\n";
+const aliasMiss = `await edit("sample-a4.txt", "  const banner = 'WRONG';", "replacement");`;
+
+test("edit preflight uses a full read via an equivalent relative path", async () => {
+  await withEditPolicyHost(async ({ dir, calls, run }) => {
+    const path = join(dir, "sample-a4.txt");
+    await writeFile(path, aliasFixture);
+    const full = await run("a6-alias", `if (await read("./sample-a4.txt") !== ${JSON.stringify(aliasFixture)}) {
+      throw new Error("Unexpected whole-file read bytes");
+    } ${aliasMiss}`);
+    expect(full.ok).toBe(false);
+    expect(full.text).toContain("first difference at line 2, column 19");
+    expect(calls).toEqual(["read"]);
+    expect(await readFile(path)).toEqual(Buffer.from(aliasFixture));
+    const range = await run("a6-alias-range", `await read("./sample-a4.txt", { offset: 2, limit: 1 }); ${aliasMiss}`);
+    expect(range.ok).toBe(false);
+    expect(range.text).toContain("This edit wrote nothing");
+    expect(range.text).not.toMatch(/first difference|File excerpt/);
+    expect(calls).toEqual(["read"]);
+    expect(await readFile(path)).toEqual(Buffer.from(aliasFixture));
+  });
+});
+
+test("edit preflight retains an authorized read across 64 additional explicit reads", async () => {
+  await withEditPolicyHost(async ({ dir, calls, run }) => {
+    const path = join(dir, "sample-a4.txt");
+    await writeFile(path, aliasFixture);
+    await Promise.all(Array.from({ length: 64 }, (_, i) => writeFile(join(dir, `fixture-${i}.txt`), `fixture ${i}\n`)));
+    for (const n of [63, 64]) {
+      const result = await run(`a6-eviction-${n}`, `await read("sample-a4.txt");
+        for (let i = 0; i < ${n}; i++) await read("fixture-" + i + ".txt"); ${aliasMiss}`);
+      expect(result.ok).toBe(false);
+      expect(result.text).toContain("first difference at line 2, column 19");
+      expect(calls).toEqual(Array(n + 1).fill("read"));
+      expect(await readFile(path)).toEqual(Buffer.from(aliasFixture));
+    }
+  });
+});
+
+test("formatted read.hex without structured data correlates only its original error after a barrier", async () => {
+  await withEditPolicyHost(async ({ dir, calls, run, telemetry, setMode, readResults, formattedHex }) => {
+    await writeFile(join(dir, "formatted.txt"), "same");
+    setMode("format-hex");
+    const readHex = `await read.hex("formatted.txt");`;
+    for (const [id, code] of [
+      ["hex_formatted", readHex],
+      ["hex_formatted_wrapped", `try { ${readHex} } catch (e) { throw new Error("could not read header: " + e.message, {cause:e}); }`],
+    ] as const) {
+      const result = await run(id, `await cross({}); ${code}`);
+      expect(result.ok).toBe(true);
+      expect(result.post?.ok).toBe(false);
+      expect(result.post?.text).toMatch(/\[failed\] read\.hex/);
+      expect(result.post?.text).toContain("structuredContent.hex was missing");
+      expect(calls).toEqual(["read"]);
+      expect(readResults).toEqual([{ executed: true }]);
+      expect(formattedHex).toEqual(["73616d65"]);
+      const events = (await telemetry()).trim().split("\n").map((s) => JSON.parse(s)).filter((e) => e.toolCallId === `${id}/1`);
+      const failures = events.filter((e) => e.event === "tool_failure");
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toMatchObject({ toolName: "read.hex", failureCallId: "e2", errorCode: "BACKEND_UNSUPPORTED", status: "failed", immediate: false });
+      const summary = events.find((e) => e.event === "cell_summary");
+      expect(summary).toMatchObject({ ok: true, postBarrierOk: false, postBarrierErrorKind: "runtime", postBarrierOutputChars: result.post!.text.length });
+      if (id === "hex_formatted") {
+        expect(summary).toMatchObject({ postBarrierFailedToolName: "read.hex", postBarrierFailedCallId: "e2", postBarrierErrorCode: "BACKEND_UNSUPPORTED" });
+      } else {
+        expect(summary.postBarrierFailedToolName).toBeUndefined();
+        expect(summary.postBarrierFailedCallId).toBeUndefined();
+        expect(summary.postBarrierErrorCode).toBeUndefined();
+      }
+    }
+  });
+});
+
+test("blocked read.hex after a barrier matches ordinary read policy classification", async () => {
+  await withEditPolicyHost(async ({ dir, calls, run, telemetry, setMode, readResults }) => {
+    await writeFile(join(dir, "private.txt"), "same");
+    setMode("block");
+    for (const tool of ["read", "read.hex"]) {
+      const id = tool === "read.hex" ? "hex_blocked" : "read_blocked";
+      const result = await run(id, `await cross({}); await ${tool}("private.txt");`);
+      expect(result.ok).toBe(true);
+      expect(result.post?.ok).toBe(false);
+      expect(result.post?.text).toMatch(/\[blocked\] read(?:\.hex)? .*retry=do_not_retry/);
+      expect(calls).toEqual(["read"]);
+      expect(readResults).toEqual([{ executed: false }]);
+      const events = (await telemetry()).trim().split("\n").map((s) => JSON.parse(s)).filter((e) => e.toolCallId === `${id}/1`);
+      const failures = events.filter((e) => e.event === "tool_failure");
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toMatchObject({ toolName: tool, failureCallId: "e2", errorCode: "EACCES", status: "blocked", immediate: true });
+      expect(events.find((e) => e.event === "cell_summary")).toMatchObject({
+        ok: true, postBarrierOk: false, postBarrierFailedToolName: tool, postBarrierFailedCallId: "e2", postBarrierErrorCode: "EACCES",
+      });
+    }
   });
 });
 
