@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { CodemodeTelemetry } from "../src/execution/telemetry.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -108,6 +109,70 @@ describe("generic kind: barrier tool adapter", () => {
     expect(loadout.description).not.toContain("Terminal controls (ask / acm.graft");
   });
 
+  test("reports continuation outcomes and only correlates a nested failure that escapes", async () => {
+    const dir = makeTempDir("pi-cm-barrier-telemetry-");
+    const telDir = join(dir, "telemetry");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: telDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const runner = new CellRunner({
+      sessionId: "barrier-telemetry", branchId: "main", cwd: dir, vm,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") }),
+      batchLatch: new AssistantBatchLatch(), sessionKvStore: new Map(), telemetry,
+      toolAdapters: [ACM_BARRIER_ADAPTER],
+      getCatalogSnapshot: () => ({ callable: [{ name: "acm_graft" }, { name: "probe" }] }),
+      getActiveKeepHelpers: () => new Map(), appendKeepEntry() {},
+      onTerminalControl: async () => ({ text: "done" }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => false,
+        getToolSchema: () => undefined,
+        getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+        executeTool: async (name, args) => name === "acm_graft"
+          ? { isError: false, text: "BRANCH_PRIVATE_GRAFT", details: { preserveVm: (args as { preserveVm?: boolean }).preserveVm } }
+          : { isError: true, text: "probe failed", details: { code: "PROBE_FAILED" } },
+      },
+    });
+    const run = (toolCallId: string, source: string) => runner.run({ toolCallId, assistantEntryId: null, source });
+    try {
+      await run("seed", "const priorCellBinding = 7;");
+      const lost = await run("lost", `const thisCellBinding = priorCellBinding; await tools.acm_graft({}); thisCellBinding;`);
+      expect(lost.ok).toBe(true);
+      expect(lost.postBarrier?.ok).toBe(false);
+      expect(lost.postBarrier?.text).toContain("If this name came from before the barrier");
+      const unknown = await run("unknown", `await tools.acm_graft({}); neverDeclared;`);
+      expect(unknown.postBarrier?.text).not.toContain("If this name came from before the barrier");
+      const kept = await run("preserve", `const kept = 7; await tools.acm_graft({ preserveVm: true }); return kept;`);
+      expect(kept.postBarrier?.text).toBe("7");
+      const tdz = await run("tdz", `await tools.acm_graft({}); printLater; let printLater = 2;`);
+      expect(tdz.postBarrier?.text).not.toContain("If this name came from before the barrier");
+      const failed = await run("failed", `try { await tools.probe({}); } catch {} await tools.acm_graft({});
+        try { await tools.probe({}); } catch {} text("PRIVATE_CONTINUATION"); await tools.probe({});`);
+      expect(failed.ok).toBe(true);
+      expect(failed.postBarrier?.text).toContain("PRIVATE_CONTINUATION");
+      const empty = await run("empty", `await tools.acm_graft({});`);
+      expect(empty.postBarrier?.hasContent).toBe(false);
+      await telemetry.flush();
+      const data = readdirSync(telDir).map((name) => readFileSync(join(telDir, name), "utf8")).join("");
+      const events = data.trim().split("\n").map((line) => JSON.parse(line));
+      const summary = (id: string) => events.find((e) => e.event === "cell_summary" && e.toolCallId === id);
+      const failures = events.filter((e) => e.event === "tool_failure" && e.toolCallId === "failed");
+      expect(failures).toHaveLength(3);
+      expect(new Set(failures.map((e) => e.failureCallId)).size).toBe(3);
+      expect(summary("failed")).toMatchObject({
+        ok: true, outputChars: failed.text.length, postBarrierOk: false, postBarrierErrorKind: "runtime",
+        postBarrierErrorCode: "PROBE_FAILED", postBarrierFailedToolName: "probe",
+        postBarrierFailedCallId: failures[2].failureCallId, postBarrierOutputChars: failed.postBarrier!.text.length,
+      });
+      expect(summary("failed").errorHead).toBeUndefined();
+      expect(summary("preserve")).toMatchObject({ postBarrierOk: true, postBarrierOutputChars: 1 });
+      expect(summary("empty").postBarrierOk).toBeUndefined();
+      expect(summary("seed").postBarrierOk).toBeUndefined();
+      expect(data).not.toContain("BRANCH_PRIVATE_GRAFT");
+      expect(data).not.toContain("PRIVATE_CONTINUATION");
+    } finally {
+      await vm.dispose();
+    }
+  });
   test("barrier failure aborts cell without clearing VM, running post-barrier code, or latching siblings", async () => {
     const dir = makeTempDir("pi-cm-barrier-fail-");
     const keyStore = makeMemoryKeyStore();

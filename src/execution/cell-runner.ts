@@ -4221,6 +4221,7 @@ export class CellRunner {
       jobPending: boolean;
       terminalControl?: string;
       errorHead?: string;
+      postBarrier?: BarrierPostResult;
     }) => {
       const head = !opts.ok
         ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
@@ -4228,6 +4229,8 @@ export class CellRunner {
       const effectiveErrorCode = !opts.ok ? cellExec.errorCode : undefined;
       const effectiveFailedToolName = !opts.ok ? cellExec.errorToolName : undefined;
       const effectiveFailedCallId = !opts.ok ? cellExec.errorFailureCallId : undefined;
+      const post = opts.postBarrier;
+      const postRuntimeFailed = post?.ok === false && post.errorKind !== undefined;
       const bm = opts.boundMeta;
       const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
       const truncationDetail =
@@ -4245,6 +4248,14 @@ export class CellRunner {
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledgerEntries.length,
         outputChars: opts.text.length,
+        ...(post?.hasContent ? {
+          postBarrierOk: post.ok,
+          postBarrierOutputChars: post.text.length,
+          ...(post.errorKind ? { postBarrierErrorKind: post.errorKind } : {}),
+          ...(post.errorCode ? { postBarrierErrorCode: post.errorCode } : {}),
+          ...(postRuntimeFailed && cellExec.errorToolName ? { postBarrierFailedToolName: cellExec.errorToolName } : {}),
+          ...(postRuntimeFailed && cellExec.errorFailureCallId ? { postBarrierFailedCallId: cellExec.errorFailureCallId } : {}),
+        } : {}),
         ...(rawOutputChars !== undefined ? { rawOutputChars } : {}),
         truncated: opts.truncated,
         ...(truncationMode ? { truncationMode } : {}),
@@ -4579,6 +4590,18 @@ export class CellRunner {
           ? `\n${matchedBashLog.wrapped ? "Rolled tail output log" : "Full output log"}: ${matchedBashLog.path}`
           : "";
         postSections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}`);
+        if (!b.preserveVm && barrierBackupArmed && cellExec.errorKind === "runtime" && !cellExec.errorToolName) {
+          // QuickJS uses the same message for unknown names and cleared slots. Only give a conditional
+          // hint for a mapped reference to a known cell binding, not for typos or TDZ failures.
+          const missing = /^ReferenceError: '([$\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)' is not defined \(cell line (\d+):(\d+)\)$/u.exec(rawErrMsg);
+          if (missing && cellExec.discardedBindings.includes(missing[1]!)) {
+            const line = (cellExec.errorSnippetSource ?? source).split(/\r\n|\r|\n|\u2028|\u2029/)[Number(missing[2]) - 1];
+            const ref = line?.slice(Number(missing[3]) - 1).match(/^[$\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/u)?.[0];
+            if (ref === missing[1]) {
+              postSections.push("If this name came from before the barrier, that binding was cleared (preserveVm is off). Recreate the needed value on the new branch; do not repeat the crossing.");
+            }
+          }
+        }
         if (postArgRepairs.length > 0) {
           postSections.push(
             `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`,
@@ -4615,6 +4638,7 @@ export class CellRunner {
         truncated: preTruncated || Boolean(postBoundMeta?.truncated),
         boundMeta: barrierBoundMeta,
         jobPending: jobPendingSeal,
+        postBarrier,
         ...(terminalControlResult ? { terminalControl: terminalControlResult.kind } : {}),
       });
       const barrierFacts = buildFacts("pre");
