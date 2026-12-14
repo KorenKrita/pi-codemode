@@ -1115,6 +1115,58 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
     }
   });
 
+  test("prelude cache keeps only the latest snapshot on write and hit while preserving non-prelude files, temp files, and symlinks", async () => {
+    const fakeAgent = makeTmp("cm3-prelude-prune-");
+    const cacheDir = join(fakeAgent, "codemode", "cache");
+    const externalTarget = join(fakeAgent, "outside.txt");
+    mkdirSync(cacheDir, { recursive: true });
+    const { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } = await import("node:fs");
+    const { VmClient } = await import("../src/runtime/index.ts");
+
+    writeFileSync(externalTarget, "untouched");
+    writeFileSync(join(cacheDir, "prelude-000000000000000000000001.snap.gz"), "stale-1");
+    writeFileSync(join(cacheDir, "prelude-000000000000000000000002.snap.gz"), "stale-2");
+    writeFileSync(join(cacheDir, ".tmp-prelude-999-abcdef123456"), "inflight");
+    writeFileSync(join(cacheDir, "keep-me.txt"), "keep");
+    symlinkSync(externalTarget, join(cacheDir, "prelude-aaaaaaaaaaaaaaaaaaaaaaaa.snap.gz"));
+
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevCache = process.env.PI_CODEMODE_PRELUDE_CACHE;
+    process.env.PI_CODING_AGENT_DIR = fakeAgent;
+    delete process.env.PI_CODEMODE_PRELUDE_CACHE;
+
+    const vm1 = new VmClient();
+    const vm2 = new VmClient();
+    try {
+      // 1. Cold start (write path) prunes old prelude-*.snap.gz files
+      await vm1.ensureStarted();
+      const afterWrite = readdirSync(cacheDir).sort();
+      const preludeAfterWrite = afterWrite.filter((f) => /^prelude-[a-f0-9]{24}\.snap\.gz$/.test(f));
+      // Only the newly written prelude + untouched symlink remain matching the pattern
+      expect(preludeAfterWrite.length).toBe(2);
+      expect(preludeAfterWrite).toContain("prelude-aaaaaaaaaaaaaaaaaaaaaaaa.snap.gz");
+      const activeName = preludeAfterWrite.find((f) => f !== "prelude-aaaaaaaaaaaaaaaaaaaaaaaa.snap.gz")!;
+      expect(activeName).toBeDefined();
+      expect(afterWrite).toContain(".tmp-prelude-999-abcdef123456");
+      expect(afterWrite).toContain("keep-me.txt");
+      expect(readFileSync(externalTarget, "utf8")).toBe("untouched");
+
+      // 2. Warm start (hit path) also prunes any stale prelude-*.snap.gz left behind
+      writeFileSync(join(cacheDir, "prelude-000000000000000000000003.snap.gz"), "stale-3");
+      await vm2.ensureStarted();
+      expect(existsSync(join(cacheDir, "prelude-000000000000000000000003.snap.gz"))).toBe(false);
+      expect(existsSync(join(cacheDir, activeName))).toBe(true);
+      expect(readFileSync(externalTarget, "utf8")).toBe("untouched");
+    } finally {
+      await vm1.dispose();
+      await vm2.dispose();
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevCache === undefined) delete process.env.PI_CODEMODE_PRELUDE_CACHE;
+      else process.env.PI_CODEMODE_PRELUDE_CACHE = prevCache;
+    }
+  });
+
   test("A81 regression: keep(name, boundFn) respects switch lexical scope and does not fall back to outer same-named function", async () => {
     const dir = makeTmp("cm3-a81-");
     const ks = makeKeyStore();

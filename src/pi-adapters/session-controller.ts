@@ -1215,6 +1215,7 @@ export class SessionController {
       void Promise.allSettled([
         pruneExpiredSessionDirs({ rootDir: join(this.config.baseDir, "jobs"), activeSegment: activeSeg, checkLiveJobs: true }),
         pruneExpiredSessionDirs({ rootDir: join(this.config.baseDir, "undo"), activeSegment: activeSeg, checkLiveJobs: false }),
+        pruneExpiredSessionDirs({ rootDir: join(this.config.baseDir, "pages"), activeSegment: activeSeg, checkLiveJobs: false }),
       ]);
     }
   }
@@ -3779,7 +3780,7 @@ async function hasLiveSurvivingJob(sessionJobsDir: string): Promise<boolean> {
 }
 
 /**
- * Best-effort cleanup of expired per-session subdirectories under `jobs/` or `undo/`.
+ * Best-effort cleanup of expired per-session subdirectories under `jobs/`, `undo/`, or `pages/`.
  * Never touches `activeSegment`, symlinks, directories modified within `ttlMs`,
  * or job directories containing a still-running surviving job.
  */

@@ -4075,6 +4075,64 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
+  test("session startup prunes >7d inactive pages/ dirs while protecting active session and recent pages", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-prune-pages-"));
+    const baseDir = join(dir, "cm");
+    const settings = { codemode: { snapshots: "off", baseDir, jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const pagesRoot = join(baseDir, "pages");
+      const nowMs = Date.now();
+      const oldDate = new Date(nowMs - 8 * 24 * 60 * 60 * 1000);
+      const freshDate = new Date(nowMs - 2 * 24 * 60 * 60 * 1000);
+
+      // 1. Expired inactive pages session -> should be pruned
+      await mkdir(join(pagesRoot, "sess-old"), { recursive: true });
+      await writeFile(join(pagesRoot, "sess-old", "p1.json"), '{"id":"p1"}');
+      await utimes(join(pagesRoot, "sess-old", "p1.json"), oldDate, oldDate);
+      await utimes(join(pagesRoot, "sess-old"), oldDate, oldDate);
+
+      // 2. Recent inactive pages session -> must stay
+      await mkdir(join(pagesRoot, "sess-fresh"), { recursive: true });
+      await writeFile(join(pagesRoot, "sess-fresh", "p1.json"), '{"id":"p1"}');
+      await utimes(join(pagesRoot, "sess-fresh", "p1.json"), freshDate, freshDate);
+      await utimes(join(pagesRoot, "sess-fresh"), freshDate, freshDate);
+
+      // 3. Active session (encoded via sanitizeSessionSegment) even if mtime > 7d -> must stay
+      const { createHash } = await import("node:crypto");
+      const activeSessionId = "sess-active-pages";
+      const activeSeg = `${activeSessionId}-${createHash("sha256").update(activeSessionId).digest("hex").slice(0, 16)}`;
+      await mkdir(join(pagesRoot, activeSeg), { recursive: true });
+      await writeFile(join(pagesRoot, activeSeg, "p1.json"), '{"id":"p1"}');
+      await utimes(join(pagesRoot, activeSeg, "p1.json"), oldDate, oldDate);
+      await utimes(join(pagesRoot, activeSeg), oldDate, oldDate);
+
+      const ctx = {
+        cwd: dir,
+        sessionManager: {
+          getSessionId: () => activeSessionId,
+          getLeafId: () => "root",
+          getBranch: () => [],
+          getEntries: () => [],
+        },
+      };
+      await mock.emitEvent("session_start", {}, ctx);
+
+      // Wait for background prune promise to settle
+      let remaining: string[] = [];
+      for (let i = 0; i < 40; i++) {
+        remaining = (await readdir(pagesRoot)).sort();
+        if (!remaining.includes("sess-old")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(remaining).toEqual([activeSeg, "sess-fresh"].sort());
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("tagged $ template expands arrays into individually escaped space-separated args (with nested arrays, $.raw, empty arrays, NUL/cycle guards)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-arr-"));
     const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };

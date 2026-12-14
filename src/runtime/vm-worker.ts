@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { resolveAgentDir } from "../agent-dir.ts";
 import { parentPort, workerData } from "node:worker_threads";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -162,6 +162,31 @@ function getPreludeCachePath(): string | null {
   return join(agentDir, "codemode", "cache", `prelude-${key}.snap.gz`);
 }
 
+const PRELUDE_CACHE_FILE_RE = /^prelude-[a-f0-9]{24}\.snap\.gz$/;
+let stalePreludeCachesPruned = false;
+
+function pruneStalePreludeCaches(cachePath: string): void {
+  const cacheDir = dirname(cachePath);
+  const keepName = basename(cachePath);
+  try {
+    const dirSt = lstatSync(cacheDir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return;
+    for (const ent of readdirSync(cacheDir, { withFileTypes: true })) {
+      if (ent.name === keepName) continue;
+      if (!PRELUDE_CACHE_FILE_RE.test(ent.name)) continue;
+      if (ent.isSymbolicLink() || !ent.isFile()) continue;
+      try {
+        unlinkSync(join(cacheDir, ent.name));
+      } catch {
+        // Best-effort cleanup: ignore concurrent removals.
+      }
+    }
+    stalePreludeCachesPruned = true;
+  } catch {
+    // Non-fatal: cache cleanup must never block VM startup.
+  }
+}
+
 function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
   try {
     const raw = readFileSync(cachePath);
@@ -170,7 +195,11 @@ function tryReadVerifiedPreludeCache(cachePath: string): Uint8Array | null {
     const payload = raw.subarray(32);
     const actualHash = createHash("sha256").update(payload).digest();
     if (!storedHash.equals(actualHash)) return null;
-    return decompressGzip(payload);
+    const snap = decompressGzip(payload);
+    if (!stalePreludeCachesPruned) {
+      pruneStalePreludeCaches(cachePath);
+    }
+    return snap;
   } catch {
     return null;
   }
@@ -187,6 +216,7 @@ function tryWriteVerifiedPreludeCache(cachePath: string, snapBytes: Uint8Array):
     tmpPath = join(cacheDir, `.tmp-prelude-${process.pid}-${randomBytes(6).toString("hex")}`);
     writeFileSync(tmpPath, out, { mode: 0o600 });
     renameSync(tmpPath, cachePath);
+    pruneStalePreludeCaches(cachePath);
   } catch {
     if (tmpPath) {
       try {
