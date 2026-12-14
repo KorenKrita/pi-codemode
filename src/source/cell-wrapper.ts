@@ -584,6 +584,9 @@ export function wrapCellSource(
   let cellHasDirectEval = false;
   let acmRefs = 0;
   let ambiguousGraft = false;
+  let graftStmtStart = 0;
+  let graftTerminalAt = Infinity;
+  let graftUncertainAt = Infinity;
   const markTopWrite = (pat: AcornNode | null | undefined, writeShadowStack: Set<string>[]): void => {
     const ids: AcornNode[] = [];
     collectPatternIdentifiers(pat, ids);
@@ -615,10 +618,32 @@ export function wrapCellSource(
           parent.computed === false && (parent.property as AcornNode).name !== "graft")) acmRefs++;
       // Aliases, alternate entry points, mutable global lookup, and internal name collisions
       // are out of scope. Static tools.<other> accesses (e.g. a pre-graft write) are fine.
-      if (name === "keep" || name === "globalThis" || name === "eval" || name === "Function" || name === "acm_graft" || name === "mcp" || name.startsWith("__")) {
+      if (name === "keep" || name === "globalThis" || name === "eval" || name === "Function" || name === "acm_graft" || name.startsWith("__")) {
         ambiguousGraft = true;
       } else if (name === "tools" && !(parent?.type === "MemberExpression" && parent.object === node && parent.computed === false)) {
         ambiguousGraft = true;
+      } else if (name === "mcp" || name === "exit" || name === "ask" || name === "advisor" || name === "ask_user_question" || name === "new_context") {
+        const memberName = parent?.type === "MemberExpression" && parent.property === node && !parent.computed;
+        const objectKey = parent?.type === "Property" && parent.key === node && !parent.computed && !parent.shorthand;
+        if (name === "mcp") {
+          // The host factory's namespaced calls don't dispatch through the barrier adapter.
+          // Allow literal reconstruction after the cut, but leave dynamic dependencies to runtime.
+          const args = parent?.arguments as AcornNode[] | undefined;
+          if (parent?.type === "CallExpression" && parent.callee === node && !parent.optional &&
+              args?.length === 1 && args[0]?.type === "Literal" && typeof args[0].value === "string" &&
+              !topScopeDecls.has(name) && !writeShadowStack.some((scope) => scope.has(name))) {
+            graftUncertainAt = Math.min(graftUncertainAt, graftStmtStart);
+          } else if (!memberName && !objectKey) {
+            ambiguousGraft = true;
+          }
+        } else if (!objectKey && (!memberName || (parent.object as AcornNode).name === "tools")) {
+          // Direct call arguments evaluate before control transfers. For an indirect or
+          // possibly shadowed control, stop at the statement. keep.save() is covered above.
+          const terminalAt = parent?.type === "CallExpression" && parent.callee === node &&
+              !parent.optional && !topScopeDecls.has(name) && !writeShadowStack.some((scope) => scope.has(name))
+            ? parent.end : graftStmtStart;
+          graftTerminalAt = Math.min(graftTerminalAt, terminalAt);
+        }
       }
     }
     if (
@@ -768,7 +793,10 @@ export function wrapCellSource(
       if (pushedWrite) writeShadowStack.pop();
     }
   };
-  for (const stmt of userStmts) walkForKeepScopes(stmt, [], [], false, true);
+  for (const stmt of userStmts) {
+    graftStmtStart = stmt.start;
+    walkForKeepScopes(stmt, [], [], false, true);
+  }
 
   const allNestedSorted = Array.from(allCellNestedDecls).sort();
   const keepCallShadows = {
@@ -906,7 +934,7 @@ export function wrapCellSource(
       !ambiguousGraft && !topScopeDecls.has("acm") && !Object.hasOwn(existingBindings, "acm")) {
     const { positionalArgs, getPossibleKeptNames } = opts.acmGraft;
     for (const [i, stmt] of userStmts.entries()) {
-      if (!isLinearGraftStmt(stmt)) break;
+      if (stmt.end > Math.min(graftTerminalAt, graftUncertainAt) || !isLinearGraftStmt(stmt)) break;
       const decls = stmt.type === "VariableDeclaration" ? stmt.declarations as AcornNode[] : [];
       const expr = stmt.type === "ExpressionStatement" ? stmt.expression as AcornNode
         : decls.length === 1 && (decls[0]!.id as AcornNode).type === "Identifier" ? decls[0]!.init as AcornNode
@@ -923,9 +951,9 @@ export function wrapCellSource(
           for (let j = i + 1; j < userStmts.length; j++) {
             const next = userStmts[j]!;
             const ends = next.type === "ReturnStatement" || next.type === "ThrowStatement";
-            if (!ends && !isLinearGraftStmt(next)) break;
-            postGraftEnd = next.end;
-            if (ends) break;
+            if (next.start >= graftTerminalAt || (!ends && !isLinearGraftStmt(next))) break;
+            postGraftEnd = Math.min(next.end, graftTerminalAt);
+            if (ends || postGraftEnd === graftTerminalAt) break;
           }
         }
         break;
@@ -1358,7 +1386,7 @@ export function wrapCellSource(
       if (lostGraftReads.has(name)) return;
       const source = graftPrimitiveSource(init ?? undefined);
       if (source === undefined) {
-        lostGraftReads.set(name, node);
+        if (node.start < graftUncertainAt) lostGraftReads.set(name, node);
         return;
       }
       const newAlias = `__cm_graft_${graftAliases.size}`;

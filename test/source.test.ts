@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { QuickJS, EvalFlags } from "quickjs-wasi";
+import { VmClient } from "../src/runtime/vm-client.ts";
 import {
   CellOptionsError,
   CellWrapError,
@@ -504,6 +505,79 @@ describe("ACM graft compilation", () => {
     }
     const importedAcm = 'const x = make(); await acm.graft("root"); x;';
     expect(wrapCellSource(importedAcm, { acm: "const" }, opts).wrappedSource).not.toContain("__cm_graft_");
+  });
+
+  test("does not reject reads that may be unreachable after terminal control", () => {
+    const cut = 'await acm.graft("root", "head", "data");';
+    const start = 'const dyn = await Promise.resolve(2);';
+    const controls = [
+      "exit(42);",
+      "const stop = exit; stop(42);",
+      "flag && exit(42);",
+      "await ask([]);",
+      "await advisor();",
+      "await keep.save('fixture');",
+      "await tools.ask_user_question({});",
+    ];
+    for (const terminal of controls) {
+      for (const code of [start + terminal + cut, start + cut + terminal]) {
+        const src = code + "return dyn;";
+        expect(wrapCellSource(src, {}, opts).wrappedSource).toBe(wrapCellSource(src, {}, { ...opts, acmGraft: undefined }).wrappedSource);
+      }
+    }
+    expect(() => wrapCellSource(start + "if (flag) { return 42; }" + cut + "return dyn;", {}, opts)).not.toThrow();
+    expect(() => wrapCellSource(start + cut + "text(dyn); exit(42);", {}, opts)).toThrow(/dyn \(declared at/);
+    expect(() => wrapCellSource(start + cut + "text(exit(42), dyn);", {}, opts)).not.toThrow();
+  });
+
+  const mcpContinuation = 'const id = "foo", path = "bar"; await acm.graft("before_current_turn", "title", "data"); await mcp("some-server").someCall({id}); return {path};';
+
+  test("reconstructs literal MCP arguments without guessing dynamic dependencies or factories", () => {
+    expect(wrapCellSource(mcpContinuation, {}, opts).wrappedSource).toContain("__cm_graft_1");
+    expect(wrapCellSource(mcpContinuation.replace("{id}", "{mcp: true, id}"), {}, opts).wrappedSource).toContain("__cm_graft_1");
+    const uncertain = mcpContinuation.replace('path = "bar"', 'path = makePath()');
+    expect(wrapCellSource(uncertain, {}, opts).wrappedSource).toContain("{path:__cm_s.path}");
+    for (const src of [
+      'const resolve = mcp; ' + mcpContinuation.replace('mcp("some-server")', 'resolve("some-server")'),
+      'const mcp = custom; ' + mcpContinuation,
+      mcpContinuation.replace('mcp("some-server")', 'mcp(selectedServer)'),
+    ]) {
+      expect(wrapCellSource(src, {}, opts).wrappedSource).not.toContain("__cm_graft_");
+    }
+  });
+
+  test("real VM stops at exit and reconstructs literals in ordinary post-graft MCP arguments", async () => {
+    const vm = new VmClient();
+    const calls: Array<[string, unknown[]]> = [];
+    vm.setBridge(async (op, args, meta) => {
+      calls.push([op, args]);
+      if (op === "adapter_call") {
+        const marked = await vm.markBarrierCross({ clearVm: true, barrierHostReqId: meta?.hostReqId });
+        expect(marked.marked).toBe(true);
+      }
+    });
+    const cut = 'await acm.graft("root", "head", "data");';
+    const start = 'const dyn = await Promise.resolve(2);';
+    const options = { acmGraft: opts.acmGraft };
+    try {
+      await vm.setAdapterGlobals({ globals: [], namespaces: { acm: ["graft"] } });
+      expect(await vm.runCell({ ...options, source: start + "exit(42);" + cut + "return dyn;" })).toMatchObject({ ok: true, value: 42 });
+      expect(calls).toEqual([]);
+      expect(await vm.runCell({ ...options, source: start + cut + "exit(43); return dyn;" })).toMatchObject({ ok: true, value: 43 });
+      expect(calls).toHaveLength(1);
+      expect(await vm.runCell({ ...options, source: 'const result = 44;' + cut + 'exit(result);' })).toMatchObject({ ok: true, value: 44 });
+      expect(calls).toHaveLength(2);
+
+      expect(await vm.runCell({ ...options, source: mcpContinuation })).toMatchObject({ ok: true, value: { path: "bar" } });
+      expect(calls.slice(2)).toEqual([
+        ["adapter_call", ["acm.graft", ["before_current_turn", "title", "data"]]],
+        ["mcp_call", ["some-server", "someCall", { id: "foo" }]],
+      ]);
+      expect(await vm.getVars()).toEqual([]);
+
+    } finally {
+      await vm.dispose();
+    }
   });
 
   test("checks all direct reads, but leaves possible target keep rebinds alone", () => {
