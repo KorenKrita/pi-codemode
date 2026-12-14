@@ -70,6 +70,15 @@ function fixture(): LoadoutInput {
 }
 
 describe("buildCodemodeLoadout", () => {
+  test("documents the three page modes with copyable field access", () => {
+    const docs = [CORE_CODEMODE_DESCRIPTION, help("page", { callable: [] })];
+    for (const doc of docs) {
+      expect(doc).toContain('(await page("p1")).text');
+      expect(doc).toContain('(await page("p1", {json:true})).json');
+      expect(doc).toContain('(await page("p1", {grep:"..."})).matches');
+    }
+  });
+
   test("masks both registered and historical tools and restores independent controls", () => {
     const loadout = fixture();
     const historical = new Set(["uninstalled", "codemode", "tool_search", "advisor"]);

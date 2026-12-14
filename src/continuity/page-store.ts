@@ -459,8 +459,8 @@ export class PageStore {
       }
       const grepHint = truncated
         ? limit >= 200
-          ? `Results capped at max limit=200. Narrow the grep pattern via await page("${rec.id}", { grep: ... }).`
-          : `Results capped at limit=${limit}. Narrow the grep pattern or raise limit (max 200): await page("${rec.id}", { grep: ..., limit: 200 }).`
+          ? `Results capped at max limit=200. Narrow the grep pattern via (await page("${rec.id}", { grep: "..." })).matches.`
+          : `Results capped at limit=${limit}. Narrow the grep pattern or raise limit (max 200): (await page("${rec.id}", { grep: "...", limit: 200 })).matches.`
         : undefined;
       return {
         id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars,
@@ -631,7 +631,7 @@ export class PageStore {
       const flags = [m.pinned ? "pinned" : "", m.truncatedUpstream ? "partial-upstream" : ""].filter(Boolean).join(",");
       lines.push(`- ${m.ref} [${m.label}${flags ? ` · ${flags}` : ""}] (${m.chars} chars): ${m.preview}`);
     }
-    lines.push("Read full page in JS via await page(\"pN\") (up to 1 MiB; filter before returning), or slice/search with { grep?, offset?, limit?, lineNumbers?, charOffset?, maxChars?, json? }.");
+    lines.push('Read text via (await page("p1")).text (up to 1 MiB; filter before returning), JSON via (await page("p1", {json:true})).json, or search via (await page("p1", {grep:"..."})).matches. Replace "p1" with the page ID; see help("page") to slice or continue.');
     lines.push("</active_pages>");
     return lines.join("\n");
   }

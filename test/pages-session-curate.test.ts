@@ -621,11 +621,11 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  test("OneCompression #1: page() and autoPage hints put grep first, report remaining lines/chars/pages, and reserve hint length inside page budget", async () => {
+  test("page() and autoPage hints show result fields and stay within the page and cell budgets", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cm-page-hint-"));
     try {
       const store = new PageStore(dir);
-      // 1. Multi-line page: hint prioritizes grep, reports remaining lines/chars/pages, untruncated omits hint
+      // Multi-line continuation reports remaining lines/chars/pages; untruncated reads omit the hint.
       const linesText = Array.from({ length: 12 }, (_, i) => `line-${i + 1}-${"a".repeat(30)}`).join("\n");
       const mLines = store.put(linesText, { label: "lines", sourceEntryId: "e-1" });
       const r1 = store.read(mLines.id, { offset: 1, limit: 4 }, new Set(["e-1"]));
@@ -684,8 +684,10 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       const rGrep = store.read(mHits.id, { grep: "match-row", limit: 3 }, new Set(["e-1"]));
       expect(rGrep.truncated).toBe(true);
       expect(rGrep.hint).toContain("limit=3");
+      expect(rGrep.hint).toContain(`(await page("${mHits.id}", { grep: "...", limit: 200 })).matches`);
+      expect(store.formatActivePagesBlock(new Set(["e-1"]), new Set())).toContain('(await page("p1")).text');
 
-      // 4. autoPage hint in cell output puts grep first with lines/chars/pages and stays within char budget
+      // Roomy autoPage notices show all modes and counts without exceeding the cell budget.
       const vm = new VmClient();
       const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "rcpt") });
       const nestedTools: NestedToolExecutor = {
@@ -721,10 +723,11 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
         expect(out.text.length).toBeLessThanOrEqual(250 * 4);
         expect(out.text).toContain("full output paged as @p");
         expect(out.text).toContain("600 lines");
-        expect(out.text.indexOf("grep")).toBeGreaterThanOrEqual(0);
-        expect(out.text.indexOf("grep")).toBeLessThan(out.text.indexOf("offset?"));
+        expect(out.text).toContain(`(await page("${out.pageId}")).text`);
+        expect(out.text).toContain(`(await page("${out.pageId}", {json:true})).json`);
+        expect(out.text).toContain(`(await page("${out.pageId}", {grep:"..."})).matches`);
 
-        // A11: tight 40-token budget (160 chars) keeps compact grep-first page hint instead of dropping to bare [@pN]
+        // Tight 40-token budget (160 chars) still shows a usable text read instead of just the page ID.
         const tightOut = await runner.run({
           source: `// @options: {"max_output_tokens": 40}\nreturn Array.from({ length: 600 }, (_, i) => "record-" + i).join("\\n");`,
           toolCallId: "tc-hint-tight",
@@ -732,7 +735,7 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
         });
         expect(tightOut.ok).toBe(true);
         expect(tightOut.text.length).toBeLessThanOrEqual(40 * 4);
-        expect(tightOut.text).toContain("grep?");
+        expect(tightOut.text).toContain(`(await page("${tightOut.pageId}")).text`);
       } finally {
         await jobManager.disposeAllAttached();
         await vm.dispose();

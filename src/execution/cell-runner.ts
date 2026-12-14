@@ -4430,8 +4430,8 @@ export class CellRunner {
         return {
           pageId: meta.id,
           scopeLabel,
-          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars); read via await page("${meta.id}") and filter in JS before returning (or { grep?, offset?, limit?, json? })]`,
-          compactPageHint: `[${scopeLabel} paged as ${meta.ref}; await page("${meta.id}") (or { grep?, offset?, limit?, json? })]`,
+          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars); in JS: (await page("${meta.id}")).text, (await page("${meta.id}", {json:true})).json for JSON, or (await page("${meta.id}", {grep:"..."})).matches; filter before returning]`,
+          compactPageHint: `[${scopeLabel} paged as ${meta.ref}; (await page("${meta.id}")).text]`,
         };
       } catch {
         return {};

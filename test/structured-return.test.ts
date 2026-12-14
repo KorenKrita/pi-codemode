@@ -388,11 +388,15 @@ describe("structured-return: CellRunner + PageStore end-to-end integration", () 
         toolCallId: "tc-sr-1b",
         assistantEntryId: "asst-sr-1b",
         source: `
-          const p = await page("p1", { json: true });
+          const hits = (await page("p1", { grep: "END_3_4" })).matches;
+          const pageText = (await page("p1")).text;
+          const data = (await page("p1", { json: true })).json;
           return {
-            searchCount: p.json.searches.length,
-            lastBodyLen: p.json.searches[3].hits[4].body.length,
-            hasMarker: p.json.searches[3].hits[4].body.includes("chars cut"),
+            searchCount: data.searches.length,
+            lastBodyLen: data.searches[3].hits[4].body.length,
+            hasMarker: data.searches[3].hits[4].body.includes("chars cut"),
+            textIsJson: JSON.parse(pageText).searches.length === data.searches.length,
+            grepHasMatch: hits.length > 0,
           };
         `,
       });
@@ -401,6 +405,8 @@ describe("structured-return: CellRunner + PageStore end-to-end integration", () 
         searchCount: 4,
         lastBodyLen: "START_3_4 ".length + "word ".length * 650 + "END_3_4".length,
         hasMarker: false,
+        textIsJson: true,
+        grepHasMatch: true,
       });
     } finally {
       await dispose();
