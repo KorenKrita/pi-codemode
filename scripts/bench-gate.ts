@@ -8,11 +8,16 @@
  *   4. End-to-end extension execute() AND execute()+turn_end total with snapshots="on"
  *   5. Closure + alias identity recovery after abrupt teardown (SIGKILL-equivalent)
  *   6. Tracked `src/` non-empty line count and total line count
+ * Standalone portable snapshot workload (JSON): bun scripts/bench-gate.ts --portable
  */
-import { performance } from "node:perf_hooks";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { gunzipSync } from "node:zlib";
+import { ContinuityCoordinator } from "../src/continuity/coordinator.ts";
+import type { SnapshotStore, StageSnapshotOptions } from "../src/continuity/snapshot-store.ts";
 import { VmClient } from "../src/runtime/vm-client.ts";
 import { createPiCodemodeExtension } from "../src/index.ts";
 
@@ -298,6 +303,94 @@ async function benchExtension(snapshots: "off" | "on") {
   };
 }
 
+async function benchPortable() {
+  process.env.PI_CODEMODE_PRELUDE_CACHE = "0";
+  const samples = 12;
+  const body = new VmClient();
+  const coldSnapshot = new VmClient();
+  const coldPortable = new VmClient();
+  const stress = new VmClient();
+  const coldStress = new VmClient();
+  try {
+    let staged: StageSnapshotOptions | undefined;
+    const store = {
+      async stageSnapshot(options: StageSnapshotOptions) { staged = options; },
+    } satisfies Pick<SnapshotStore, "stageSnapshot">;
+    const coordinator = new ContinuityCoordinator({
+      snapshots: "on", snapshotStore: store as SnapshotStore, env: {},
+    });
+    const { fingerprints } = await body.ensureStarted();
+    const context = { fingerprints, rewriterHash: "bench", branchHelpersHash: "", personalLibHash: "", trustContext: {} };
+    const init = await body.runCell({ source: `
+      const body=Array.from({length:3000},(_,i)=>({line:i,group:i%70,file:"example/"+i+".txt",ok:i%12===0,info:"abcdefghi".repeat(30)+i}));
+      const alias = body[2999];
+      return body.length;
+    ` });
+    if (!init.ok || init.value !== 3000) throw new Error("body setup failed");
+    const warmMs: number[] = [];
+    for (let i = 0; i <= samples; i++) {
+      const r = await body.runCell({ source: `return body[${i}].line;` });
+      if (!r.ok || r.value !== i || r.hasUnsettledHostCalls) throw new Error("body sample failed");
+      const t = performance.now();
+      const checkpoint = await coordinator.prepareCheckpoint({
+        vm: body, context, sessionId: "bench", cellCallId: `cell-${i}`, invocationNonce: `sample-${i}`,
+        bridgeSealed: true, guestQuiescent: true, memoryStats: r.memoryStats, vars: r.vars ?? [],
+      });
+      if (checkpoint.kind !== "staged" || checkpoint.dataOnly || staged?.invocationNonce !== `sample-${i}` || !staged.portableDataJson) {
+        throw new Error(`Expected heap + portable checkpoint, got ${checkpoint.kind}`);
+      }
+      if (i > 0) warmMs.push(performance.now() - t);
+    }
+    await body.dispose();
+    const payload = staged!.portableDataJson!;
+    const exact = staged!.snapshotBytes ?? gunzipSync(staged!.precompressedBoundGzip!).subarray(32);
+    await coldSnapshot.restoreSnapshot(exact);
+    await coldPortable.importPortableData(payload);
+    for (const vm of [coldSnapshot, coldPortable]) {
+      const check = await vm.runCell({ source: `return alias === body[2999] && body.length === 3000 &&
+        body.reduce((sum, row, i) => sum + (row.line === i && row.group === i%70 && row.file === "example/"+i+".txt" &&
+          row.ok === (i%12===0) && row.info === "abcdefghi".repeat(30)+i ? 1 : 0), 0) === 3000;` });
+      if (!check.ok || check.value !== true) throw new Error("cold body graph restore failed");
+    }
+
+    const setup = await stress.runCell({ source: `const records=Array.from({length:23000},(_,i)=>({line:i,group:i%40,file:"a/"+i+".txt",ok:i%7!==0,info:"data"+i}));return records.length;` });
+    if (!setup.ok || setup.value !== 23000) throw new Error("stress setup failed");
+    const t = performance.now();
+    const { payloadJson } = await stress.exportPortableData();
+    const stressExportMs = performance.now() - t;
+    const next = await stress.runCell({ source: "return records.length;" });
+    if (!next.ok || next.value !== 23000) throw new Error("stress follow-up failed");
+    const { linearMemoryBytes, postGcAllocatedBytes } = next.memoryStats;
+    const compact = linearMemoryBytes > 32 * 1024 * 1024 ? await stress.compactVm() : null;
+    await stress.dispose();
+    await coldStress.importPortableData(payloadJson);
+    const recovered = await coldStress.runCell({ source: `return records.length === 23000 &&
+      records.every((row, i) => row.line === i && row.group === i%40 && row.file === "a/"+i+".txt" &&
+        row.ok === (i%7!==0) && row.info === "data"+i);` });
+    if (!recovered.ok || recovered.value !== true) throw new Error("cold stress restore failed");
+
+    return {
+      bunVersion: Bun.version, samples, preludeCache: false,
+      checkpoint: {
+        warmP50Ms: pct(warmMs, 0.5), warmP95Ms: pct(warmMs, 0.95),
+        portableBytes: Buffer.byteLength(payload), portableSha256: createHash("sha256").update(payload).digest("hex"), coldIdentityOk: true,
+      },
+      stress: {
+        exportMs: Number(stressExportMs.toFixed(3)), portableBytes: Buffer.byteLength(payloadJson),
+        portableSha256: createHash("sha256").update(payloadJson).digest("hex"), coldRestoreOk: true,
+        beforeLinearBytes: setup.memoryStats.linearMemoryBytes, linearMemoryBytes, postGcAllocatedBytes,
+        compactOutcome: compact ? compact.reason ?? "compacted" : "below_threshold",
+      },
+    };
+  } finally {
+    await Promise.all([body, coldSnapshot, coldPortable, stress, coldStress].map((vm) => vm.dispose()));
+  }
+}
+
+if (process.argv.includes("--portable")) {
+  console.log(JSON.stringify(await benchPortable(), null, 2));
+  process.exit(0);
+}
 const checkMode = process.argv.includes("--check");
 const srcLines = countSrcLines();
 // Measure both uncached (no prelude cache) and cached cold start explicitly
