@@ -1276,11 +1276,11 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         `
           await write("h.txt", "abc");
           const zeroHex = await read.hex("h.txt", { maxBytes: 0 });
-          let negCode = null, badLinesCode = null, overlapMsg = null;
+          let negCode = null, badLinesCode = null, overlapMsg = null, overlapCode = null;
           try { await read.hex("h.txt", { maxBytes: -1 }); } catch (e) { negCode = e.code; }
           await write("ov.txt", "aaa");
-          try { await edit("ov.txt", "aa", "X"); } catch (e) { overlapMsg = e.message; }
-          return { zeroHex, negCode, badLinesCode, overlapMsg };
+          try { await edit("ov.txt", "aa", "X"); } catch (e) { overlapMsg = e.message; overlapCode = e.code; }
+          return { zeroHex, negCode, badLinesCode, overlapMsg, overlapCode };
         `,
         undefined,
         ctx,
@@ -1289,7 +1289,18 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const parsedRE = JSON.parse(rReadEdit.text);
       expect(parsedRE.zeroHex).toBe("");
       expect(parsedRE.negCode).toBe("INVALID_OPTION");
-      expect(parsedRE.overlapMsg).toContain("found 2 matches");
+      expect(parsedRE.overlapCode).toBe("EDIT_NOT_UNIQUE");
+      expect(parsedRE.overlapMsg).toContain("match is not unique");
+      expect(parsedRE.overlapMsg).not.toMatch(/found 2 matches|at lines|ov\.txt/);
+      const overlapFailure = await controller.executeCodemodeCall(
+        "df1-edit-overlap",
+        `await read("ov.txt"); await edit("ov.txt", "aa", "X");`,
+        undefined,
+        ctx,
+      );
+      expect(overlapFailure.ok).toBe(false);
+      expect(overlapFailure.cellExec?.errorCode).toBe("EDIT_NOT_UNIQUE");
+      expect(overlapFailure.text).toContain("found 2 matches at lines 1, 1.");
 
       // 4. Shell: non-string & NUL command rejected, >64KiB sets truncated=true, jobs({running:false}) excludes running
       const rShell = await controller.executeCodemodeCall(

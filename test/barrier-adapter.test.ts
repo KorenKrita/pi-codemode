@@ -308,6 +308,9 @@ return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf
       }`);
       expect(preCaught.ok).toBe(true);
       const json = await run("json", `await tools.acm_graft({}); JSON.parse("{");`);
+      const guestJson = await run("guest-json", `await tools.acm_graft({});
+        throw Object.assign(new SyntaxError("input shape validation"), { code: "JSON_PARSE" });`);
+      const plainJson = await run("plain-json", `JSON.parse("{");`);
       const duplicate = await run("duplicate", `await tools.acm_graft({}); await tools.acm_graft({});`);
       const postEdit = await run("post-edit", `await tools.acm_graft({}); await edit("note.txt", "not here", "X");`);
       expect(postEdit.ok).toBe(true);
@@ -338,7 +341,17 @@ return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf
       expect(summary("mutated-fields")).toMatchObject({
         ok: true, postBarrierErrorCode: "PROBE_FAILED", postBarrierFailedToolName: "probe", postBarrierFailedCallId: mutatedFailure.failureCallId,
       });
-      expect(summary("json")).toMatchObject({ ok: true, postBarrierErrorCode: "JSON_PARSE", postBarrierOutputChars: json.postBarrier!.text.length });
+      for (const [id, result] of [["json", json], ["guest-json", guestJson]] as const) {
+        expect(result.postBarrier).toMatchObject({ ok: false, errorKind: "runtime", errorCode: "JSON_PARSE" });
+        expect(result.postBarrier?.text).toContain("SyntaxError:");
+        expect(summary(id)).toMatchObject({
+          ok: true, postBarrierOk: false, postBarrierErrorKind: "runtime", postBarrierOutputChars: result.postBarrier!.text.length,
+        });
+        expect(summary(id).postBarrierErrorCode).toBeUndefined();
+      }
+      expect(guestJson.postBarrier?.text).toContain("input shape validation");
+      expect(plainJson.cellExec?.errorCode).toBe("JSON_PARSE");
+      expect(summary("plain-json")).toMatchObject({ ok: false, errorCode: "JSON_PARSE" });
       expect(summary("duplicate")).toMatchObject({ postBarrierErrorCode: "BARRIER_ALREADY_CROSSED", postBarrierOutputChars: duplicate.postBarrier!.text.length });
       const editFailure = events.filter((e) => e.event === "tool_failure" && e.toolCallId === "post-edit");
       expect(editFailure).toHaveLength(1);

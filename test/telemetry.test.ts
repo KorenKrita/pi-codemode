@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -1300,4 +1300,42 @@ test("controller and Pi receipt timings keep checkpoint commit off the tool path
   } finally {
     await controller.shutdown();
   }
+});
+
+test("VM run timing is opt-in for dispatched cells", async () => {
+  const vm = new VmClient();
+  try {
+    const unmeasured = await vm.runCell({ source: "return 3;", measureVmRun: false });
+    expect(unmeasured.value).toBe(3);
+    expect(unmeasured).not.toHaveProperty("vmRunMs");
+    const measured = await vm.runCell({ source: "return 4;", measureVmRun: true });
+    expect(measured.value).toBe(4);
+    expect(measured.vmRunMs).toBeGreaterThan(0);
+  } finally {
+    await vm.dispose();
+  }
+});
+
+test("telemetry-stats receipt differences require a unique pair with complete IDs", () => {
+  const dir = makeTmpDir();
+  const ts = new Date().toISOString();
+  const beforeWindow = new Date(Date.now() - 8 * 86_400_000).toISOString();
+  const summary = { ts, event: "cell_summary", ok: true, elapsedMs: 10, sessionId: "s", procId: "p" };
+  const receipt = { ts, event: "tool_timing", boundary: "pi_receipt", piExecuteMs: 35, sessionId: "s", procId: "p" };
+  const windowSummary = { ...summary, toolCallId: "window" };
+  const events = [
+    windowSummary, { ...windowSummary, ts: beforeWindow },
+    { ...receipt, toolCallId: "window", piExecuteMs: 500 }, { ...receipt, toolCallId: "window" },
+    { ...summary, toolCallId: "duplicate" }, { ...summary, toolCallId: "duplicate" }, { ...receipt, toolCallId: "duplicate" },
+    { ...summary, toolCallId: "missing", procId: undefined }, { ...receipt, toolCallId: "missing", procId: undefined },
+    { ...summary, toolCallId: "unique" }, { ...receipt, toolCallId: "unique" },
+    { ...summary, toolCallId: "unique", sessionId: "other-session" },
+    { ...receipt, toolCallId: "unique", procId: "other-process" },
+  ];
+  writeFileSync(join(dir, `events-${ts.slice(0, 7)}.jsonl`), events.map((e) => JSON.stringify(e)).join("\n"));
+  const stats = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", dir], {
+    cwd: join(import.meta.dir, ".."), encoding: "utf8",
+  });
+  expect(stats).toContain("Pi execute (n=6): p50=35ms | p95=500ms");
+  expect(stats).toContain("Pi execute minus cell_summary.elapsedMs (n=1): p50=25ms | p95=25ms");
 });

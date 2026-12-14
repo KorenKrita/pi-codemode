@@ -78,6 +78,7 @@ export interface RunCellOptions {
   wallTimeoutMs?: number;
   signal?: AbortSignal;
   protectedKeptNames?: Iterable<string>;
+  measureVmRun?: boolean;
   acmGraft?: WrapCellOptions["acmGraft"];
 }
 

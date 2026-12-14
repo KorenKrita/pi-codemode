@@ -434,7 +434,7 @@ export class VmClient {
       }
 
       const result = await execPromise;
-      const vmRunMs = performance.now() - cellStartedAt;
+      const vmRunMs = options.measureVmRun === true ? performance.now() - cellStartedAt : undefined;
       this.cachedMeta = result.meta ? { ...result.meta } : null;
       const adjusted =
         wallTimedOut && !result.ok && result.errorKind === "cancelled"
@@ -447,7 +447,7 @@ export class VmClient {
       const errorSnippetSource = !adjusted.ok && wrapped.tsTranspiledBody !== undefined ? wrapped.tsTranspiledBody : undefined;
       return {
         ...adjusted,
-        vmRunMs,
+        ...(vmRunMs !== undefined ? { vmRunMs } : {}),
         ...(parsedOpts.options.max_output_tokens !== undefined ? { maxOutputTokens: parsedOpts.options.max_output_tokens } : {}),
         lintWarnings: wrapped.lintWarnings,
         ...(wrapped.shadowedHostGlobals.length > 0

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -82,6 +83,8 @@ interface RealHostOptions {
   sessionManager?: SessionManager;
   extraFactories?: ExtensionFactory[];
   toolAdapters?: Array<Record<string, unknown>>;
+  snapshots?: "off";
+  mistral?: boolean;
 }
 
 async function createRealCodemodeHost(opts: RealHostOptions) {
@@ -103,8 +106,8 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
     JSON.stringify({
       providers: {
         lab: {
-          baseUrl: llm.endpoint,
-          api: "openai-completions",
+          baseUrl: opts.mistral ? new URL(llm.endpoint).origin : llm.endpoint,
+          api: opts.mistral ? "mistral-conversations" : "openai-completions",
           apiKey: "loopback",
           models: [{ id: "A", contextWindow: 100_000, maxTokens: 2048 }],
         },
@@ -133,10 +136,13 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
   let capturedController: SessionController | undefined;
 
   const baseFactory = createPiCodemodeExtension({
-    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+    env: {
+      ...process.env, PI_CODING_AGENT_DIR: agentDir,
+      ...(opts.snapshots === "off" ? { PI_CODEMODE_SNAPSHOTS: "off", PI_CODEMODE_UNDO_STORAGE: "memory" } : {}),
+    },
     settings: {
       codemode: {
-        snapshots: "on",
+        snapshots: opts.snapshots ?? "on",
         baseDir: codemodeBaseDir,
         telemetry: { enabled: true, dir: telemetryDir },
         ...(opts.toolAdapters ? { toolAdapters: opts.toolAdapters } : {}),
@@ -214,6 +220,7 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
   return {
     root,
     cwd,
+    telemetryDir,
     sm,
     session,
     llm,
@@ -231,6 +238,33 @@ async function createRealCodemodeHost(opts: RealHostOptions) {
     },
   };
 }
+
+const barrierFactory: ExtensionFactory = (pi) => {
+  let pendingGraft: { preserveVm: boolean } | null = null;
+  pi.registerTool({
+    name: "synthetic_graft",
+    label: "Synthetic Graft",
+    description: "Cross to root with summary.",
+    parameters: Type.Object({ preserveVm: Type.Optional(Type.Boolean()) }),
+    async execute(_id, params) {
+      const preserveVm = params.preserveVm === true;
+      pendingGraft = { preserveVm };
+      return {
+        content: [{ type: "text", text: JSON.stringify({ scheduled: true, preserveVm }) }],
+        details: { preserveVm },
+      };
+    },
+  });
+  pi.on("turn_end", (_event, ctx) => {
+    if (!pendingGraft) return;
+    const { preserveVm } = pendingGraft;
+    pendingGraft = null;
+    const sm = ctx.sessionManager as unknown as {
+      branchWithSummary: (targetId: string | null, summary: string, details?: unknown, fromHook?: boolean) => string;
+    };
+    sm.branchWithSummary(null, "crossed summary", { preserveVm }, true);
+  });
+};
 
 describe("real Pi host integration (pi-codemode)", () => {
   test("real codemode execution, SQLite snapshot commit, cross-restart restore, and loadout masking run with zero warnings", async () => {
@@ -356,33 +390,6 @@ describe("real Pi host integration (pi-codemode)", () => {
   });
 
   test("real host barrier crossing commits post-barrier checkpoint cleanly without warnings", async () => {
-    const barrierFactory: ExtensionFactory = (pi) => {
-      let pendingGraft: { preserveVm: boolean } | null = null;
-      pi.registerTool({
-        name: "synthetic_graft",
-        label: "Synthetic Graft",
-        description: "Cross to root with summary.",
-        parameters: Type.Object({ preserveVm: Type.Optional(Type.Boolean()) }),
-        async execute(_id, params) {
-          const preserveVm = params.preserveVm === true;
-          pendingGraft = { preserveVm };
-          return {
-            content: [{ type: "text", text: JSON.stringify({ scheduled: true, preserveVm }) }],
-            details: { preserveVm },
-          };
-        },
-      });
-      pi.on("turn_end", (_event, ctx) => {
-        if (!pendingGraft) return;
-        const { preserveVm } = pendingGraft;
-        pendingGraft = null;
-        const sm = ctx.sessionManager as unknown as {
-          branchWithSummary: (targetId: string | null, summary: string, details?: unknown, fromHook?: boolean) => string;
-        };
-        sm.branchWithSummary(null, "crossed summary", { preserveVm }, true);
-      });
-    };
-
     const host = await createRealCodemodeHost({
       extraFactories: [barrierFactory],
       toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
@@ -438,4 +445,122 @@ describe("real Pi host integration (pi-codemode)", () => {
       await host.dispose();
     }
   });
+});
+
+test("real Pi telemetry correlates escaped and caught preflight failures across adapter ID reuse", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off", mistral: true,
+    queue: [
+      { tool: "codemode", id: "null", args: { code: 'await edit("fixture.txt", "missing", "new");' } },
+      { text: "first done" },
+      { tool: "codemode", id: "null", args: { code: 'try { await edit("fixture.txt", "missing", "new"); } catch {} return "caught";' } },
+      { text: "second done" },
+    ],
+  });
+  try {
+    writeFileSync(join(host.cwd, "fixture.txt"), "synthetic fixture");
+    await host.session.prompt("run escaping edit");
+    await host.session.prompt("run caught edit");
+    await host.assertCleanHost();
+    const toolResults = host.sm.getEntries().flatMap((e) =>
+      e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "codemode" ? [e.message] : []);
+    expect(toolResults.map((r) => [r.toolCallId, r.isError])).toEqual([["toolcall0", true], ["toolcall0", false]]);
+    const report = (dir: string) => execFileSync("bun", ["scripts/telemetry-stats.ts", "7", dir], {
+      cwd: join(import.meta.dir, ".."), encoding: "utf8",
+    });
+    const stats = report(host.telemetryDir);
+    expect(stats).toContain("Preflight tool_failure events: 2 total | 1 escaped | 1 caught | 0 unlinked");
+    const rows = (await host.readTelemetry()).filter((r) => r.event === "cell_summary" || r.event === "tool_failure");
+    const summaries = rows.filter((r) => r.event === "cell_summary");
+    const failures = rows.filter((r) => r.event === "tool_failure");
+    expect(summaries.map((r) => r.ok)).toEqual([false, true]);
+    expect(failures.map((r) => r.failureCallId)).toEqual([summaries[0]!.failedCallId, summaries[0]!.failedCallId]);
+    expect(failures.map((r) => r.executionId)).toEqual(summaries.map((r) => r.executionId));
+    expect(new Set(failures.map((r) => r.executionId)).size).toBe(2);
+    const legacyDir = join(host.root, "legacy-telemetry");
+    mkdirSync(legacyDir);
+    const legacyRows = rows.map(({ executionId: _id, ...r }) => r);
+    writeFileSync(join(legacyDir, `events-${new Date().toISOString().slice(0, 7)}.jsonl`),
+      legacyRows.map((r) => JSON.stringify(r)).join("\n"));
+    expect(report(legacyDir)).toContain("Preflight tool_failure events: 2 total | 0 escaped | 0 caught | 2 unlinked");
+  } finally {
+    await host.dispose();
+  }
+});
+
+test("real Pi post-barrier summary counts final stale notices once without moving runner timing", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off", extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      { tool: "codemode", id: "read_baseline", args: { code: 'await read("stale.txt");' } }, { text: "read" },
+      { tool: "codemode", id: "cross_stale", args: { code: 'await cross({ preserveVm: true }); return "after-cross";' } }, { text: "crossed" },
+      { tool: "codemode", id: "cross_error", args: { code: 'await cross({ preserveVm: true }); throw new Error("synthetic continuation failure");' } }, { text: "crossed" },
+    ],
+  });
+  try {
+    const file = join(host.cwd, "stale.txt");
+    writeFileSync(file, "original fixture");
+    await host.session.prompt("remember fixture");
+    writeFileSync(file, "changed fixture with a different length");
+    await host.session.prompt("cross with stale fixture");
+    writeFileSync(file, "changed again before the failed continuation");
+    await host.session.prompt("cross and fail continuation");
+    await host.assertCleanHost();
+    const events = await host.readTelemetry();
+    for (const [id, ok] of [["cross_stale", true], ["cross_error", false]] as const) {
+      const results = host.sm.getEntries().flatMap((e) =>
+        e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id ? [e.message] : []);
+      expect(results).toHaveLength(1);
+      expect(results[0]!.isError).toBe(false);
+      const post = (results[0]!.details as { postBarrier: { ok: boolean; text: string } }).postBarrier;
+      expect(post.ok).toBe(ok);
+      expect(post.text).toContain("stale.txt (modified)");
+      expect(post.text).toContain(ok ? "after-cross" : "synthetic continuation failure");
+      const summaries = events.filter((e) => e.event === "cell_summary" && e.toolCallId === id);
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]).toMatchObject({ ok: true, postBarrierOk: ok, postBarrierOutputChars: post.text.length });
+      const timing = events.find((e) => e.event === "tool_timing" && e.boundary === "controller" && e.toolCallId === id);
+      expect(Number(summaries[0]!.elapsedMs)).toBeLessThanOrEqual(Number(timing?.runnerWallMs) + 1);
+      expect(timing?.staleCheckMs).toBeGreaterThan(0);
+      if (!ok) expect(summaries[0]!.postBarrierErrorKind).toBe("runtime");
+    }
+  } finally {
+    await host.dispose();
+  }
+});
+
+test("real Pi silent and empty barrier continuations are distinct telemetry samples", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off", extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      { tool: "codemode", id: "silent", args: { code: 'await cross({ preserveVm: false }); const silentValue = 73;' } }, { text: "crossed" },
+      { tool: "codemode", id: "read_silent", args: { code: 'return `state=${silentValue}`;' } }, { text: "read" },
+      { tool: "codemode", id: "empty", args: { code: 'await cross({ preserveVm: false });' } }, { text: "crossed" },
+    ],
+  });
+  try {
+    await host.session.prompt("cross and silently save a binding");
+    await host.session.prompt("read the silent binding");
+    await host.session.prompt("cross without a continuation");
+    await host.assertCleanHost();
+    const results = host.sm.getEntries().flatMap((e) =>
+      e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "codemode" ? [e.message] : []);
+    expect(results.find((r) => r.toolCallId === "read_silent")?.content).toEqual([{ type: "text", text: "state=73" }]);
+    for (const id of ["silent", "empty"]) {
+      const result = results.find((r) => r.toolCallId === id);
+      expect(result?.isError).toBe(false);
+      const details = result?.details as { postBarrier?: unknown } | undefined;
+      expect(details?.postBarrier).toMatchObject({ ok: true, hasContent: false, text: "" });
+    }
+    const summaries = (await host.readTelemetry()).filter((e) => e.event === "cell_summary");
+    expect(summaries.find((e) => e.toolCallId === "silent")).toMatchObject({ postBarrierOk: true, postBarrierOutputChars: 0 });
+    const empty = summaries.find((e) => e.toolCallId === "empty");
+    expect(empty).toBeDefined();
+    expect(empty).not.toHaveProperty("postBarrierOk");
+    expect(empty).not.toHaveProperty("postBarrierOutputChars");
+  } finally {
+    await host.dispose();
+  }
 });

@@ -580,6 +580,32 @@ describe("ACM graft compilation", () => {
     }
   });
 
+  test("SC1: configured tools terminal call delimits graft preflight after evaluating its arguments", async () => {
+    const vm = new VmClient();
+    const calls: Array<[string, unknown]> = [];
+    const terminalToolNames = ["review_gate"];
+    const acmGraft = { ...opts.acmGraft, terminalToolNames };
+    const start = 'const dyn = await Promise.resolve(2); const literal = "proof";';
+    const cut = 'await acm.graft("root", "head", "data");';
+    const gate = 'await tools.review_gate({literal});';
+    vm.setBridge(async (op, args, meta) => {
+      calls.push([String(args[0]), args[1]]);
+      if (op === "adapter_call") await vm.markBarrierCross({ clearVm: true, barrierHostReqId: meta?.hostReqId });
+      if (op === "tool") await vm.sealCurrentCell("terminal:review_gate");
+    });
+    try {
+      await vm.setAdapterGlobals({ globals: [], namespaces: { acm: ["graft"] }, terminalToolNames });
+      expect(await vm.runCell({ acmGraft, source: start + gate + cut + "return dyn;" })).toMatchObject({ ok: true, sealed: true });
+      expect(calls).toEqual([["review_gate", { literal: "proof" }]]);
+      expect(await vm.runCell({ acmGraft, source: start + cut + gate + "return dyn;" })).toMatchObject({ ok: true, sealed: true });
+      expect(calls.slice(1)).toEqual([["acm.graft", ["root", "head", "data"]], ["review_gate", { literal: "proof" }]]);
+      await expect(vm.runCell({ acmGraft, source: start + cut + 'await tools.review_gate({dyn});' })).rejects.toThrow(/dyn \(declared at/);
+      expect(calls).toHaveLength(3);
+    } finally {
+      await vm.dispose();
+    }
+  });
+
   test("checks all direct reads, but leaves possible target keep rebinds alone", () => {
     const src = 'const fromTarget = make(); const literal = 7, dynamic = /synthetic-secret/;\nawait acm.graft({ to: "L7", preserveVm: false });\ntext(fromTarget); text(literal); return dynamic;';
     expect(() => wrapCellSource('const {x} = make(); await acm.graft("root"); return x;', {}, opts)).toThrow(/x \(declared at/);

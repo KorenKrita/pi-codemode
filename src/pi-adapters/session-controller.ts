@@ -2010,12 +2010,17 @@ export class SessionController {
     const startedAt = performance.now();
     const timing: ControllerTimings & { runnerFinishedAt?: number } = {};
     let outcome: "ok" | "error" | "threw" | "skipped" = "threw";
+    let finishPostBarrierSummary: ((finalChars?: number) => void) | undefined;
+    let postBarrierOutputChars: number | undefined;
     try {
-      const result = await this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description, timing);
+      const result = await this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description, timing,
+        (finish) => { finishPostBarrierSummary = finish; });
+      postBarrierOutputChars = result.postBarrier?.text.length;
       outcome = result.skippedByLatch ? "skipped" : result.ok ? "ok" : "error";
       return result;
     } finally {
       const now = performance.now();
+      finishPostBarrierSummary?.(postBarrierOutputChars);
       const { runnerFinishedAt, ...spans } = timing;
       this.telemetry.record({
         event: "tool_timing", boundary: "controller", outcome, controllerWallMs: now - startedAt,
@@ -2032,6 +2037,7 @@ export class SessionController {
     ctx: ExtensionToolContext,
     description?: string,
     timing?: ControllerTimings & { runnerFinishedAt?: number },
+    deferPostBarrierSummary?: (finish: (finalChars?: number) => void) => void,
   ): Promise<RunCodemodeCellResult> {
     this.touchActivity();
     this.stopVmIdleTimer();
@@ -2241,6 +2247,8 @@ export class SessionController {
       },
       cwd: ctx.cwd,
       vm,
+      measureVmRun: Boolean(timing),
+      deferPostBarrierSummary,
       undoStore: this.undoStore,
       jobManager: this.jobManager,
       batchLatch: this.batchLatch,

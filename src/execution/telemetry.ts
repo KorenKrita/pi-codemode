@@ -78,6 +78,7 @@ export type TelemetryEvent =
     }
   | {
       event: "cell_summary";
+      executionId?: string;
       ok: boolean;
       skippedByLatch?: boolean;
       errorKind?: string;
@@ -125,6 +126,7 @@ export type TelemetryEvent =
     } & SnapshotStoreTimings)
   | {
       event: "tool_failure";
+      executionId?: string;
       failureCallId?: string;
       phase?: "preflight";
       toolName: string;

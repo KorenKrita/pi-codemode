@@ -84,6 +84,7 @@ import {
 import {
   type CodemodeTelemetry,
   type TelemetryContext,
+  type TelemetryEvent,
   sanitizeTelemetryJson,
 } from "./telemetry.ts";
 import {
@@ -209,6 +210,8 @@ export interface CellRunnerDeps {
   toolAdapters?: readonly ToolAdapterSpec[];
   argRepair?: ArgRepairEngine;
   telemetry?: CodemodeTelemetry;
+  measureVmRun?: boolean;
+  deferPostBarrierSummary?: (finish: (finalChars?: number) => void) => void;
   getTelemetryContext?: () => TelemetryContext;
   nestedTools: NestedToolExecutor;
   onTerminalControl: TerminalControlHandler;
@@ -309,7 +312,7 @@ type BarrierSegment = "pre" | "post";
 const EDIT_PREFLIGHT_ERROR_HEAD = "Edit preflight failed";
 const MAX_EDIT_DIAGNOSTIC_BYTES = 512 * 1024;
 
-// Call only with unchanged raw text returned by the authorized read, never with the local preflight bytes.
+// Only use the preimage after its hash matches a same-segment authorized full-read proof.
 function describeEditNearMatch(content: string, oldText: string): string | undefined {
   const substantive = oldText.search(/\S/);
   if (substantive === -1) return undefined;
@@ -398,7 +401,14 @@ export class CellRunner {
         ? { ...base, toolCallId }
         : { sessionId: this.deps.sessionId, branchId: this.deps.branchId, toolCallId };
     };
-    const emitTel = (ev: Parameters<CodemodeTelemetry["record"]>[0]) => this.deps.telemetry?.record(ev, resolveTelCtx());
+    const telemetry = this.deps.telemetry;
+    const telemetryEnabled = telemetry?.isEnabled() === true;
+    const executionId = telemetryEnabled ? randomUUID() : undefined;
+    const emitTel = (ev: TelemetryEvent, ctx?: TelemetryContext): void => {
+      if (!telemetryEnabled) return;
+      const event = ev.event === "cell_summary" || ev.event === "tool_failure" ? { ...ev, executionId } : ev;
+      telemetry?.record(event, ctx ?? resolveTelCtx());
+    };
 
     if (assistantEntryId) {
       const latched = this.deps.batchLatch.checkSibling(assistantEntryId, toolCallId);
@@ -435,22 +445,38 @@ export class CellRunner {
     // BarrierSegment declared at module scope
     const ledger = new EffectLedger();
     const ledgerSegmentById = new Map<string, BarrierSegment>();
-    const editPreflightFailures = new Map<string, { seg: BarrierSegment; hint?: string }>();
-    const postFailureReceipts = new Map<string, { effectId?: string; code?: string; message: string }>();
+    const editPreflightFailures = new Map<string, { seg: BarrierSegment; pathLabel: string; hint?: string }>();
+    // Proofs are per invocation and per segment. Store only digests, never extra copies of file text.
+    const editReadHashes = { pre: new Map<string, string>(), post: new Map<string, string>() };
+    const rememberEditRead = (seg: BarrierSegment, path: string, hash: string): void => {
+      const hashes = editReadHashes[seg];
+      hashes.delete(path);
+      hashes.set(path, hash);
+      if (hashes.size > 64) hashes.delete(hashes.keys().next().value!);
+    };
+    const failureReceipts = new Map<string, { effectId?: string; code?: string; message: string; seg: BarrierSegment }>();
     const stampFailure = (err: Error, effectId?: string, seg = effectId ? ledgerSegmentById.get(effectId) : undefined): Error => {
       // Ledger IDs are predictable. Use a per-error token in the guest, and resolve against host receipts only.
       let stamp = effectId;
-      if (seg === "post") {
+      if (seg && (seg === "post" || (effectId && editPreflightFailures.has(effectId)))) {
         const code = (err as Error & { code?: unknown }).code;
         stamp = randomUUID();
-        postFailureReceipts.set(stamp, {
+        failureReceipts.set(stamp, {
           effectId,
+          seg,
           code: typeof code === "string" && /^[A-Z][A-Z0-9_.:-]{0,63}$/.test(code) ? code : undefined,
           message: err.message ? `Error: ${err.message}` : "Error",
         });
       }
       if (stamp) Object.defineProperty(err, "__cmFailureCallId", { value: stamp, enumerable: false, configurable: true });
       return err;
+    };
+    const reportStampedFailure = (
+      err: Error,
+      event: Omit<Extract<TelemetryEvent, { event: "tool_failure" }>, "event" | "failureCallId"> & { failureCallId: string },
+    ): Error => {
+      emitTel({ event: "tool_failure", ...event });
+      return stampFailure(err, event.failureCallId);
     };
     const truncationContinuations = new Map<string, TruncationContinuationIdentity>();
     const recordTruncationContinuation = (
@@ -656,7 +682,7 @@ export class CellRunner {
       }
     };
     const touchedPaths = new Set<string>();
-    const verifiedWrites: Array<{ receipt: VerifiedWriteReceipt; seg: BarrierSegment }> = [];
+    const verifiedWrites: Array<{ receipt: VerifiedWriteReceipt; seg: BarrierSegment; undoMutation?: symbol }> = [];
     const verifiedCommands: Array<{ receipt: VerifiedCommandReceipt; seg: BarrierSegment }> = [];
     const emitVerifiedEffects = () => {};
     const buildVerifiedEffects = (seg?: BarrierSegment): VerifiedEffects | undefined => {
@@ -672,7 +698,7 @@ export class CellRunner {
       outcome: NestedToolOutcome,
       okStatus: "ok" | "detached" | "killed",
       exitCode: number | null | undefined,
-      runOpts: { quiet?: boolean; skipContinuationConsume?: boolean } | undefined,
+      runOpts: { quiet?: boolean; skipContinuationConsume?: boolean; undoMutation?: symbol } | undefined,
       seg: BarrierSegment,
     ): Promise<void> => {
       const argRec =
@@ -713,6 +739,7 @@ export class CellRunner {
         const wOp: VerifiedWriteReceipt["op"] = toolName === "edit" ? "edit" : "write";
         verifiedWrites.push({
           seg,
+          undoMutation: runOpts?.undoMutation,
           receipt: { op: wOp, path: safePath, ...(writeHash && writeHash !== ABSENT_PREIMAGE ? { sha256: writeHash } : {}) },
         });
         emitVerifiedEffects();
@@ -997,6 +1024,7 @@ export class CellRunner {
         location?: { filename: string; line: number; column: number };
         onEffectId?: (id: string) => void;
         skipContinuationConsume?: boolean;
+        undoMutation?: symbol;
       },
     ): Promise<NestedToolOutcome> => {
       checkAdmission(toolName, op);
@@ -1449,9 +1477,7 @@ export class CellRunner {
       lastFailedToolName = toolName;
       lastFailedErrorCode = errCode;
       const bodyFailCallId = String(effectId);
-      stampFailure(structuredErr, bodyFailCallId);
-      emitTel({
-        event: "tool_failure",
+      reportStampedFailure(structuredErr, {
         failureCallId: bodyFailCallId,
         toolName,
         op,
@@ -2140,6 +2166,7 @@ export class CellRunner {
 
         // ---- File Primitives ----
         case "read": {
+          const readSeg = currentSegment();
           const filePath = String(args[0] ?? "");
           const rawOpts = (args[1] as Record<string, unknown> | undefined) ?? {};
           const { lineNumbers, attach, includeData, offset, limit, asLines, emptyRange } = rawOpts;
@@ -2238,7 +2265,21 @@ export class CellRunner {
             const allLines = body.split(/\r?\n/);
             return lineNumbers ? allLines.map((line, i) => `${startLine + i}: ${line}`) : allLines;
           }
-          if (!lineNumbers) return rawText;
+          if (!lineNumbers) {
+            const raw = outcome.structuredContent;
+            const meta = outcome.details;
+            if (!isEmptyRange && offset === undefined && limit === undefined && readSeg === currentSegment() &&
+                admission.isOpen && !signal?.aborted && !cellAbort.signal.aborted &&
+                this.deps.nestedTools.isOwnFileOverrideActive("read") &&
+                !outcome.immediate && Object.keys(raw).length === 3 && outcome.text === rawText &&
+                typeof raw.hash === "string" && typeof raw.lineCount === "number" &&
+                meta && Object.keys(meta).length === 3 && meta.path === filePath && meta.hash === raw.hash && meta.lineCount === raw.lineCount &&
+                rawText.length <= MAX_EDIT_DIAGNOSTIC_BYTES && Buffer.byteLength(rawText, "utf8") <= MAX_EDIT_DIAGNOSTIC_BYTES) {
+              const hash = computeContentHash(Buffer.from(rawText, "utf8"));
+              if (hash === raw.hash) rememberEditRead(readSeg, filePath, hash);
+            }
+            return rawText;
+          }
           const normalized = startLine === 1 && rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
           if (selectedLineCount !== undefined) {
             if (selectedLineCount <= 0) return "";
@@ -2313,15 +2354,19 @@ export class CellRunner {
             );
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
-            ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
-            if (err && typeof err === "object" && !("toolName" in err)) {
-              Object.assign(err, { toolName: "read.hex" });
-            }
-            throw err;
+            const entry = ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            const failure = err instanceof Error ? err : new Error(detail);
+            if (!("toolName" in failure)) Object.assign(failure, { toolName: "read.hex" });
+            throw reportStampedFailure(failure, {
+              failureCallId: eff, toolName: "read.hex", op: "read.hex", immediate: false, status: "failed",
+              errorCode: typeof code === "string" ? code : undefined, errorHead: "read.hex dispatch failed",
+              elapsedMs: entry?.elapsedMs ?? 0,
+            });
           }
           if (outcome.isError) {
             let detail = outcome.text || `read.hex("${filePath}") failed`;
-            ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
+            const entry = ledger.finish(eff, { status: "failed", retryAdvice: "safe_retry", detail });
             const errProps: Record<string, unknown> = { toolName: "read.hex" };
             const dCode = outcome.details?.code ?? outcome.structuredContent?.code;
             const inferredCode = typeof dCode === "string"
@@ -2335,7 +2380,10 @@ export class CellRunner {
                 errProps.suggestions = suggestions;
               }
             }
-            throw Object.assign(new Error(detail), errProps);
+            throw reportStampedFailure(Object.assign(new Error(detail), errProps), {
+              failureCallId: eff, toolName: "read.hex", op: "read.hex", immediate: outcome.immediate === true,
+              status: "failed", errorCode: inferredCode, errorHead: "read.hex dispatch failed", elapsedMs: entry?.elapsedMs ?? 0,
+            });
           }
           if (!outcome.structuredContent || typeof outcome.structuredContent.hex !== "string") {
             const msg = `Fail-closed read.hex("${filePath}"): structuredContent.hex was missing.`;
@@ -2437,59 +2485,39 @@ export class CellRunner {
             const pathLabel = filePath.length > 512 ? "[long path omitted]" :
               JSON.stringify(redactLedgerDetail(filePath.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "?"), 100));
             const noWrite = op === "edit_batch" ? "No replacements in this batch were applied." : "This edit wrote nothing.";
-            const detail = `${(err as Error).message} for ${pathLabel}. ${noWrite}`;
+            const matchError = (err as Error).message;
+            const detail = `${matchError}. ${noWrite}`;
             const id = startLedgerInSeg({ toolName: "edit", op, ...(callLoc ? { location: callLoc } : {}) }, initiatedSeg);
             const entry = ledger.finish(id, { status: "failed", detail });
-            const failure: { seg: BarrierSegment; hint?: string } = { seg: initiatedSeg };
+            const failure: { seg: BarrierSegment; pathLabel: string; hint?: string } = { seg: initiatedSeg, pathLabel };
             editPreflightFailures.set(id, failure);
             emitTel({
               event: "tool_failure", phase: "preflight", failureCallId: id, toolName: "edit", op,
               immediate: false, status: "failed", errorCode: code, errorHead: EDIT_PREFLIGHT_ERROR_HEAD,
               elapsedMs: entry?.elapsedMs ?? 0,
             });
-            const previousWrites = verifiedWrites.filter((w) => w.seg === initiatedSeg).length;
+            const previousWrites = new Set(verifiedWrites.filter((w) => w.seg === initiatedSeg).map((w) => w.undoMutation ?? w)).size;
             const previous = previousWrites > 0
               ? ` ${previousWrites} confirmed file mutation ${previousWrites === 1 ? "receipt" : "receipts"} from earlier calls; inspect those effects instead of replaying the cell.`
               : "";
             const oldText = editIndex !== undefined ? edits[editIndex - 1]?.[0] : undefined;
-            let matchDetails: string | undefined;
-            let crlfMatch = false;
-            if ((code === "EDIT_NO_MATCH" || code === "EDIT_NOT_UNIQUE") && oldText &&
-                oldText.length <= 4096 && pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES) {
-              const readSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
-              try {
-                if (!readSignal.aborted && admission.isOpen && currentSegment() === initiatedSeg &&
-                    this.deps.nestedTools.isOwnFileOverrideActive("read") && this.deps.nestedTools.getValidationHooks("read").exists) {
-                  // Use Pi's nested read including both policy hooks, without associating a separate
-                  // CellRunner effect with this diagnostic (or recording hook text/facts/truncation).
-                  const outcome = await this.deps.nestedTools.executeTool("read", { path: filePath }, readSignal);
-                  const raw = outcome.structuredContent;
-                  const meta = outcome.details;
-                  if (!readSignal.aborted && admission.isOpen && currentSegment() === initiatedSeg &&
-                      !outcome.isError && !outcome.immediate && !outcome.images?.length &&
-                      raw && Object.keys(raw).length === 3 && raw.hash === pre.hash && raw.content === original &&
-                      outcome.text === raw.content && typeof raw.lineCount === "number" &&
-                      meta && Object.keys(meta).length === 3 && meta.path === filePath && meta.hash === raw.hash && meta.lineCount === raw.lineCount) {
-                    if (code === "EDIT_NOT_UNIQUE") {
-                      matchDetails = describeEditMatches(raw.content, oldText);
-                    } else {
-                      crlfMatch = raw.content.includes("\r\n") && !oldText.includes("\r\n") &&
-                        raw.content.replaceAll("\r\n", "\n").includes(oldText);
-                      if (!crlfMatch) failure.hint = describeEditNearMatch(raw.content, oldText);
-                    }
-                  }
-                }
-              } catch {
-                // A failed, blocked or transformed diagnostic read must not replace the edit error.
+            if (editReadHashes[initiatedSeg].get(filePath) === pre.hash && oldText && oldText.length <= 4096 &&
+                pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES && currentSegment() === initiatedSeg &&
+                admission.isOpen && !signal?.aborted && !cellAbort.signal.aborted) {
+              if (code === "EDIT_NOT_UNIQUE") {
+                failure.hint = `${describeEditMatches(original, oldText)}.`;
+              } else if (code === "EDIT_NO_MATCH") {
+                const crlfMatch = original.includes("\r\n") && !oldText.includes("\r\n") &&
+                  original.replaceAll("\r\n", "\n").includes(oldText);
+                failure.hint = crlfMatch
+                  ? "Line endings differ: match using \\r\\n for the CRLF lines."
+                  : describeEditNearMatch(original, oldText);
               }
             }
             const guidance = code === "EDIT_NO_MATCH"
-              ? (crlfMatch
-                  ? " Line endings differ: match using \\r\\n for the CRLF lines."
-                  : " Use an authorized read to copy the exact old text; check whitespace and line endings before building a corrected edit.")
+              ? " Copy the exact old text from an authorized read before correcting this edit."
               : code === "EDIT_NOT_UNIQUE" ? " Use a larger exact old-text block to identify one replacement." : "";
-            const guestDetail = matchDetails ? `${(err as Error).message} (${matchDetails}) for ${pathLabel}. ${noWrite}` : detail;
-            const failureErr = taggedError(`${guestDetail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
+            const failureErr = taggedError(`${detail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
             throw stampFailure(failureErr, id);
           }
           const outcome = await runNestedToolAtCall(
@@ -2745,6 +2773,7 @@ export class CellRunner {
             throw err;
           }
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
+          const undoMutation = Symbol();
           let outcome: NestedToolOutcome;
           try {
             outcome = await runNestedToolAtCall(
@@ -2757,7 +2786,7 @@ export class CellRunner {
               },
               undefined,
               undefined,
-              { segmentOverride: undoSeg },
+              { segmentOverride: undoSeg, undoMutation },
             );
           } finally {
             this.deps.undoStore.releaseUndoToken(undoToken);
@@ -2769,6 +2798,7 @@ export class CellRunner {
           const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
           verifiedWrites.push({
             seg: undoSeg,
+            undoMutation,
             receipt: { op: "undo", path: abs, ...(restoredHash && restoredHash !== ABSENT_PREIMAGE ? { sha256: restoredHash } : {}) },
           });
           emitVerifiedEffects();
@@ -4283,6 +4313,7 @@ export class CellRunner {
         this.deps.acmGraftCallable !== false && this.deps.nestedTools.getValidationHooks(graft.tool).exists
         ? {
             positionalArgs: graftKeys,
+            terminalToolNames,
             getPossibleKeptNames: this.deps.getPossibleAcmTargetKeptNames ??
               (() => this.deps.getTargetKeepEntries ? undefined : new Set<string>()),
           }
@@ -4291,6 +4322,7 @@ export class CellRunner {
         source,
         signal,
         protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
+        measureVmRun: this.deps.measureVmRun,
         acmGraft,
       });
     } catch (err) {
@@ -4331,15 +4363,13 @@ export class CellRunner {
     }
 
     const guestFailureStamp = cellExec.errorFailureCallId;
-    const postReceipt = guestFailureStamp ? postFailureReceipts.get(guestFailureStamp) : undefined;
+    const receipt = guestFailureStamp ? failureReceipts.get(guestFailureStamp) : undefined;
     // Reject a receipt copied onto a different error; the worker may append a mapped source location.
-    const escapedPostReceipt = postReceipt && cellExec.error?.startsWith(postReceipt.message) &&
-      /^(?: \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\))?$/.test(cellExec.error.slice(postReceipt.message.length))
-      ? postReceipt : undefined;
-    const preEditFailure = guestFailureStamp ? editPreflightFailures.get(guestFailureStamp) : undefined;
-    const escapedEditPreflight = escapedPostReceipt?.effectId
-      ? editPreflightFailures.get(escapedPostReceipt.effectId)
-      : preEditFailure?.seg === "pre" ? preEditFailure : undefined;
+    const escapedReceipt = receipt && cellExec.error?.startsWith(receipt.message) &&
+      /^(?: \((?:cell line \d+(?::\d+)?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?|kept helper [^\s)]+ line \d+(?::\d+)?)\))?$/.test(cellExec.error.slice(receipt.message.length))
+      ? receipt : undefined;
+    const escapedPostReceipt = escapedReceipt?.seg === "post" ? escapedReceipt : undefined;
+    const escapedEditPreflight = escapedReceipt?.effectId ? editPreflightFailures.get(escapedReceipt.effectId) : undefined;
     if (ledger.inFlightCount > 0) {
       ledger.abandonAllInFlight(
         cellExec.ok ? "cell returned while call still in flight" :
@@ -4357,7 +4387,9 @@ export class CellRunner {
 
     // Keep authorized file excerpts out of the guest error/ledger/telemetry and off the departed branch.
     const editPreflightHint = (seg: BarrierSegment): string =>
-      escapedEditPreflight?.seg === seg && escapedEditPreflight.hint ? `\n\n${escapedEditPreflight.hint}` : "";
+      escapedEditPreflight?.seg === seg
+        ? `\n\nEdit path: ${escapedEditPreflight.pathLabel}.${escapedEditPreflight.hint ? ` ${escapedEditPreflight.hint}` : ""}`
+        : "";
 
     const recordCellSummary = (opts: {
       ok: boolean;
@@ -4374,7 +4406,7 @@ export class CellRunner {
         : "";
       const effectiveErrorCode = !opts.ok ? cellExec.errorCode : undefined;
       const effectiveFailedToolName = !opts.ok ? cellExec.errorToolName : undefined;
-      const effectiveFailedCallId = !opts.ok ? (postReceipt ? escapedPostReceipt?.effectId : guestFailureStamp) : undefined;
+      const effectiveFailedCallId = !opts.ok ? (receipt ? escapedReceipt?.effectId : guestFailureStamp) : undefined;
       const post = opts.postBarrier;
       const postRuntimeFailed = post?.ok === false && post.errorKind === "runtime";
       const postEffect = postRuntimeFailed && escapedPostReceipt?.effectId
@@ -4382,23 +4414,19 @@ export class CellRunner {
             (e.status === "failed" || e.status === "blocked" || e.status === "killed"))
         : undefined;
       const postFailedTool = postEffect && /^[A-Za-z0-9_.:-]{1,120}$/.test(postEffect.toolName) &&
-          (editPreflightFailures.has(postEffect.id) || liveCatalog().callable.some((t) => t.name === postEffect.toolName))
+          (postEffect.toolName === "read.hex" || editPreflightFailures.has(postEffect.id) ||
+            liveCatalog().callable.some((t) => t.name === postEffect.toolName))
         ? postEffect.toolName : undefined;
-      let postCode: string | undefined;
-      if (postRuntimeFailed && escapedPostReceipt && (postEffect || !escapedPostReceipt.effectId)) {
-        postCode = escapedPostReceipt.code;
-      } else if (postRuntimeFailed && !guestFailureStamp && !cellExec.errorToolName &&
-          post.errorCode === "JSON_PARSE" && cellExec.error?.startsWith("SyntaxError:")) {
-        // The worker classifies native JSON.parse without a host receipt. Emit only this fixed category, not guest code.
-        postCode = "JSON_PARSE";
-      }
+      // Guest error attributes and stack traces do not prove the source of a continuation failure.
+      const postCode = postRuntimeFailed && escapedPostReceipt && (postEffect || !escapedPostReceipt.effectId)
+        ? escapedPostReceipt.code : undefined;
       const bm = opts.boundMeta;
       const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
       const truncationDetail =
         bm?.truncationDetail ?? (opts.truncated && !bm?.truncationMode ? "bound_guest_text" : undefined);
       const rawOutputChars = bm && (bm.truncationMode !== undefined || bm.truncated) ? bm.rawOutputChars : undefined;
       const autoPaged = bm?.autoPaged ? true : undefined;
-      emitTel({
+      const summary: Extract<TelemetryEvent, { event: "cell_summary" }> = {
         event: "cell_summary",
         ok: opts.ok,
         ...(!opts.ok && cellExec.errorKind ? { errorKind: cellExec.errorKind } : {}),
@@ -4409,7 +4437,7 @@ export class CellRunner {
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledgerEntries.length,
         outputChars: opts.text.length,
-        ...(post?.hasContent ? {
+        ...(post && (post.hasContent || (post.ok && cellExec.hasPostBarrierState)) ? {
           postBarrierOk: post.ok,
           postBarrierOutputChars: post.text.length,
           ...(post.errorKind ? { postBarrierErrorKind: post.errorKind } : {}),
@@ -4430,7 +4458,18 @@ export class CellRunner {
         argRepairCount: argRepairAttempts,
         jobPending: opts.jobPending,
         ...(opts.terminalControl ? { terminalControl: opts.terminalControl } : {}),
-      });
+      };
+      if (telemetryEnabled && summary.postBarrierOutputChars !== undefined && this.deps.deferPostBarrierSummary) {
+        const ctx = resolveTelCtx();
+        let recorded = false;
+        this.deps.deferPostBarrierSummary((finalChars) => {
+          if (recorded) return;
+          recorded = true;
+          emitTel({ ...summary, postBarrierOutputChars: finalChars ?? summary.postBarrierOutputChars }, ctx);
+        });
+      } else {
+        emitTel(summary);
+      }
     };
 
     // Barrier control crossed mid-cell: partition pre-barrier (old branch) vs post-barrier (new branch)
@@ -4493,10 +4532,17 @@ export class CellRunner {
         createdPageIds.add(meta.id);
         const scopeLabel = upstreamClipped ? "received output" : "full output";
         const totalLines = text.length === 0 ? 1 : text.split(/\r?\n/).length;
+        let jsonHint = "";
+        if (/^\s*(?:[{["\-0-9]|true|false|null)/.test(text)) {
+          try {
+            JSON.parse(text);
+            jsonHint = `(await page("${meta.id}", {json:true})).json for JSON, `;
+          } catch { /* PageStore parses the entire page, not an embedded JSON section. */ }
+        }
         return {
           pageId: meta.id,
           scopeLabel,
-          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars); in JS: (await page("${meta.id}")).text, (await page("${meta.id}", {json:true})).json for JSON, or (await page("${meta.id}", {grep:"..."})).matches; filter before returning]`,
+          pageHint: `[${scopeLabel} paged as ${meta.ref} (${totalLines} lines, ${meta.chars} chars); in JS: (await page("${meta.id}")).text, ${jsonHint}or (await page("${meta.id}", {grep:"..."})).matches; filter before returning]`,
           compactPageHint: `[${scopeLabel} paged as ${meta.ref}; (await page("${meta.id}")).text]`,
         };
       } catch {

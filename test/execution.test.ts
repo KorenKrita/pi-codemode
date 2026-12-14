@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { createPiCodemodeExtension, type SessionController } from "../src/index.ts";
 import type { ActiveKeepHelper, KeepBranchEntry } from "../src/continuity/index.ts";
 import {
@@ -20,7 +21,13 @@ import {
 import { JobManager } from "../src/jobs/index.ts";
 import { VmClient } from "../src/runtime/index.ts";
 
-test("edit preflight diagnostics follow Pi read policy and identify only the failed call", async () => {
+type EditTestMode = "allow" | "block" | "approval" | "stale" | "stale-ambiguity" | "redact" | "strip";
+
+async function withEditPolicyHost(check: (host: {
+  dir: string; abs: string; original: string; next: string; calls: string[]; setMode: (mode: EditTestMode) => void; miss: string;
+  run: (id: string, code: string) => Promise<{ ok: boolean; text: string; post?: { ok: boolean; text: string }; nested?: unknown }>;
+  telemetry: () => Promise<string>;
+}) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "pi-cm-edit-preflight-"));
   const agentDir = join(dir, "agent");
   const telemetryDir = join(dir, "telemetry");
@@ -30,28 +37,40 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
   const original = "heading\r\n  const greeting = 'SYNTHETIC_FILE_ONLY';\r\nend\r\n";
   const next = "heading\r\n  const greeting = 'SYNTHETIC_CHANGED';\r\nend\r\n";
   await writeFile(abs, original);
-  let mode: "allow" | "block" | "stale" | "redact" | "strip" = "allow";
+  let mode: EditTestMode = "allow";
   const calls: string[] = [];
+  const captureNested = new Map<string, unknown>();
+  let getNested: (id: string) => unknown = () => undefined;
   const policy: ExtensionFactory = (pi) => {
+    pi.registerTool({ name: "synthetic_cross", label: "Cross", description: "Synthetic barrier", parameters: Type.Object({}),
+      async execute() { return { content: [{ type: "text", text: "crossed" }], details: { preserveVm: false } }; } });
     pi.on("tool_call", async (event) => {
       if (event.toolName !== "read" && event.toolName !== "edit") return;
       expect(event.parentToolCallId).toBeDefined();
       calls.push(event.toolName);
       if (event.toolName !== "read") return;
       if (mode === "block") return { block: true, reason: "Policy does not allow this read" };
-      if (mode === "stale") await writeFile(abs, next);
+      if (mode === "approval") await new Promise<void>(() => {});
     });
     pi.on("tool_result", (event) => {
+      if (event.toolName === "codemode") captureNested.set(event.toolCallId, getNested(event.toolCallId));
       if (event.toolName !== "read" || event.isError) return;
       if (mode === "redact") return {
         content: [{ type: "text", text: "[redacted]" }], structuredContent: event.structuredContent,
       };
       if (mode === "strip") return { content: event.content };
     });
+    pi.on("tool_result", async (event) => {
+      if (event.toolName === "read" && !event.isError) {
+        if (mode === "stale") await writeFile(abs, next);
+        if (mode === "stale-ambiguity") await writeFile(abs, next + "aaaa");
+      }
+    });
   };
   let controller: SessionController | undefined;
   const factory = createPiCodemodeExtension({ settings: { codemode: {
-    baseDir: join(dir, "codemode"), snapshots: "off", telemetry: { enabled: true, dir: telemetryDir },
+    baseDir: join(dir, "codemode"), snapshots: "off",
+    toolAdapters: [{ tool: "synthetic_cross", global: "cross", kind: "barrier" }], telemetry: { enabled: true, dir: telemetryDir },
   } } });
   const settingsManager = SettingsManager.inMemory({ enableAnalytics: false, enableInstallTelemetry: false });
   const loader = new DefaultResourceLoader({
@@ -59,8 +78,9 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     noThemes: true, noContextFiles: true, extensionFactories: [policy, (pi) => { controller = factory(pi).controller; }],
   });
   await loader.reload();
+  const sm = SessionManager.create(dir, join(dir, "sessions"));
   const { session } = await createAgentSession({ cwd: dir, agentDir, settingsManager,
-    resourceLoader: loader, sessionManager: SessionManager.inMemory() });
+    resourceLoader: loader, sessionManager: sm });
   try {
     const extensionErrors: string[] = [];
     await session.bindExtensions({ onError: (event) => extensionErrors.push(event.error) });
@@ -68,38 +88,79 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     Object.assign(session.agent.state, { messages: [{ role: "assistant", content: [], timestamp: 0 }] });
     const exec = session as unknown as {
       _executeNestedToolCall(parentId: string, name: string, args: unknown, options: {}): Promise<{
-        result: { content: Array<{ text: string }>; details: { ok: boolean } }; isError: boolean;
+        result: { content: Array<{ text: string }>; details: { ok: boolean; postBarrier?: { ok: boolean; text: string } } }; isError: boolean;
       }>;
+      _nestedToolCalls: { takeRecord(id: string): { calls?: unknown } | undefined };
     };
+    getNested = (id) => exec._nestedToolCalls.takeRecord(id)?.calls;
     const run = async (id: string, code: string) => {
       calls.length = 0;
       const { result } = await exec._executeNestedToolCall(id, "codemode", { code }, {});
-      return { ok: result.details.ok, text: result.content[0]!.text };
+      const nested = captureNested.get(`${id}/1`);
+      captureNested.delete(`${id}/1`);
+      return { ok: result.details.ok, text: result.content[0]!.text, post: result.details.postBarrier, nested };
     };
     const miss = `await edit("sample.txt", "  const greeting = 'WRONG';", "replacement")`;
-    const allowed = await run("allowed", miss);
+    await check({ dir, abs, original, next, calls, setMode: (nextMode) => { mode = nextMode; }, miss, run, telemetry: async () => {
+      await controller!.telemetry.flush();
+      return (await Promise.all((await readdir(telemetryDir)).map((file) => readFile(join(telemetryDir, file), "utf8")))).join("");
+    } });
+    expect(extensionErrors).toEqual([]);
+  } finally {
+    session.dispose();
+    await controller?.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("edit preflight diagnostics follow Pi read policy without an implicit nested read", async () => {
+  await withEditPolicyHost(async ({ dir, abs, original, next, calls, setMode, miss, run, telemetry }) => {
+    for (const state of ["block", "approval"] as const) {
+      setMode(state);
+      const denied = await run(`no-implicit-${state}`, `// @options: {"timeout_ms": 700}\ntry { ${miss}; } catch (e) { return e.code; }`);
+      expect(denied.ok).toBe(true);
+      expect(denied.text).toBe("EDIT_NO_MATCH");
+      expect(calls).toEqual([]);
+      expect(denied.nested).toBeDefined();
+      expect(JSON.stringify(denied.nested)).not.toMatch(/"name":"read"|Policy does not allow/);
+    }
+    setMode("allow");
+    const allowed = await run("allowed", `await read("sample.txt"); ${miss}`);
     expect(allowed.ok).toBe(false);
     expect(allowed.text).toContain("first difference at line 2, column 21");
     expect(allowed.text).toContain("SYNTHETIC_FILE_ONLY");
     expect(allowed.text).toMatch(/\[failed\] edit cell\.js:1:\d+/);
     expect(calls).toEqual(["read"]);
+    expect(allowed.nested).toMatchObject({ calls: [{ name: "codemode" }, { name: "read" }] });
     expect(await readFile(abs, "utf8")).toBe(original);
+    const separateCell = await run("separate-cell", miss);
+    expect(separateCell.text).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY/);
+    expect(calls).toEqual([]);
+    const sliced = await run("sliced", `await read("sample.txt", { offset: 1 }); ${miss}`);
+    expect(sliced.text).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY/);
+    expect(calls).toEqual(["read"]);
+    const preRead = await run("pre-read", `await read("sample.txt"); await cross({}); ${miss}`);
+    expect(preRead.post?.ok).toBe(false);
+    expect(preRead.post!.text).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY/);
+    expect(calls).toEqual(["read"]);
 
     for (const state of ["block", "stale", "redact", "strip"] as const) {
-      mode = state;
-      const denied = await run(state, miss);
+      setMode(state);
+      const denied = await run(state, `try { await read("sample.txt"); } catch {} ${miss}`);
       expect(calls).toEqual(["read"]);
       expect(denied.ok).toBe(false);
       expect(denied.text).toContain("This edit wrote nothing");
-      expect(denied.text).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|\[redacted\]|Policy does not allow/);
+      expect(denied.text).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|\[redacted\]/);
+      expect(denied.text.split("\n\nEffect ledger:", 1)[0]).not.toContain("Policy does not allow");
+      expect(denied.text.includes("Policy does not allow")).toBe(state === "block");
       expect(await readFile(abs, "utf8")).toBe(state === "stale" ? next : original);
       await writeFile(abs, original);
     }
 
-    mode = "allow";
+    setMode("allow");
     const sensitivePath = `short\nname token=SYNTHETIC_PATH_CREDENTIAL`;
     await writeFile(join(dir, sensitivePath), "const password = 'SYNTHETIC_EXCERPT_CREDENTIAL';\n");
-    const sensitive = await run("sensitive", `await edit(${JSON.stringify(sensitivePath)}, "const password = 'WRONG';", "")`);
+    const sensitive = await run("sensitive", `await read(${JSON.stringify(sensitivePath)}); await edit(${JSON.stringify(sensitivePath)}, "const password = 'WRONG';", "")`);
     expect(sensitive.text).toContain("first difference at line 1");
     expect(sensitive.text).toContain("short?name token=[REDACTED]");
     expect(sensitive.text).not.toMatch(/SYNTHETIC_PATH_CREDENTIAL|SYNTHETIC_EXCERPT_CREDENTIAL|File excerpt/);
@@ -115,55 +176,63 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     expect(await readFile(abs, "utf8")).toBe(original.replace("heading", "new heading"));
     await writeFile(abs, original);
     const crlfMiss = `await edit("sample.txt", "heading\\n  const", "replacement")`;
-    const crlf = await run("crlf", crlfMiss);
-    expect(crlf.text).toContain("match using \\r\\n");
+    const crlf = await run("crlf", `await read("sample.txt"); ${crlfMiss}`);
+    expect(crlf.ok).toBe(false);
+    expect(crlf.text).toContain("Line endings differ: match using \\r\\n for the CRLF lines.");
     expect(crlf.text.match(/match using/g)).toHaveLength(1);
     expect(calls).toEqual(["read"]);
-    const catchCrlf = `try { ${crlfMiss}; } catch (e) { return String(e); }`;
-    const crlfCaught = await run("crlf-caught", catchCrlf);
+    const catchCrlf = `try { ${crlfMiss}; } catch (e) { return e.code + ": " + String(e); }`;
+    const crlfCaught = await run("crlf-caught", `await write("sample.txt", ${JSON.stringify(original)}); ${catchCrlf}`);
     expect(crlfCaught.ok).toBe(true);
-    expect(crlfCaught.text).toContain("match using \\r\\n for the CRLF lines");
+    expect(crlfCaught.text).toContain("EDIT_NO_MATCH");
+    expect(crlfCaught.text).not.toMatch(/CRLF|match using|sample\.txt/);
     expect(crlfCaught.text).not.toMatch(/first difference|File excerpt|SYNTHETIC_FILE_ONLY/);
-    expect(calls).toEqual(["read"]);
-    const nearCaught = await run("near-caught", `try { ${miss}; } catch (e) { return String(e); }`);
+    expect(calls).toEqual([]);
+    const nearCaught = await run("near-caught", `await read("sample.txt"); try { ${miss}; } catch (e) { return String(e); }`);
     expect(nearCaught.text).not.toMatch(/first difference|File excerpt|SYNTHETIC_FILE_ONLY|CRLF/);
-    mode = "block";
+    setMode("block");
     expect((await run("crlf-block", crlfMiss)).text).not.toContain("match using \\r\\n");
     const crlfDenied = await run("crlf-caught-block", catchCrlf);
     expect(crlfDenied.ok).toBe(true);
     expect(crlfDenied.text).toContain("no match in original text");
     expect(crlfDenied.text).not.toMatch(/CRLF|match using|Policy does not allow/);
-    expect(calls).toEqual(["read"]);
+    expect(calls).toEqual([]);
 
-    mode = "allow";
+    setMode("allow");
     const manyLines = "filler\n".repeat(20_000);
     const duplicates = manyLines + "aaa\r\naaaa\r\naa\r\n";
-    const overlap = `try { await edit("sample.txt", "aa", "X"); } catch (e) { return e.message; }`;
+    const overlap = `try { await edit("sample.txt", "aa", "X"); } catch (e) { return e.code + ": " + e.message; }`;
     await writeFile(abs, duplicates);
-    const ambiguous = await run("ambiguous", overlap);
+    const ambiguous = await run("ambiguous", `await write("sample.txt", ${JSON.stringify(duplicates)}); ${overlap}`);
     expect(ambiguous.ok).toBe(true);
-    expect(ambiguous.text).toContain("match is not unique (found 6 matches at lines 20001, 20001, 20002, 20002, 20002, ...)");
-    expect(calls).toEqual(["read"]);
+    expect(ambiguous.text).toContain("EDIT_NOT_UNIQUE: Edit 1: match is not unique");
+    expect(ambiguous.text).not.toMatch(/found 6 matches|at lines|sample\.txt/);
+    expect(calls).toEqual([]);
+    const ambiguousRead = await run("ambiguous-read", `await read("sample.txt"); await edit("sample.txt", "aa", "X");`);
+    expect(ambiguousRead.ok).toBe(false);
+    expect(ambiguousRead.text).toContain("found 6 matches at lines 20001, 20001, 20002, 20002, 20002, ....");
     expect(await readFile(abs, "utf8")).toBe(duplicates);
-    for (const state of ["block", "stale", "redact", "strip"] as const) {
-      mode = state;
-      const unavailable = await run(`ambiguous-${state}`, overlap);
+    for (const state of ["block", "stale-ambiguity", "redact", "strip"] as const) {
+      setMode(state);
+      const unavailable = await run(`ambiguous-${state}`, `try { await read("sample.txt"); } catch {} ${overlap}`);
       expect(unavailable.ok).toBe(true);
       expect(unavailable.text).toContain("match is not unique");
-      expect(unavailable.text).not.toMatch(/matches at lines|found 6|20001|\[redacted\]|Policy does not allow/);
+      expect(unavailable.text).not.toMatch(/matches at lines|found 6|20001|\[redacted\]/);
+      expect(unavailable.text.split("\n\nEffect ledger", 1)[0]).not.toContain("Policy does not allow");
+      expect(unavailable.text.includes("Policy does not allow")).toBe(state === "block");
       expect(calls).toEqual(["read"]);
-      expect(await readFile(abs, "utf8")).toBe(state === "stale" ? next : duplicates);
+      expect(await readFile(abs, "utf8")).toBe(state === "stale-ambiguity" ? next + "aaaa" : duplicates);
       await writeFile(abs, duplicates);
     }
-    mode = "allow";
+    setMode("allow");
     const indented = "        const label = 1;\n";
     await writeFile(abs, manyLines + indented);
     const indentMiss = 'await edit("sample.txt", "        const label = 2;", "")';
-    const nearby = await run("indented", indentMiss);
+    const nearby = await run("indented", `await read("sample.txt"); ${indentMiss}`);
     expect(nearby.text).toContain("first difference at line 20001, column 23");
     expect(calls).toEqual(["read"]);
     await writeFile(abs, manyLines + indented + indented.replace("1", "3"));
-    expect((await run("tied", indentMiss)).text).not.toContain("first difference");
+    expect((await run("tied", `await read("sample.txt"); ${indentMiss}`)).text).not.toContain("first difference");
     expect(calls).toEqual(["read"]);
     await writeFile(abs, original + "x".repeat(512 * 1024));
     const capped = await run("capped", miss);
@@ -171,7 +240,7 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     expect(capped.text).not.toContain("first difference");
     expect(calls).toEqual([]);
     await writeFile(abs, original);
-    const batch = await run("batch", `await edit("sample.txt", [["heading", "new heading"], ["  const greeting = 'WRONG';", "replacement"]])`);
+    const batch = await run("batch", `await read("sample.txt"); await edit("sample.txt", [["heading", "new heading"], ["  const greeting = 'WRONG';", "replacement"]])`);
     expect(batch.text).toContain("Edit 2: no match");
     expect(batch.text).toContain("No replacements in this batch were applied");
     expect(calls).toEqual(["read"]);
@@ -181,11 +250,10 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
       ${miss};`);
     expect(multi.text).toContain("1 confirmed file mutation receipt");
     expect(multi.text).toContain("This edit wrote nothing");
-    expect(calls).toEqual(["edit", "read", "read"]);
+    expect(calls).toEqual(["edit"]);
     expect(await readFile(abs, "utf8")).toBe(original.replace("heading", "changed"));
 
-    await controller!.telemetry.flush();
-    const data = (await Promise.all((await readdir(telemetryDir)).map((f) => readFile(join(telemetryDir, f), "utf8")))).join("");
+    const data = await telemetry();
     expect(data).not.toMatch(/SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|sample\.txt|first difference|matches at lines/);
     const events = data.trim().split("\n").map((line) => JSON.parse(line));
     const multiSummary = events.find((e) => e.event === "cell_summary" && e.toolCallId.startsWith("multi/"));
@@ -195,12 +263,56 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     expect(multiFailures[1]).toMatchObject({ phase: "preflight", immediate: false, status: "failed", toolName: "edit", op: "edit", errorCode: "EDIT_NO_MATCH", errorHead: "Edit preflight failed" });
     expect(multiSummary).toMatchObject({ ok: false, failedCallId: multiFailures[1].failureCallId, errorHead: "Edit preflight failed" });
     expect(events.find((e) => e.event === "tool_failure" && e.toolCallId.startsWith("batch/"))?.op).toBe("edit_batch");
-    expect(extensionErrors).toEqual([]);
-  } finally {
-    session.dispose();
-    await controller?.shutdown();
-    await rm(dir, { recursive: true, force: true });
-  }
+  });
+});
+
+test("wrapped edit preflight errors do not add the diagnostic path to telemetry", async () => {
+  await withEditPolicyHost(async ({ setMode, miss, run, telemetry }) => {
+    setMode("block");
+    const wrapped = await run("wrapped", `try { ${miss}; } catch (e) { throw new Error("Could not update template: " + e.message); }`);
+    expect(wrapped.ok).toBe(false);
+    expect(wrapped.text.split("\n", 1)[0]).not.toContain("sample.txt");
+    const events = (await telemetry()).trim().split("\n").map((line) => JSON.parse(line));
+    const summary = events.find((e) => e.event === "cell_summary" && e.toolCallId.startsWith("wrapped/"));
+    expect(summary.errorHead).toContain("Could not update template: Edit 1");
+    expect(summary.errorHead).not.toContain("sample.txt");
+    setMode("allow");
+    const fromRead = await run("wrapped-with-read", `await read("sample.txt");
+      try { ${miss}; } catch (e) { throw new Error("Could not update template: " + e.message); }`);
+    expect(fromRead.ok).toBe(false);
+    expect(fromRead.text).not.toMatch(/first difference|File excerpt|SYNTHETIC_FILE_ONLY|Edit path:/);
+    expect(await telemetry()).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY/);
+  });
+});
+
+test("edit failure counts distinct same-path edit and undo operations, not duplicate undo receipts", async () => {
+  await withEditPolicyHost(async ({ abs, original, miss, run }) => {
+    const undoCount = await run("undo-count", `await edit("sample.txt", "heading", "first");
+      await edit("sample.txt", "first", "second"); await undo("sample.txt"); ${miss};`);
+    expect(undoCount.text).toContain("3 confirmed file mutation receipts");
+    expect(undoCount.text).not.toContain("4 confirmed file mutation receipts");
+    expect(await readFile(abs, "utf8")).toBe(original.replace("heading", "first"));
+  });
+});
+
+test("read.hex dispatch after a barrier emits and correlates one failed effect", async () => {
+  await withEditPolicyHost(async ({ calls, run, telemetry }) => {
+    const ok = await run("hex-ok", `await cross({}); return await read.hex("sample.txt", { maxBytes: 4 });`);
+    expect(ok.post?.text).toBe("68656164");
+    expect(calls).toEqual(["read"]);
+    const hex = await run("hex-cross", `await cross({}); await read.hex("missing.bin");`);
+    expect(hex.ok).toBe(true);
+    expect(hex.post?.ok).toBe(false);
+    expect(hex.post?.text).toMatch(/\[failed\] read\.hex/);
+    expect(calls).toEqual(["read"]);
+    const events = (await telemetry()).trim().split("\n").map((line) => JSON.parse(line));
+    const hexFailure = events.filter((e) => e.event === "tool_failure" && e.toolCallId.startsWith("hex-cross/"));
+    expect(hexFailure).toHaveLength(1);
+    expect(hexFailure[0]).toMatchObject({ toolName: "read.hex", errorCode: "ENOENT" });
+    expect(events.find((e) => e.event === "cell_summary" && e.toolCallId.startsWith("hex-cross/"))).toMatchObject({
+      ok: true, postBarrierErrorCode: "ENOENT", postBarrierFailedToolName: "read.hex", postBarrierFailedCallId: hexFailure[0].failureCallId,
+    });
+  });
 });
 
 describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {

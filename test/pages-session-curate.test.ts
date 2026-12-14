@@ -715,7 +715,7 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
           onTerminalControl: async () => ({ text: "ok" }),
         });
         const out = await runner.run({
-          source: `// @options: {"max_output_tokens": 250}\nreturn Array.from({ length: 600 }, (_, i) => "row-" + i + "-" + "z".repeat(40)).join("\\n");`,
+          source: `// @options: {"max_output_tokens": 250}\nreturn "[" + Array.from({ length: 600 }, (_, i) => JSON.stringify("row-" + i + "-" + "z".repeat(40))).join(",\\n") + "]";`,
           toolCallId: "tc-hint-1",
           assistantEntryId: "a-hint-1",
         });

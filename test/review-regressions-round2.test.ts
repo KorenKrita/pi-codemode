@@ -1309,8 +1309,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "const p2 = await find.paths({ path: 'src', glob: '*.ts' });",
           // 2. edit CRLF hint & edit/modify metadata
           "await write('mix.txt', '\\uFEFFline1\\r\\nline2\\n');",
-          "let crlfErr = '';",
-          "try { await edit('mix.txt', 'line1\\nline2', 'x'); } catch (e) { crlfErr = String(e); }",
+          "let crlfErr = '', crlfErrCode = null;",
+          "try { await edit('mix.txt', 'line1\\nline2', 'x'); } catch (e) { crlfErr = String(e); crlfErrCode = e.code; }",
           "const editMeta = await edit('mix.txt', 'line1\\r\\nline2', 'LINE1\\r\\nline2');",
           "const modMeta = await modify('mix.txt', (t) => t.replace('line2', 'LINE2'));",
           // 3. kill().killed & jobs() non-enum status
@@ -1328,7 +1328,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "return {",
           "  p1,",
           "  p2,",
-          "  crlfErrHasHint: crlfErr.includes('CRLF'),",
+          "  crlfErrCode,",
+          "  crlfErrHasHint: crlfErr.includes('CRLF') || crlfErr.includes('match using') || crlfErr.includes('mix.txt'),",
           "  editMeta: { replacedCount: editMeta.replacedCount, hasBom: editMeta.hasBom, lineEndings: editMeta.lineEndings },",
           "  modMeta: { hasBom: modMeta.hasBom, lineEndings: modMeta.lineEndings },",
           "  killFlag: killRes.killed,",
@@ -1348,7 +1349,8 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       expect(res1.cellExec?.value).toEqual({
         p1: ["src/a.ts", "src/b.ts"],
         p2: ["src/a.ts", "src/b.ts"],
-        crlfErrHasHint: true,
+        crlfErrCode: "EDIT_NO_MATCH",
+        crlfErrHasHint: false,
         editMeta: { replacedCount: 1, hasBom: true, lineEndings: "mixed" },
         modMeta: { hasBom: true, lineEndings: "mixed" },
         killFlag: true,
@@ -1361,6 +1363,13 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         helpCleanExternal: true,
         nameOnlyExcludesInterrupt: true,
       });
+      const crlfFailure = await runner.run({
+        toolCallId: "tc-v4-crlf", assistantEntryId: "a-v4-crlf",
+        source: "await read('mix.txt'); await edit('mix.txt', 'LINE1\\nLINE2', 'x');",
+      });
+      expect(crlfFailure.ok).toBe(false);
+      expect(crlfFailure.cellExec?.errorCode).toBe("EDIT_NO_MATCH");
+      expect(crlfFailure.text).toContain("Line endings differ: match using \\r\\n for the CRLF lines.");
       expect(seenFindArgs).toEqual([
         { path: "src/**/*.ts", pattern: "" },
         { path: "src/**/*.ts", pattern: "" },
@@ -1623,13 +1632,14 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
           "let rawErr = '';",
           "try { $.raw('echo hi').text(); } catch (e) { rawErr = String(e.message || e); }",
           "await write('v11-dup.txt', 'dup\\nmid\\ndup\\n');",
-          "let dupErr = '';",
-          "try { await edit('v11-dup.txt', 'dup', 'X'); } catch (e) { dupErr = String(e.message || e); }",
+          "let dupErr = '', dupErrCode = null;",
+          "try { await edit('v11-dup.txt', 'dup', 'X'); } catch (e) { dupErr = String(e.message || e); dupErrCode = e.code; }",
           "return {",
           "  readDocWarnsGlobal: readDoc.includes('prefer global read(') && readDoc.includes('help(\"files\")'),",
           "  compactKeys: compactHits[0] ? Object.keys(compactHits[0]).sort() : [],",
           "  rawErrHelpful: rawErr.includes('interpolation token'),",
-          "  dupErrHasLines: dupErr.includes('found 2 matches at lines 1, 3'),",
+          "  dupErrCode,",
+          "  dupErrHasLines: dupErr.includes('found 2 matches') || dupErr.includes('at lines') || dupErr.includes('v11-dup.txt'),",
           "};",
         ].join("\n"),
       });
@@ -1639,9 +1649,17 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
         readDocWarnsGlobal: true,
         compactKeys: ["call", "params"],
         rawErrHelpful: true,
-        dupErrHasLines: true,
+        dupErrCode: "EDIT_NOT_UNIQUE",
+        dupErrHasLines: false,
       });
 
+      const dupFailure = await runner.run({
+        toolCallId: "tc-v11-dup", assistantEntryId: "a-v11-dup",
+        source: "await read('v11-dup.txt'); await edit('v11-dup.txt', 'dup', 'X');",
+      });
+      expect(dupFailure.ok).toBe(false);
+      expect(dupFailure.cellExec?.errorCode).toBe("EDIT_NOT_UNIQUE");
+      expect(dupFailure.text).toContain("found 2 matches at lines 1, 3.");
       // 14. Round 9 V12 polish: describeTool.schema includes copy-ready call, describeTool("read") expands opts inline,
       // compactFirstSentence skips "e.g." abbreviations
       const v12Check = await runner.run({

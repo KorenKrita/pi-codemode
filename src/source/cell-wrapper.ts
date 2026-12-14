@@ -93,7 +93,11 @@ export interface WrapCellOptions {
   /** Additional global names (e.g. dynamic adapter globals/namespaces) that must stay lexical if shadowed. */
   protectedGlobalNames?: ReadonlySet<string>;
   /** Host-verified live acm.graft adapter and lazy keep inventory for unknown targets. */
-  acmGraft?: { positionalArgs: readonly string[]; getPossibleKeptNames: () => ReadonlySet<string> | undefined };
+  acmGraft?: {
+    positionalArgs: readonly string[];
+    getPossibleKeptNames: () => ReadonlySet<string> | undefined;
+    terminalToolNames?: readonly string[];
+  };
   // Kept helpers are imported into cell scope like other bindings; direct keep(name, fn) literals stay verbatim.
 }
 
@@ -587,6 +591,7 @@ export function wrapCellSource(
   let graftStmtStart = 0;
   let graftTerminalAt = Infinity;
   let graftUncertainAt = Infinity;
+  const graftTerminalMembers = new WeakSet<AcornNode>();
   const markTopWrite = (pat: AcornNode | null | undefined, writeShadowStack: Set<string>[]): void => {
     const ids: AcornNode[] = [];
     collectPatternIdentifiers(pat, ids);
@@ -612,6 +617,18 @@ export function wrapCellSource(
     parent?: AcornNode,
   ): void => {
     if (!node || typeof node !== "object") return;
+    if (opts.acmGraft?.terminalToolNames && !inFunction && node.type === "MemberExpression" &&
+        !node.computed && !node.optional && parent?.type === "CallExpression" && parent.callee === node && !parent.optional) {
+      const obj = node.object as AcornNode;
+      const prop = node.property as AcornNode;
+      if (obj.type === "Identifier" && obj.name === "tools" && prop.type === "Identifier" &&
+          opts.acmGraft.terminalToolNames.includes(String(prop.name)) &&
+          !topScopeDecls.has("tools") && !writeShadowStack.some((scope) => scope.has("tools"))) {
+        // Arguments evaluate before this direct call transfers control.
+        graftTerminalAt = Math.min(graftTerminalAt, parent.end);
+        graftTerminalMembers.add(node);
+      }
+    }
     if (opts.acmGraft && node.type === "Identifier") {
       const name = String(node.name);
       if (name === "acm" && !(parent?.type === "MemberExpression" && parent.object === node &&
@@ -636,7 +653,7 @@ export function wrapCellSource(
           } else if (!memberName && !objectKey) {
             ambiguousGraft = true;
           }
-        } else if (!objectKey && (!memberName || (parent.object as AcornNode).name === "tools")) {
+        } else if (!objectKey && (!memberName || ((parent.object as AcornNode).name === "tools" && !graftTerminalMembers.has(parent)))) {
           // Direct call arguments evaluate before control transfers. For an indirect or
           // possibly shadowed control, stop at the statement. keep.save() is covered above.
           const terminalAt = parent?.type === "CallExpression" && parent.callee === node &&

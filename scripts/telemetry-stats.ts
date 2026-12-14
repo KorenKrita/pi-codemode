@@ -134,7 +134,8 @@ if (postBarrierCells.length > 0) {
       errorKind: c.postBarrierErrorKind, errorCode: c.postBarrierErrorCode, failedToolName: c.postBarrierFailedToolName,
     }))));
   }
-}const allLint = cells.flatMap((c) => (Array.isArray(c.lintWarnings) ? c.lintWarnings : []));
+}
+const allLint = cells.flatMap((c) => (Array.isArray(c.lintWarnings) ? c.lintWarnings : []));
 if (allLint.length > 0) {
   console.log("    Top lint warnings:", topCounts(allLint, 5));
 }
@@ -160,53 +161,86 @@ if (norms.length > 0) {
   console.log("    Top tools:", topCounts(norms.map((n) => `${n.toolName}(${n.rawKind})`)));
 }
 
-const cellsByCall = new Map<string, Map<string | undefined, Record<string, any>[]>>();
 const readId = (value: unknown) => typeof value === "string" && value ? value : undefined;
-for (const c of cells) {
-  const callId = readId(c.toolCallId);
-  if (!callId) continue;
-  const bySession = cellsByCall.get(callId) ?? new Map();
-  const sessionId = readId(c.sessionId);
-  const summaries = bySession.get(sessionId) ?? [];
-  summaries.push(c);
-  bySession.set(sessionId, summaries);
-  cellsByCall.set(callId, bySession);
+function indexEvents(rows: Array<Record<string, any>>, keyOf: (row: Record<string, any>) => string | undefined) {
+  const index = new Map<string, Array<Record<string, any>>>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    if (!key) continue;
+    const group = index.get(key);
+    if (group) group.push(row);
+    else index.set(key, [row]);
+  }
+  return index;
+}
+const callIdOf = (row: Record<string, any>) => readId(row.toolCallId);
+const cellsByCall = indexEvents(cells, callIdOf);
+const cellsByExecution = indexEvents(cells, (c) => readId(c.executionId));
+const legacyFailuresByCall = indexEvents(toolFails.filter((f) => !readId(f.executionId)), callIdOf);
+const compatibleScope = (a: Record<string, any>, b: Record<string, any>) => ["sessionId", "procId"].every((key) => {
+  const x = readId(a[key]);
+  const y = readId(b[key]);
+  return !x || !y || x === y;
+});
+const escapes = (c: Record<string, any>, f: Record<string, any>) => {
+  const failureId = readId(f.failureCallId);
+  return failureId
+    ? (c.ok === false && c.failedCallId === failureId) || (c.postBarrierOk === false && c.postBarrierFailedCallId === failureId)
+    : c.ok === false && (!c.failedToolName || c.failedToolName === f.toolName) && (!c.errorCode || c.errorCode === f.errorCode);
+};
+
+function cellForFailure(f: Record<string, any>): Record<string, any> | undefined {
+  const executionId = readId(f.executionId);
+  const callId = callIdOf(f);
+  const failureId = readId(f.failureCallId);
+  if (executionId) {
+    const exact = cellsByExecution.get(executionId);
+    const cell = exact?.length === 1 ? exact[0] : undefined;
+    return failureId && cell && callId === callIdOf(cell) && compatibleScope(f, cell) ? cell : undefined;
+  }
+  if (!callId || (f.phase === "preflight" && (!readId(f.sessionId) || !failureId))) return undefined;
+  const candidates = cellsByCall.get(callId)?.filter((c) => compatibleScope(f, c) &&
+    (f.phase !== "preflight" || c.sessionId === f.sessionId));
+  if (candidates?.length !== 1) return undefined;
+  const cell = candidates[0]!;
+  if (readId(cell.executionId) || cell.skippedByLatch) return undefined;
+  // A retained summary can also be ambiguous when the same legacy failure ID
+  // appears in multiple rows (e.g. at a report window edge).
+  const ambiguous = legacyFailuresByCall.get(callId)?.some((other) => other !== f &&
+    compatibleScope(f, other) && compatibleScope(cell, other) &&
+    (failureId ? failureId === readId(other.failureCallId) :
+      (escapes(cell, f) && escapes(cell, other)) ||
+      (!readId(other.failureCallId) && f.toolName === other.toolName && f.errorCode === other.errorCode)));
+  return ambiguous ? undefined : cell;
 }
 
 const uncaughtToolFails: Array<Record<string, any>> = [];
 const caughtToolFails: Array<Record<string, any>> = [];
 const escapedPreflight: Array<Record<string, any>> = [];
 const caughtPreflight: Array<Record<string, any>> = [];
+let unlinkedToolFails = 0;
 let unlinkedPreflight = 0;
 let probingReadEnoent = 0;
 for (const f of toolFails) {
-  const sessionId = readId(f.sessionId);
-  const bySession = cellsByCall.get(f.toolCallId);
-  const failureId = readId(f.failureCallId);
-  const preflight = f.phase === "preflight";
-  // For old logs only, match a missing session ID without crossing known sessions
-  // or choosing between ambiguous candidates from multiple sessions.
-  const summaries = preflight
-    ? (sessionId && failureId ? bySession?.get(sessionId) : undefined)
-    : (bySession?.get(sessionId) ?? (sessionId ? bySession?.get(undefined) : bySession?.size === 1 ? bySession.values().next().value : undefined));
-  const escaped = summaries?.some((c) => failureId
-    ? (c.ok === false && c.failedCallId === failureId) || (c.postBarrierOk === false && c.postBarrierFailedCallId === failureId)
-    : c.ok === false && (!c.failedToolName || c.failedToolName === f.toolName) && (!c.errorCode || c.errorCode === f.errorCode));
-  if (preflight) {
+  const cell = cellForFailure(f);
+  const escaped = cell !== undefined && escapes(cell, f);
+  if (f.phase === "preflight") {
     if (escaped) escapedPreflight.push(f);
-    else if (summaries) caughtPreflight.push(f);
+    else if (cell) caughtPreflight.push(f);
     else unlinkedPreflight += 1;
   } else if (escaped) {
     uncaughtToolFails.push(f);
-  } else {
+  } else if (cell) {
     caughtToolFails.push(f);
     if (f.toolName === "read" && f.errorCode === "ENOENT") probingReadEnoent += 1;
+  } else {
+    unlinkedToolFails += 1;
   }
 }
 const formatToolFailKey = (f: Record<string, any>) =>
   `${f.toolName}${f.errorCode ? `:${f.errorCode}` : ""}${f.immediate ? "[imm]" : ""}`;
 console.log(
-  `\n[4] Nested tool_failure events: ${uncaughtToolFails.length + caughtToolFails.length} total | ${uncaughtToolFails.length} uncaught | ${caughtToolFails.length} caught (incl. ${probingReadEnoent} probing read:ENOENT)`,
+  `\n[4] Nested tool_failure events: ${uncaughtToolFails.length + caughtToolFails.length + unlinkedToolFails} total | ${uncaughtToolFails.length} uncaught | ${caughtToolFails.length} caught (incl. ${probingReadEnoent} probing read:ENOENT)${unlinkedToolFails ? ` | ${unlinkedToolFails} unlinked` : ""}`,
 );
 if (uncaughtToolFails.length > 0) {
   console.log("    Top uncaught failures:", topCounts(uncaughtToolFails.map(formatToolFailKey)));
@@ -281,9 +315,14 @@ if (timings.length > 0) {
   const receipts = timings.filter((e) => e.boundary === "pi_receipt");
   const completed = controllers.filter((e) => e.outcome !== "skipped");
   console.log(`    Controller calls: ${completed.length} entered | ${controllers.length - completed.length} skipped by latch`);
+  const timingPairKey = (row: Record<string, any>) => {
+    const ids = [row.sessionId, row.procId, row.toolCallId].map(readId);
+    return ids.every(Boolean) ? JSON.stringify(ids) : undefined;
+  };
+  const receiptsByPair = indexEvents(receipts, timingPairKey);
   const cellForReceipt = (receipt: Record<string, any>) => {
-    const candidates = cellsByCall.get(receipt.toolCallId)?.get(readId(receipt.sessionId))
-      ?.filter((c) => c.procId === receipt.procId);
+    const candidates = cellsByCall.get(receipt.toolCallId)
+      ?.filter((c) => readId(c.sessionId) === readId(receipt.sessionId) && c.procId === receipt.procId);
     return candidates?.length === 1 ? candidates[0] : undefined;
   };
   const receiptWall: number[] = [];
@@ -295,7 +334,8 @@ if (timings.length > 0) {
     receiptWall.push(receipt.piExecuteMs);
     // Compare matched per-call values, not unrelated percentiles. A rounded or
     // incomplete sample that cannot establish the gap does not contribute.
-    if (cell && isMeasurement(cell.elapsedMs) && receipt.piExecuteMs >= cell.elapsedMs) {
+    const key = timingPairKey(receipt);
+    if (key && receiptsByPair.get(key)?.length === 1 && cell && isMeasurement(cell.elapsedMs) && receipt.piExecuteMs >= cell.elapsedMs) {
       outsideRunner.push(receipt.piExecuteMs - cell.elapsedMs);
     }
   }
