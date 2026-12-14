@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { createPiCodemodeExtension, type SessionController } from "../src/index.ts";
 import type { ActiveKeepHelper, KeepBranchEntry } from "../src/continuity/index.ts";
 import {
   AssistantBatchLatch,
@@ -17,6 +19,149 @@ import {
 } from "../src/files/index.ts";
 import { JobManager } from "../src/jobs/index.ts";
 import { VmClient } from "../src/runtime/index.ts";
+
+test("edit preflight diagnostics follow Pi read policy and identify only the failed call", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-cm-edit-preflight-"));
+  const agentDir = join(dir, "agent");
+  const telemetryDir = join(dir, "telemetry");
+  await mkdir(agentDir);
+  const path = "sample.txt";
+  const abs = join(dir, path);
+  const original = "heading\r\n  const greeting = 'SYNTHETIC_FILE_ONLY';\r\nend\r\n";
+  const next = "heading\r\n  const greeting = 'SYNTHETIC_CHANGED';\r\nend\r\n";
+  await writeFile(abs, original);
+  let mode: "allow" | "block" | "stale" | "redact" | "strip" = "allow";
+  const calls: string[] = [];
+  const policy: ExtensionFactory = (pi) => {
+    pi.on("tool_call", async (event) => {
+      if (event.toolName !== "read" && event.toolName !== "edit") return;
+      expect(event.parentToolCallId).toBeDefined();
+      calls.push(event.toolName);
+      if (event.toolName !== "read") return;
+      if (mode === "block") return { block: true, reason: "Policy does not allow this read" };
+      if (mode === "stale") await writeFile(abs, next);
+    });
+    pi.on("tool_result", (event) => {
+      if (event.toolName !== "read" || event.isError) return;
+      if (mode === "redact") return {
+        content: [{ type: "text", text: "[redacted]" }], structuredContent: event.structuredContent,
+      };
+      if (mode === "strip") return { content: event.content };
+    });
+  };
+  let controller: SessionController | undefined;
+  const factory = createPiCodemodeExtension({ settings: { codemode: {
+    baseDir: join(dir, "codemode"), snapshots: "off", telemetry: { enabled: true, dir: telemetryDir },
+  } } });
+  const settingsManager = SettingsManager.inMemory({ enableAnalytics: false, enableInstallTelemetry: false });
+  const loader = new DefaultResourceLoader({
+    cwd: dir, agentDir, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true,
+    noThemes: true, noContextFiles: true, extensionFactories: [policy, (pi) => { controller = factory(pi).controller; }],
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({ cwd: dir, agentDir, settingsManager,
+    resourceLoader: loader, sessionManager: SessionManager.inMemory() });
+  try {
+    const extensionErrors: string[] = [];
+    await session.bindExtensions({ onError: (event) => extensionErrors.push(event.error) });
+    // Invoke Pi's real nested pipeline directly with an inert assistant message; no provider calls.
+    Object.assign(session.agent.state, { messages: [{ role: "assistant", content: [], timestamp: 0 }] });
+    const exec = session as unknown as {
+      _executeNestedToolCall(parentId: string, name: string, args: unknown, options: {}): Promise<{
+        result: { content: Array<{ text: string }>; details: { ok: boolean } }; isError: boolean;
+      }>;
+    };
+    const run = async (id: string, code: string) => {
+      calls.length = 0;
+      const { result } = await exec._executeNestedToolCall(id, "codemode", { code }, {});
+      return { ok: result.details.ok, text: result.content[0]!.text };
+    };
+    const miss = `await edit("sample.txt", "  const greeting = 'WRONG';", "replacement")`;
+    const allowed = await run("allowed", miss);
+    expect(allowed.ok).toBe(false);
+    expect(allowed.text).toContain("first difference at line 2, column 21");
+    expect(allowed.text).toContain("SYNTHETIC_FILE_ONLY");
+    expect(allowed.text).toMatch(/\[failed\] edit cell\.js:1:\d+/);
+    expect(calls).toEqual(["read"]);
+    expect(await readFile(abs, "utf8")).toBe(original);
+
+    for (const state of ["block", "stale", "redact", "strip"] as const) {
+      mode = state;
+      const denied = await run(state, miss);
+      expect(calls).toEqual(["read"]);
+      expect(denied.ok).toBe(false);
+      expect(denied.text).toContain("This edit wrote nothing");
+      expect(denied.text).not.toMatch(/first difference|SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|\[redacted\]|Policy does not allow/);
+      expect(await readFile(abs, "utf8")).toBe(state === "stale" ? next : original);
+      await writeFile(abs, original);
+    }
+
+    mode = "allow";
+    const sensitivePath = `short\nname token=SYNTHETIC_PATH_CREDENTIAL`;
+    await writeFile(join(dir, sensitivePath), "const password = 'SYNTHETIC_EXCERPT_CREDENTIAL';\n");
+    const sensitive = await run("sensitive", `await edit(${JSON.stringify(sensitivePath)}, "const password = 'WRONG';", "")`);
+    expect(sensitive.text).toContain("first difference at line 1");
+    expect(sensitive.text).toContain("short?name token=[REDACTED]");
+    expect(sensitive.text).not.toMatch(/SYNTHETIC_PATH_CREDENTIAL|SYNTHETIC_EXCERPT_CREDENTIAL|File excerpt/);
+    expect(calls).toEqual(["read"]);
+    const longPath = "a".repeat(240);
+    await writeFile(join(dir, longPath), original);
+    const long = await run("long", `await edit(${JSON.stringify(longPath)}, "no match here", "")`);
+    expect(long.text).not.toContain("a".repeat(101));
+    expect(long.text).toContain("...");
+    const unique = await run("unique", `await edit("sample.txt", "heading", "new heading")`);
+    expect(unique.ok).toBe(true);
+    expect(calls).toEqual(["edit"]);
+    expect(await readFile(abs, "utf8")).toBe(original.replace("heading", "new heading"));
+    await writeFile(abs, original);
+    const crlf = await run("crlf", `await edit("sample.txt", "heading\\n  const", "replacement")`);
+    expect(crlf.text).toContain("match using \\r\\n");
+    expect(calls).toEqual(["read"]);
+    mode = "block";
+    expect((await run("crlf-block", `await edit("sample.txt", "heading\\n  const", "replacement")`)).text).not.toContain("match using \\r\\n");
+
+    mode = "allow";
+    const ambiguous = await run("ambiguous", 'await edit("sample.txt", " ", "")');
+    expect(ambiguous.text).toContain("match is not unique");
+    expect(ambiguous.text).not.toContain("matches at lines");
+    expect(calls).toEqual([]);
+    await writeFile(abs, original + "x".repeat(32 * 1024));
+    const capped = await run("capped", miss);
+    expect(capped.text).toContain("This edit wrote nothing");
+    expect(capped.text).not.toContain("first difference");
+    expect(calls).toEqual([]);
+    await writeFile(abs, original);
+    const batch = await run("batch", `await edit("sample.txt", [["heading", "new heading"], ["  const greeting = 'WRONG';", "replacement"]])`);
+    expect(batch.text).toContain("Edit 2: no match");
+    expect(batch.text).toContain("No replacements in this batch were applied");
+    expect(calls).toEqual(["read"]);
+    expect(await readFile(abs, "utf8")).toBe(original);
+    const multi = await run("multi", `await edit("sample.txt", "heading", "changed");
+      try { ${miss}; } catch (e) { if (e.code !== "EDIT_NO_MATCH" || e.toolName !== "edit") throw e; }
+      ${miss};`);
+    expect(multi.text).toContain("1 confirmed file mutation receipt");
+    expect(multi.text).toContain("This edit wrote nothing");
+    expect(calls).toEqual(["edit", "read", "read"]);
+    expect(await readFile(abs, "utf8")).toBe(original.replace("heading", "changed"));
+
+    await controller!.telemetry.flush();
+    const data = (await Promise.all((await readdir(telemetryDir)).map((f) => readFile(join(telemetryDir, f), "utf8")))).join("");
+    expect(data).not.toMatch(/SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|sample\.txt|first difference/);
+    const events = data.trim().split("\n").map((line) => JSON.parse(line));
+    const multiSummary = events.find((e) => e.event === "cell_summary" && e.toolCallId.startsWith("multi/"));
+    const multiFailures = events.filter((e) => e.event === "tool_failure" && e.toolCallId.startsWith("multi/"));
+    expect(multiFailures).toHaveLength(2);
+    expect(multiFailures[0].failureCallId).not.toBe(multiFailures[1].failureCallId);
+    expect(multiFailures[1]).toMatchObject({ phase: "preflight", immediate: false, status: "failed", toolName: "edit", op: "edit", errorCode: "EDIT_NO_MATCH", errorHead: "Edit preflight failed" });
+    expect(multiSummary).toMatchObject({ ok: false, failedCallId: multiFailures[1].failureCallId, errorHead: "Edit preflight failed" });
+    expect(events.find((e) => e.event === "tool_failure" && e.toolCallId.startsWith("batch/"))?.op).toBe("edit_batch");
+    expect(extensionErrors).toEqual([]);
+  } finally {
+    session.dispose();
+    await controller?.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
   test("wires read/edit/modify/undoToken zero-leak, terminal ask latch, and keep() on real VmClient", async () => {

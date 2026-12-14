@@ -302,6 +302,51 @@ function pushRecentBounded(list: string[], item: string, max: number): void {
 
 type BarrierSegment = "pre" | "post";
 
+const EDIT_PREFLIGHT_ERROR_HEAD = "Edit preflight failed";
+const MAX_EDIT_DIAGNOSTIC_BYTES = 32 * 1024;
+
+// Call only with unchanged raw text returned by the authorized read, never with the local preflight bytes.
+function describeEditNearMatch(content: string, oldText: string): string | undefined {
+  if (content.includes("\r\n") && !oldText.includes("\r\n") && content.replaceAll("\r\n", "\n").includes(oldText)) {
+    return "Line endings differ: match using \\r\\n for the CRLF lines.";
+  }
+  const anchor = oldText.slice(0, 8);
+  if (anchor.trim().length < 4) return undefined;
+  let best = -1, bestPrefix = 0, tied = false;
+  let start = content.indexOf(anchor);
+  for (let candidates = 0; start !== -1; candidates++) {
+    if (candidates === 64) return undefined;
+    let prefix = anchor.length;
+    while (prefix < oldText.length && content[start + prefix] === oldText[prefix]) prefix++;
+    if (prefix > bestPrefix) {
+      bestPrefix = prefix;
+      best = start;
+      tied = false;
+    } else if (prefix === bestPrefix) {
+      tied = true;
+    }
+    start = content.indexOf(anchor, start + 1);
+  }
+  if (best < 0 || tied || bestPrefix === oldText.length) return undefined;
+  const mismatch = best + bestPrefix;
+  // Use the same LF-based counting as read(); don't print more than a small fragment on one line.
+  const line = content.slice(0, mismatch).split("\n");
+  const column = line.at(-1)!.length + 1;
+  const lineStart = mismatch - column + 1;
+  const newline = content.indexOf("\n", mismatch);
+  const lineEnd = newline === -1 ? content.length : newline;
+  let hint = `Closest exact prefix: first difference at line ${line.length}, column ${column}. Inspect that location before correcting this edit.`;
+  if (lineEnd - lineStart <= 160) {
+    const rawLine = content.slice(lineStart, lineEnd).replace(/\r$/, "");
+    if (/^[\x20-\x7e]+$/.test(rawLine) && !/[<>`]/.test(rawLine) && redactLedgerDetail(rawLine) === rawLine) {
+      const pos = Math.max(0, column - 5);
+      const excerpt = rawLine.slice(pos, pos + 28);
+      if (excerpt.trim()) hint += ` File excerpt: ${JSON.stringify(excerpt)}.`;
+    }
+  }
+  return hint;
+}
+
 interface PreparedModify {
   filePath: string;
   preBytes: Buffer;
@@ -382,6 +427,7 @@ export class CellRunner {
     // BarrierSegment declared at module scope
     const ledger = new EffectLedger();
     const ledgerSegmentById = new Map<string, BarrierSegment>();
+    const editPreflightFailures = new Map<string, { seg: BarrierSegment; hint?: string }>();
     const truncationContinuations = new Map<string, TruncationContinuationIdentity>();
     const recordTruncationContinuation = (
       id: string,
@@ -2372,11 +2418,55 @@ export class CellRunner {
           }
           let nextContent: string;
           try {
-            nextContent = applyEdits(original!, edits);
+            nextContent = applyEdits(original, edits, { includeMatchDetails: false });
           } catch (err) {
-            const eff = startLedgerInSeg({ toolName: "edit", op }, initiatedSeg);
-            ledger.finish(eff, { status: "failed", detail: err instanceof Error ? err.message : String(err) });
-            throw err;
+            const { code, editIndex } = err as Error & { code?: string; editIndex?: number };
+            const pathLabel = filePath.length > 512 ? "[long path omitted]" :
+              JSON.stringify(redactLedgerDetail(filePath.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "?"), 100));
+            const noWrite = op === "edit_batch" ? "No replacements in this batch were applied." : "This edit wrote nothing.";
+            const detail = `${(err as Error).message} for ${pathLabel}. ${noWrite}`;
+            const id = startLedgerInSeg({ toolName: "edit", op, ...(callLoc ? { location: callLoc } : {}) }, initiatedSeg);
+            const entry = ledger.finish(id, { status: "failed", detail });
+            const failure: { seg: BarrierSegment; hint?: string } = { seg: initiatedSeg };
+            editPreflightFailures.set(id, failure);
+            emitTel({
+              event: "tool_failure", phase: "preflight", failureCallId: id, toolName: "edit", op,
+              immediate: false, status: "failed", errorCode: code, errorHead: EDIT_PREFLIGHT_ERROR_HEAD,
+              elapsedMs: entry?.elapsedMs ?? 0,
+            });
+            const previousWrites = verifiedWrites.filter((w) => w.seg === initiatedSeg).length;
+            const previous = previousWrites > 0
+              ? ` ${previousWrites} confirmed file mutation ${previousWrites === 1 ? "receipt" : "receipts"} from earlier calls; inspect those effects instead of replaying the cell.`
+              : "";
+            const oldText = editIndex !== undefined ? edits[editIndex - 1]?.[0] : undefined;
+            if (code === "EDIT_NO_MATCH" && oldText && oldText.length <= 4096 && pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES) {
+              const readSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
+              try {
+                if (!readSignal.aborted && admission.isOpen && currentSegment() === initiatedSeg &&
+                    this.deps.nestedTools.isOwnFileOverrideActive("read") && this.deps.nestedTools.getValidationHooks("read").exists) {
+                  // Use Pi's nested read including both policy hooks, without associating a separate
+                  // CellRunner effect with this diagnostic (or recording hook text/facts/truncation).
+                  const outcome = await this.deps.nestedTools.executeTool("read", { path: filePath }, readSignal);
+                  const raw = outcome.structuredContent;
+                  const meta = outcome.details;
+                  if (!readSignal.aborted && admission.isOpen && currentSegment() === initiatedSeg &&
+                      !outcome.isError && !outcome.immediate && !outcome.images?.length &&
+                      raw && Object.keys(raw).length === 3 && raw.hash === pre.hash && raw.content === original &&
+                      outcome.text === raw.content && typeof raw.lineCount === "number" &&
+                      meta && Object.keys(meta).length === 3 && meta.path === filePath && meta.hash === raw.hash && meta.lineCount === raw.lineCount) {
+                    failure.hint = describeEditNearMatch(raw.content, oldText);
+                  }
+                }
+              } catch {
+                // A failed, blocked or transformed diagnostic read must not replace the edit error.
+              }
+            }
+            const guidance = code === "EDIT_NO_MATCH"
+              ? " Use an authorized read to copy the exact old text; check whitespace and line endings before building a corrected edit."
+              : code === "EDIT_NOT_UNIQUE" ? " Use a larger exact old-text block to identify one replacement." : "";
+            const failureErr = taggedError(`${detail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
+            Object.defineProperty(failureErr, "__cmFailureCallId", { value: id, enumerable: false, configurable: true });
+            throw failureErr;
           }
           const outcome = await runNestedToolAtCall(
             "edit",
@@ -4213,6 +4303,11 @@ export class CellRunner {
         ? `Note: cell-local variables shadowing built-in globals were not persisted: ${cellExec.shadowedHostGlobals.join(", ")}`
         : null;
 
+    const escapedEditPreflight = cellExec.errorFailureCallId ? editPreflightFailures.get(cellExec.errorFailureCallId) : undefined;
+    // Keep authorized file excerpts out of the guest error/ledger/telemetry and off the departed branch.
+    const editPreflightHint = (seg: BarrierSegment): string =>
+      escapedEditPreflight?.seg === seg && escapedEditPreflight.hint ? `\n\n${escapedEditPreflight.hint}` : "";
+
     const recordCellSummary = (opts: {
       ok: boolean;
       text: string;
@@ -4224,7 +4319,7 @@ export class CellRunner {
       postBarrier?: BarrierPostResult;
     }) => {
       const head = !opts.ok
-        ? (opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
+        ? (escapedEditPreflight ? EDIT_PREFLIGHT_ERROR_HEAD : opts.errorHead ?? (cellExec.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim()
         : "";
       const effectiveErrorCode = !opts.ok ? cellExec.errorCode : undefined;
       const effectiveFailedToolName = !opts.ok ? cellExec.errorToolName : undefined;
@@ -4570,7 +4665,7 @@ export class CellRunner {
         }
         const rawErrMsg = cellExec.error ?? "unknown error";
         const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(rawErrMsg);
-        const sourceSnippet = lineMatch
+        const sourceSnippet = lineMatch && !escapedEditPreflight
           ? formatSourceSnippet(
               Number(lineMatch[1]),
               lineMatch[2] ? Number(lineMatch[2]) : undefined,
@@ -4589,7 +4684,7 @@ export class CellRunner {
         const logPathNote = matchedBashLog
           ? `\n${matchedBashLog.wrapped ? "Rolled tail output log" : "Full output log"}: ${matchedBashLog.path}`
           : "";
-        postSections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}`);
+        postSections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${editPreflightHint("post")}`);
         if (!b.preserveVm && barrierBackupArmed && cellExec.errorKind === "runtime" && !cellExec.errorToolName) {
           // QuickJS uses the same message for unknown names and cleared slots. Only give a conditional
           // hint for a mapped reference to a known cell binding, not for typos or TDZ failures.
@@ -4852,7 +4947,7 @@ export class CellRunner {
     } else {
       const rawErrMsg = cellExec.error ?? "unknown error";
       const lineMatch = /\(cell line (\d+)(?::(\d+))?(?:; in kept helper [^\s)]+ line \d+(?::\d+)?)?\)$/.exec(rawErrMsg);
-      const sourceSnippet = lineMatch
+      const sourceSnippet = lineMatch && !escapedEditPreflight
         ? formatSourceSnippet(
             Number(lineMatch[1]),
             lineMatch[2] ? Number(lineMatch[2]) : undefined,
@@ -4870,7 +4965,7 @@ export class CellRunner {
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
-      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${discarded}`);
+      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${discarded}${editPreflightHint("pre")}`);
       const plainErrRepairs = argRepairNotices.map((n) => n.notice);
       if (plainErrRepairs.length > 0) {
         sections.push(

@@ -174,26 +174,28 @@ export async function writeIfLocal(opts: {
   });
 }
 
-export function applyEdits(original: string, edits: Array<[string, string]>): string {
+export function applyEdits(original: string, edits: Array<[string, string]>, { includeMatchDetails = true } = {}): string {
   if (!Array.isArray(edits)) {
     throw Object.assign(new TypeError("edits must be an array of [oldStr, newStr] tuples"), { code: "INVALID_OPTION", toolName: "edit" });
   }
   const matches = edits.map((tuple, i) => {
     if (!Array.isArray(tuple) || tuple.length !== 2 || typeof tuple[0] !== "string" || typeof tuple[1] !== "string") {
-      throw Object.assign(new TypeError(`Edit ${i + 1}: expected a [string, string] tuple`), { code: "INVALID_OPTION", toolName: "edit" });
+      throw Object.assign(new TypeError(`Edit ${i + 1}: expected a [string, string] tuple`), { code: "INVALID_OPTION", toolName: "edit", editIndex: i + 1 });
     }
     const [oldStr, replacement] = tuple;
-    if (oldStr === "") throw Object.assign(new Error(`Edit ${i + 1}: empty match is not allowed`), { code: "EDIT_EMPTY_MATCH", toolName: "edit" });
+    if (oldStr === "") throw Object.assign(new Error(`Edit ${i + 1}: empty match is not allowed`), { code: "EDIT_EMPTY_MATCH", toolName: "edit", editIndex: i + 1 });
     const start = original.indexOf(oldStr);
     if (start === -1) {
-      const hasCrlf = original.includes("\r\n");
       const lfHint =
-        hasCrlf && !oldStr.includes("\r\n") && original.replace(/\r\n/g, "\n").includes(oldStr)
+        includeMatchDetails && original.includes("\r\n") && !oldStr.includes("\r\n") && original.replace(/\r\n/g, "\n").includes(oldStr)
           ? " (hint: file contains CRLF \\r\\n line endings; match using \\r\\n or use modify() for LF-normalized editing)"
           : "";
-      throw Object.assign(new Error(`Edit ${i + 1}: no match in original text${lfHint}`), { code: "EDIT_NO_MATCH", toolName: "edit" });
+      throw Object.assign(new Error(`Edit ${i + 1}: no match in original text${lfHint}`), { code: "EDIT_NO_MATCH", toolName: "edit", editIndex: i + 1 });
     }
     if (original.indexOf(oldStr, start + 1) !== -1) {
+      if (!includeMatchDetails) {
+        throw Object.assign(new Error(`Edit ${i + 1}: match is not unique`), { code: "EDIT_NOT_UNIQUE", toolName: "edit", editIndex: i + 1 });
+      }
       let count = 0;
       let pos = 0;
       const lines: number[] = [];
