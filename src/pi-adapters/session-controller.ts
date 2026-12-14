@@ -1118,8 +1118,14 @@ export class SessionController {
 
   private timingContext(toolCallId: string, ctx?: ExtensionContext): TelemetryContext | undefined {
     if (!this.telemetry.isEnabled()) return undefined;
-    const sm = ctx?.sessionManager ?? this.sessionManagerRef;
-    const isPersisted = sm?.isPersisted?.() ?? (sm?.getSessionFile ? Boolean(sm.getSessionFile()) : undefined);
+    const sm =
+      (ctx?.sessionManager as typeof this.sessionManagerRef | undefined) ?? this.sessionManagerRef;
+    const isPersisted =
+      typeof sm?.isPersisted === "function"
+        ? sm.isPersisted()
+        : typeof sm?.getSessionFile === "function"
+          ? Boolean(sm.getSessionFile())
+          : undefined;
     if (!this.telemetry.shouldRecord(isPersisted)) return undefined;
     return { toolCallId, sessionId: sm?.getSessionId?.() ?? this.sessionId, isPersisted };
   }
