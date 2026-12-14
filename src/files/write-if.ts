@@ -174,6 +174,23 @@ export async function writeIfLocal(opts: {
   });
 }
 
+export function describeEditMatches(original: string, oldStr: string): string {
+  let count = 0;
+  let pos = 0;
+  let scanned = 0;
+  let line = 1;
+  const lines: number[] = [];
+  while ((pos = original.indexOf(oldStr, pos)) !== -1) {
+    count++;
+    if (lines.length < 5) {
+      while (scanned < pos) if (original.charCodeAt(scanned++) === 10) line++;
+      lines.push(line);
+    }
+    pos++; // Search for overlapping occurrences as well.
+  }
+  return `found ${count} matches at lines ${lines.join(", ")}${count > lines.length ? ", ..." : ""}`;
+}
+
 export function applyEdits(original: string, edits: Array<[string, string]>, { includeMatchDetails = true } = {}): string {
   if (!Array.isArray(edits)) {
     throw Object.assign(new TypeError("edits must be an array of [oldStr, newStr] tuples"), { code: "INVALID_OPTION", toolName: "edit" });
@@ -196,22 +213,7 @@ export function applyEdits(original: string, edits: Array<[string, string]>, { i
       if (!includeMatchDetails) {
         throw Object.assign(new Error(`Edit ${i + 1}: match is not unique`), { code: "EDIT_NOT_UNIQUE", toolName: "edit", editIndex: i + 1 });
       }
-      let count = 0;
-      let pos = 0;
-      const lines: number[] = [];
-      while ((pos = original.indexOf(oldStr, pos)) !== -1) {
-        count += 1;
-        if (lines.length < 5) {
-          let lineNo = 1;
-          for (let k = 0; k < pos; k += 1) {
-            if (original.charCodeAt(k) === 10) lineNo += 1;
-          }
-          lines.push(lineNo);
-        }
-        pos += 1;
-      }
-      const suffix = count > lines.length ? ", ..." : "";
-      throw Object.assign(new Error(`Edit ${i + 1}: match is not unique (found ${count} matches at lines ${lines.join(", ")}${suffix})`), { code: "EDIT_NOT_UNIQUE", toolName: "edit" });
+      throw Object.assign(new Error(`Edit ${i + 1}: match is not unique (${describeEditMatches(original, oldStr)})`), { code: "EDIT_NOT_UNIQUE", toolName: "edit" });
     }
     return { start, end: start + oldStr.length, replacement };
   }).sort((a, b) => a.start - b.start);

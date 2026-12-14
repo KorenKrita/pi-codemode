@@ -121,11 +121,36 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
     expect((await run("crlf-block", `await edit("sample.txt", "heading\\n  const", "replacement")`)).text).not.toContain("match using \\r\\n");
 
     mode = "allow";
-    const ambiguous = await run("ambiguous", 'await edit("sample.txt", " ", "")');
-    expect(ambiguous.text).toContain("match is not unique");
-    expect(ambiguous.text).not.toContain("matches at lines");
-    expect(calls).toEqual([]);
-    await writeFile(abs, original + "x".repeat(32 * 1024));
+    const manyLines = "filler\n".repeat(20_000);
+    const duplicates = manyLines + "aaa\r\naaaa\r\naa\r\n";
+    const overlap = `try { await edit("sample.txt", "aa", "X"); } catch (e) { return e.message; }`;
+    await writeFile(abs, duplicates);
+    const ambiguous = await run("ambiguous", overlap);
+    expect(ambiguous.ok).toBe(true);
+    expect(ambiguous.text).toContain("match is not unique (found 6 matches at lines 20001, 20001, 20002, 20002, 20002, ...)");
+    expect(calls).toEqual(["read"]);
+    expect(await readFile(abs, "utf8")).toBe(duplicates);
+    for (const state of ["block", "stale", "redact", "strip"] as const) {
+      mode = state;
+      const unavailable = await run(`ambiguous-${state}`, overlap);
+      expect(unavailable.ok).toBe(true);
+      expect(unavailable.text).toContain("match is not unique");
+      expect(unavailable.text).not.toMatch(/matches at lines|found 6|20001|\[redacted\]|Policy does not allow/);
+      expect(calls).toEqual(["read"]);
+      expect(await readFile(abs, "utf8")).toBe(state === "stale" ? next : duplicates);
+      await writeFile(abs, duplicates);
+    }
+    mode = "allow";
+    const indented = "        const label = 1;\n";
+    await writeFile(abs, manyLines + indented);
+    const indentMiss = 'await edit("sample.txt", "        const label = 2;", "")';
+    const nearby = await run("indented", indentMiss);
+    expect(nearby.text).toContain("first difference at line 20001, column 23");
+    expect(calls).toEqual(["read"]);
+    await writeFile(abs, manyLines + indented + indented.replace("1", "3"));
+    expect((await run("tied", indentMiss)).text).not.toContain("first difference");
+    expect(calls).toEqual(["read"]);
+    await writeFile(abs, original + "x".repeat(512 * 1024));
     const capped = await run("capped", miss);
     expect(capped.text).toContain("This edit wrote nothing");
     expect(capped.text).not.toContain("first difference");
@@ -146,7 +171,7 @@ test("edit preflight diagnostics follow Pi read policy and identify only the fai
 
     await controller!.telemetry.flush();
     const data = (await Promise.all((await readdir(telemetryDir)).map((f) => readFile(join(telemetryDir, f), "utf8")))).join("");
-    expect(data).not.toMatch(/SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|sample\.txt|first difference/);
+    expect(data).not.toMatch(/SYNTHETIC_FILE_ONLY|SYNTHETIC_CHANGED|sample\.txt|first difference|matches at lines/);
     const events = data.trim().split("\n").map((line) => JSON.parse(line));
     const multiSummary = events.find((e) => e.event === "cell_summary" && e.toolCallId.startsWith("multi/"));
     const multiFailures = events.filter((e) => e.event === "tool_failure" && e.toolCallId.startsWith("multi/"));

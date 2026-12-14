@@ -60,6 +60,7 @@ import {
   type JobManager,
 } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
+import { describeEditMatches } from "../files/write-if.ts";
 import { CellOptionsError, CellWrapError, RawBlockError } from "../source/index.ts";
 import { GraftPreflightError } from "../source/cell-wrapper.ts";
 import { rankSuggestions, suggestSiblingPaths, suggestUnknownArgKeys } from "./suggestions.ts";
@@ -306,14 +307,16 @@ function pushRecentBounded(list: string[], item: string, max: number): void {
 type BarrierSegment = "pre" | "post";
 
 const EDIT_PREFLIGHT_ERROR_HEAD = "Edit preflight failed";
-const MAX_EDIT_DIAGNOSTIC_BYTES = 32 * 1024;
+const MAX_EDIT_DIAGNOSTIC_BYTES = 512 * 1024;
 
 // Call only with unchanged raw text returned by the authorized read, never with the local preflight bytes.
 function describeEditNearMatch(content: string, oldText: string): string | undefined {
   if (content.includes("\r\n") && !oldText.includes("\r\n") && content.replaceAll("\r\n", "\n").includes(oldText)) {
     return "Line endings differ: match using \\r\\n for the CRLF lines.";
   }
-  const anchor = oldText.slice(0, 8);
+  const substantive = oldText.search(/\S/);
+  if (substantive === -1) return undefined;
+  const anchor = oldText.slice(0, Math.max(8, substantive + 4));
   if (anchor.trim().length < 4) return undefined;
   let best = -1, bestPrefix = 0, tied = false;
   let start = content.indexOf(anchor);
@@ -333,12 +336,17 @@ function describeEditNearMatch(content: string, oldText: string): string | undef
   if (best < 0 || tied || bestPrefix === oldText.length) return undefined;
   const mismatch = best + bestPrefix;
   // Use the same LF-based counting as read(); don't print more than a small fragment on one line.
-  const line = content.slice(0, mismatch).split("\n");
-  const column = line.at(-1)!.length + 1;
-  const lineStart = mismatch - column + 1;
+  let line = 1, lineStart = 0;
+  for (let i = 0; i < mismatch; i++) {
+    if (content.charCodeAt(i) === 10) {
+      line++;
+      lineStart = i + 1;
+    }
+  }
+  const column = mismatch - lineStart + 1;
   const newline = content.indexOf("\n", mismatch);
   const lineEnd = newline === -1 ? content.length : newline;
-  let hint = `Closest exact prefix: first difference at line ${line.length}, column ${column}. Inspect that location before correcting this edit.`;
+  let hint = `Closest exact prefix: first difference at line ${line}, column ${column}. Inspect that location before correcting this edit.`;
   if (lineEnd - lineStart <= 160) {
     const rawLine = content.slice(lineStart, lineEnd).replace(/\r$/, "");
     if (/^[\x20-\x7e]+$/.test(rawLine) && !/[<>`]/.test(rawLine) && redactLedgerDetail(rawLine) === rawLine) {
@@ -2442,7 +2450,9 @@ export class CellRunner {
               ? ` ${previousWrites} confirmed file mutation ${previousWrites === 1 ? "receipt" : "receipts"} from earlier calls; inspect those effects instead of replaying the cell.`
               : "";
             const oldText = editIndex !== undefined ? edits[editIndex - 1]?.[0] : undefined;
-            if (code === "EDIT_NO_MATCH" && oldText && oldText.length <= 4096 && pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES) {
+            let matchDetails: string | undefined;
+            if ((code === "EDIT_NO_MATCH" || code === "EDIT_NOT_UNIQUE") && oldText &&
+                oldText.length <= 4096 && pre.bytes.byteLength <= MAX_EDIT_DIAGNOSTIC_BYTES) {
               const readSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
               try {
                 if (!readSignal.aborted && admission.isOpen && currentSegment() === initiatedSeg &&
@@ -2457,7 +2467,8 @@ export class CellRunner {
                       raw && Object.keys(raw).length === 3 && raw.hash === pre.hash && raw.content === original &&
                       outcome.text === raw.content && typeof raw.lineCount === "number" &&
                       meta && Object.keys(meta).length === 3 && meta.path === filePath && meta.hash === raw.hash && meta.lineCount === raw.lineCount) {
-                    failure.hint = describeEditNearMatch(raw.content, oldText);
+                    if (code === "EDIT_NOT_UNIQUE") matchDetails = describeEditMatches(raw.content, oldText);
+                    else failure.hint = describeEditNearMatch(raw.content, oldText);
                   }
                 }
               } catch {
@@ -2467,7 +2478,8 @@ export class CellRunner {
             const guidance = code === "EDIT_NO_MATCH"
               ? " Use an authorized read to copy the exact old text; check whitespace and line endings before building a corrected edit."
               : code === "EDIT_NOT_UNIQUE" ? " Use a larger exact old-text block to identify one replacement." : "";
-            const failureErr = taggedError(`${detail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
+            const guestDetail = matchDetails ? `${(err as Error).message} (${matchDetails}) for ${pathLabel}. ${noWrite}` : detail;
+            const failureErr = taggedError(`${guestDetail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
             Object.defineProperty(failureErr, "__cmFailureCallId", { value: id, enumerable: false, configurable: true });
             throw failureErr;
           }
@@ -4309,9 +4321,11 @@ export class CellRunner {
       if (signal) signal.removeEventListener("abort", onAbort);
     }
 
+    const escapedEditPreflight = cellExec.errorFailureCallId ? editPreflightFailures.get(cellExec.errorFailureCallId) : undefined;
     if (ledger.inFlightCount > 0) {
       ledger.abandonAllInFlight(
-        cellExec.ok ? "cell returned while call still in flight" : (cellExec.error ?? cellExec.errorKind ?? "cell failed"),
+        cellExec.ok ? "cell returned while call still in flight" :
+          (escapedEditPreflight ? EDIT_PREFLIGHT_ERROR_HEAD : cellExec.error ?? cellExec.errorKind ?? "cell failed"),
       );
     }
 
@@ -4323,7 +4337,6 @@ export class CellRunner {
         ? `Note: cell-local variables shadowing built-in globals were not persisted: ${cellExec.shadowedHostGlobals.join(", ")}`
         : null;
 
-    const escapedEditPreflight = cellExec.errorFailureCallId ? editPreflightFailures.get(cellExec.errorFailureCallId) : undefined;
     // Keep authorized file excerpts out of the guest error/ledger/telemetry and off the departed branch.
     const editPreflightHint = (seg: BarrierSegment): string =>
       escapedEditPreflight?.seg === seg && escapedEditPreflight.hint ? `\n\n${escapedEditPreflight.hint}` : "";
