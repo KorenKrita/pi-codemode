@@ -555,6 +555,10 @@ export const PRELUDE_SOURCE = `
   };
   const UNPORTABLE = Symbol("unportable");
   const BUDGET_EXCEEDED = Symbol("budget_exceeded");
+  const nativeArrayJoin = Array.prototype.join;
+  const nativeObjectSetPrototypeOf = Object.setPrototypeOf;
+  const wireParts = () => nativeObjectSetPrototypeOf([], null);
+  const joinWire = (parts, sep = ",") => nativeReflectApply(nativeArrayJoin, parts, [sep]);
   const utf8ByteLength = (str) => {
     if (nativeTextEncoder && nativeTextEncoderEncode) {
       return nativeTextEncoderEncode.call(nativeTextEncoder, str).byteLength;
@@ -687,11 +691,43 @@ export const PRELUDE_SOURCE = `
     return true;
   };
 
-  const createGraphEncoder = (maxBytes) => {
-    const nodes = [];
-    const buffers = [];
+  const createGraphEncoder = (maxBytes, serializeNodes = false) => {
+    // Compact export still builds a graph; portable export retains only completed JSON fragments.
+    const nodes = serializeNodes ? wireParts() : [];
+    const buffers = serializeNodes ? wireParts() : [];
     const objToId = new Map();
     const bufObjToId = new Map();
+    const keyCosts = nativeObjectCreate(null);
+    let cachedKeys = 0;
+    const keyCost = (k) => {
+      const cached = keyCosts[k];
+      if (cached !== undefined) return cached;
+      const cost = utf8ByteLength(k) + 12;
+      // Repeated record shapes use the same exact key cost, even after a binding rolls back.
+      if (cachedKeys < 128 && k.length <= 64) {
+        keyCosts[k] = cost;
+        cachedKeys++;
+      }
+      return cost;
+    };
+    const makeRef = (id) => {
+      const r = nativeObjectCreate(null);
+      r[PORTABLE_TAG] = "ref";
+      r.id = id;
+      return r;
+    };
+    let nodeOffset = 0;
+    const reserveNode = (node) => {
+      const index = nodes.length;
+      if (serializeNodes) nodes[index] = "";
+      else nodes.push(node);
+      return nodeOffset + index;
+    };
+    let deferNodes = false;
+    const finishNode = (id, node) => {
+      if (serializeNodes) nodes[id - nodeOffset] = deferNodes ? node : safeJsonStringify(node);
+      return makeRef(id);
+    };
     let estBytes = 96;
     let addedObjs = null;
     let addedBufs = null;
@@ -719,7 +755,8 @@ export const PRELUDE_SOURCE = `
       if (!addBudget(b64Bytes)) return BUDGET_EXCEEDED;
       const b64 = encodeU8B64(view);
       const id = buffers.length;
-      buffers.push(b64);
+      if (serializeNodes) buffers[id] = b64;
+      else buffers.push(b64);
       bufObjToId.set(ab, id);
       if (addedBufs) addedBufs.push(ab);
       return id;
@@ -768,6 +805,9 @@ export const PRELUDE_SOURCE = `
       if (t === "bigint") {
         const s = val.toString();
         if (!addBudget(s.length + 28)) return BUDGET_EXCEEDED;
+        // A guest override can return something other than a string. Don't serialize
+        // it while a binding is still being validated and may be rolled back.
+        if (serializeNodes && typeof s !== "string") deferNodes = true;
         const o = nativeObjectCreate(null); o[PORTABLE_TAG] = "bigint"; o.v = s; return o;
       }
       if (t === "function") {
@@ -776,7 +816,7 @@ export const PRELUDE_SOURCE = `
         const existingFnId = objToId.get(val);
         if (existingFnId !== undefined) {
           if (!addBudget(26)) return BUDGET_EXCEEDED;
-          const r = nativeObjectCreate(null); r[PORTABLE_TAG] = "ref"; r.id = existingFnId; return r;
+          return makeRef(existingFnId);
         }
         if (!isPureFnIntact(val, fm)) return UNPORTABLE;
         let depBudget = 0;
@@ -789,13 +829,12 @@ export const PRELUDE_SOURCE = `
         if (!addBudget(utf8ByteLength(fm.src) + utf8ByteLength(fm.name) + utf8ByteLength(fm.selfName) + depBudget + 48)) {
           return BUDGET_EXCEEDED;
         }
-        const fnId = nodes.length;
         const fnNode = nativeObjectCreate(null);
         fnNode.t = "fn";
         fnNode.s = fm.src;
         if (fm.name) fnNode.n = fm.name;
         if (fm.selfName) fnNode.sn = fm.selfName;
-        nodes.push(fnNode);
+        const fnId = reserveNode(fnNode);
         objToId.set(val, fnId);
         if (addedObjs) addedObjs.push(val);
         if (fm.depNames && fm.depNames.length > 0) {
@@ -813,35 +852,25 @@ export const PRELUDE_SOURCE = `
             encodedDeps[i] = ev;
           }
           fnNode.dn = fm.depNames.slice();
+          if (serializeNodes) deferNodes = true;
           fnNode.dv = encodedDeps;
         }
-        const r = nativeObjectCreate(null);
-        r[PORTABLE_TAG] = "ref";
-        r.id = fnId;
-        return r;
+        return finishNode(fnId, fnNode);
       }
       if (t !== "object") return UNPORTABLE;
 
       const existingId = objToId.get(val);
       if (existingId !== undefined) {
         if (!addBudget(26)) return BUDGET_EXCEEDED;
-        const r = nativeObjectCreate(null); r[PORTABLE_TAG] = "ref"; r.id = existingId; return r;
+        return makeRef(existingId);
       }
 
       const proto = nativeGetPrototypeOf(val);
-      const id = nodes.length;
       const placeholder = nativeObjectCreate(null);
-      nodes.push(placeholder);
+      const id = reserveNode(placeholder);
       objToId.set(val, id);
       if (addedObjs) addedObjs.push(val);
       if (!addBudget(36)) return BUDGET_EXCEEDED;
-
-      const makeRef = () => {
-        const r = nativeObjectCreate(null);
-        r[PORTABLE_TAG] = "ref";
-        r.id = id;
-        return r;
-      };
 
       // Date
       if (proto === nativeDateProto) {
@@ -850,7 +879,7 @@ export const PRELUDE_SOURCE = `
         try { ms = nativeDateGetTime.call(val); } catch { return UNPORTABLE; }
         placeholder.t = "date";
         placeholder.v = Number.isNaN(ms) ? "NaN" : ms;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // RegExp
       if (proto === nativeRegExpProto) {
@@ -874,7 +903,7 @@ export const PRELUDE_SOURCE = `
         placeholder.s = src;
         placeholder.f = flg;
         placeholder.li = liDesc.value;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // ArrayBuffer
       if (proto === nativeArrayBufferProto) {
@@ -882,7 +911,7 @@ export const PRELUDE_SOURCE = `
         if (bufId === UNPORTABLE || bufId === BUDGET_EXCEEDED) return bufId;
         placeholder.t = "ab";
         placeholder.b = bufId;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // TypedArray & DataView
       if (nativeIsView(val)) {
@@ -926,7 +955,7 @@ export const PRELUDE_SOURCE = `
         placeholder.b = bufId;
         placeholder.o = byteOffset;
         placeholder.l = lenOrByteLen;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // Map
       if (proto === nativeMapProto) {
@@ -943,7 +972,7 @@ export const PRELUDE_SOURCE = `
         }
         placeholder.t = "map";
         placeholder.e = entries;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // Set
       if (proto === nativeSetProto) {
@@ -958,7 +987,7 @@ export const PRELUDE_SOURCE = `
         }
         placeholder.t = "set";
         placeholder.v = values;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // Built-in Error subclasses
       const errTag = ERROR_PROTO_TO_TAG.get(proto);
@@ -994,7 +1023,7 @@ export const PRELUDE_SOURCE = `
         placeholder.et = errTag;
         placeholder.std = std;
         placeholder.p = props;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // Dense plain Array
       if (nativeIsArray(val)) {
@@ -1016,7 +1045,7 @@ export const PRELUDE_SOURCE = `
         }
         placeholder.t = "arr";
         placeholder.v = items;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // Reject live MCP proxy handles created by mcp(serverName) without invoking traps.
       if (mcpProxies.has(val)) return UNPORTABLE;
@@ -1066,7 +1095,7 @@ export const PRELUDE_SOURCE = `
         if (jhMeta.hasExitCode) placeholder.he = 1;
         if (!nativeObjectIsExtensible(val)) placeholder.ne = 1;
         placeholder.e = jEntries;
-        return makeRef();
+        return finishNode(id, placeholder);
       }
       // Plain / null-prototype object
       if (proto !== nativeObjectProto && proto !== null) return UNPORTABLE;
@@ -1079,7 +1108,7 @@ export const PRELUDE_SOURCE = `
         if (!desc || !("value" in desc) || !desc.enumerable) return UNPORTABLE;
         const ev = encode(desc.value, depth + 1);
         if (ev === UNPORTABLE || ev === BUDGET_EXCEEDED) return ev;
-        if (!addBudget(utf8ByteLength(k) + 12)) return BUDGET_EXCEEDED;
+        if (!addBudget(serializeNodes ? keyCost(k) : utf8ByteLength(k) + 12)) return BUDGET_EXCEEDED;
         if (!desc.writable || !desc.configurable) {
           entries.push([k, ev, desc.writable ? 1 : 0, desc.configurable ? 1 : 0]);
         } else {
@@ -1090,7 +1119,7 @@ export const PRELUDE_SOURCE = `
       if (proto === null) placeholder.np = 1;
       if (!nativeObjectIsExtensible(val)) placeholder.ne = 1;
       placeholder.e = entries;
-      return makeRef();
+      return finishNode(id, placeholder);
     };
 
     const beginTx = () => {
@@ -1101,10 +1130,14 @@ export const PRELUDE_SOURCE = `
       const txBufs = [];
       addedObjs = txObjs;
       addedBufs = txBufs;
+      deferNodes = false;
       return {
-        snapNodes,
         snapBufs,
         commit() {
+          if (serializeNodes) {
+            nodeOffset += nodes.length;
+            nodes.length = 0;
+          }
           addedObjs = null;
           addedBufs = null;
         },
@@ -1128,7 +1161,15 @@ export const PRELUDE_SOURCE = `
       return res;
     };
 
-    return { nodes, buffers, encode, beginTx, encodeTransactional, addBudget, getEstBytes: () => estBytes };
+    const joinSerializedNodes = () => {
+      if (deferNodes) {
+        for (let i = 0; i < nodes.length; i++) {
+          if (typeof nodes[i] !== "string") nodes[i] = safeJsonStringify(nodes[i]);
+        }
+      }
+      return joinWire(nodes);
+    };
+    return { nodes, buffers, encode, beginTx, encodeTransactional, addBudget, joinSerializedNodes };
   };
 
   const decodePortableValV1 = (val) => {
@@ -1384,21 +1425,21 @@ export const PRELUDE_SOURCE = `
   };
 
   defineLocked(globalThis, "__cm_export_portable_json", (maxBytes = 4 * 1024 * 1024) => {
-    const enc = createGraphEncoder(maxBytes);
-    const entries = [];
-    const dropped = [];
-    const recordDropped = (name) => {
-      dropped.push(name);
-      enc.addBudget(utf8ByteLength(name) + 6);
-    };
+    const enc = createGraphEncoder(maxBytes, true);
+    const entries = wireParts();
+    const nodeChunks = wireParts();
+    const dropped = wireParts();
     const names = nativeObjectKeys(meta).sort().filter((n) => !nativeObjectHasOwn(keptBindings, n));
-    // Exact final UTF-8 budget accounting: {"v":2,"nodes":[],"buffers":[],"entries":[],"dropped":[]} is 56 B.
+    // Preserve the existing 56-byte envelope charge and exact UTF-8 charges for fragments.
     let exactBytes = 56;
-    const droppedStrLens = [];
+    const nameJson = wireParts();
+    const droppedStrLens = wireParts();
     let remainingDroppedSum = 0;
     for (let i = 0; i < names.length; i++) {
-      const len = utf8ByteLength(safeJsonStringify(names[i]));
-      droppedStrLens.push(len);
+      const json = nativeJsonStringify(names[i]);
+      const len = utf8ByteLength(json);
+      nameJson[i] = json;
+      droppedStrLens[i] = len;
       remainingDroppedSum += len;
     }
     for (let i = 0; i < names.length; i++) {
@@ -1412,7 +1453,8 @@ export const PRELUDE_SOURCE = `
           : remainingDroppedSum + (dropped.length > 0 ? remainingCount : remainingCount - 1);
       const dropThis = () => {
         const comma = dropped.length > 0 ? 1 : 0;
-        recordDropped(name);
+        dropped[dropped.length] = nameJson[i];
+        enc.addBudget(utf8ByteLength(name) + 6);
         exactBytes += nameJsonLen + comma;
       };
       const tx = enc.beginTx();
@@ -1426,12 +1468,16 @@ export const PRELUDE_SOURCE = `
       item.name = name;
       item.kind = meta[name];
       item.v = encoded;
-      let deltaBytes = utf8ByteLength(safeJsonStringify(item)) + (entries.length > 0 ? 1 : 0);
-      for (let k = tx.snapNodes; k < enc.nodes.length; k++) {
-        deltaBytes += utf8ByteLength(safeJsonStringify(enc.nodes[k])) + (k > 0 ? 1 : 0);
-      }
+      const itemJson = safeJsonStringify(item);
+      let deltaBytes = utf8ByteLength(itemJson) + (entries.length > 0 ? 1 : 0);
+      // Commas separate complete JSON values, so one UTF-8 measurement equals summing
+      // the old per-node byte counts (without encoding each record a second time).
+      const newNodes = enc.nodes.length ? enc.joinSerializedNodes() : "";
+      if (newNodes) deltaBytes += utf8ByteLength(newNodes) + (nodeChunks.length > 0 ? 1 : 0);
       for (let k = tx.snapBufs; k < enc.buffers.length; k++) {
-        deltaBytes += utf8ByteLength(safeJsonStringify(enc.buffers[k])) + (k > 0 ? 1 : 0);
+        const bufferJson = safeJsonStringify(enc.buffers[k]);
+        deltaBytes += utf8ByteLength(bufferJson) + (k > 0 ? 1 : 0);
+        enc.buffers[k] = bufferJson;
       }
       if (exactBytes + deltaBytes + reserveIfAllRemainingDropped > maxBytes) {
         tx.rollback();
@@ -1440,15 +1486,13 @@ export const PRELUDE_SOURCE = `
       }
       tx.commit();
       exactBytes += deltaBytes;
-      entries.push(item);
+      entries[entries.length] = itemJson;
+      if (newNodes) nodeChunks[nodeChunks.length] = newNodes;
     }
-    const payload = nativeObjectCreate(null);
-    payload.v = 2;
-    payload.nodes = enc.nodes;
-    payload.buffers = enc.buffers;
-    payload.entries = entries;
-    payload.dropped = dropped;
-    return safeJsonStringify(payload);
+    return joinWire([
+      '{"v":2,"nodes":[', joinWire(nodeChunks), '],"buffers":[', joinWire(enc.buffers),
+      '],"entries":[', joinWire(entries), '],"dropped":[', joinWire(dropped), ']}',
+    ], "");
   }, false);
 
   defineLocked(globalThis, "__cm_export_compact_json", (maxBytes = 48 * 1024 * 1024) => {

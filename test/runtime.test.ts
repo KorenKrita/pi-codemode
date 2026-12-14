@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { VmClient, scrubVmChildEnv } from "../src/runtime/index.ts";
 
 describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
@@ -200,6 +201,117 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
     }
   });
 
+  test("portable graph export preserves exact wire order and rolled-back IDs at byte budget edges", async () => {
+    const client = new VmClient();
+    const restored = new VmClient();
+    try {
+      await client.evalInternal(String.raw`
+        globalThis.exportHookHits = 0;
+        const shared = Object.create(null);
+        const escaped = '"\\\u0000\u001f\n\u2028\u2029😀\ud800x\udc00';
+        Object.defineProperty(shared, '"\\\ud800', { value: escaped, enumerable: true });
+        shared.__proto__ = "own data";
+        shared.toJSON = "also data";
+        shared.self = shared;
+        Object.preventExtensions(shared);
+        const bytes = new Uint8Array([0, 1, 254, 255]);
+        const failed = { shared, bytes, draft: { value: 42 } };
+        Object.defineProperty(failed, "accessor", { enumerable: true, get() { exportHookHits++; } });
+        __cm_set("aGetter", failed, "const");
+        __cm_set("bEscaped", { shared, bytes, text: '"'.repeat(320) }, "const");
+        __cm_set("cGraph", [shared, bytes, new DataView(bytes.buffer), bytes.buffer, new Map([[shared, bytes]]), new Set([shared]),
+          NaN, -0, Infinity, undefined, 7n], "const");
+        __cm_set("dAlias", shared, "let");
+        const target = { "1": 1, "2": 2, z: 3 };
+        const ordered = new Proxy(target, { ownKeys() { return ["z", "2", "1"]; } });
+        __cm_set("eProxy", ordered, "const");
+        __cm_set("zDrop", Symbol(), "const");
+      `);
+      // Exact output from the pre-optimization encoder on both sides of commit/rollback edges.
+      const caps = [1024, 1138, 1139, 1189, 1190, 1284, 1285, 1668, 1669, 1719, 1720, 1814, 1815, 4 * 1024 * 1024];
+      const readExports = async () => {
+        const results: string[] = [];
+        for (const cap of caps) results.push((await client.exportPortableData(cap)).payloadJson);
+        return results;
+      };
+      const original = await readExports();
+      const golden = [
+        "41e6f0646e4a3aec18494fd94f7bf860f759ef76bc216dbed32da3dfcb209f8c",
+        "a638bd7b3af4ef79119a16a0df553fd6d59828cd2cee312b666f8f4691d1f7d5",
+        "194fa07e81a7a9dc7edaae73219e6af6baa7c8aa181e9256b898f51f26f086f8",
+        "3bdd67cfbdc1fe5becbd4bcee775d1c06f5fc36377f09f560b5e2063229afb12",
+        "33e52ccd8c285bfb5579da1e813c88ad5064cbe0c7d8474e98291c7d5e5c6ef5",
+        "717a80e7986d5f15589e3e93a6b76ae52a9a40817aa2cb60cc38e9e835b6240f",
+        "b52fd6d87f26d4aa63fd7d78f42375ffe7ab5ad3967ec96fcb000fd3a25c9a56",
+      ];
+      expect(original.map((json) => createHash("sha256").update(json).digest("hex"))).toEqual(golden.flatMap((sha) => [sha, sha]));
+      const smallest = JSON.parse(original[0]!);
+      expect(smallest.dropped).toEqual(["aGetter", "bEscaped", "zDrop"]);
+      expect(smallest.entries.map((e: { name: string }) => e.name)).toEqual(["cGraph", "dAlias", "eProxy"]);
+      expect(smallest.nodes[0].t).toBe("arr");
+      expect(smallest.nodes.at(-1).e).toEqual([["z", 3], ["2", 2], ["1", 1]]);
+      expect(smallest.buffers).toEqual(["AAH+/w=="]);
+
+      await client.evalInternal(`
+        for (const proto of [Object.prototype, Array.prototype]) {
+          Object.defineProperty(proto, "toJSON", { get() { exportHookHits++; throw new Error("unexpected toJSON"); } });
+        }
+      `);
+      expect(await readExports()).toEqual(original);
+      expect(await client.evalInternal("exportHookHits")).toBe(0);
+
+      const migrated = await restored.importPortableData(original[0]!);
+      expect(migrated.imported).toEqual(["cGraph", "dAlias", "eProxy"]);
+      const check = await restored.runCell({ source: String.raw`
+        return cGraph[0] === dAlias && dAlias.self === dAlias && Object.getPrototypeOf(dAlias) === null &&
+          !Object.isExtensible(dAlias) && dAlias.__proto__ === "own data" && dAlias.toJSON === "also data" &&
+          dAlias['"\\\ud800'] === '"\\\u0000\u001f\n\u2028\u2029😀\ud800x\udc00' &&
+          !Object.getOwnPropertyDescriptor(dAlias, '"\\\ud800').writable &&
+          cGraph[1].buffer === cGraph[2].buffer && cGraph[2].buffer === cGraph[3] && cGraph[2].getUint8(3) === 255 &&
+          cGraph[4].get(dAlias) === cGraph[1] && cGraph[5].has(dAlias) &&
+          Number.isNaN(cGraph[6]) && Object.is(cGraph[7], -0) && cGraph[8] === Infinity &&
+          cGraph[9] === undefined && cGraph[10] === 7n;
+      ` });
+      expect(check.ok).toBe(true);
+      expect(check.value).toBe(true);
+
+      // A later rejected property must not cause earlier invalid bigint representations to be serialized.
+      await restored.evalInternal(`
+        globalThis.earlyHookHits = 0;
+        BigInt.prototype.toString = function () {
+          return { length: 1, toJSON() { earlyHookHits++; return "overridden"; } };
+        };
+        __cm_set("aRejectBigInt", { child: { n: 1n }, reject: Symbol() }, "const");
+        __cm_delete("cGraph");
+      `);
+      const rejected = await restored.exportPortableData();
+      expect(JSON.parse(rejected.payloadJson).dropped).toEqual(["aRejectBigInt"]);
+      expect(await restored.evalInternal("earlyHookHits")).toBe(0);
+    } finally {
+      await Promise.all([client.dispose(), restored.dispose()]);
+    }
+  });
+
+  test("portable export keeps persistent record workloads under the compaction threshold", async () => {
+    const client = new VmClient();
+    try {
+      const setup = await client.runCell({ source: `
+        const records=Array.from({length:23000},(_,i)=>({line:i,group:i%40,file:"a/"+i+".txt",ok:i%7!==0,info:"data"+i}));
+        return records.length;
+      ` });
+      expect(setup.value).toBe(23000);
+      const { payloadJson } = await client.exportPortableData();
+      const payload = JSON.parse(payloadJson);
+      expect(payload.dropped).toEqual([]);
+      expect(payload.nodes).toHaveLength(23001);
+      expect(payload.nodes[23000].e).toEqual([["line", 22999], ["group", 39], ["file", "a/22999.txt"], ["ok", true], ["info", "data22999"]]);
+      const next = await client.runCell({ source: "return records.length;" });
+      expect(next.value).toBe(23000);
+      expect(next.memoryStats.linearMemoryBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
+    } finally {
+      await client.dispose();
+    }
+  }, 20_000);
   test("snapshot export/restore preserves live closures, rebinds host bridge, and prevents Math.random replay", async () => {
     let bridgeCalls = 0;
     const client1 = new VmClient({
