@@ -34,6 +34,8 @@ export class CellWrapError extends Error {
   }
 }
 
+export class GraftPreflightError extends CellWrapError {}
+
 function buildTemplateSyntaxHint(userLines: string[], line: number): string | undefined {
   const endLinesByName = new Map<string, number[]>();
   let firstRawOpen: { name: string; line: number } | undefined;
@@ -90,6 +92,8 @@ export interface WrapCellOptions {
   barrierAware?: boolean;
   /** Additional global names (e.g. dynamic adapter globals/namespaces) that must stay lexical if shadowed. */
   protectedGlobalNames?: ReadonlySet<string>;
+  /** Host-verified live acm.graft adapter and lazy keep inventory for unknown targets. */
+  acmGraft?: { positionalArgs: readonly string[]; getPossibleKeptNames: () => ReadonlySet<string> | undefined };
   // Kept helpers are imported into cell scope like other bindings; direct keep(name, fn) literals stay verbatim.
 }
 
@@ -138,6 +142,68 @@ interface AcornNode {
   end: number;
   loc?: { start: { line: number; column: number }; end: { line: number; column: number } };
   [key: string]: unknown;
+}
+
+// Recognize only the adapter's unambiguous positional and single-named-object forms.
+// Return the target AST only if preserveVm is absent or literal false.
+function clearingGraftTarget(call: AcornNode, keys: readonly string[]): AcornNode | undefined {
+  const args = call.arguments as AcornNode[];
+  if (args.length === 0 || args.length > keys.length + 1 || args.some((arg) => arg.type === "SpreadElement")) return;
+  const first = args[0]!;
+  const named = args.length === 1 && first.type === "ObjectExpression";
+  const opts = named ? first : args[keys.length];
+  let target = named ? undefined : first;
+  if (opts) {
+    if (opts.type !== "ObjectExpression") return;
+    const seen = new Set<string>();
+    for (const prop of opts.properties as AcornNode[]) {
+      if (prop.type !== "Property" || prop.computed || prop.kind !== "init" || prop.method) return;
+      const key = prop.key as AcornNode;
+      const name = String(key.type === "Identifier" ? key.name : key.value);
+      if (name === "__proto__" || name === "toJSON" || seen.has(name)) return;
+      seen.add(name);
+      const value = prop.value as AcornNode;
+      if (name === "preserveVm" && (value.type !== "Literal" || value.value !== false)) return;
+      if (named && name === "to") target = value;
+    }
+  } else if (args.length === 1 && (first.type !== "Literal" || typeof first.value !== "string")) {
+    // This could evaluate to a named object with its own preserveVm flag.
+    return;
+  }
+  return target;
+}
+
+function isLinearGraftStmt(stmt: AcornNode): boolean {
+  switch (stmt.type) {
+    case "EmptyStatement":
+    case "ExpressionStatement":
+    case "FunctionDeclaration":
+      return true;
+    case "VariableDeclaration":
+      return true;
+    case "BlockStatement":
+      return (stmt.body as AcornNode[]).every(isLinearGraftStmt);
+    default:
+      return false;
+  }
+}
+
+function graftPrimitiveSource(node: AcornNode | undefined): string | undefined {
+  if (node?.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
+    const arg = node.argument as AcornNode;
+    if (arg.type === "Literal" && (typeof arg.value === "number" || (node.operator === "-" && typeof arg.value === "bigint"))) {
+      return `${node.operator}${arg.raw}`;
+    }
+  }
+  if (node?.type === "Literal") {
+    if (typeof node.value === "number" || typeof node.value === "bigint") return String(node.raw);
+    if (node.value === null || typeof node.value === "boolean") return String(node.value);
+  }
+  const str = node?.type === "Literal" ? node.value
+    : node?.type === "TemplateLiteral" && (node.expressions as AcornNode[]).length === 0
+      ? ((node.quasis as AcornNode[])[0]?.value as { cooked?: string } | undefined)?.cooked
+      : undefined;
+  return typeof str === "string" ? JSON.stringify(str).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029") : undefined;
 }
 
 function collectPatternIdentifiers(pattern: AcornNode | null | undefined, out: AcornNode[]): void {
@@ -516,6 +582,8 @@ export function wrapCellSource(
 
   const topLevelMutated = new Set<string>();
   let cellHasDirectEval = false;
+  let acmRefs = 0;
+  let ambiguousGraft = false;
   const markTopWrite = (pat: AcornNode | null | undefined, writeShadowStack: Set<string>[]): void => {
     const ids: AcornNode[] = [];
     collectPatternIdentifiers(pat, ids);
@@ -538,8 +606,21 @@ export function wrapCellSource(
     writeShadowStack: Set<string>[],
     inFunction: boolean,
     isDirectTopStmt: boolean,
+    parent?: AcornNode,
   ): void => {
     if (!node || typeof node !== "object") return;
+    if (opts.acmGraft && node.type === "Identifier") {
+      const name = String(node.name);
+      if (name === "acm" && !(parent?.type === "MemberExpression" && parent.object === node &&
+          parent.computed === false && (parent.property as AcornNode).name !== "graft")) acmRefs++;
+      // Aliases, alternate entry points, mutable global lookup, and internal name collisions
+      // are out of scope. Static tools.<other> accesses (e.g. a pre-graft write) are fine.
+      if (name === "keep" || name === "globalThis" || name === "eval" || name === "Function" || name === "acm_graft" || name === "mcp" || name.startsWith("__")) {
+        ambiguousGraft = true;
+      } else if (name === "tools" && !(parent?.type === "MemberExpression" && parent.object === node && parent.computed === false)) {
+        ambiguousGraft = true;
+      }
+    }
     if (
       node.type === "CallExpression" &&
       node.callee &&
@@ -675,11 +756,11 @@ export function wrapCellSource(
         if (Array.isArray(v)) {
           for (const item of v) {
             if (item && typeof item === "object" && "type" in item) {
-              walkForKeepScopes(item as AcornNode, nestedStack, writeShadowStack, nextInFunction, false);
+              walkForKeepScopes(item as AcornNode, nestedStack, writeShadowStack, nextInFunction, false, node);
             }
           }
         } else if (v && typeof v === "object" && "type" in v) {
-          walkForKeepScopes(v as AcornNode, nestedStack, writeShadowStack, nextInFunction, false);
+          walkForKeepScopes(v as AcornNode, nestedStack, writeShadowStack, nextInFunction, false, node);
         }
       }
     } finally {
@@ -816,6 +897,56 @@ export function wrapCellSource(
     ...clearableImports.map(([name]) => name),
     ...rewrittenDeclNames,
   ]);
+
+  let graftCross: AcornNode | undefined;
+  let postGraftEnd = -1;
+  let possibleKeptNames: () => ReadonlySet<string> | undefined = () => undefined;
+  const graftConsts = new Map<string, AcornNode | null>();
+  if (barrierAware && opts.acmGraft && opts.protectedGlobalNames?.has("acm") && acmRefs === 1 &&
+      !ambiguousGraft && !topScopeDecls.has("acm") && !Object.hasOwn(existingBindings, "acm")) {
+    const { positionalArgs, getPossibleKeptNames } = opts.acmGraft;
+    for (const [i, stmt] of userStmts.entries()) {
+      if (!isLinearGraftStmt(stmt)) break;
+      const decls = stmt.type === "VariableDeclaration" ? stmt.declarations as AcornNode[] : [];
+      const expr = stmt.type === "ExpressionStatement" ? stmt.expression as AcornNode
+        : decls.length === 1 && (decls[0]!.id as AcornNode).type === "Identifier" ? decls[0]!.init as AcornNode
+        : undefined;
+      const call = expr?.type === "AwaitExpression" ? expr.argument as AcornNode : undefined;
+      const callee = call?.type === "CallExpression" && !call.optional ? call.callee as AcornNode : undefined;
+      const obj = callee?.type === "MemberExpression" ? callee.object as AcornNode : undefined;
+      const prop = callee?.type === "MemberExpression" ? callee.property as AcornNode : undefined;
+      if (call && callee?.computed === false && !callee.optional && obj?.type === "Identifier" && obj.name === "acm" && prop?.type === "Identifier" && prop.name === "graft") {
+        const target = clearingGraftTarget(call, positionalArgs);
+        if (target && graftConsts.size > 0) {
+          graftCross = stmt;
+          possibleKeptNames = target.type === "Literal" && target.value === "root" ? () => new Set() : getPossibleKeptNames;
+          for (let j = i + 1; j < userStmts.length; j++) {
+            const next = userStmts[j]!;
+            const ends = next.type === "ReturnStatement" || next.type === "ThrowStatement";
+            if (!ends && !isLinearGraftStmt(next)) break;
+            postGraftEnd = next.end;
+            if (ends) break;
+          }
+        }
+        break;
+      }
+      if (stmt.kind === "const") {
+        for (const decl of decls) {
+          const id = decl.id as AcornNode;
+          const ids: AcornNode[] = [];
+          collectPatternIdentifiers(id, ids);
+          for (const ident of ids) {
+            const name = String(ident.name);
+            if (rewrittenDeclNames.has(name)) graftConsts.set(name, id.type === "Identifier" ? decl.init as AcornNode : null);
+          }
+        }
+      }
+    }
+  }
+  const graftAliases = new Map<string, { alias: string; source: string }>();
+  const lostGraftReads = new Map<string, AcornNode>();
+  let graftKeepNames: ReadonlySet<string> | undefined;
+  let checkedGraftKeepNames = false;
 
   type PatchReplace = { start: number; end: number; text: string; anchor: number };
   type PatchInsert = { text: string; anchor: number };
@@ -1135,14 +1266,14 @@ export function wrapCellSource(
           return;
         case "AssignmentPattern":
           walkDeclPattern(pat.left as AcornNode, stack);
-          walkExpr(pat.right as AcornNode, stack);
+          walkUncertainExpr(pat.right as AcornNode, stack);
           return;
         case "ObjectPattern":
           for (const prop of (pat.properties as AcornNode[]) ?? []) {
             if (prop.type === "RestElement") {
               walkDeclPattern(prop.argument as AcornNode, stack);
             } else {
-              if (prop.computed) walkExpr(prop.key as AcornNode, stack);
+              if (prop.computed) walkUncertainExpr(prop.key as AcornNode, stack);
               walkDeclPattern(prop.value as AcornNode, stack);
             }
           }
@@ -1204,6 +1335,38 @@ export function wrapCellSource(
     };
 
     let fnDepth = 0;
+    let suppressGraftRead = false;
+    const walkUncertainExpr = (node: AcornNode, stack: Set<string>[]): void => {
+      const prev = suppressGraftRead;
+      suppressGraftRead = true;
+      walkExpr(node, stack);
+      suppressGraftRead = prev;
+    };
+    const graftRead = (node: AcornNode): string | undefined => {
+      if (!graftCross || node.start < graftCross.end || node.end > postGraftEnd || fnDepth !== 0 || suppressGraftRead) return;
+      const name = String(node.name);
+      const init = graftConsts.get(name);
+      if (init === undefined || topLevelMutated.has(name)) return;
+      if (!checkedGraftKeepNames) {
+        graftKeepNames = possibleKeptNames();
+        checkedGraftKeepNames = true;
+      }
+      if (!graftKeepNames || graftKeepNames.has(name)) return;
+      const ref = (alias: string) => `(__cm_c.t(${JSON.stringify(name)})==="undefined"?${alias}:__cm_s.${name})`;
+      const alias = graftAliases.get(name);
+      if (alias) return ref(alias.alias);
+      if (lostGraftReads.has(name)) return;
+      const source = graftPrimitiveSource(init ?? undefined);
+      if (source === undefined) {
+        lostGraftReads.set(name, node);
+        return;
+      }
+      const newAlias = `__cm_graft_${graftAliases.size}`;
+      graftAliases.set(name, { alias: newAlias, source });
+      // These primitive initializers cannot produce undefined. If the slot was preserved
+      // or rebound to a keep, use it rather than the fallback literal.
+      return ref(newAlias);
+    };
 
     const walkFunction = (fn: AcornNode, stack: Set<string>[], includeId: boolean): void => {
       const paramScope = new Set<string>();
@@ -1288,7 +1451,7 @@ export function wrapCellSource(
           if (isScopedRef(name, stack)) {
             const s = node.start - PARSE_PREFIX.length;
             const e = node.end - PARSE_PREFIX.length;
-            patches.addReplace(s, e, `__cm_s.${name}`, s);
+            patches.addReplace(s, e, graftRead(node) ?? `__cm_s.${name}`, s);
           }
           return;
         }
@@ -1306,25 +1469,33 @@ export function wrapCellSource(
             patches.addReplace(s, e, `__cm_c.t(${JSON.stringify(String(arg.name))})`, s);
             return;
           }
-          walkExpr(arg, stack);
+          if (node.operator === "typeof" || node.operator === "delete") walkUncertainExpr(arg, stack);
+          else walkExpr(arg, stack);
           return;
         }
         case "UpdateExpression":
-          walkExpr(node.argument as AcornNode, stack);
+          walkUncertainExpr(node.argument as AcornNode, stack);
           return;
         case "BinaryExpression":
-        case "LogicalExpression":
           walkExpr(node.left as AcornNode, stack);
           walkExpr(node.right as AcornNode, stack);
           return;
-        case "AssignmentExpression":
+        case "LogicalExpression":
+          walkUncertainExpr(node.left as AcornNode, stack);
+          walkUncertainExpr(node.right as AcornNode, stack);
+          return;
+        case "AssignmentExpression": {
+          const prev = suppressGraftRead;
+          suppressGraftRead = true;
           walkTargetPattern(node.left as AcornNode, stack);
           walkExpr(node.right as AcornNode, stack);
+          suppressGraftRead = prev;
           return;
+        }
         case "ConditionalExpression":
-          walkExpr(node.test as AcornNode, stack);
-          walkExpr(node.consequent as AcornNode, stack);
-          walkExpr(node.alternate as AcornNode, stack);
+          walkUncertainExpr(node.test as AcornNode, stack);
+          walkUncertainExpr(node.consequent as AcornNode, stack);
+          walkUncertainExpr(node.alternate as AcornNode, stack);
           return;
         case "SequenceExpression":
           for (const ex of (node.expressions as AcornNode[]) ?? []) walkExpr(ex, stack);
@@ -1338,7 +1509,7 @@ export function wrapCellSource(
         case "AwaitExpression":
         case "YieldExpression":
         case "ChainExpression":
-          if (node.type === "ChainExpression") walkExpr(node.expression as AcornNode, stack);
+          if (node.type === "ChainExpression") walkUncertainExpr(node.expression as AcornNode, stack);
           else if (node.argument) walkExpr(node.argument as AcornNode, stack);
           return;
         case "ObjectExpression":
@@ -1352,7 +1523,7 @@ export function wrapCellSource(
                 const name = String(keyNode.name);
                 if (isScopedRef(name, stack)) {
                   const keyEnd = keyNode.end - PARSE_PREFIX.length;
-                  patches.pushAfter(keyEnd, `:__cm_s.${name}`, keyNode.start - PARSE_PREFIX.length);
+                  patches.pushAfter(keyEnd, `:${graftRead(keyNode) ?? `__cm_s.${name}`}`, keyNode.start - PARSE_PREFIX.length);
                 }
               } else {
                 walkExpr(prop.value as AcornNode, stack);
@@ -1371,7 +1542,7 @@ export function wrapCellSource(
           if (callee.type === "Identifier" && isScopedRef(String(callee.name), stack)) {
             const s = callee.start - PARSE_PREFIX.length;
             const e = callee.end - PARSE_PREFIX.length;
-            patches.addReplace(s, e, `(0,__cm_s.${String(callee.name)})`, s);
+            patches.addReplace(s, e, graftRead(callee) ?? `(0,__cm_s.${String(callee.name)})`, s);
           } else {
             walkExpr(callee, stack);
           }
@@ -1417,7 +1588,7 @@ export function wrapCellSource(
           if (tag.type === "Identifier" && isScopedRef(String(tag.name), stack)) {
             const s = tag.start - PARSE_PREFIX.length;
             const e = tag.end - PARSE_PREFIX.length;
-            patches.addReplace(s, e, `(0,__cm_s.${String(tag.name)})`, s);
+            patches.addReplace(s, e, graftRead(tag) ?? `(0,__cm_s.${String(tag.name)})`, s);
           } else {
             walkExpr(tag, stack);
           }
@@ -1432,9 +1603,13 @@ export function wrapCellSource(
         case "ArrowFunctionExpression":
           walkFunction(node, stack, node.type === "FunctionExpression");
           return;
-        case "ClassExpression":
+        case "ClassExpression": {
+          const prev = suppressGraftRead;
+          suppressGraftRead = true;
           walkClass(node, stack);
+          suppressGraftRead = prev;
           return;
+        }
       }
     };
 
@@ -1814,6 +1989,30 @@ export function wrapCellSource(
   const pureFnDecls = new Map<AcornNode, { canonicalSource: string; name: string; selfName: string; capturedDeps: string[] }>();
   const pureExprNodes: Array<{ node: AcornNode; canonicalSource: string; inferredName: string; selfName: string; capturedDeps: string[] }> = [];
   const pureComputedProps: Array<{ prop: AcornNode; key: AcornNode; value: AcornNode; canonicalSource: string; capturedDeps: string[] }> = [];
+  if (graftCross && lostGraftReads.size > 0) {
+    const reads = [...lostGraftReads.entries()].slice(0, 8);
+    const first = reads[0]![1].loc!.start;
+    const sites = reads.map(([name, read]) => {
+      const decl = declaredMap.get(name)!;
+      const loc = read.loc!.start;
+      return `${name} (declared at ${decl.line}:${decl.column}, read at ${loc.line - 1}:${loc.column + 1})`;
+    });
+    if (lostGraftReads.size > reads.length) sites.push(`and ${lostGraftReads.size - reads.length} more`);
+    const inSource = tsTranspiledBody !== undefined ? " (locations in transpiled JS)" : "";
+    throw new GraftPreflightError(
+      `Cell was not executed: acm.graft would clear nonliteral const bindings before these reads${inSource}: ${sites.join(", ")}. Recompute them after the graft, use literal primitives, or request preserveVm: true if keeping the whole VM is intended.`,
+      first.line - 1,
+      first.column + 1,
+    );
+  }
+  if (graftCross && graftAliases.size > 0) {
+    const after = graftCross.end - PARSE_PREFIX.length;
+    // Never publish these aliases. Emit each literal just once after the await; the original
+    // slot remains cleared for all other reads, including typeof and deferred closures.
+    const aliases = [...graftAliases.values()].map(({ alias, source }) => `const ${alias}=${source};`);
+    bodyPatches.pushAfter(after, `;${aliases.join("")}`, after, true);
+  }
+
   const formatPureDepArgs = (deps: readonly string[]): string => {
     if (deps.length === 0) return "";
     const exprs = deps.map((d) => (scopedNames.has(d) ? `__cm_s.${d}` : d));
@@ -2215,6 +2414,9 @@ export function computeCellWrapperHash(overrides?: Partial<CellWrapperHashInputs
     rawBlocksHash: RAW_BLOCKS_HASH,
     helperSources: [
       buildTemplateSyntaxHint.toString(),
+      clearingGraftTarget.toString(),
+      isLinearGraftStmt.toString(),
+      graftPrimitiveSource.toString(),
       collectPatternIdentifiers.toString(),
       collectHoistedVars.toString(),
       getCalleeLeafName.toString(),

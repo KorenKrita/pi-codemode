@@ -1,4 +1,5 @@
 import type { BindingKind, CellSourceMap, EscapeLintWarning } from "../source/index.ts";
+import type { WrapCellOptions } from "../source/cell-wrapper.ts";
 
 /**
  * SharedArrayBuffer Int32 slot indices shared between `vm-host.ts` (IPC receiver)
@@ -77,6 +78,7 @@ export interface RunCellOptions {
   wallTimeoutMs?: number;
   signal?: AbortSignal;
   protectedKeptNames?: Iterable<string>;
+  acmGraft?: WrapCellOptions["acmGraft"];
 }
 
 export interface CellExecResult {

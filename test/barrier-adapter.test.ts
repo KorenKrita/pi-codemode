@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { CodemodeTelemetry } from "../src/execution/telemetry.ts";
 import { tmpdir } from "node:os";
@@ -55,6 +55,141 @@ const ACM_BARRIER_ADAPTER: ToolAdapterSpec = {
 };
 
 describe("generic kind: barrier tool adapter", () => {
+  test("rebuilds only same-cell literal reads across a live clearing ACM graft", async () => {
+    const dir = makeTempDir("pi-cm-graft-compile-");
+    const tlDir = join(dir, "telemetry");
+    const telemetry = new CodemodeTelemetry({ enabled: true, dir: tlDir, maxPayloadChars: 1200 });
+    const vm = new VmClient();
+    const effects: Array<[string, unknown]> = [];
+    let available = true;
+    let failGraft = false;
+    let adapters: readonly ToolAdapterSpec[] = [{ ...ACM_BARRIER_ADAPTER, positionalArgs: ["to", "headline", "payload"] }];
+    const run = (toolCallId: string, source: string) => new CellRunner({
+      sessionId: "graft-compile", branchId: "main", cwd: dir, vm, telemetry,
+      undoStore: new UndoStore({ storageMode: "memory" }),
+      jobManager: new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") }),
+      batchLatch: new AssistantBatchLatch(), sessionKvStore: new Map(),
+      toolAdapters: adapters,
+      getCatalogSnapshot: () => ({ callable: [{ name: "write" }, { name: "acm_graft" }] }),
+      getActiveKeepHelpers: () => new Map(), appendKeepEntry() {},
+      onTerminalControl: async () => ({ text: "done" }),
+      nestedTools: {
+        isOwnFileOverrideActive: () => false,
+        getToolSchema: () => undefined,
+        getValidationHooks: (name) => ({ exists: name !== "acm_graft" || available, validateArguments: () => ({ valid: true }) }),
+        executeTool: async (name, args) => {
+          effects.push([name, args]);
+          return name === "acm_graft" && failGraft
+            ? { isError: true, text: "synthetic graft rejected" }
+            : { isError: false, text: "graft receipt", details: { preserveVm: (args as { preserveVm?: boolean }).preserveVm } };
+        },
+      },
+    }).run({ toolCallId, assistantEntryId: null, source });
+    try {
+      await run("seed", 'const fromEarlier = "prior cell";');
+      const rejected = run("reject", [
+        'await tools.write({path:"not-written", content:"WRITE_SECRET"});',
+        'const fixed = "LITERAL_SECRET", dyn = {value:"INIT_SECRET"};',
+        'await acm.graft("root", "TITLE_SECRET", "PAYLOAD_SECRET", {preserveVm: false});',
+        'text(fixed); return dyn.value + "READ_SECRET";',
+      ].join("\n")).catch((e: Error) => e);
+      const err = await rejected;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain("Cell was not executed");
+      expect((err as Error).message).toContain("dyn (declared at 2:33, read at 4:21)");
+      expect((err as Error).message).not.toContain("_SECRET");
+      expect(effects).toEqual([]);
+      await telemetry.flush();
+      const summary = readdirSync(tlDir).flatMap((file) => readFileSync(join(tlDir, file), "utf8").trim().split("\n"))
+        .map((line) => JSON.parse(line)).find((e) => e.event === "cell_summary" && e.toolCallId === "reject");
+      expect(summary).toMatchObject({ ok: false, errorKind: "wrap", nestedCallCount: 0, errorHead: "Cell was not executed: acm.graft would clear nonliteral const bindings" });
+      expect(summary.postBarrierOk).toBeUndefined();
+      expect((await run("still-alive", "return fromEarlier;")).cellExec?.value).toBe("prior cell");
+
+      const literal = await run("clear", String.raw`const s = "\u2028\nquoted \"\ud800", n = -0, big = 0xffff_ffff_ffff_ffffn, nil = null, yes = true, inf = 1e999;
+text("pre");
+await acm.graft("root", "title", "payload", { preserveVm: false });
+text("post");
+{ const s = "shadow"; text(s); }
+return { s, negZero: Object.is(n, -0), big: String(big), nil, yes, infinity: inf === 1e999, absent: typeof s, vars: vars() };`);
+      expect(effects).toEqual([["acm_graft", { to: "root", headline: "title", payload: "payload", preserveVm: false }]]);
+      expect(literal.text).toContain("pre");
+      expect(literal.text).toContain("graft receipt");
+      expect(literal.text).not.toContain('"shadow"');
+      expect(literal.postBarrier?.ok, literal.postBarrier?.text).toBe(true);
+      expect(literal.postBarrier?.text).toContain("shadow");
+      expect(literal.cellExec?.value).toEqual({ s: "\u2028\nquoted \"\ud800", negZero: true, big: "18446744073709551615", nil: null, yes: true, infinity: true, absent: "undefined", vars: [] });
+      expect((await run("later", 'return [typeof s, typeof n, typeof fromEarlier, vars()];')).cellExec?.value).toEqual(["undefined", "undefined", "undefined", []]);
+
+      const ts = await run("ts-raw", [
+        '// @options: {"max_output_tokens": 1000}',
+        'const needle: string = "needle";',
+        'const receipt = await acm.graft("root", "title", raw.PAYLOAD);',
+        'return [needle, receipt];',
+        '=== raw:PAYLOAD ===', 'synthetic payload', '=== end:PAYLOAD ===',
+      ].join("\n"));
+      expect(ts.postBarrier?.ok, ts.postBarrier?.text).toBe(true);
+      expect(ts.cellExec?.value).toEqual(["needle", "graft receipt"]);
+      expect(effects.at(-1)).toEqual(["acm_graft", { to: "root", headline: "title", payload: "synthetic payload" }]);
+
+      adapters = [ACM_BARRIER_ADAPTER];
+      const beforeError = 'const x = "longer than identifier"; await acm.graft({to:"root",payload:"p"}); text(x); throw Error("post-error");';
+      const mapped = await run("mapped", beforeError);
+      expect(mapped.postBarrier?.text).toContain(`(cell line 1:${beforeError.indexOf("Error") + 1})`);
+      expect(mapped.postBarrier?.text).toContain("longer than identifier");
+      expect((await run("preserved", 'const x = {ok:true}; await acm.graft("root", "p", {preserveVm:true}); return x;')).cellExec?.value).toEqual({ok:true});
+
+      available = false;
+      const unavailable = await run("unavailable", 'const dyn = {}; await acm.graft("root", "p"); return dyn;');
+      expect(unavailable.barrierCrossed).toBeUndefined();
+      expect(unavailable.text).toContain("not available");
+      available = true;
+      adapters = [{ ...ACM_BARRIER_ADAPTER, kind: "direct" }];
+      const notBarrier = await run("direct-only", 'const dyn = {a:7}; await acm.graft("root", "p"); return dyn.a;');
+      expect(notBarrier.barrierCrossed).toBeUndefined();
+      expect(notBarrier.cellExec?.value).toBe(7);
+      adapters = [ACM_BARRIER_ADAPTER];
+      failGraft = true;
+      const failed = await run("failed-graft", 'const literal = 7; await acm.graft("root", "p"); text(literal);');
+      expect(failed.barrierCrossed).toBeUndefined();
+      expect(failed.postBarrier).toBeUndefined();
+      expect(failed.outputs).toEqual([]);
+    } finally {
+      await vm.dispose();
+    }
+  });
+  test("keeps same-name target helper rebinds from off-path keep history", async () => {
+    const dir = makeTempDir("pi-cm-graft-kept-");
+    const config = resolveCodemodeConfig({ codemode: { snapshots: "off", baseDir: dir, toolAdapters: [ACM_BARRIER_ADAPTER] } });
+    const keptSource = '() => "target helper"';
+    const target = [
+      { id: "k", type: "custom", customType: "pi-codemode:keep", data: {
+        type: "keep_set", name: "reply", source: keptSource, sha256: createHash("sha256").update(keptSource).digest("hex"), revision: 1,
+      } },
+      { id: "target", type: "message", message: { role: "user", content: [] } },
+    ];
+    const live = [{ id: "current", type: "message", message: { role: "user", content: [] } }];
+    const ctrl = new SessionController({ getAllTools: () => [] } as unknown as ExtensionAPI, config, { keyStore: makeMemoryKeyStore() });
+    const ctx = {
+      cwd: dir,
+      sessionManager: {
+        getSessionId: () => "graft-keep-history", getLeafId: () => "current",
+        getBranch: (id?: string) => id === "target" ? target : live, getEntries: () => [...target, ...live],
+      },
+      tools: [{ name: "acm_graft", description: "graft" }],
+      executeTool: async () => ({ isError: false, result: { content: [], details: { targetId: "target" } }, durationMs: 1 }),
+    } as unknown as ExtensionToolContext;
+    try {
+      const src = 'const reply = "not retained", sameCell = "literal"; await acm.graft("L1", "p"); return [reply(), sameCell];';
+      const crossed = await ctrl.executeCodemodeCall("graft-kept", src, undefined, ctx);
+      expect(crossed.barrierCrossed?.targetId).toBe("target");
+      expect(crossed.postBarrier?.ok, crossed.postBarrier?.text).toBe(true);
+      expect(crossed.cellExec?.value).toEqual(["target helper", "literal"]);
+    } finally {
+      await ctrl.shutdown();
+    }
+  });
+
   test("parseToolAdapters, help(), and loadout support kind: barrier cleanly", () => {
     const parsed = parseToolAdapters([ACM_BARRIER_ADAPTER]);
     const graft = parsed.find((a) => a.tool === "acm_graft");
@@ -1978,8 +2113,9 @@ describe("generic kind: barrier tool adapter", () => {
         {
           code: `
             const w = await job(${JSON.stringify(a11Id)}).waitFor(50);
+            // Inspect the redacted result before clearing its binding; this test is about job ownership.
+            text({ wOutcome: w.outcome, wSummary: w.commandSummary });
             await acm.graft("root", "sibling graft after waitFor");
-            return { wOutcome: w.outcome, wSummary: w.commandSummary };
           `,
         },
         undefined,

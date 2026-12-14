@@ -61,6 +61,7 @@ import {
 } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { CellOptionsError, CellWrapError, RawBlockError } from "../source/index.ts";
+import { GraftPreflightError } from "../source/cell-wrapper.ts";
 import { rankSuggestions, suggestSiblingPaths, suggestUnknownArgKeys } from "./suggestions.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
 import {
@@ -200,6 +201,8 @@ export interface CellRunnerDeps {
   getCatalogSnapshot: () => CatalogSnapshot;
   getActiveKeepHelpers: () => ReadonlyMap<string, ActiveKeepHelper>;
   getTargetKeepEntries?: (targetId: string | null | undefined) => readonly KeepBranchEntry[];
+  acmGraftCallable?: boolean;
+  getPossibleAcmTargetKeptNames?: () => ReadonlySet<string> | undefined;
   getNextKeepRevision?: (name: string) => number;
   appendKeepEntry: (entry: KeepBranchEntry) => void;
   toolAdapters?: readonly ToolAdapterSpec[];
@@ -4249,14 +4252,29 @@ export class CellRunner {
         terminalCallKeys,
         terminalToolNames,
       });
+      const graft = findAdapterByCallKey("acm.graft", adapters);
+      const graftKeys = graft?.positionalArgs;
+      const graftMapping = graftKeys?.join(",");
+      const acmGraft = graft?.kind === "barrier" && graft.tool === "acm_graft" &&
+        adapterBindings.namespaces.acm?.includes("graft") &&
+        graftKeys && (graftMapping === "to,headline,payload" || graftMapping === "to,payload") &&
+        !adapters.some((adapter) => adapter.kind === "barrier" && adapter !== graft) &&
+        this.deps.acmGraftCallable !== false && this.deps.nestedTools.getValidationHooks(graft.tool).exists
+        ? {
+            positionalArgs: graftKeys,
+            getPossibleKeptNames: this.deps.getPossibleAcmTargetKeptNames ??
+              (() => this.deps.getTargetKeepEntries ? undefined : new Set<string>()),
+          }
+        : undefined;
       cellExec = await this.deps.vm.runCell({
         source,
         signal,
         protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
+        acmGraft,
       });
     } catch (err) {
       let finalErr: unknown = err;
-      if (err instanceof CellWrapError) {
+      if (err instanceof CellWrapError && !(err instanceof GraftPreflightError)) {
         const snippet = formatSourceSnippet(err.line, err.column, true);
         const hintSuffix = err.hint ? `\n${err.hint}` : "";
         if ((snippet || hintSuffix) && !err.message.includes("\n")) {
@@ -4270,7 +4288,9 @@ export class CellRunner {
         event: "cell_summary",
         ok: false,
         errorKind: isWrapPhaseErr ? "wrap" : "runtime",
-        errorHead: deliveredMsg.split(/\r?\n/, 1)[0] ?? "",
+        errorHead: err instanceof GraftPreflightError
+          ? "Cell was not executed: acm.graft would clear nonliteral const bindings"
+          : deliveredMsg.split(/\r?\n/, 1)[0] ?? "",
         elapsedMs: Math.max(0, Math.round(performance.now() - cellStartedAt)),
         nestedCallCount: ledger.snapshot().length,
         outputChars: deliveredMsg.length,

@@ -336,6 +336,7 @@ export class VmClient {
     const wrapped = wrapCellSource(stripped.jsSource, meta, {
       barrierAware: true,
       protectedGlobalNames: this.adapterProtectedGlobals,
+      acmGraft: options.acmGraft,
     });
     if (options.protectedKeptNames) {
       const protectedSet = new Set(options.protectedKeptNames);

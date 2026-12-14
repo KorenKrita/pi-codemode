@@ -2287,6 +2287,14 @@ export class SessionController {
       },
       getCatalogSnapshot,
       getActiveKeepHelpers: () => activeKeepMap,
+      acmGraftCallable: ctx.tools.some((tool) => tool.name === "acm_graft"),
+      getPossibleAcmTargetKeptNames: () => {
+        const entries = this.sessionManagerRef?.getEntries?.();
+        if (!entries) return undefined;
+        // A resolved targetId is only available after execution. Include even historical
+        // keep_set entries on other branches, since a target can precede a deletion.
+        return new Set(this.extractKeepEntries(entries).filter((e) => e.type === "keep_set").map((e) => e.name));
+      },
       getTargetKeepEntries: (targetId) => {
         if (targetId === undefined) {
           return this.extractKeepEntries(this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries);

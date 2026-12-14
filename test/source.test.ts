@@ -453,6 +453,73 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
   });
 });
 
+describe("ACM graft compilation", () => {
+  const opts = {
+    barrierAware: true,
+    protectedGlobalNames: new Set(["acm"]),
+    acmGraft: { positionalArgs: ["to", "headline", "payload"], getPossibleKeptNames: () => new Set<string>() },
+  };
+
+  test("reconstructs literals once and anchors replacements to the original reads", () => {
+    const large = "y".repeat(50_000);
+    const src = `const long = "${large}";\r\nawait acm.graft("root", "title", "payload", { preserveVm: false });\r\nreturn {long, again: long, tail: 1};`;
+    const wrapped = wrapCellSource(src, {}, opts);
+    const aliases = wrapped.wrappedSource.match(/const (__cm_graft_\d+)=/g);
+    expect(aliases).toHaveLength(1);
+    expect(wrapped.wrappedSource.length - src.length).toBeLessThan(52_000);
+    expect(wrapped.wrappedSource).toContain('long:(__cm_c.t("long")==="undefined"?__cm_graft_0:__cm_s.long), again:');
+    const genOffset = wrapped.wrappedSource.indexOf("__cm_graft_0", wrapped.wrappedSource.indexOf("again:"));
+    const loc = wrapped.sourceMap!.segments.find((s) => genOffset >= s.genStart && genOffset < s.genEnd);
+    expect(loc?.origStart).toBe(src.indexOf("long, tail"));
+  });
+
+  test("skips candidate calls and reads outside the narrow syntax contract", () => {
+    const unchanged = [
+      'const acm = local; const x = make(); await acm.graft("root"); x;',
+      'const x = make(); if (flag) await acm.graft("root"); x;',
+      'const x = make(); await (flag && acm.graft("root")); x;',
+      'const x = make(); await acm.graft({ to: "root", preserveVm: flag }); x;',
+      'const x = make(); await acm.graft({ to: "root", get preserveVm() { return false; } }); x;',
+      'const x = make(); await acm.graft({ to: "root", ...opts }); x;',
+      'const x = make(); await acm.graft("root", "title", "payload", { preserveVm: true }); x;',
+      'const x = make(); const cross = acm.graft; await cross("root"); x;',
+      'const x = make(); const cross = acm.graft; await cross("root"); await acm.graft("root"); x;',
+      'const x = make(); await tools.acm_graft({}); x;',
+      'const x = make(); await acm.graft("root"); flag && x;',
+      'const x = make(); await acm.graft("root"); if (flag) text(x);',
+      'const x = make(); await acm.graft("root"); typeof x;',
+      'const x = make(); await acm.graft("root"); typeof x.foo;',
+      'const x = make(); await acm.graft("root"); x = 1; return x;',
+      'const x = make(); await acm.graft("root"); elseWhere = x;',
+      'const x = make(); await acm.graft("root"); delete x.foo;',
+      'const x = make(); await acm.graft("root"); const [tmp = x] = []; tmp;',
+      'const x = make(); await acm.graft("root"); return { get read() { return x; } };',
+      'const x = make(); await acm.graft("root"); return () => x;',
+      'const x = make(); await acm.graft("root"); { const x = 2; text(x); }',
+      'await acm.graft("root"); text(x); const x = 1;',
+      'const x = make(); await acm.graft("root"); await keep("x", () => 2); return x();',
+    ];
+    for (const src of unchanged) {
+      expect(wrapCellSource(src, {}, opts).wrappedSource).toBe(wrapCellSource(src, {}, { ...opts, acmGraft: undefined }).wrappedSource);
+    }
+    const importedAcm = 'const x = make(); await acm.graft("root"); x;';
+    expect(wrapCellSource(importedAcm, { acm: "const" }, opts).wrappedSource).not.toContain("__cm_graft_");
+  });
+
+  test("checks all direct reads, but leaves possible target keep rebinds alone", () => {
+    const src = 'const fromTarget = make(); const literal = 7, dynamic = /synthetic-secret/;\nawait acm.graft({ to: "L7", preserveVm: false });\ntext(fromTarget); text(literal); return dynamic;';
+    expect(() => wrapCellSource('const {x} = make(); await acm.graft("root"); return x;', {}, opts)).toThrow(/x \(declared at/);
+    const withKept = { ...opts, acmGraft: { ...opts.acmGraft, getPossibleKeptNames: () => new Set(["fromTarget"]) } };
+    expect(() => wrapCellSource(src, {}, withKept)).toThrow(/dynamic \(declared at 1:\d+, read at 3:\d+\)/);
+    const wrapped = wrapCellSource(src.replace("return dynamic;", "return literal;"), {}, withKept);
+    expect(wrapped.wrappedSource).toContain("text(__cm_s.fromTarget)");
+    expect(wrapped.wrappedSource).toContain('return (__cm_c.t("literal")==="undefined"?__cm_graft_0:__cm_s.literal)');
+    const readAfter = 'const x = 1; await acm.graft("root"); await acm.read("L1"); x;';
+    expect(wrapCellSource(readAfter, {}, opts).wrappedSource).toContain('return __cm_tail_return(((__cm_c.t("x")==="undefined"?__cm_graft_0:__cm_s.x)))');
+    expect(wrapCellSource(src, {}, { ...opts, acmGraft: { ...opts.acmGraft, getPossibleKeptNames: () => undefined } }).wrappedSource).not.toContain("__cm_graft_");
+  });
+});
+
 describe("DP1 src/source: reachesTools static analysis", () => {
   test("extracts static tools.* and normalizes mcp('server-name') without falling back to 'all'", () => {
     expect(extractReachesTools("const x = await read('a.ts'); return x;")).toEqual([]);
