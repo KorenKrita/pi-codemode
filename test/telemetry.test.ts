@@ -1177,3 +1177,47 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
     expect(statsOut).toContain("Nested tool_failure events: 2 total | 1 uncaught | 1 caught (incl. 1 probing read:ENOENT)");
   });
 });
+
+test("telemetry-stats separates post-barrier and preflight failures from legacy dispatches", async () => {
+  const dir = makeTmpDir();
+  const telemetry = new CodemodeTelemetry({ enabled: true, dir, maxPayloadChars: 1_200 });
+  const cell = {
+    event: "cell_summary", ok: true, elapsedMs: 20, nestedCallCount: 0, outputChars: 40,
+    truncated: false, lintWarningCount: 0, discardedBindingsCount: 0, argRepairCount: 0, jobPending: false,
+  } as const;
+  const editFailure = {
+    event: "tool_failure", phase: "preflight", toolName: "edit", op: "edit", immediate: false,
+    status: "error", errorCode: "EDIT_NO_MATCH", errorHead: "Edit preflight failed", elapsedMs: 1,
+  } as const;
+  const a = { sessionId: "session-a", toolCallId: "reused-call" };
+  const b = { sessionId: "session-b", toolCallId: "reused-call" };
+  telemetry.record({ ...editFailure, failureCallId: "reused-failure" }, a);
+  telemetry.record({ ...editFailure, failureCallId: "caught-before-crossing" }, a);
+  telemetry.record({
+    ...cell, postBarrierOk: false, postBarrierErrorKind: "runtime", postBarrierErrorCode: "EDIT_NO_MATCH",
+    postBarrierFailedToolName: "edit", postBarrierFailedCallId: "reused-failure", postBarrierOutputChars: 80,
+  }, a);
+  telemetry.record({ ...editFailure, failureCallId: "reused-failure" }, b);
+  telemetry.record({ ...cell, postBarrierOk: true, postBarrierOutputChars: 20 }, b);
+  telemetry.record({ ...editFailure, failureCallId: "no-summary" }, { ...b, toolCallId: "orphan" });
+
+  // The original logs lacked failure IDs, and some lacked session IDs.
+  telemetry.record({ ...editFailure, phase: undefined }, { toolCallId: "legacy" });
+  telemetry.record({ ...cell, ok: false, errorCode: "EDIT_NO_MATCH", failedToolName: "edit" }, {
+    sessionId: "session-b", toolCallId: "legacy",
+  });
+  // A known session must never match evidence from a different known session.
+  telemetry.record({ ...editFailure, failureCallId: "other-session" }, { ...a, toolCallId: "same" });
+  telemetry.record({ ...cell, ok: false, failedCallId: "other-session" }, { ...b, toolCallId: "same" });
+  await telemetry.flush();
+
+  const stats = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", dir], {
+    cwd: join(import.meta.dir, ".."), encoding: "utf8",
+  });
+  expect(stats).toContain("Cells: 4 total | 2 ok");
+  expect(stats).toContain("Post-barrier: 2 measured | 1 ok | 1 failed");
+  expect(stats).toContain("Post-barrier output (n=2): p50=80 chars | p95=80 chars");
+  expect(stats).toContain("runtime:EDIT_NO_MATCH@edit");
+  expect(stats).toContain("Nested tool_failure events: 1 total | 1 uncaught | 0 caught");
+  expect(stats).toContain("Preflight tool_failure events: 5 total | 1 escaped | 2 caught | 2 unlinked");
+});

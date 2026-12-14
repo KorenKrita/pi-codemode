@@ -41,6 +41,10 @@ function topCounts(items: string[], limit = 8): Array<[string, number]> {
   return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
 }
 
+function isMeasurement(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -117,7 +121,20 @@ if (cells.length > okCells) {
     for (const h of heads.slice(-5)) console.log(`      - ${h}`);
   }
 }
-const allLint = cells.flatMap((c) => (Array.isArray(c.lintWarnings) ? c.lintWarnings : []));
+const postBarrierCells = cells.filter((c) => typeof c.postBarrierOk === "boolean");
+if (postBarrierCells.length > 0) {
+  const failures = postBarrierCells.filter((c) => !c.postBarrierOk);
+  console.log(`    Post-barrier: ${postBarrierCells.length} measured | ${postBarrierCells.length - failures.length} ok | ${failures.length} failed`);
+  const outputChars = postBarrierCells.map((c) => c.postBarrierOutputChars).filter(isMeasurement);
+  if (outputChars.length > 0) {
+    console.log(`    Post-barrier output (n=${outputChars.length}): p50=${percentile(outputChars, 0.5)} chars | p95=${percentile(outputChars, 0.95)} chars`);
+  }
+  if (failures.length > 0) {
+    console.log("    Top post-barrier errors:", topCounts(failures.map((c) => classifyCellErrorLabel({
+      errorKind: c.postBarrierErrorKind, errorCode: c.postBarrierErrorCode, failedToolName: c.postBarrierFailedToolName,
+    }))));
+  }
+}const allLint = cells.flatMap((c) => (Array.isArray(c.lintWarnings) ? c.lintWarnings : []));
 if (allLint.length > 0) {
   console.log("    Top lint warnings:", topCounts(allLint, 5));
 }
@@ -143,25 +160,43 @@ if (norms.length > 0) {
   console.log("    Top tools:", topCounts(norms.map((n) => `${n.toolName}(${n.rawKind})`)));
 }
 
-const cellByToolCallId = new Map<string, Record<string, any>>();
+const cellsByCall = new Map<string, Map<string | undefined, Record<string, any>[]>>();
+const readId = (value: unknown) => typeof value === "string" && value ? value : undefined;
 for (const c of cells) {
-  if (typeof c.toolCallId === "string" && c.toolCallId) {
-    cellByToolCallId.set(c.toolCallId, c);
-  }
+  const callId = readId(c.toolCallId);
+  if (!callId) continue;
+  const bySession = cellsByCall.get(callId) ?? new Map();
+  const sessionId = readId(c.sessionId);
+  const summaries = bySession.get(sessionId) ?? [];
+  summaries.push(c);
+  bySession.set(sessionId, summaries);
+  cellsByCall.set(callId, bySession);
 }
+
 const uncaughtToolFails: Array<Record<string, any>> = [];
 const caughtToolFails: Array<Record<string, any>> = [];
+const escapedPreflight: Array<Record<string, any>> = [];
+const caughtPreflight: Array<Record<string, any>> = [];
+let unlinkedPreflight = 0;
 let probingReadEnoent = 0;
 for (const f of toolFails) {
-  const cell = typeof f.toolCallId === "string" ? cellByToolCallId.get(f.toolCallId) : undefined;
-  const likelyUncaught =
-    cell !== undefined &&
-    !cell.ok &&
-    (typeof f.failureCallId === "string"
-      ? cell.failedCallId === f.failureCallId
-      : (!cell.failedToolName || cell.failedToolName === f.toolName) &&
-        (!cell.errorCode || cell.errorCode === f.errorCode));
-  if (likelyUncaught) {
+  const sessionId = readId(f.sessionId);
+  const bySession = cellsByCall.get(f.toolCallId);
+  const failureId = readId(f.failureCallId);
+  const preflight = f.phase === "preflight";
+  // For old logs only, match a missing session ID without crossing known sessions
+  // or choosing between ambiguous candidates from multiple sessions.
+  const summaries = preflight
+    ? (sessionId && failureId ? bySession?.get(sessionId) : undefined)
+    : (bySession?.get(sessionId) ?? (sessionId ? bySession?.get(undefined) : bySession?.size === 1 ? bySession.values().next().value : undefined));
+  const escaped = summaries?.some((c) => failureId
+    ? (c.ok === false && c.failedCallId === failureId) || (c.postBarrierOk === false && c.postBarrierFailedCallId === failureId)
+    : c.ok === false && (!c.failedToolName || c.failedToolName === f.toolName) && (!c.errorCode || c.errorCode === f.errorCode));
+  if (preflight) {
+    if (escaped) escapedPreflight.push(f);
+    else if (summaries) caughtPreflight.push(f);
+    else unlinkedPreflight += 1;
+  } else if (escaped) {
     uncaughtToolFails.push(f);
   } else {
     caughtToolFails.push(f);
@@ -171,7 +206,7 @@ for (const f of toolFails) {
 const formatToolFailKey = (f: Record<string, any>) =>
   `${f.toolName}${f.errorCode ? `:${f.errorCode}` : ""}${f.immediate ? "[imm]" : ""}`;
 console.log(
-  `\n[4] Nested tool_failure events: ${toolFails.length} total | ${uncaughtToolFails.length} uncaught | ${caughtToolFails.length} caught (incl. ${probingReadEnoent} probing read:ENOENT)`,
+  `\n[4] Nested tool_failure events: ${uncaughtToolFails.length + caughtToolFails.length} total | ${uncaughtToolFails.length} uncaught | ${caughtToolFails.length} caught (incl. ${probingReadEnoent} probing read:ENOENT)`,
 );
 if (uncaughtToolFails.length > 0) {
   console.log("    Top uncaught failures:", topCounts(uncaughtToolFails.map(formatToolFailKey)));
@@ -180,7 +215,12 @@ const nonProbingCaught = caughtToolFails.filter((f) => !(f.toolName === "read" &
 if (nonProbingCaught.length > 0) {
   console.log("    Top caught failures (excl. probing read:ENOENT):", topCounts(nonProbingCaught.map(formatToolFailKey)));
 }
-
+const preflightCount = escapedPreflight.length + caughtPreflight.length + unlinkedPreflight;
+if (preflightCount > 0) {
+  console.log(`    Preflight tool_failure events: ${preflightCount} total | ${escapedPreflight.length} escaped | ${caughtPreflight.length} caught | ${unlinkedPreflight} unlinked`);
+  if (escapedPreflight.length > 0) console.log("    Top escaped preflight failures:", topCounts(escapedPreflight.map(formatToolFailKey)));
+  if (caughtPreflight.length > 0) console.log("    Top caught preflight failures:", topCounts(caughtPreflight.map(formatToolFailKey)));
+}
 console.log(`\n[5] Discovery lookups: ${lookups.length}`);
 if (lookups.length > 0) {
   console.log("    By helper:", topCounts(lookups.map((l) => String(l.helper))));

@@ -76,6 +76,12 @@ export type TelemetryEvent =
       nestedCallCount: number;
       outputChars: number;
       rawOutputChars?: number;
+      postBarrierOk?: boolean;
+      postBarrierErrorKind?: string;
+      postBarrierErrorCode?: string;
+      postBarrierFailedToolName?: string;
+      postBarrierFailedCallId?: string;
+      postBarrierOutputChars?: number;
       truncated: boolean;
       truncationMode?: "compacted" | "structured" | "fallback";
       truncationDetail?: string;
@@ -90,6 +96,7 @@ export type TelemetryEvent =
   | {
       event: "tool_failure";
       failureCallId?: string;
+      phase?: "preflight";
       toolName: string;
       op: string;
       immediate: boolean;
