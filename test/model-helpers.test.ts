@@ -254,14 +254,23 @@ describe("loadout & help injection for classify() and llm()", () => {
     expect(onlyClassify.description).toContain("Tool guidelines:\nclassify:");
     expect(onlyClassify.description).not.toContain("\nllm:\n");
 
+    expect(onlyClassify.description).toContain("classify:\nFor a fixed set of labels");
+    expect(onlyClassify.description).not.toContain("use `llm()` for free-form");
+
+    const onlyLlm = buildCodemodeLoadout(minimalLoadout, { helpers: { classify: false, llm: true } });
+    expect(onlyLlm.description).toContain("llm:\nWhen several long reports");
+    expect(onlyLlm.description).not.toContain("use `classify()` for fixed labels");
+
     const both = buildCodemodeLoadout(minimalLoadout, { helpers: { classify: true, llm: true } });
     expect(both.description).toContain("vars, classify, llm, keep.");
     expect(both.description).toContain("- Classify: await classify(");
     expect(both.description).toContain("- Fast LLM: await llm(");
     expect(both.description).not.toContain("maxTokens");
     expect(both.description).toContain("Tool guidelines:");
-    expect(both.description).toContain("classify:\nUse classify()");
-    expect(both.description).toContain("llm:\nUse llm()");
+    expect(both.description).toContain("classify:\nFor a fixed set of labels");
+    expect(both.description).toContain("use `llm()` for free-form");
+    expect(both.description).toContain("llm:\nWhen several long reports");
+    expect(both.description).toContain("use `classify()` for fixed labels");
 
     const coreWithBoth = buildCoreCodemodeDescription(undefined, undefined, { classify: true, llm: true });
     expect(coreWithBoth).not.toMatch(/\bmodels\b/);

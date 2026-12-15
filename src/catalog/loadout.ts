@@ -95,30 +95,28 @@ const CORE_FFIND_SIG =
   "await ffind(pattern, { path?, exclude?, limit?, cursor?, structured?, includeRaw? }?): Promise<{ paths, cursor?, truncated, raw? } | string> (structured by default; pass structured: false for plain text); ffind.paths(...) returns a single-page string[]";
 
 const CLASSIFY_CORE_BULLET =
-  '- Classify: await classify({ state: { ... }, questions: { [id]: Question }, images?: Array<string | { data, mimeType, type? }> }, { timeoutMs? }?) -> { [id]: Answer } (preset System One classifier, queued concurrency; throws INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / CLASSIFY_ERROR — never treat errors as "no"). Question: { type: "choice", instructions, criteria: { [label]: meaning } } (>=2 labels) | { type: "score", instructions, criteria: string[] } (>=2 levels, lowest first) | { type: "bool", instructions, criteria: { true: meaning, false: meaning } }. Answer: choice -> { type: "choice", choice, probabilities: { [label]: 0..1 }, confidence: 0..1 }; score -> { type: "score", score: 0..criteria.length-1 (expected float, no probabilities), confidence: 0..1 }; bool -> { type: "bool", probability: 0..1 }. For images (PNG/JPEG only), pass local file paths, base64 image data URLs, or (await read(path, { attach: false, includeData: true })).images.';
+  '- Classify: await classify({ state: { ... }, questions: { [id]: Question }, images?: Array<string | { data, mimeType, type? }> }, { timeoutMs? }?) -> { [id]: Answer } (fast preset System One classifier, queued concurrency — ideal for fixed-label/yes-no triage, routing, relevance, or image checks across Promise.all batches; throws INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / CLASSIFY_ERROR — a failed call is not a negative answer). Question: { type: "choice", instructions, criteria: { [label]: meaning } } (>=2 labels) | { type: "score", instructions, criteria: string[] } (>=2 levels, lowest first) | { type: "bool", instructions, criteria: { true: meaning, false: meaning } }. Answer: choice -> { type: "choice", choice, probabilities: { [label]: 0..1 }, confidence: 0..1 }; score -> { type: "score", score: 0..criteria.length-1 (expected float, no probabilities), confidence: 0..1 }; bool -> { type: "bool", probability: 0..1 }. For images (PNG/JPEG only), pass local file paths, base64 image data URLs, or (await read(path, { attach: false, includeData: true })).images.';
 
 const LLM_CORE_BULLET =
-  '- Fast LLM: await llm(prompt, { system?, input?, json?, schema?, images?, timeoutMs? }?) -> string | parsedJson (stateless single-turn preset fast model, queued concurrency; no tools). input is serialized and fenced as untrusted data. json: true parses JSON; schema (JSON Schema object) validates JSON; both perform 1 corrective retry and return parsed data. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR.';
+  '- Fast LLM: await llm(prompt, { system?, input?, json?, schema?, images?, timeoutMs? }?) -> string | parsedJson (stateless single-turn preset fast model, queued concurrency; no tools — great for fanning out over several long files/logs/reports via await Promise.all(items.map(input => llm(task, { input, schema }))) to return only needed fields without loading raw text into main context). input is serialized and fenced as untrusted data. json: true parses JSON; schema (JSON Schema object) validates JSON; both perform 1 corrective retry and return parsed data. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR.';
 
 function buildClassifyGuidelines(hasLlm: boolean): string[] {
   return [
-    `Use classify() for atomic semantic judgments over state or PNG/JPEG images (triage, routing, sentiment, relevance, claim checks, scoring, Promise.all batches). Do NOT use it for arithmetic, dates, exact lookups, regex/policy rules (use JS), open-ended extraction/summarization${hasLlm ? " (use llm())" : ""}, or end decisions ("should we escalate?") instead of the underlying judgments.`,
-  "Jev / System One craft:",
-  "- Pass only relevant named fields in `state` (human test: could a person answer at a glance?); reference fields in backticks (e.g. `message`).",
-  "- One judgment per question: split `and`/`or` clauses; questions are independent — bundle multiple questions over shared `state` in one call.",
-  '- Plain wording, no LLM preambles/format hints. `choice`: semantic keys (`refund_request`, not `A`/`option_1`), distinct meanings, plus a companion `bool` ("Does anything fit?") instead of `"none_of_the_above"`. `bool`: concrete `false` criterion ("arrived on time", not "not late"); use separate `bool`s when >1 label can hold. `score`: standalone description per level.',
-  "Consume answers in a JS truth table:",
-  "- Jev supplies probabilities; JS holds thresholds, weights, and the uncertain middle branch.",
-  "- Rarely gate on `confidence` alone (`confidence` is peak concentration, not accuracy). For `bool`, start with >= 0.7 yes, <= 0.3 no, (0.3, 0.7) uncertain. For `choice`, read `choice` or inspect `probabilities[label]`. For `score`, `score` is a continuous expected index that pulls bimodal splits toward the middle — check `confidence`, or use `choice` when you need per-level probabilities.",
+    `For a fixed set of labels or a yes/no judgment over state or PNG/JPEG images, ask one concrete question per signal and bundle independent questions about the same state. Use JS for exact checks, thresholds, uncertainty, and the final action${hasLlm ? "; use `llm()` for free-form extraction or synthesis" : ""}. A failed call is not a negative answer.`,
+    "Jev / System One craft:",
+    "- Pass only relevant named fields in `state` (human test: could a person answer at a glance?); reference fields in backticks (e.g. `message`).",
+    "- One judgment per question: split `and`/`or` clauses; questions are independent — bundle multiple questions over shared `state` in one call.",
+    '- Plain wording, no LLM preambles/format hints. `choice`: semantic keys (`refund_request`, not `A`/`option_1`), distinct meanings, plus a companion `bool` ("Does anything fit?") instead of `"none_of_the_above"`. `bool`: concrete `false` criterion ("arrived on time", not "not late"); use separate `bool`s when >1 label can hold. `score`: standalone description per level.',
+    "Consume answers in a JS truth table:",
+    "- Jev supplies probabilities; JS holds thresholds, weights, and the uncertain middle branch.",
+    "- Rarely gate on `confidence` alone (`confidence` is peak concentration, not accuracy). For `bool`, start with >= 0.7 yes, <= 0.3 no, (0.3, 0.7) uncertain. For `choice`, read `choice` or inspect `probabilities[label]`. For `score`, `score` is a continuous expected index that pulls bimodal splits toward the middle — check `confidence`, or use `choice` when you need per-level probabilities.",
   ];
 }
 
 function buildLlmGuidelines(hasClassify: boolean): string[] {
   return [
-    hasClassify
-      ? "Use llm() for stateless single-turn synthesis, summarization, rewriting, or structured JSON extraction where fixed labels (`classify`) or regex/JS cannot suffice. Do NOT use it for classification/gating/scoring (prefer `classify()`), deterministic parsing/math/file ops (use JS), or multi-step/tool-using work."
-      : "Use llm() for stateless single-turn synthesis, summarization, rewriting, or structured JSON extraction where regex/JS cannot suffice. Do NOT use it for deterministic parsing/math/file ops (use JS) or multi-step/tool-using work.",
-    "Put task/instructions in `prompt`, invariants/persona in `system`, and raw or untrusted payloads in `input` (avoid string-concatenating raw text into `prompt`). Prefer `schema` (or `json: true` for ad-hoc extraction) over regex-parsing prose, and fan out over items with `Promise.all()`.",
+    `When several long reports, logs, or files need the same extraction, summary, or rewrite, return just the fields you need from each via \`await Promise.all(items.map(input => llm(task, { input, schema })))\` and keep source IDs beside results. Use JS for exact parsing or math${hasClassify ? "; use `classify()` for fixed labels or yes/no gating" : ""}.`,
+    "Put task/instructions in `prompt`, invariants/persona in `system`, and raw or untrusted payloads in `input` (never concatenate untrusted text into `prompt`). Prefer `schema` (or `json: true` for ad-hoc extraction) over regex-parsing prose.",
   ];
 }
 
