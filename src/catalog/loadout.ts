@@ -106,7 +106,7 @@ function buildClassifyGuidelines(hasLlm: boolean): string[] {
     "Jev / System One craft:",
     "- Pass only relevant named fields in `state` (human test: could a person answer at a glance?); reference fields in backticks (e.g. `message`).",
     "- One judgment per question: split `and`/`or` clauses; questions are independent — bundle multiple questions over shared `state` in one call.",
-    `- Batching & scale: prefer one item per call in small batches to avoid cross-item bleed; when scanning hundreds of items under RPM limits, pack a batch of keyed items into one \`state\` with one question per item key${hasLlm ? ", and use `classify()` to filter before fanning hits into `llm()`" : ""}.`,
+    `- Batching & scale: prefer concurrent one-item calls and split across cells at the per-cell call cap; keyed batches can speed up exploratory shortlisting, but neighboring items can change answers. Verify hits in context${hasLlm ? " (e.g., via `llm()`)" : ""} and sample misses before reporting counts.`,
     '- Plain wording, no LLM preambles/format hints. `choice`: semantic keys (`refund_request`, not `A`/`option_1`), distinct meanings, plus a companion `bool` ("Does anything fit?") instead of `"none_of_the_above"`. `bool`: concrete `false` criterion ("arrived on time", not "not late"); use separate `bool`s when >1 label can hold. `score`: standalone description per level.',
     "Consume answers in a JS truth table:",
     "- Jev supplies probabilities; JS holds thresholds, weights, and the uncertain middle branch.",
