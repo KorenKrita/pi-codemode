@@ -14,6 +14,10 @@ describe("DP5 src/runtime: isolated QuickJS-WASI@3.7.0 Worker runtime", () => {
     });
     expect(clean.BUN_BE_BUN).toBe("1");
     expect(clean.BUN_JSC_useOMGJIT).toBe("0");
+    const optIn = { PI_CODEMODE_WASM_OMG: "1" };
+    expect(scrubVmChildEnv(optIn).BUN_JSC_useOMGJIT).toBe("1");
+    expect(optIn).not.toHaveProperty("BUN_JSC_useOMGJIT");
+    expect(scrubVmChildEnv({ ...optIn, BUN_JSC_useOMGJIT: "0" }).BUN_JSC_useOMGJIT).toBe("0");
     expect(clean.PATH).toBe("/usr/bin");
     expect(scrubVmChildEnv({ BUN_JSC_useOMGJIT: "1" }).BUN_JSC_useOMGJIT).toBe("1");
     expect(clean.NODE_OPTIONS).toBeUndefined();

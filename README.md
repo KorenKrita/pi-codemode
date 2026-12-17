@@ -72,6 +72,8 @@ All options live under `codemode` (with optional environment variable overrides)
 | `t3ColdWake` | `PI_CODEMODE_T3_COLD_WAKE` | `false` | In T3 Code, auto-detach `.background({ wake: true })` jobs and cold-wake idle threads via `t3 thread send` + `input` hook conversion to `custom_message` |
 | `t3BinPath` | `PI_CODEMODE_T3_BIN` | `~/.t3/bin/t3` or `t3` on `PATH` | Override path to the `t3` CLI binary used when `t3ColdWake` is enabled |
 
+Set `PI_CODEMODE_WASM_OMG=1` to enable Bun’s optimizing WebAssembly compiler in Codemode VM children. This speeds up large checkpoint exports at the cost of extra memory per VM. An explicit `BUN_JSC_useOMGJIT` takes precedence.
+
 Top-level Pi settings `shellPath`, `images.autoResize`, and `images.blockImages` are also honored.
 
 ### Opt-in Argument Repair (`codemode.argRepair`)
