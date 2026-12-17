@@ -398,6 +398,40 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
     }
   });
 
+  test("checkpoint scratch space does not cause repeated compaction of stable bindings", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-scratch-"));
+    const h = createHarness(dir, { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } });
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    let seq = 0;
+    const run = async (code: string) => {
+      const id = `c${++seq}`;
+      h.pushBranch({ id: `a${seq}`, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "codemode" }] } });
+      const result = await ctrl.executeCodemodeCall(id, code, undefined, ctx);
+      expect(result.ok, result.text).toBe(true);
+      h.pushBranch({ id: `r${seq}`, type: "message", message: { role: "toolResult", toolCallId: id, toolName: "codemode" } });
+      await ctrl.handleTurnEnd([`r${seq}`], ctx, `a${seq}`);
+      return result;
+    };
+    try {
+      await run(`const rows = Array.from({length: 23000}, (_, i) => ({id:i, text:'中文测试'+i})); return rows.length`);
+      const vm = (ctrl as any).vm as VmClient;
+      const compact = vm.compactVm.bind(vm);
+      let attempts = 0;
+      vm.compactVm = (...args) => { attempts++; return compact(...args); };
+      await run(`{ const junk = new Uint8Array(35 * 1024 * 1024); junk[0] = 1; } return rows.length`);
+      expect(attempts).toBe(1);
+      expect((await run(`return rows[22999].text`)).text).toContain("中文测试22999");
+      expect(attempts).toBe(1);
+      const released = await run(`return forget('rows')`);
+      expect(attempts).toBe(2);
+      expect(released.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
   test("forget.all(opts?) validates options, clears synchronously, preserves keep() by default, rebuilds even on later throw, and respects barrier ordering", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-forgetall-"));
     const settings = {

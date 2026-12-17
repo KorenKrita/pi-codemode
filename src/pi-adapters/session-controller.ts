@@ -271,6 +271,7 @@ export class SessionController {
   private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
   private oneShotVmNotice: { text: string; shownInContext: boolean; branchLeafId: string | null } | null = null;
   private persistentVmDegradation: { kind: "memory" | "checkpoint"; text: string } | null = null;
+  private lastCompaction: { generation: number; linearBytes: number } | null = null;
   private lastCompactionFailure: {
     linearMemoryBytes: number;
     reason?: string;
@@ -2487,10 +2488,15 @@ export class SessionController {
         !result.terminalControl
       ) {
         const preStats = result.cellExec.memoryStats;
+        // Portable checkpoint export can regrow the same scratch space after every rebuild.
+        const last = this.lastCompaction;
+        const retryAuto = !last || last.generation !== this.vmGeneration ||
+          preStats.linearMemoryBytes >= last.linearBytes + COMPACT_RETRY_GROWTH_BYTES ||
+          preStats.exceedsHardCap || preStats.bloatDetected;
         const shouldCompact =
           preStats.postGcAllocatedBytes <= COMPACT_MAX_LIVE_BYTES &&
           ((result.forgetUsed && preStats.linearMemoryBytes > COMPACT_AFTER_FORGET_LINEAR_BYTES) ||
-            (preStats.linearMemoryBytes > COMPACT_AUTO_LINEAR_BYTES &&
+            (retryAuto && preStats.linearMemoryBytes > COMPACT_AUTO_LINEAR_BYTES &&
               preStats.postGcAllocatedBytes < preStats.linearMemoryBytes / 2));
         const currentVars = vars;
         let compactionInCooldown = false;
@@ -2549,6 +2555,7 @@ export class SessionController {
                   result.cellExec.memoryStats = compactRes.memoryStats;
                   result.cellExec.vars = compactRes.vars;
                   vars = compactRes.vars;
+                  this.lastCompaction = { generation: this.vmGeneration, linearBytes: compactRes.afterLinearBytes };
                   this.lastCompactionFailure = null;
                   const beforeMb = +(compactRes.beforeLinearBytes / (1024 * 1024)).toFixed(1);
                   const afterMb = +(compactRes.afterLinearBytes / (1024 * 1024)).toFixed(1);
