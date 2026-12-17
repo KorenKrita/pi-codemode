@@ -1899,6 +1899,10 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             fingerprints: fingerprints!,
             vars,
           });
+          // Wait until the snapshot and its prefixed copy leave the stack.
+          if (bound.byteLength >= 16 * 1024 * 1024 && typeof Bun !== "undefined") {
+            queueMicrotask(() => Bun.gc(true));
+          }
           return;
         }
         respond(cmd.reqId, true, {
