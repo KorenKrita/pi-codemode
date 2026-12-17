@@ -271,7 +271,7 @@ export class SessionController {
   private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
   private oneShotVmNotice: { text: string; shownInContext: boolean; branchLeafId: string | null } | null = null;
   private persistentVmDegradation: { kind: "memory" | "checkpoint"; text: string } | null = null;
-  private lastCompaction: { generation: number; linearBytes: number } | null = null;
+  private lastCompaction: { generation: number; linearBytes: number; exportGrowthBytes: number } | null = null;
   private lastCompactionFailure: {
     linearMemoryBytes: number;
     reason?: string;
@@ -1949,6 +1949,8 @@ export class SessionController {
     }
 
     this.vm = init.vm;
+    this.lastCompaction = null;
+    this.lastCompactionFailure = null;
     this.vmHibernated = false;
     opts.onInitMemoryStats?.(init.info.memoryStats);
     const keepHashChanged =
@@ -2490,9 +2492,13 @@ export class SessionController {
         const preStats = result.cellExec.memoryStats;
         // Portable checkpoint export can regrow the same scratch space after every rebuild.
         const last = this.lastCompaction;
+        const prevFailure = this.lastCompactionFailure;
+        const blockersChanged = prevFailure?.reason === "unportable" &&
+          (computeBlockerSignature(prevFailure.blockers, vars) !== prevFailure.blockerSignature ||
+            sourceMentionsAnyBlocker(code, prevFailure.blockers));
         const retryAuto = !last || last.generation !== this.vmGeneration ||
-          preStats.linearMemoryBytes >= last.linearBytes + COMPACT_RETRY_GROWTH_BYTES ||
-          preStats.exceedsHardCap || preStats.bloatDetected;
+          preStats.linearMemoryBytes - last.exportGrowthBytes >= last.linearBytes + COMPACT_RETRY_GROWTH_BYTES ||
+          preStats.exceedsHardCap || preStats.bloatDetected || blockersChanged;
         const shouldCompact =
           preStats.postGcAllocatedBytes <= COMPACT_MAX_LIVE_BYTES &&
           ((result.forgetUsed && preStats.linearMemoryBytes > COMPACT_AFTER_FORGET_LINEAR_BYTES) ||
@@ -2500,14 +2506,9 @@ export class SessionController {
               preStats.postGcAllocatedBytes < preStats.linearMemoryBytes / 2));
         const currentVars = vars;
         let compactionInCooldown = false;
-        const prevFailure = this.lastCompactionFailure;
         if (shouldCompact && !result.forgetUsed && prevFailure) {
           prevFailure.cellsSinceFailure += 1;
           const grewSignificantly = preStats.linearMemoryBytes >= prevFailure.linearMemoryBytes + COMPACT_RETRY_GROWTH_BYTES;
-          const currentSig = computeBlockerSignature(prevFailure.blockers, currentVars);
-          const blockersChanged =
-            prevFailure.reason === "unportable" &&
-            (currentSig !== prevFailure.blockerSignature || sourceMentionsAnyBlocker(code, prevFailure.blockers));
           const isOnlyLastResult =
             prevFailure.reason === "unportable" &&
             prevFailure.blockers?.length === 1 &&
@@ -2555,7 +2556,7 @@ export class SessionController {
                   result.cellExec.memoryStats = compactRes.memoryStats;
                   result.cellExec.vars = compactRes.vars;
                   vars = compactRes.vars;
-                  this.lastCompaction = { generation: this.vmGeneration, linearBytes: compactRes.afterLinearBytes };
+                  this.lastCompaction = { generation: this.vmGeneration, linearBytes: compactRes.afterLinearBytes, exportGrowthBytes: 0 };
                   this.lastCompactionFailure = null;
                   const beforeMb = +(compactRes.beforeLinearBytes / (1024 * 1024)).toFixed(1);
                   const afterMb = +(compactRes.afterLinearBytes / (1024 * 1024)).toFixed(1);
@@ -2683,6 +2684,9 @@ export class SessionController {
           });
         };
         if (prep.kind === "staged" || prep.kind === "reuse") {
+          if (this.lastCompaction?.generation === this.vmGeneration) {
+            this.lastCompaction.exportGrowthBytes += prep.exportLinearGrowthBytes ?? 0;
+          }
           mergeStagedBarrier(prep);
         } else if (prep.kind === "gap") {
           this.lastCheckpoint = undefined;

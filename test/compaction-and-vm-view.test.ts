@@ -398,7 +398,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
     }
   });
 
-  test("checkpoint scratch space does not cause repeated compaction of stable bindings", async () => {
+  async function withCheckpoints(check: (run: (code: string) => ReturnType<SessionController["executeCodemodeCall"]>, ctrl: SessionController) => Promise<void>) {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-scratch-"));
     const h = createHarness(dir, { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } });
     const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
@@ -414,6 +414,15 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       return result;
     };
     try {
+      await check(run, ctrl);
+    } finally {
+      await ctrl.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("checkpoint scratch space does not cause repeated compaction of stable bindings", async () => {
+    await withCheckpoints(async (run, ctrl) => {
       await run(`const rows = Array.from({length: 23000}, (_, i) => ({id:i, text:'中文测试'+i})); return rows.length`);
       const vm = (ctrl as any).vm as VmClient;
       const compact = vm.compactVm.bind(vm);
@@ -426,11 +435,57 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       const released = await run(`return forget('rows')`);
       expect(attempts).toBe(2);
       expect(released.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
+    });
+  }, 15000);
+
+  test("large text export does not count as guest memory growth", async () => {
+    await withCheckpoints(async (run, ctrl) => {
+      const title = "产品描述".repeat(25);
+      await run(`const rows = Array.from({length:35000}, (_,i) => ${JSON.stringify(title)}+i); return rows.length`);
+      const vm = (ctrl as any).vm as VmClient;
+      const compact = vm.compactVm.bind(vm);
+      let attempts = 0;
+      vm.compactVm = (...args) => { attempts++; return compact(...args); };
+      await run(`{ const junk = new Uint8Array(35 * 1024 * 1024); } return rows.length`);
+      expect(attempts).toBe(1);
+      const read = await run(`return [rows[0], rows.at(-1), rows.length]`);
+      expect(JSON.parse(read.text)).toEqual([title+"0", title+"34999", 35000]);
+      expect(attempts).toBe(1);
+    });
+  }, 15000);
+
+  test("replacing a blocker retries compaction after a previous successful rebuild", async () => {
+    await withCheckpoints(async (run) => {
+      await run(`const rows = Array.from({length:23000}, (_,i) => ({id:i,text:'中文测试'+i})); const staging = rows.slice(0,100);`);
+      await run(`{ const junk = new Uint8Array(35 * 1024 * 1024); } return rows.length`);
+      const blocked = await run(`forget('staging'); let inc = (() => { let n = 40; return () => ++n; })(); return inc()`);
+      expect(blocked.text).toBe("41");
+      expect((await run(`return inc()`)).text).toBe("42");
+      const unlocked = await run(`inc = 99; return inc`);
+      expect(unlocked.text).toBe("99");
+      expect(unlocked.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(blocked.cellExec!.memoryStats.linearMemoryBytes);
+    });
+  }, 15000);
+
+  test("replacement VM compacts independently after its predecessor stopped", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-replace-"));
+    const h = createHarness(dir, { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } });
+    const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
+    const ctx = h.makeCtx();
+    try {
+      const first = await ctrl.executeCodemodeCall("c1", `const rows = Array.from({length:23000}, (_,i) => ({id:i,text:'中文测试'+i}));
+        { const junk = new Uint8Array(40 * 1024 * 1024); } return rows.length`, undefined, ctx);
+      expect(first.text).toBe("23000");
+      expect(first.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(32 * 1024 * 1024);
+      await ((ctrl as any).vm as VmClient).dispose();
+      const fresh = await ctrl.executeCodemodeCall("c2", `{ const junk = new Uint8Array(34 * 1024 * 1024); } return typeof rows`, undefined, ctx);
+      expect(fresh.text).toBe("undefined");
+      expect(fresh.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
     } finally {
       await ctrl.shutdown();
       await rm(dir, { recursive: true, force: true });
     }
-  }, 15000);
+  });
 
   test("forget.all(opts?) validates options, clears synchronously, preserves keep() by default, rebuilds even on later throw, and respects barrier ordering", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-forgetall-"));

@@ -1877,10 +1877,12 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         lastSampledVars = vars;
         const timings: SnapshotExportTimings | undefined = cmd.measure ? {} : undefined;
         const serializeStart = timings && performance.now();
+        const linearBefore = vm._getMemory().buffer.byteLength;
         const snapBytes = QuickJS.serializeSnapshot(vm.snapshot());
         if (timings) timings.snapshotSerializeMs = performance.now() - serializeStart!;
         const portableStart = timings && performance.now();
         const portableDataJson = readPortableDataSafe(vm);
+        const exportLinearGrowthBytes = vm._getMemory().buffer.byteLength - linearBefore;
         if (timings && portableDataJson) timings.portableExportMs = performance.now() - portableStart!;
         if (canReuse && cmd.metadataHashHex && /^[a-f0-9]{64}$/.test(cmd.metadataHashHex)) {
           const prefix = Buffer.from(cmd.metadataHashHex, "hex");
@@ -1894,6 +1896,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
             ...(timings ? { timings } : {}),
             snapshotBase64: "",
             snapshotGzipBase64: gz.toString("base64"),
+            exportLinearGrowthBytes,
             ...(portableDataJson !== undefined ? { portableDataJson } : {}),
             memoryStats,
             fingerprints: fingerprints!,
@@ -1908,6 +1911,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         respond(cmd.reqId, true, {
           ...(timings ? { timings } : {}),
           snapshotBase64: Buffer.from(snapBytes).toString("base64"),
+          exportLinearGrowthBytes,
           ...(portableDataJson !== undefined ? { portableDataJson } : {}),
           memoryStats,
           fingerprints: fingerprints!,

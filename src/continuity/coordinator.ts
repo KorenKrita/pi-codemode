@@ -107,6 +107,7 @@ export interface PrepareCheckpointOptions extends CellQuiescence {
 }
 
 export interface PreparedCheckpoint {
+  exportLinearGrowthBytes?: number;
   kind: "staged" | "reuse";
   sessionId: string;
   invocationNonce: string;
@@ -495,7 +496,7 @@ export class ContinuityCoordinator {
         ...(precompressed ? { precompressedBoundGzip: precompressed } : { snapshotBytes: rawSnapshotBytes }),
         ...(exported.portableDataJson ? { portableDataJson: exported.portableDataJson } : {}),
       }, timings);
-      return { kind: "staged", sessionId, invocationNonce, metadata };
+      return { kind: "staged", sessionId, invocationNonce, metadata, exportLinearGrowthBytes: exported.exportLinearGrowthBytes };
     } catch (err) {
       if (err instanceof KeyStoreUnavailableError) this.degradeToOff("key_store_unavailable");
       return gap(

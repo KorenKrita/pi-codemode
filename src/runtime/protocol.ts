@@ -126,6 +126,8 @@ export interface PortableExportResult {
 }
 
 export interface SnapshotExportResult {
+  /** Live VM growth during export, excluded from the saved heap metadata. */
+  exportLinearGrowthBytes?: number;
   timings?: SnapshotExportTimings;
   snapshotBase64: string;
   snapshotGzipBase64?: string;
