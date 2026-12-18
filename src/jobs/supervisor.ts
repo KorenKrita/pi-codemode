@@ -5,7 +5,7 @@ import { createServer, type Socket } from "node:net";
 import { join, dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  checkSurviveSupport, DEFAULT_HOT_WAKE_GRACE_MS, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES,
+  checkSurviveSupport, collapseCarriageReturns, DEFAULT_HOT_WAKE_GRACE_MS, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES,
   MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, tryClaimWakeupMarker,
   validateKillAfterMs, writeReceipt,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
@@ -286,7 +286,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
         return { ok: true, type: "status", status: "running", elapsedMs: elapsed(), ownerBranchId: metadata.ownerBranchId, policy, outputRevision };
       case "tail":
         if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
-        return { ok: true, type: "tail", tail: sliceTail(output, request), outputRevision };
+        return { ok: true, type: "tail", tail: collapseCarriageReturns(sliceTail(output, request)), outputRevision };
       case "kill":
         if (request.branchId !== metadata.ownerBranchId) return { ok: false, error: "Job belongs to another branch" };
         return { ok: true, type: "kill", receipt: await finish(request.reason === "abort" ? "abort" : "requested") };

@@ -7,7 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
-  checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
+  checkSurviveSupport, collapseCarriageReturns, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
   MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
   tryClaimWakeupMarker, validateKillAfterMs, writeReceipt, writeWakeupMarkerAtomic,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
@@ -304,7 +304,7 @@ export class JobManager {
       }
       try {
         const tailBuf = this.readOutputLogTailBytes(entry);
-        const tailText = sliceTail(tailBuf);
+        const tailText = collapseCarriageReturns(sliceTail(tailBuf));
         result.tail = tailText;
         const jsCapBytes = entry.maxJsOutputBytes ?? MAX_JS_OUTPUT_BYTES;
         const logCapBytes = entry.maxOutputLogBytes ?? MAX_OUTPUT_LOG_BYTES;
@@ -316,7 +316,7 @@ export class JobManager {
           ? this.readFullOutputLogBounded(entry, jsCapBytes)
           : null;
         if (fullLogBuf !== null) {
-          result.output = fullLogBuf.toString("utf8");
+          result.output = collapseCarriageReturns(fullLogBuf.toString("utf8"));
         } else {
           const headBuf = this.readHeadBytes(entry, receipt, effectiveLogWrapped);
           result.output = formatMiddleTruncatedOutput(headBuf, tailBuf, {
@@ -611,7 +611,7 @@ export class JobManager {
   }
 
   private readOutputLog(entry: Entry, opts?: TailOptions): string {
-    return sliceTail(this.readOutputLogTailBytes(entry), opts);
+    return collapseCarriageReturns(sliceTail(this.readOutputLogTailBytes(entry), opts));
   }
 
   async getOutputLogPath(

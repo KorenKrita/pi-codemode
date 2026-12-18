@@ -376,6 +376,59 @@ export function sliceHead(buffer: Buffer, maxBytes: number): string {
   return text;
 }
 
+/**
+ * Collapse terminal carriage-return overwrite frames (e.g. curl/pip/docker progress bars)
+ * while preserving normal CRLF (`\r\n`), standalone CR-only lines, and binary (`\0`) output.
+ */
+export function collapseCarriageReturns(text: string): string {
+  const firstCr = text.indexOf("\r");
+  if (firstCr === -1 || text.includes("\0")) return text;
+  let bareCr = firstCr;
+  while (bareCr !== -1 && text.charCodeAt(bareCr + 1) === 10) {
+    bareCr = text.indexOf("\r", bareCr + 2);
+  }
+  if (bareCr === -1) return text;
+
+  const out: string[] = [];
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const hasCrlf = nl !== -1 && lineEnd > pos && text.charCodeAt(lineEnd - 1) === 13;
+    const bodyEnd = hasCrlf ? lineEnd - 1 : lineEnd;
+    const eolEnd = nl === -1 ? len : nl + 1;
+
+    const crInBody = text.indexOf("\r", pos);
+    if (crInBody === -1 || crInBody >= bodyEnd) {
+      out.push(text.slice(pos, eolEnd));
+    } else {
+      let segEnd = bodyEnd;
+      let chosenStart = -1;
+      let chosenEnd = -1;
+      while (segEnd > pos) {
+        const prevCr = text.lastIndexOf("\r", segEnd - 1);
+        const segStart = prevCr < pos ? pos : prevCr + 1;
+        if (segEnd > segStart) {
+          chosenStart = segStart;
+          chosenEnd = segEnd;
+          break;
+        }
+        if (prevCr < pos) break;
+        segEnd = prevCr;
+      }
+      if (chosenStart === -1) {
+        out.push(text.slice(pos, eolEnd));
+      } else {
+        out.push(text.slice(chosenStart, chosenEnd));
+        if (eolEnd > bodyEnd) out.push(text.slice(bodyEnd, eolEnd));
+      }
+    }
+    pos = eolEnd;
+  }
+  return out.join("");
+}
+
 export interface MiddleTruncateOptions {
   totalBytes: number;
   maxBytes?: number;
@@ -392,7 +445,7 @@ export function formatMiddleTruncatedOutput(
   const maxBytes = opts.maxBytes ?? MAX_TAIL_BYTES;
   const totalBytes = Math.max(opts.totalBytes, headBuf.length, tailBuf.length);
   if (totalBytes <= maxBytes && tailBuf.length === totalBytes) {
-    return sliceTail(tailBuf, { bytes: maxBytes });
+    return collapseCarriageReturns(sliceTail(tailBuf, { bytes: maxBytes }));
   }
   const logCapMb = Math.max(1, Math.round((opts.logCapBytes ?? MAX_OUTPUT_LOG_BYTES) / (1024 * 1024)));
   const buildMarker = (omittedBytes: number): string => {
@@ -408,7 +461,7 @@ export function formatMiddleTruncatedOutput(
   const maxMarkerBytes = Buffer.byteLength(`\n${buildMarker(totalBytes)}\n`, "utf8");
   const availBytes = Math.max(0, maxBytes - maxMarkerBytes);
   if (availBytes === 0) {
-    return sliceTail(tailBuf, { bytes: maxBytes });
+    return collapseCarriageReturns(sliceTail(tailBuf, { bytes: maxBytes }));
   }
 
   const headBudget = headBuf.length > 0 ? Math.min(HEAD_CAPTURE_BYTES, Math.floor(availBytes / 4)) : 0;
@@ -432,6 +485,8 @@ export function formatMiddleTruncatedOutput(
   const tailUsedBytes = Buffer.byteLength(tailText, "utf8");
 
   const omittedBytes = Math.max(0, totalBytes - headUsedBytes - tailUsedBytes);
+  headText = collapseCarriageReturns(headText);
+  tailText = collapseCarriageReturns(tailText);
   const marker = buildMarker(omittedBytes);
   const leadSep = headText && !headText.endsWith("\n") ? "\n" : "";
   const trailSep = tailText && !tailText.startsWith("\n") ? "\n" : "";

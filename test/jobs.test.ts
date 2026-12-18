@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { checkSurviveSupport, JobManager, resolveControlEndpoint, type ExitReceipt, type HandoffReceipt } from "../src/jobs/index.ts";
-import { encodeJsonLine, formatMiddleTruncatedOutput, MAX_TAIL_BYTES, readJsonLines, sliceHead, sliceTail, writeReceipt, type SupervisorInit, type SupervisorMessage } from "../src/jobs/protocol.ts";
+import { collapseCarriageReturns, encodeJsonLine, formatMiddleTruncatedOutput, MAX_TAIL_BYTES, readJsonLines, sliceHead, sliceTail, writeReceipt, type SupervisorInit, type SupervisorMessage } from "../src/jobs/protocol.ts";
 
 let runDir: string;
 let jobs: JobManager;
@@ -562,4 +562,55 @@ posix("branch ownership rejections attach structured JOB_WRONG_BRANCH code and t
   }
   expect(exitedKillErr?.code).toBe("JOB_WRONG_BRANCH");
   expect(exitedKillErr?.toolName).toBe("job");
+});
+
+test("collapseCarriageReturns collapses progress bars while preserving CRLF, standalone CR, and binary output", () => {
+  expect(collapseCarriageReturns("plain\nlines\n")).toBe("plain\nlines\n");
+  expect(collapseCarriageReturns("win\r\nlines\r\n")).toBe("win\r\nlines\r\n");
+  expect(collapseCarriageReturns("10%\r50%\r100%\n")).toBe("100%\n");
+  expect(collapseCarriageReturns("10%\r50%\r100%\r\n")).toBe("100%\r\n");
+  expect(collapseCarriageReturns("10%\r50%\r100%\r")).toBe("100%");
+  expect(collapseCarriageReturns("\rDone")).toBe("Done");
+  expect(collapseCarriageReturns("head\n10%\r50%\r100%\ntail\r\n")).toBe("head\n100%\ntail\r\n");
+  // Standalone CR-only lines (no overwritten text) and binary output stay untouched
+  expect(collapseCarriageReturns("xxx\n\r")).toBe("xxx\n\r");
+  expect(collapseCarriageReturns("xxx\n\r\r\n")).toBe("xxx\n\r\r\n");
+  expect(collapseCarriageReturns("bin\x0010%\r100%")).toBe("bin\x0010%\r100%");
+  // Middle truncation collapses progress bars in both head and tail
+  const head = Buffer.from("hdr1\rHDR_FINAL\n" + "H".repeat(200) + "\n", "utf8");
+  const tail = Buffer.from("T".repeat(200) + "\n10%\r50%\rTAIL_FINAL\n", "utf8");
+  const middle = formatMiddleTruncatedOutput(head, tail, { totalBytes: 500_000, maxBytes: 300 });
+  expect(middle).toContain("HDR_FINAL");
+  expect(middle).not.toContain("hdr1");
+  expect(middle).toContain("TAIL_FINAL");
+  expect(middle).not.toContain("10%");
+});
+
+posix("shell progress bars collapse in output and live tail while keeping raw output.log intact", async () => {
+  const finished = await jobs.launch({
+    command: `python3 -c 'import sys; sys.stdout.write("start\\n" + "".join(f"dl {i}%\\r" for i in range(1, 101)) + "\\nerror: real cause\\n")'`,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(finished.initial.outcome).toBe("finished");
+  expect(finished.initial.output).toBe("start\ndl 100%\r\nerror: real cause\n");
+  expect(finished.initial.tail).toBe("start\ndl 100%\r\nerror: real cause\n");
+  // Disk output.log preserves raw bytes untouched
+  const rawDisk = readFileSync(finished.initial.outputLogPath!, "utf8");
+  expect(rawDisk).toContain("dl 1%\rdl 2%\r");
+
+  const running = await jobs.launch({
+    command: `python3 -u -c 'import sys, time; [sys.stdout.write(f"step {i}%\\r") or sys.stdout.flush() for i in range(1, 21)]; time.sleep(0.8); print("done")'`,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 300,
+  });
+  expect(running.initial.outcome).toBe("pending");
+  const liveTail = await running.tail();
+  expect(liveTail).not.toContain("step 1%");
+  expect(liveTail).toContain("step 20%");
+  const done = await running.waitFor(5000);
+  expect(done.outcome).toBe("finished");
+  expect(done.output).toContain("done");
 });
