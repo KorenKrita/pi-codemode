@@ -68,15 +68,18 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
     expect(() => store.read("p2", { grep: "line", literal: true, regex: true }, new Set(["e-1", "e-2"]))).toThrow(/conflicting/i);
     expect(() => store.read("p2", { grep: "line", ignoreCase: true, caseSensitive: true }, new Set(["e-1", "e-2"]))).toThrow(/conflicting/i);
 
-    // Grep caseSensitive / literal / exact-limit truncated lookahead
+    // Grep caseSensitive / literal / full matches with no artificial limit or 400-char line clip
     const rCaseHit = store.read("p2", { grep: "needle_251", caseSensitive: true }, new Set(["e-1", "e-2"]));
     expect(rCaseHit.matches).toEqual([]);
-    const rExactLimit = store.read("p2", { grep: "NEEDLE_251", limit: 1 }, new Set(["e-1", "e-2"]));
-    expect(rExactLimit.matches).toHaveLength(1);
-    expect(rExactLimit.truncated).toBe(false);
-    const rTruncLimit = store.read("p2", { grep: "filler", limit: 2 }, new Set(["e-1", "e-2"]));
-    expect(rTruncLimit.matches).toHaveLength(2);
-    expect(rTruncLimit.truncated).toBe(true);
+    expect(() => store.read("p2", { grep: "filler", limit: 2 }, new Set(["e-1", "e-2"]))).toThrow(/cannot be combined.*limit/i);
+    expect(() => store.read("p2", { grep: "(a+)+$", regex: true }, new Set(["e-1", "e-2"]))).toThrow(/unsafe nested quantifier/i);
+    const rAllFiller = store.read("p2", { grep: "filler" }, new Set(["e-1", "e-2"]));
+    expect(rAllFiller.matches!.length).toBeGreaterThan(200);
+    expect(rAllFiller.truncated).toBe(false);
+    const longLineText = `LONG_NEEDLE_${"z".repeat(600)}_END`;
+    const mLong = store.put(longLineText, { label: "long-line", sourceEntryId: "e-1" });
+    const rLongGrep = store.read(mLong.id, { grep: "LONG_NEEDLE_" }, new Set(["e-1"]));
+    expect(rLongGrep.matches).toEqual([{ line: 1, text: longLineText }]);
 
     // Default page() returns full page (>2000 lines and >100k chars) untruncated up to 1 MiB,
     // while explicit maxChars still reassembles losslessly by following res.next
@@ -678,13 +681,16 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       expect(reassembled).toBe(bigLine);
       expect(pages).toBeGreaterThanOrEqual(5);
 
-      // 3. grep mode truncation hint
-      const manyHits = Array.from({ length: 10 }, (_, i) => `match-row-${i}`).join("\n");
-      const mHits = store.put(manyHits, { label: "hits", sourceEntryId: "e-1" });
-      const rGrep = store.read(mHits.id, { grep: "match-row", limit: 3 }, new Set(["e-1"]));
+      // 3. grep mode physical byte ceiling hint (no limit param)
+      const walledStore = new PageStore(join(dir, "pages-walled"), 120);
+      const manyHits = Array.from({ length: 10 }, (_, i) => `match-row-${i}-${"x".repeat(30)}`).join("\n");
+      const mHits = walledStore.put(manyHits, { label: "hits", sourceEntryId: "e-1" });
+      const rGrep = walledStore.read(mHits.id, { grep: "match-row" }, new Set(["e-1"]));
       expect(rGrep.truncated).toBe(true);
-      expect(rGrep.hint).toContain("limit=3");
-      expect(rGrep.hint).toContain(`(await page("${mHits.id}", { grep: "...", limit: 200 })).matches`);
+      expect(rGrep.matches!.length).toBeGreaterThan(0);
+      expect(rGrep.matches!.length).toBeLessThan(10);
+      expect(rGrep.hint).toContain("physical JS payload ceiling");
+      expect(rGrep.hint).toContain(`(await page("${mHits.id}", { grep: "..." })).matches`);
       expect(store.formatActivePagesBlock(new Set(["e-1"]), new Set())).toContain('(await page("p1")).text');
 
       // Roomy autoPage notices show all modes and counts without exceeding the cell budget.

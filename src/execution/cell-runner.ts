@@ -53,8 +53,11 @@ import {
 } from "../files/index.ts";
 import {
   DEFAULT_WAIT_FOR_MS,
+  MAX_ERROR_MESSAGE_OUTPUT_BYTES,
+  MAX_JS_OUTPUT_BYTES,
   MAX_OUTPUT_LOG_BYTES,
   MAX_TAIL_BYTES,
+  sliceTail,
   MAX_TIMEOUT_LINKED_WAIT_MS,
   TIMEOUT_WAIT_GRACE_MS,
   type JobManager,
@@ -999,7 +1002,7 @@ export class CellRunner {
         }
         if (cmdMatch[4]) props.killedBy = cmdMatch[4];
         if (cmdMatch[5]) props.signal = cmdMatch[5];
-        props.output = cmdMatch[6] ?? "";
+        props.output = typeof sc?.output === "string" ? sc.output : typeof det?.output === "string" ? det.output : (cmdMatch[6] ?? "");
         props.code = props.killedBy === "timeout" ? "ETIMEDOUT" : (props.status === "killed" || props.signal ? "EKILLED" : "EXIT_NONZERO");
       } else if (!props.code && preferFallbackCode && fallbackCode) {
         props.code = fallbackCode;
@@ -1548,40 +1551,47 @@ export class CellRunner {
               );
               if (logPath) rec.outputLogPath = logPath;
             }
-            if (rec.truncated === undefined) {
-              let clipped = Boolean(snap.receipt.truncated);
-              if (!clipped && !isQuietBash) {
-                const needRedactedCheck =
-                  (receiptBytes !== undefined && receiptBytes > 8192) ||
-                  (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n"));
-                if (needRedactedCheck) {
-                  const readBudget = Math.min(Math.max(receiptBytes ?? 8192, 8192), MAX_TAIL_BYTES);
-                  let tailTimer: ReturnType<typeof setTimeout> | undefined;
-                  const rawTail = await Promise.race([
-                    this.deps.jobManager
-                      .tail(failedJobId, { bytes: readBudget, branchId: this.deps.branchId, branchAncestorIds: this.deps.branchAncestorIds })
-                      .catch(() => null),
-                    new Promise<null>((resolve) => {
-                      tailTimer = setTimeout(() => resolve(null), 50);
-                    }),
-                  ]).finally(() => {
-                    if (tailTimer !== undefined) clearTimeout(tailTimer);
-                  });
-                  if (typeof rawTail === "string") {
-                    const redacted = redactLedgerDetail(rawTail, Math.max(rawTail.length * 4, MAX_TAIL_BYTES));
-                    clipped = Buffer.byteLength(redacted, "utf8") > 8192;
+            // When Pi host converts thrown EXIT_NONZERO into error.message (8 KiB summary), restore full redacted output (<= 16 MiB) for JS catch (e) { e.output }.
+            if (
+              !isQuietBash &&
+              !snap.receipt.truncated &&
+              !snap.receipt.logWrapped &&
+              typeof rec.outputLogPath === "string" &&
+              typeof rec.output === "string" &&
+              rec.output.startsWith("… (truncated)\n")
+            ) {
+              try {
+                const st = await stat(rec.outputLogPath);
+                if (st.isFile() && st.size <= MAX_JS_OUTPUT_BYTES) {
+                  const fullRaw = await readFile(rec.outputLogPath, "utf8");
+                  const fullRedacted = redactLedgerDetail(fullRaw, Number.MAX_SAFE_INTEGER);
+                  const fullBuf = Buffer.from(fullRedacted, "utf8");
+                  if (fullBuf.byteLength <= MAX_JS_OUTPUT_BYTES) {
+                    rec.output = fullRedacted;
+                    rec.truncated = false;
                   } else {
-                    clipped = receiptBytes !== undefined && receiptBytes > 8192;
+                    let tail = sliceTail(fullBuf, { bytes: MAX_JS_OUTPUT_BYTES });
+                    const nl = tail.indexOf("\n");
+                    if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
+                    rec.output = `… (truncated)\n${tail}`;
+                    rec.truncated = true;
                   }
                 }
+              } catch {
+                // Fall through to receipt-based truncation flag.
               }
-              rec.truncated = clipped;
+            }
+            if (rec.truncated === undefined) {
+              rec.truncated =
+                Boolean(snap.receipt.truncated) ||
+                (typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n"));
             }
           } else if (rec.truncated === undefined && typeof rec.output === "string" && rec.output.startsWith("… (truncated)\n")) {
             rec.truncated = true;
           }
         }
-        if (!isQuietBash && failedJobId && typeof rec.outputLogPath === "string" && rec.truncated === true) {
+        const messageTruncated = typeof rec.outputBytes === "number" && rec.outputBytes > MAX_ERROR_MESSAGE_OUTPUT_BYTES;
+        if (!isQuietBash && failedJobId && typeof rec.outputLogPath === "string" && (rec.truncated === true || messageTruncated)) {
           failedBashLogs.set(failedJobId, { path: rec.outputLogPath, wrapped: Boolean(rec.logWrapped), seg: initiatedSeg });
         }
         if (rec.truncated === true) {
@@ -2959,7 +2969,9 @@ export class CellRunner {
               }
               if (!loadedFullLog) {
                 const bytesInfo = typeof sc.outputBytes === "number" ? ` (${sc.outputBytes} bytes)` : "";
-                const capLabel = overLogCap ? "1 MiB log cap" : "256 KiB cap";
+                const capLabel = overLogCap
+                  ? `${Math.round(MAX_OUTPUT_LOG_BYTES / (1024 * 1024))} MiB log cap`
+                  : `${Math.round(MAX_JS_OUTPUT_BYTES / (1024 * 1024))} MiB JS cap`;
                 const logHint =
                   logPath && !overLogCap
                     ? `full log: ${logPath} (use read.json(${JSON.stringify(logPath)}))`

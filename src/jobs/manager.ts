@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import {
   checkSurviveSupport, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
-  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
+  MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
   tryClaimWakeupMarker, validateKillAfterMs, writeReceipt, writeWakeupMarkerAtomic,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
   type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions, type WakeupMarkerReason,
@@ -99,6 +99,9 @@ export interface LaunchOptions {
   allowUnsafeLinuxSurvive?: boolean;
   shellPath?: string;
   onJobLaunched?: (jobId: string) => void;
+  /** Internal test overrides for physical ceilings. */
+  maxJsOutputBytes?: number;
+  maxOutputLogBytes?: number;
 }
 
 export interface JobSnapshot {
@@ -120,6 +123,8 @@ type ControlCommand = ControlRequest extends infer R ? R extends ControlRequest 
 
 interface Entry extends JobMetadata {
   receiptDir: string;
+  maxJsOutputBytes?: number;
+  maxOutputLogBytes?: number;
   ready?: ReadyMessage;
   token?: string;
   child?: ChildProcessWithoutNullStreams;
@@ -301,19 +306,25 @@ export class JobManager {
         const tailBuf = this.readOutputLogTailBytes(entry);
         const tailText = sliceTail(tailBuf);
         result.tail = tailText;
-        if (receipt.truncated) {
-          const effectiveLogWrapped = Boolean(
-            receipt.logWrapped ||
-              (typeof receipt.outputBytes === "number" && receipt.outputBytes > MAX_OUTPUT_LOG_BYTES),
-          );
+        const jsCapBytes = entry.maxJsOutputBytes ?? MAX_JS_OUTPUT_BYTES;
+        const logCapBytes = entry.maxOutputLogBytes ?? MAX_OUTPUT_LOG_BYTES;
+        const effectiveLogWrapped = Boolean(
+          receipt.logWrapped ||
+            (typeof receipt.outputBytes === "number" && receipt.outputBytes > logCapBytes),
+        );
+        const fullLogBuf = !receipt.truncated && !effectiveLogWrapped
+          ? this.readFullOutputLogBounded(entry, jsCapBytes)
+          : null;
+        if (fullLogBuf !== null) {
+          result.output = fullLogBuf.toString("utf8");
+        } else {
           const headBuf = this.readHeadBytes(entry, receipt, effectiveLogWrapped);
           result.output = formatMiddleTruncatedOutput(headBuf, tailBuf, {
             totalBytes: receipt.outputBytes ?? tailBuf.length,
             outputLogPath: result.outputLogPath,
             logWrapped: effectiveLogWrapped,
+            logCapBytes,
           });
-        } else {
-          result.output = tailText;
         }
       } catch {
         // A missing or unreadable log must not hide the exit receipt.
@@ -386,6 +397,8 @@ export class JobManager {
       jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
       ...(opts.quiet ? { quiet: true } : {}),
       ...(opts.coldWake ? { coldWake: true } : {}),
+      ...(opts.maxJsOutputBytes !== undefined ? { maxJsOutputBytes: opts.maxJsOutputBytes } : {}),
+      ...(opts.maxOutputLogBytes !== undefined ? { maxOutputLogBytes: opts.maxOutputLogBytes } : {}),
     };
     const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial, Boolean(entry.coldWake && entry.survived));
     if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false, undefined, true) });
@@ -400,6 +413,8 @@ export class JobManager {
       killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
       requestSurvive: opts.survive === true, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive,
       ...(opts.coldWake && opts.survive === true ? { coldWake: opts.coldWake } : {}),
+      ...(opts.maxJsOutputBytes !== undefined ? { maxJsOutputBytes: opts.maxJsOutputBytes } : {}),
+      ...(opts.maxOutputLogBytes !== undefined ? { maxOutputLogBytes: opts.maxOutputLogBytes } : {}),
     };
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(SystemRoot|ComSpec|PATH|TEMP|TMP|WINDIR)$/i.test(key)));
@@ -543,6 +558,25 @@ export class JobManager {
     return racedExit
       ? terminal(racedExit)
       : this.snapshot(entry, "unknown", false, undefined, this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds));
+  }
+
+  private readFullOutputLogBounded(entry: Entry, maxBytes: number): Buffer | null {
+    const fd = openSync(join(entry.receiptDir, "output.log"), "r");
+    try {
+      const size = fstatSync(fd).size;
+      if (size > maxBytes) return null;
+      if (size === 0) return Buffer.alloc(0);
+      const bytes = Buffer.alloc(size);
+      let offset = 0;
+      while (offset < size) {
+        const count = readSync(fd, bytes, offset, size - offset, offset);
+        if (count <= 0) break;
+        offset += count;
+      }
+      return bytes.subarray(0, offset);
+    } finally {
+      closeSync(fd);
+    }
   }
 
   private readOutputLogTailBytes(entry: Entry): Buffer {

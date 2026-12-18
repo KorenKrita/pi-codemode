@@ -14,7 +14,12 @@ export const TIMEOUT_WAIT_GRACE_MS = 5_000;
 export const MAX_TIMEOUT_LINKED_WAIT_MS = 30 * 60 * 1000;
 export const MAX_TAIL_BYTES = 256 * 1024;
 export const HEAD_CAPTURE_BYTES = 64 * 1024;
-export const MAX_OUTPUT_LOG_BYTES = 1024 * 1024;
+/** Physical ceiling for transferring captured shell output into QuickJS memory (aligned with read()'s 16 MiB cap). */
+export const MAX_JS_OUTPUT_BYTES = 16 * 1024 * 1024;
+/** Physical disk spool ceiling per job output.log to guard against infinite stdout (e.g. yes). */
+export const MAX_OUTPUT_LOG_BYTES = 64 * 1024 * 1024;
+/** Short tail preview budget for Error.message summaries (err.output itself receives up to MAX_JS_OUTPUT_BYTES). */
+export const MAX_ERROR_MESSAGE_OUTPUT_BYTES = 8 * 1024;
 
 export interface JobMetadata {
   jobId: string;
@@ -106,6 +111,9 @@ export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {
   receiptDir: string;
   outputLogPath: string;
   requestSurvive: boolean;
+  /** Internal test overrides for physical ceilings (defaults: MAX_JS_OUTPUT_BYTES / MAX_OUTPUT_LOG_BYTES). */
+  maxJsOutputBytes?: number;
+  maxOutputLogBytes?: number;
   allowUnsafeLinuxSurvive?: boolean;
   coldWake?: ColdWakeConfig;
 }
@@ -373,6 +381,7 @@ export interface MiddleTruncateOptions {
   maxBytes?: number;
   outputLogPath?: string;
   logWrapped?: boolean;
+  logCapBytes?: number;
 }
 
 export function formatMiddleTruncatedOutput(
@@ -385,10 +394,11 @@ export function formatMiddleTruncatedOutput(
   if (totalBytes <= maxBytes && tailBuf.length === totalBytes) {
     return sliceTail(tailBuf, { bytes: maxBytes });
   }
+  const logCapMb = Math.max(1, Math.round((opts.logCapBytes ?? MAX_OUTPUT_LOG_BYTES) / (1024 * 1024)));
   const buildMarker = (omittedBytes: number): string => {
     if (opts.outputLogPath) {
       return opts.logWrapped
-        ? `… [${omittedBytes} bytes omitted; output exceeded 1 MiB log cap, rolled tail log: ${opts.outputLogPath}] …`
+        ? `… [${omittedBytes} bytes omitted; output exceeded ${logCapMb} MiB log cap, rolled tail log: ${opts.outputLogPath}] …`
         : `… [${omittedBytes} bytes omitted; full log (${totalBytes} bytes): ${opts.outputLogPath}] …`;
     }
     return `… [${omittedBytes} bytes omitted of ${totalBytes} bytes] …`;

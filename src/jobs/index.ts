@@ -3,7 +3,9 @@ export type { JobManagerOptions, JobSnapshot, LaunchOptions, WaitResult } from "
 export {
   checkSurviveSupport, COLD_WAKE_PREFIX, DEFAULT_HOT_WAKE_GRACE_MS, DEFAULT_KILL_AFTER_MS, DEFAULT_WAIT_FOR_MS,
   formatColdWakeElapsed, formatColdWakeEnvelope, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES, MAX_KILL_AFTER_MS,
-  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, MAX_TIMEOUT_LINKED_WAIT_MS, parseColdWakeEnvelope, readWakeupMarkerReason,
+  MAX_OUTPUT_LOG_BYTES, MAX_ERROR_MESSAGE_OUTPUT_BYTES,
+  MAX_JS_OUTPUT_BYTES,
+  MAX_TAIL_BYTES, MAX_TIMEOUT_LINKED_WAIT_MS, parseColdWakeEnvelope, readWakeupMarkerReason,
   resolveControlEndpoint, sliceHead, sliceTail, T3_MCP_TOOL_WRAPPER_PREFIX, TIMEOUT_WAIT_GRACE_MS,
   tryClaimWakeupMarker, writeWakeupMarkerAtomic,
 } from "./protocol.ts";

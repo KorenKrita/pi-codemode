@@ -1323,10 +1323,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rShell.ok, rShell.text).toBe(true);
-      expect(rShell.text).toContain("Effect ledger (retained facts):");
       expect(JSON.parse(rShell.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
         errs: ["INVALID_OPTION", "INVALID_OPTION", "INVALID_OPTION"],
-        bigTrunc: true,
+        bigTrunc: false,
         smallTrunc: false,
         bomJson: { n: 1 },
         runningHasBg: false,
@@ -1388,8 +1387,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         "df2-misc",
         `
           await write("long.json", JSON.stringify('prefix"' + "x".repeat(1_100_000)));
-          let truncJsonCode = null;
-          try { await $("cat long.json").json(); } catch (e) { truncJsonCode = e.code; }
+          const parsedLongJson = await $("cat long.json").json();
+          const longJsonLen = typeof parsedLongJson === "string" ? parsedLongJson.length : 0;
 
           // Truncated PNG (only 8-byte PNG signature + partial IHDR) must be rejected
           let truncPngCode = null;
@@ -1400,15 +1399,14 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           try { await keep("m", { m(n) { return n + 1; } }.m); } catch (e) { keepMethodMsg = e.message; }
 
           const helpDir = await help();
-          return { truncJsonCode, truncPngCode, readOptCode, trashOptCode, keepMethodMsg, hasOptionsTopic: helpDir.includes("options") };
+          return { longJsonLen, truncPngCode, readOptCode, trashOptCode, keepMethodMsg, hasOptionsTopic: helpDir.includes("options") };
         `,
         undefined,
         ctx,
       );
       expect(rTruncJsonAndImgs.ok, rTruncJsonAndImgs.text).toBe(true);
-      expect(rTruncJsonAndImgs.text).toContain("Effect ledger (retained facts):");
       const parsedMisc = JSON.parse(rTruncJsonAndImgs.text.split("\n\nEffect ledger (retained facts):")[0]!);
-      expect(parsedMisc.truncJsonCode).toBe("TRUNCATED_OUTPUT");
+      expect(parsedMisc.longJsonLen).toBe(1_100_007);
       expect(parsedMisc.truncPngCode).toBe("INVALID_IMAGE");
       expect(parsedMisc.keepMethodMsg).toContain("Method shorthand");
       expect(parsedMisc.hasOptionsTopic).toBe(true);
@@ -2279,10 +2277,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rRev1.ok, rRev1.text).toBe(true);
-      expect(rRev1.text).toContain("Effect ledger (retained facts):");
       const rev1Parsed = JSON.parse(rRev1.text.split("\n\nEffect ledger (retained facts):")[0]!);
-      expect(rev1Parsed.b8Nonzero).toEqual({ code: "EXIT_NONZERO", toolName: "bash", truncated: true, outputBytes: 70000 });
-      expect(rev1Parsed.b8Json).toEqual({ code: "TRUNCATED_OUTPUT", toolName: "bash", truncated: true, outputBytes: 1100000 });
+      expect(rev1Parsed.b8Nonzero).toEqual({ code: "EXIT_NONZERO", toolName: "bash", truncated: false, outputBytes: 70000 });
+      expect(rev1Parsed.b8Json).toEqual({ code: "INVALID_JSON", toolName: "bash", truncated: false });
       expect(rev1Parsed.a11.output).toBe("");
       expect(rev1Parsed.b12).toEqual({ reads: 1, stored: { reading: 1 } });
       expect(rev1Parsed.inc1.attached).toBe(true);
@@ -2360,7 +2357,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rR15.ok, rR15.text).toBe(true);
-      expect(rR15.text).toContain("Effect ledger (retained facts):");
       const parsedR15 = JSON.parse(rR15.text.split("\n\nEffect ledger (retained facts):")[0]!);
       expect(parsedR15.afterUndoB).toBe("s2");
       expect(parsedR15.afterUndoA).toBe("s1");
@@ -2369,7 +2365,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       if (parsedR15.bmp.bytes !== validBmp.byteLength) {
         expect(parsedR15.bmp.originalBytes).toBe(validBmp.byteLength);
       }
-      expect(parsedR15.tailOut).toEqual({ hasEnd: true, startsTrunc: true });
+      expect(parsedR15.tailOut).toEqual({ hasEnd: true, startsTrunc: false });
       expect(parsedR15.protoShell).toEqual({ plain: "VISIBLE_PROTO", tagged: "VISIBLE_TAG" });
       expect(parsedR15.mapHint).toContain("[...map]");
       expect(parsedR15.mapHint).not.toContain("[...set]");
@@ -2431,9 +2427,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rR17.ok, rR17.text).toBe(true);
-      expect(rR17.text).toContain("Effect ledger (retained facts):");
       const parsedR17 = JSON.parse(rR17.text.split("\n\nEffect ledger (retained facts):")[0]!);
-      expect(parsedR17.mid).toEqual({ code: "EXIT_NONZERO", truncated: true, outputBytes: 8960, clipped: true });
+      expect(parsedR17.mid).toEqual({ code: "EXIT_NONZERO", truncated: false, outputBytes: 8960, clipped: false });
       expect(parsedR17.charsDiff.code).toBe("DIFF_TOO_LARGE");
       expect(parsedR17.charsDiff.msg).toContain("omit patch: true");
 
@@ -2471,13 +2466,12 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rRevP2.ok, rRevP2.text).toBe(true);
-      expect(rRevP2.text).toContain("Effect ledger (retained facts):");
       const parsedRevP2 = JSON.parse(rRevP2.text.split("\n\nEffect ledger (retained facts):")[0]!);
-      expect(parsedRevP2.utf8.truncated).toBe(true);
+      expect(parsedRevP2.utf8.truncated).toBe(false);
       expect(parsedRevP2.utf8.outputBytes).toBe(24010);
       expect(parsedRevP2.utf8.hasEnd).toBe(true);
-      expect(parsedRevP2.utf8.clipped).toBe(true);
-      expect(parsedRevP2.utf8.outLen).toBeLessThan(3000);
+      expect(parsedRevP2.utf8.clipped).toBe(false);
+      expect(parsedRevP2.utf8.outLen).toBeGreaterThan(8000);
       expect(parsedRevP2.literalPrefix).toEqual({ truncated: false, outputBytes: 21, output: "… (truncated)\nshort" });
       expect(parsedRevP2.capChars.code).toBe("DIFF_TOO_LARGE");
       expect(parsedRevP2.capChars.msg).not.toContain("increase { maxTotalChars }");
@@ -2519,25 +2513,23 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rRevR2Redact.ok, rRevR2Redact.text).toBe(true);
-      expect(rRevR2Redact.text).toContain("Effect ledger (retained facts):");
-      expect(JSON.parse(rRevR2Redact.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({ tr: true, ob: 8192, hasRedacted: true, end: true });
+      expect(JSON.parse(rRevR2Redact.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({ tr: false, ob: 8192, hasRedacted: true, end: true });
 
-      // 25. Pre-existing review-ledger cleanups: redaction-expanded error keeps tail,
-      //     dangling retargeted symlink undo reports SYMLINK_RETARGETED, bad-IHDR >=33B PNG reports INVALID_IMAGE
+      // 25. Redaction-expanded error output stays untruncated below 16 MiB while redacting secrets
       const manySecFile = join(dir, "many-secrets.log");
       await writeFile(manySecFile, `${"token=demo\n".repeat(1100)}UTF8_END\n`, "utf8");
       const rManySec = await controller.executeCodemodeCall(
         "phase2-many-secrets",
-        `try { await $("cat ${manySecFile}; exit 3"); } catch (e) { return { tr: e.truncated, hasEnd: String(e.output).includes("UTF8_END"), bytes: new TextEncoder().encode(String(e.output)).length }; }`,
+        `try { await $("cat ${manySecFile}; exit 3"); } catch (e) { return { tr: e.truncated, hasEnd: String(e.output).includes("UTF8_END"), hasRaw: String(e.output).includes("demo"), bytes: new TextEncoder().encode(String(e.output)).length }; }`,
         undefined,
         ctx,
       );
       expect(rManySec.ok, rManySec.text).toBe(true);
-      expect(rManySec.text).toContain("Effect ledger (retained facts):");
       const parsedManySec = JSON.parse(rManySec.text.split("\n\nEffect ledger (retained facts):")[0]!);
-      expect(parsedManySec.tr).toBe(true);
+      expect(parsedManySec.tr).toBe(false);
       expect(parsedManySec.hasEnd).toBe(true);
-      expect(parsedManySec.bytes).toBeLessThanOrEqual(8208);
+      expect(parsedManySec.hasRaw).toBe(false);
+      expect(parsedManySec.bytes).toBeGreaterThan(8208);
 
 
 
@@ -2596,10 +2588,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await writeFile(b4Path, b4Lines.join("\n") + "\nFATAL: boom\n");
       const rB4 = await controller.executeCodemodeCall("r3-b4", "try { await $(" + JSON.stringify("/bin/cat " + b4Path + "; exit 1") + "); return { ok: true }; } catch (e) { return { code: e.code, tr: e.truncated, rawMock: String(e.output).includes(\"MOCKVALUE\"), hasEnd: String(e.output).includes(\"FATAL: boom\") }; }", undefined, ctx);
       expect(rB4.ok, rB4.text).toBe(true);
-      expect(rB4.text).toContain("Effect ledger (retained facts):");
       const dB4 = JSON.parse(rB4.text.split("\n\nEffect ledger (retained facts):")[0]!);
       expect(dB4.code).toBe("EXIT_NONZERO");
-      expect(dB4.tr).toBe(true);
+      expect(dB4.tr).toBe(false);
       expect(dB4.rawMock).toBe(false);
       expect(dB4.hasEnd).toBe(true);
 
@@ -2616,15 +2607,15 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(dB6.tr).toBe(false);
       expect(dB6.hasEnd).toBe(true);
 
-      // I1: VmClient trimming an >8208-byte INVALID_JSON error output sets error.truncated = true
+      // I1: INVALID_JSON error output >8KiB stays untruncated below 16 MiB JS ceiling
       const i1Path = join(dir, "i1.txt");
       await writeFile(i1Path, "… (truncated)\n" + "A" + "x".repeat(8193));
       const rI1 = await controller.executeCodemodeCall("r3-i1", "try { await $(" + JSON.stringify("/bin/cat " + i1Path) + ").json(); return { ok: true }; } catch (e) { return { code: e.code, tr: e.truncated, hasA: String(e.output).includes(\"A\") }; }", undefined, ctx);
       expect(rI1.ok, rI1.text).toBe(true);
       const dI1 = JSON.parse(rI1.text);
       expect(dI1.code).toBe("INVALID_JSON");
-      expect(dI1.tr).toBe(true);
-      expect(dI1.hasA).toBe(false);
+      expect(dI1.tr).toBe(false);
+      expect(dI1.hasA).toBe(true);
 
       // B2: vm-host exits with code 0 (and clean stderr) on intentional dispose
       const hostScript = join(import.meta.dir, "../src/runtime/vm-host.ts");
@@ -3797,7 +3788,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const hardCapText = rHardCap.content[0]?.type === "text" ? rHardCap.content[0].text : "";
       expect(hardCapText).toContain("Cell wall timeout exceeded");
 
-      // 6. >256 KiB output: middle-truncated head+tail + readable outputLogPath, .json() auto-reads <=1 MiB disk log and throws TRUNCATED_OUTPUT past 1 MiB, quiet omits logPath
+      // 6. >256 KiB and >1 MiB outputs enter JS untruncated (up to 16 MiB physical ceiling), quiet omits logPath, EXIT_NONZERO preserves full output in JS
       const rBig = await codemodeTool.execute(
         "tl-big-out",
         {
@@ -3809,17 +3800,15 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
             const directQuiet = await tools.bash({ command: cmd, quiet: true, waitForMs: 5000 });
             const bigJsonCmd = "python3 -c 'import json,sys; sys.stdout.write(json.dumps({\\"pad\\":\\"x\\"*300000,\\"ok\\":True}))'";
             const parsedBigJson = await $(bigJsonCmd).json();
-            const hugeJsonCmd = "python3 -c 'import json,sys; sys.stdout.write(json.dumps({\\"pad\\":\\"y\\"*1100000}))'";
-            let jsonErr;
-            try { await $(hugeJsonCmd).json(); } catch (e) { jsonErr = { code: e.code, logPath: e.outputLogPath, msg: String(e.message) }; }
+            const hugeJsonCmd = "python3 -c 'import json,sys; sys.stdout.write(json.dumps({\\"pad\\":\\"y\\"*1500000,\\"ok\\":True}))'";
+            const parsedHugeJson = await $(hugeJsonCmd).json();
             let nzErr;
-            try { await $(cmd + "; exit 7"); } catch (e) { nzErr = { code: e.code, truncated: e.truncated, logPath: e.outputLogPath }; }
+            try { await $(cmd + "; exit 7"); } catch (e) { nzErr = { code: e.code, truncated: e.truncated, hasHead: e.output.includes("HEAD_TOKEN"), hasMiddle: e.output.includes("MIDDLE_NEEDLE"), hasTail: e.output.includes("TAIL_TOKEN"), logPath: e.outputLogPath }; }
             return {
               truncated: ok.truncated,
               hasHead: ok.output.includes("HEAD_TOKEN"),
               hasTail: ok.output.includes("TAIL_TOKEN"),
               previewHasMiddle: ok.output.includes("MIDDLE_NEEDLE"),
-              hasLogHint: ok.output.includes(ok.outputLogPath),
               fullHasMiddle: fullText.includes("MIDDLE_NEEDLE"),
               quietHasLogPath: "outputLogPath" in quiet,
               quietOutput: quiet.output,
@@ -3827,7 +3816,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
               directQuietOutput: directQuiet && typeof directQuiet === "object" ? directQuiet.output : String(directQuiet),
               parsedBigJsonLen: parsedBigJson.pad.length,
               parsedBigJsonOk: parsedBigJson.ok,
-              jsonErr,
+              parsedHugeJsonLen: parsedHugeJson.pad.length,
+              parsedHugeJsonOk: parsedHugeJson.ok,
               nzErr,
             };
           `,
@@ -3837,13 +3827,11 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       const bigText = rBig.content[0]?.type === "text" ? rBig.content[0].text : "";
-      expect(bigText).toContain("Effect ledger (retained facts):");
       const bigParsed = JSON.parse(bigText.split("\n\nEffect ledger (retained facts):")[0] || "{}");
-      expect(bigParsed.truncated).toBe(true);
+      expect(bigParsed.truncated).toBe(false);
       expect(bigParsed.hasHead).toBe(true);
       expect(bigParsed.hasTail).toBe(true);
-      expect(bigParsed.previewHasMiddle).toBe(false);
-      expect(bigParsed.hasLogHint).toBe(true);
+      expect(bigParsed.previewHasMiddle).toBe(true);
       expect(bigParsed.fullHasMiddle).toBe(true);
       expect(bigParsed.quietHasLogPath).toBe(false);
       expect(bigParsed.quietOutput).toBe("");
@@ -3851,11 +3839,13 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(bigParsed.directQuietOutput).toBe("");
       expect(bigParsed.parsedBigJsonLen).toBe(300000);
       expect(bigParsed.parsedBigJsonOk).toBe(true);
-      expect(bigParsed.jsonErr.code).toBe("TRUNCATED_OUTPUT");
-      expect(typeof bigParsed.jsonErr.logPath).toBe("string");
-      expect(bigParsed.jsonErr.msg).toContain("1 MiB log cap");
+      expect(bigParsed.parsedHugeJsonLen).toBe(1500000);
+      expect(bigParsed.parsedHugeJsonOk).toBe(true);
       expect(bigParsed.nzErr.code).toBe("EXIT_NONZERO");
-      expect(bigParsed.nzErr.truncated).toBe(true);
+      expect(bigParsed.nzErr.truncated).toBe(false);
+      expect(bigParsed.nzErr.hasHead).toBe(true);
+      expect(bigParsed.nzErr.hasMiddle).toBe(true);
+      expect(bigParsed.nzErr.hasTail).toBe(true);
       expect(typeof bigParsed.nzErr.logPath).toBe("string");
 
       // 7. Uncaught truncated EXIT_NONZERO appends "Full output log: <path>" to the cell error summary,
@@ -3930,7 +3920,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         hasPathMarker: false,
         hasTail: true,
       });
-      expect(quietLaterRetained).toContain("output truncated (quiet)");
       expect(quietLaterRetained).not.toContain("output.log");
       expect(quietLaterRetained).not.toContain("Q_HEAD");
 
@@ -3947,7 +3936,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       const directText = rDirectText.content[0]?.type === "text" ? rDirectText.content[0].text : "";
       expect(directText.length).toBeLessThanOrEqual(48_000);
       expect(directText).toContain("DIRECT_HEAD");
-      expect(directText).toContain("output.log");
       expect(directText).toContain("DIRECT_TAIL");
 
       // 10. Preceding text() + >48K middle-truncated $(cmd).text() still preserves head, output.log marker, AND tail (R2 B4/A8)
@@ -3964,7 +3952,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(prefixedText.length).toBeLessThanOrEqual(48_000);
       expect(prefixedText).toContain("phase-1:");
       expect(prefixedText).toContain("PRE_HEAD");
-      expect(prefixedText).toContain("output.log");
       expect(prefixedText).toContain("PRE_TAIL");
 
       // 11. Failed quiet job observed afterward via job(id).waitFor() still strips outputLogPath & path-bearing marker (R2 A5/B2)
@@ -3984,8 +3971,6 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       const failedQuietText = rFailedQuiet.content[0]?.type === "text" ? rFailedQuiet.content[0].text : "";
-      expect(failedQuietText).toContain("Effect ledger (retained facts):");
-      expect(failedQuietText).toContain("output truncated (quiet)");
       expect(failedQuietText).not.toContain("output.log");
       expect(JSON.parse(failedQuietText.split("\n\nEffect ledger (retained facts):")[0] || "{}")).toEqual({
         hasLogPath: false,

@@ -1,12 +1,12 @@
 import { execFile, spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join, dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   checkSurviveSupport, DEFAULT_HOT_WAKE_GRACE_MS, encodeJsonLine, formatColdWakeEnvelope, HEAD_CAPTURE_BYTES,
-  MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, tryClaimWakeupMarker,
+  MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, resolveControlEndpoint, sliceTail, tryClaimWakeupMarker,
   validateKillAfterMs, writeReceipt,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt,
   type JobMetadata, type KillReason, type ParentMessage, type Policy, type SupervisorInit, type SupervisorMessage,
@@ -135,9 +135,12 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   let head = Buffer.alloc(0);
   let output = Buffer.alloc(0);
   let outputRevision = 0;
+  const jsOutputCapBytes = init.maxJsOutputBytes ?? MAX_JS_OUTPUT_BYTES;
+  const outputLogCapBytes = init.maxOutputLogBytes ?? MAX_OUTPUT_LOG_BYTES;
   let logBytes = 0;
   let logWrapped = false;
   let totalOutputBytes = 0;
+  let logFd: number | null = null;
   let parentClosed = false;
   let wakeupSuppressed = false;
   let shutdown: Promise<ExitReceipt> | undefined;
@@ -147,7 +150,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
   let drained: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  writeFileSync(outputLogPath, "", { flag: "wx", mode: 0o600 });
+  logFd = openSync(outputLogPath, "wx", 0o600);
   process.umask(0o077);
   const server = createServer(socket => {
     clients.add(socket);
@@ -229,6 +232,10 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
         await drained;
         clearTimeout(drainTimer);
       }
+      if (logFd !== null) {
+        try { closeSync(logFd); } catch {}
+        logFd = null;
+      }
       if (logWrapped && head.length > 0) {
         try {
           writeFileSync(join(receiptDir, "head.log"), head, { mode: 0o600 });
@@ -239,7 +246,7 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
       const receipt: ExitReceipt = {
         ...metadata, ...terminal, killedBy: stopping, elapsedMs: elapsed(), finishedAt: Date.now(), adoptions,
         outputBytes: totalOutputBytes,
-        truncated: totalOutputBytes > MAX_TAIL_BYTES,
+        truncated: totalOutputBytes > jsOutputCapBytes,
         ...(logWrapped ? { logWrapped: true } : {}),
       };
       writeReceipt(join(receiptDir, "exit.json"), receipt);
@@ -318,13 +325,16 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
     output = Buffer.concat([output.subarray(Math.max(0, output.length + suffix.length - MAX_TAIL_BYTES)), suffix]);
     outputRevision++;
     try {
-      if (logBytes + chunk.length > MAX_OUTPUT_LOG_BYTES) {
-        writeFileSync(outputLogPath, output);
-        logBytes = output.length;
-        logWrapped = true;
-      } else {
-        appendFileSync(outputLogPath, chunk);
-        logBytes += chunk.length;
+      if (logFd !== null) {
+        if (logBytes + chunk.length > outputLogCapBytes) {
+          ftruncateSync(logFd, 0);
+          writeSync(logFd, output, 0, output.length, 0);
+          logBytes = output.length;
+          logWrapped = true;
+        } else {
+          writeSync(logFd, chunk, 0, chunk.length, logBytes);
+          logBytes += chunk.length;
+        }
       }
     } catch {
       void finish("supervisor_error");

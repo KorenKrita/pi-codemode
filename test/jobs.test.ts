@@ -302,13 +302,21 @@ posix("hard timeout kills descendants ignoring TERM and preserves the output and
   expect(await job.tail({ lines: 1, bytes: 5 })).toBe("last\n");
 });
 
-posix("large output keeps a bounded log and returns the true exit code and newest bytes", async () => {
-  const job = await jobs.launch({
+posix("large output keeps a bounded log at physical disk wall and returns full output below JS wall", async () => {
+  const fullJob = await jobs.launch({
     command: "head -c 1200000 /dev/zero; printf 'end\\n'; exit 3", cwd: runDir, branchId: "A", waitForMs: 2000,
   });
-  expect(job.initial).toMatchObject({ outcome: "finished", status: "exited", receipt: { exitCode: 3 } });
-  expect(await job.tail({ bytes: 4 })).toBe("end\n");
-  expect(statSync(receiptPath(job.jobId, "output.log")).size).toBeLessThanOrEqual(1024 * 1024);
+  expect(fullJob.initial).toMatchObject({ outcome: "finished", status: "exited", receipt: { exitCode: 3, truncated: false } });
+  expect(await fullJob.tail({ bytes: 4 })).toBe("end\n");
+  expect(statSync(receiptPath(fullJob.jobId, "output.log")).size).toBe(1200004);
+
+  const cappedJob = await jobs.launch({
+    command: "head -c 1200000 /dev/zero; printf 'end\\n'; exit 3", cwd: runDir, branchId: "A", waitForMs: 2000,
+    maxJsOutputBytes: 256 * 1024, maxOutputLogBytes: 1024 * 1024,
+  });
+  expect(cappedJob.initial).toMatchObject({ outcome: "finished", status: "exited", receipt: { exitCode: 3, truncated: true, logWrapped: true } });
+  expect(await cappedJob.tail({ bytes: 4 })).toBe("end\n");
+  expect(statSync(receiptPath(cappedJob.jobId, "output.log")).size).toBeLessThanOrEqual(1024 * 1024);
 });
 
 test("survive preflight fails closed on Windows and systemd or unreadable Linux", () => {
@@ -388,7 +396,7 @@ test("sliceHead and formatMiddleTruncatedOutput preserve UTF-8 boundaries, head/
   expect(Buffer.byteLength(wrappedHint, "utf8")).toBeLessThanOrEqual(300);
   expect(wrappedHint).toContain("HEAD_LINE_1");
   expect(wrappedHint).toContain("TAIL_FINAL");
-  expect(wrappedHint).toContain("output exceeded 1 MiB log cap");
+  expect(wrappedHint).toContain("output exceeded 64 MiB log cap");
 
   // Invalid-byte stream stays bounded and avoids O(N^2) in both sliceHead and sliceTail (A5/B7)
   const invalid = Buffer.alloc(64 * 1024, 0xff);
@@ -405,13 +413,28 @@ test("sliceHead and formatMiddleTruncatedOutput preserve UTF-8 boundaries, head/
   expect(formatMiddleTruncatedOutput(small, small, { totalBytes: small.length, maxBytes: 1024 })).toBe("only-once\n");
 });
 
-posix("middle-truncated output keeps head+tail and full outputLogPath (<=1 MiB) and head.log fallback (>1 MiB)", async () => {
-  // 1. ~500 KiB output (between 256 KiB and 1 MiB): output.log has full content
+posix("full output below 16 MiB enters JS untruncated; physical JS wall & disk wall middle-truncate with head+tail and outputLogPath", async () => {
+  // 0. ~500 KiB output with default 16 MiB JS wall: returned untruncated with middle content intact
+  const fullMid = await jobs.launch({
+    command: `python3 -c 'import sys; sys.stdout.write("MID_HEAD_MARKER\\n"); sys.stdout.write("M"*250000 + "\\nMID_CENTER_SECRET\\n" + "N"*250000 + "\\n"); sys.stdout.write("MID_TAIL_MARKER\\n")'`,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(fullMid.initial.outcome).toBe("finished");
+  expect(fullMid.initial.receipt?.truncated).toBe(false);
+  expect(fullMid.initial.output).toContain("MID_HEAD_MARKER");
+  expect(fullMid.initial.output).toContain("MID_CENTER_SECRET");
+  expect(fullMid.initial.output).toContain("MID_TAIL_MARKER");
+
+  // 1. Over physical JS wall (tested with 256 KiB override) and below disk wall (1 MiB): middle-truncated with full disk log
   const midJob = await jobs.launch({
     command: `python3 -c 'import sys; sys.stdout.write("MID_HEAD_MARKER\\n"); sys.stdout.write("M"*250000 + "\\nMID_CENTER_SECRET\\n" + "N"*250000 + "\\n"); sys.stdout.write("MID_TAIL_MARKER\\n")'`,
     cwd: runDir,
     branchId: "A",
     waitForMs: 5000,
+    maxJsOutputBytes: 256 * 1024,
+    maxOutputLogBytes: 1024 * 1024,
   });
   expect(midJob.initial.outcome).toBe("finished");
   expect(midJob.initial.receipt?.truncated).toBe(true);
@@ -422,23 +445,22 @@ posix("middle-truncated output keeps head+tail and full outputLogPath (<=1 MiB) 
   expect(midJob.initial.output).toContain("MID_TAIL_MARKER");
   expect(midJob.initial.output).toContain("full log");
   expect(midJob.initial.output).toContain(midJob.initial.outputLogPath!);
-  // Middle marker is omitted from preview but preserved in full disk log
   expect(midJob.initial.output).not.toContain("MID_CENTER_SECRET");
   expect(readFileSync(midJob.initial.outputLogPath!, "utf8")).toContain("MID_CENTER_SECRET");
-  // handle.tail() stays pure-tail (no head marker)
   expect(await midJob.tail({ lines: 2 })).toContain("MID_TAIL_MARKER");
   expect(await midJob.tail({ lines: 2 })).not.toContain("MID_HEAD_MARKER");
-  // Other branches must not see outputLogPath
   const foreignWait = await jobs.waitFor(midJob.jobId, 200, undefined, "B");
   expect(foreignWait.outputLogPath).toBeUndefined();
   expect(foreignWait.output).toBeUndefined();
 
-  // 2. > 1 MiB output: output.log stays <= 1 MiB, head.log preserves head marker
+  // 2. Over disk wall (tested with 1 MiB override): output.log rolls, head.log preserves head marker
   const bigJob = await jobs.launch({
     command: `python3 -c 'import sys; sys.stdout.write("BIG_HEAD_MARKER\\n"); sys.stdout.write(("x"*1023 + "\\n") * 1200); sys.stdout.write("BIG_TAIL_MARKER\\n")'`,
     cwd: runDir,
     branchId: "A",
     waitForMs: 5000,
+    maxJsOutputBytes: 256 * 1024,
+    maxOutputLogBytes: 1024 * 1024,
   });
   expect(bigJob.initial.outcome).toBe("finished");
   expect(bigJob.initial.receipt?.truncated).toBe(true);

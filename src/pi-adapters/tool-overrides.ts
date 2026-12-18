@@ -31,7 +31,7 @@ import {
   writeIfLocal,
   writeInvalidBase64Error,
 } from "../files/index.ts";
-import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, MAX_TAIL_BYTES, sliceTail, type JobManager } from "../jobs/index.ts";
+import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, MAX_ERROR_MESSAGE_OUTPUT_BYTES, MAX_JS_OUTPUT_BYTES, MAX_TAIL_BYTES, sliceTail, type JobManager } from "../jobs/index.ts";
 import { readTextRange } from "../files/read-range.ts";
 import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
@@ -633,9 +633,11 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         const exitInfo = exitCode !== null && exitCode !== undefined ? `, exit_code=${exitCode}` : (!wasKilled ? ", exit_code=unknown" : "");
         const quiet = Boolean(params.quiet);
         let safeOutput = "";
+        let msgOutput = "";
         let outputClipped = false;
-        if (!quiet && tailOutput) {
-          let rawForRedaction = tailOutput;
+        const rawNonZeroOutput = initial.receipt?.truncated ? tailOutput : output;
+        if (!quiet && rawNonZeroOutput) {
+          let rawForRedaction = rawNonZeroOutput;
           let droppedLeadingFragment = false;
           if (initial.receipt?.truncated) {
             const firstNl = rawForRedaction.indexOf("\n");
@@ -652,10 +654,10 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
               }
             }
           }
-          const redacted = redactLedgerDetail(rawForRedaction, Math.max(rawForRedaction.length * 4, MAX_TAIL_BYTES));
+          const redacted = redactLedgerDetail(rawForRedaction, Number.MAX_SAFE_INTEGER);
           const redactedBuf = Buffer.from(redacted, "utf8");
-          if (redactedBuf.byteLength > 8192) {
-            let tail = sliceTail(redactedBuf, { bytes: 8192 });
+          if (redactedBuf.byteLength > MAX_JS_OUTPUT_BYTES) {
+            let tail = sliceTail(redactedBuf, { bytes: MAX_JS_OUTPUT_BYTES });
             const nl = tail.indexOf("\n");
             if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
             safeOutput = `… (truncated)\n${tail}`;
@@ -666,9 +668,18 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           } else {
             safeOutput = redacted;
           }
+          const safeBuf = Buffer.from(safeOutput, "utf8");
+          if (safeBuf.byteLength > MAX_ERROR_MESSAGE_OUTPUT_BYTES) {
+            let shortTail = sliceTail(safeBuf, { bytes: MAX_ERROR_MESSAGE_OUTPUT_BYTES });
+            const nl = shortTail.indexOf("\n");
+            if (nl >= 0 && nl < 256 && nl < shortTail.length - 1) shortTail = shortTail.slice(nl + 1);
+            msgOutput = `… (truncated)\n${shortTail}`;
+          } else {
+            msgOutput = safeOutput;
+          }
         }
         throw makeCodedError(
-          `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${quiet ? " (quiet)" : safeOutput ? `:\n${safeOutput}` : ""}`,
+          `Command failed (job=${handle.jobId}${exitInfo}${statusInfo}${signalName ? `, signal=${signalName}` : ""})${quiet ? " (quiet)" : msgOutput ? `:\n${msgOutput}` : ""}`,
           {
             code: wasKilled ? (killedBy === "timeout" ? "ETIMEDOUT" : "EKILLED") : "EXIT_NONZERO",
             toolName: "bash",
@@ -708,8 +719,16 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
       const completion = wasKilled
         ? `(${["terminated", killedBy ?? (initial.status === "killed" ? "killed" : undefined), signalName].filter(Boolean).join(": ")})`
         : `(exited ${exitCode ?? "unknown"})`;
+      const MAX_BASH_TEXT_FALLBACK_CHARS = 48_000;
+      const fallbackText = params.quiet
+        ? `${completion} (quiet)`
+        : !visibleOutput
+          ? completion
+          : visibleOutput.length > MAX_BASH_TEXT_FALLBACK_CHARS
+            ? `${visibleOutput.slice(0, MAX_BASH_TEXT_FALLBACK_CHARS)}\n… (truncated ${visibleOutput.length - MAX_BASH_TEXT_FALLBACK_CHARS} chars in text fallback; full output in structuredContent)`
+            : visibleOutput;
       return {
-        content: [{ type: "text" as const, text: params.quiet ? `${completion} (quiet)` : (visibleOutput || completion) }],
+        content: [{ type: "text" as const, text: fallbackText }],
         structuredContent: structured,
         details: {
           jobId: handle.jobId,

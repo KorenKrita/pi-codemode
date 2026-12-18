@@ -644,26 +644,15 @@ describe("Effect ledger retained facts on normal return", () => {
       expect(rA6Ffind.text).toContain("[ok] ffind[tool]");
       expect(rA6Ffind.text).toContain("result limit (2) reached");
 
-      // A11: delayed handle.waitFor() truncated completion surfaces bytes + log path, and same-segment read(outputLogPath) consumes it
+      // A11: delayed handle.waitFor() returns full 270KB output directly in JS without artificial 256KiB truncation
       const delayedCmd = `python3 -c 'import sys,time; time.sleep(0.2); sys.stdout.write("Z"*270000)'`;
-      const rA11Unread = await runner.run({
+      const rA11Full = await runner.run({
         toolCallId: "reg-a11-unread",
         assistantEntryId: "reg-5",
-        source: `const h = await $(${JSON.stringify(delayedCmd)}).waitFor(0); const fin = await h.waitFor(5000); return fin.state;`,
+        source: `const h = await $(${JSON.stringify(delayedCmd)}).waitFor(0); const fin = await h.waitFor(5000); return { state: fin.state, len: fin.output.length };`,
       });
-      expect(rA11Unread.ok, rA11Unread.text).toBe(true);
-      expect(rA11Unread.text).toStartWith("exited\n\nEffect ledger (retained facts):");
-      expect(rA11Unread.text).toContain("[ok] bash[job_wait_for]");
-      expect(rA11Unread.text).toContain("270000 bytes");
-      expect(rA11Unread.text).toContain("full log:");
-
-      const rA11Consumed = await runner.run({
-        toolCallId: "reg-a11-consumed",
-        assistantEntryId: "reg-6",
-        source: `const h = await $(${JSON.stringify(delayedCmd)}).waitFor(0); const fin = await h.waitFor(5000); const full = await read(fin.outputLogPath); return full.length;`,
-      });
-      expect(rA11Consumed.ok, rA11Consumed.text).toBe(true);
-      expect(rA11Consumed.text).toBe("270000");
+      expect(rA11Full.ok, rA11Full.text).toBe(true);
+      expect(JSON.parse(rA11Full.text)).toEqual({ state: "exited", len: 270000 });
 
       // A15: long (>120 chars) and redacted-secret raw cursors consume via private identity without exposing secrets
       const rA15Long = await runner.run({
@@ -1121,7 +1110,7 @@ return "post-ok";`,
       const rPageFullConsumes = await runner.run({
         toolCallId: "a16-full",
         assistantEntryId: "d8",
-        source: `await page(${JSON.stringify(pText.id)}, { grep: "line", limit: 1 }); await page(${JSON.stringify(pText.id)}); return "full";`,
+        source: `await page(${JSON.stringify(pText.id)}, { limit: 1 }); await page(${JSON.stringify(pText.id)}); return "full";`,
       });
       expect(rPageFullConsumes.ok, rPageFullConsumes.text).toBe(true);
       expect(rPageFullConsumes.text).toBe("full");

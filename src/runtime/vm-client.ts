@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { dirname } from "node:path";
 import { resolvePackageFile } from "../resolve-package-file.ts";
+import { MAX_JS_OUTPUT_BYTES } from "../jobs/protocol.ts";
 
 function sliceUtf8Tail(buffer: Buffer, maxBytes: number): string {
   if (maxBytes <= 0) return "";
@@ -810,8 +811,8 @@ export class VmClient {
               }
               if (typeof rec.output === "string") {
                 const outBuf = Buffer.from(rec.output, "utf8");
-                if (outBuf.byteLength > 8192 && !(outBuf.byteLength <= 8208 && rec.output.startsWith("… (truncated)\n"))) {
-                  let tail = sliceUtf8Tail(outBuf, 8192);
+                if (outBuf.byteLength > MAX_JS_OUTPUT_BYTES && !(outBuf.byteLength <= MAX_JS_OUTPUT_BYTES + 16 && rec.output.startsWith("… (truncated)\n"))) {
+                  let tail = sliceUtf8Tail(outBuf, MAX_JS_OUTPUT_BYTES);
                   const nl = tail.indexOf("\n");
                   if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
                   errorProps.output = `… (truncated)\n${tail}`;

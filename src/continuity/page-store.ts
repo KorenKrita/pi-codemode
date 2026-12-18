@@ -70,6 +70,9 @@ export interface PageReadResult {
 }
 
 export const DEFAULT_PAGE_READ_CHARS = 1_048_576;
+/** Physical byte ceiling for page({ grep }) serialized matches returned into QuickJS memory. */
+export const MAX_PAGE_GREP_BYTES = 16 * 1024 * 1024;
+const MAX_GREP_REGEX_LENGTH = 500;
 
 function invalidPageOption(message: string): Error {
   return Object.assign(new Error(`page(): ${message}`), {
@@ -157,7 +160,7 @@ export class PageStore {
   private nextSeq = 1;
   private loaded = false;
 
-  constructor(private readonly dir: string) {}
+  constructor(private readonly dir: string, private readonly maxGrepBytes = MAX_PAGE_GREP_BYTES) {}
 
   private ensureLoaded(): void {
     if (this.loaded) return;
@@ -419,7 +422,7 @@ export class PageStore {
       if (typeof opts.grep !== "string" || opts.grep.length === 0) {
         throw invalidPageOption("grep must be a non-empty string");
       }
-      const forbidden = (["offset", "charOffset", "maxChars", "lineNumbers"] as const)
+      const forbidden = (["offset", "limit", "charOffset", "maxChars", "lineNumbers"] as const)
         .filter((k) => opts[k] !== undefined);
       if (forbidden.length > 0) {
         throw invalidPageOption(`grep mode cannot be combined with ${forbidden.join(", ")}`);
@@ -432,9 +435,20 @@ export class PageStore {
       }
       const useRegex = opts.regex !== undefined ? Boolean(opts.regex) : (opts.literal !== undefined ? !Boolean(opts.literal) : false);
       const ignoreCase = opts.ignoreCase !== undefined ? Boolean(opts.ignoreCase) : (opts.caseSensitive !== undefined ? !Boolean(opts.caseSensitive) : true);
-      const limit = opts.limit !== undefined ? assertPageInt(opts.limit, "limit", 1, 200) : 50;
       let matcher: RegExp | null = null;
       if (useRegex) {
+        if (opts.grep.length > MAX_GREP_REGEX_LENGTH) {
+          throw Object.assign(new Error(`page(): regex exceeds max length (${MAX_GREP_REGEX_LENGTH} chars)`), {
+            code: "INVALID_REGEX",
+            toolName: "page",
+          });
+        }
+        if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)/.test(opts.grep)) {
+          throw Object.assign(new Error(`page(): unsafe nested quantifier in regex ${JSON.stringify(opts.grep)}`), {
+            code: "INVALID_REGEX",
+            toolName: "page",
+          });
+        }
         try {
           matcher = new RegExp(opts.grep, ignoreCase ? "i" : "");
         } catch (err) {
@@ -446,21 +460,24 @@ export class PageStore {
       }
       const needle = ignoreCase ? opts.grep.toLowerCase() : opts.grep;
       const matches: Array<{ line: number; text: string }> = [];
+      let usedBytes = 0;
       let truncated = false;
+      const maxGrepBytes = this.maxGrepBytes;
       for (let i = 0; i < allLines.length; i++) {
         const l = allLines[i]!;
         const hit = matcher ? matcher.test(l) : (ignoreCase ? l.toLowerCase().includes(needle) : l.includes(needle));
         if (!hit) continue;
-        if (matches.length >= limit) {
+        const entry = { line: i + 1, text: l };
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+        if (matches.length > 0 && usedBytes + entryBytes > maxGrepBytes) {
           truncated = true;
           break;
         }
-        matches.push({ line: i + 1, text: l.length > 400 ? `${l.slice(0, 399)}…` : l });
+        matches.push(entry);
+        usedBytes += entryBytes;
       }
       const grepHint = truncated
-        ? limit >= 200
-          ? `Results capped at max limit=200. Narrow the grep pattern via (await page("${rec.id}", { grep: "..." })).matches.`
-          : `Results capped at limit=${limit}. Narrow the grep pattern or raise limit (max 200): (await page("${rec.id}", { grep: "...", limit: 200 })).matches.`
+        ? `Results hit the ${Math.round(maxGrepBytes / (1024 * 1024)) || 1} MiB physical JS payload ceiling. Narrow the grep pattern via (await page("${rec.id}", { grep: "..." })).matches.`
         : undefined;
       return {
         id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars,
