@@ -24,13 +24,15 @@ export class CellWrapError extends Error {
   readonly line: number;
   readonly column: number;
   readonly hint?: string;
+  readonly isSyntaxError: boolean;
 
-  constructor(message: string, line: number, column: number, hint?: string) {
+  constructor(message: string, line: number, column: number, hint?: string, isSyntaxError = false) {
     super(message);
     this.name = "CellWrapError";
     this.line = line;
     this.column = column;
     if (hint) this.hint = hint;
+    this.isSyntaxError = isSyntaxError;
   }
 }
 
@@ -466,7 +468,7 @@ export function wrapCellSource(
           ? syntaxErr.message.slice(0, -locSuffix.length)
           : syntaxErr.message;
       const hint = buildTemplateSyntaxHint(userLines, line);
-      throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column, hint);
+      throw new CellWrapError(`SyntaxError at line ${line}:${column}: ${cleanMessage}`, line, column, hint, true);
     }
   }
 

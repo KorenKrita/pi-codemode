@@ -298,6 +298,41 @@ export class VmClient {
     return startPromise;
   }
 
+  validateCellSyntax(
+    jsSource: string,
+    opts?: {
+      acmGraft?: RunCellOptions["acmGraft"];
+      protectedKeptNames?: Iterable<string>;
+    },
+  ): { ok: true } | { ok: false; error: string } {
+    try {
+      const stripped = stripPostludeRawBlocks(jsSource);
+      if (Object.keys(stripped.rawBlocks).length > 0) {
+        return { ok: false, error: "Repaired JS source must not introduce postlude raw blocks" };
+      }
+      parseCellOptions(stripped.jsSource);
+      const wrapped = wrapCellSource(stripped.jsSource, this.cachedMeta ?? {}, {
+        barrierAware: true,
+        protectedGlobalNames: this.adapterProtectedGlobals,
+        acmGraft: opts?.acmGraft,
+      });
+      if (opts?.protectedKeptNames) {
+        const protectedSet = new Set(opts.protectedKeptNames);
+        for (const decl of wrapped.declaredBindings) {
+          if (protectedSet.has(decl.name)) {
+            return {
+              ok: false,
+              error: `Cannot redeclare active kept helper "${decl.name}" at line ${decl.line}:${decl.column}`,
+            };
+          }
+        }
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   async runCell(options: RunCellOptions): Promise<CellExecResult> {
     await this.ensureStarted();
 

@@ -176,7 +176,7 @@ describe("CodemodeTelemetry + CellRunner unified friction logging", () => {
       });
       expect(c1.ok).toBe(true);
 
-      // Cell 2: write tool suggest + conservation reject + model reject (all caught inside try/catch!)
+      // Cell 2: write tool suggest + conservation reject (per-cell arg_repair breaker caps at 2 and deduplicates same tool+error)
       const c2 = await runner.run({
         toolCallId: "tc-2",
         assistantEntryId: "a-2",
@@ -185,7 +185,6 @@ describe("CodemodeTelemetry + CellRunner unified friction logging", () => {
           for (const call of [
             () => tools.send_msg({ to: "alice", text: "hi" }),
             () => tools.search_docs({ q: "x", dropMe: true }),
-            () => tools.search_docs({ declineMe: "y" }),
           ]) {
             try { await call(); } catch (e) { errs.push(e.code); }
           }
@@ -193,6 +192,18 @@ describe("CodemodeTelemetry + CellRunner unified friction logging", () => {
         `,
       });
       expect(c2.ok).toBe(true);
+
+      // Cell 3: model reject in a fresh cell
+      const c3 = await runner.run({
+        toolCallId: "tc-3",
+        assistantEntryId: "a-3",
+        source: `
+          let code = "";
+          try { await tools.search_docs({ declineMe: "y" }); } catch (e) { code = e.code; }
+          return code;
+        `,
+      });
+      expect(c3.ok).toBe(true);
 
       await telemetry.flush();
     } finally {
@@ -268,11 +279,12 @@ describe("CodemodeTelemetry + CellRunner unified friction logging", () => {
     const fails = events.filter((e) => e.event === "tool_failure");
     expect(fails.length).toBeGreaterThanOrEqual(3);
 
-    // 5. cell_summary recorded for both cells
+    // 5. cell_summary recorded for all three cells
     const summaries = events.filter((e) => e.event === "cell_summary");
-    expect(summaries).toHaveLength(2);
+    expect(summaries).toHaveLength(3);
     expect(summaries[0]).toMatchObject({ ok: true, argRepairCount: 1 });
-    expect(summaries[1]).toMatchObject({ ok: true, argRepairCount: 3 });
+    expect(summaries[1]).toMatchObject({ ok: true, argRepairCount: 2 });
+    expect(summaries[2]).toMatchObject({ ok: true, argRepairCount: 1 });
 
     // 6. Offline analysis script runs cleanly on the generated telemetry dir
     const statsOut = execFileSync("bun", ["scripts/telemetry-stats.ts", "7", telDir], {

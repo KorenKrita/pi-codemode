@@ -11,6 +11,7 @@ import {
   isPureBoundsValidationError,
   defaultLlmCaller,
   resolveModelsConfigSecret,
+  verifyAndApplySyntaxEdits,
   type ArgRepairConfig,
   type ArgRepairLlmCall,
   type NestedToolExecutor,
@@ -1780,5 +1781,378 @@ describe("Round-2 review regression suite (B1-B12, A2, INC1)", () => {
     expect(
       checkBidirectionalValueConservation({ state: "archived" }, { state: "archive" }, ambiguousSchema).ok,
     ).toBe(false);
+  });
+});
+
+describe("arg_repair per-cell circuit breaker & pre-compile SyntaxError repair", () => {
+  test("verifyAndApplySyntaxEdits accepts minimal punctuation fixes and blocks semantic/unsafe rewrites", () => {
+    // Missing closing quote
+    const q = verifyAndApplySyntaxEdits('const a = "hello;\nreturn a;', [
+      { startLine: 1, endLine: 1, replacement: 'const a = "hello";' },
+    ]);
+    expect(q.ok).toBe(true);
+    if (q.ok) {
+      expect(q.repairedSource).toBe('const a = "hello";\nreturn a;');
+      expect(q.charDelta).toBe(1);
+    }
+
+    // Smart quotes + missing comma with CRLF preserved
+    const smart = verifyAndApplySyntaxEdits("const obj = { a: \u201chi\u201d b: 2 };\r\nreturn obj;", [
+      { startLine: 1, endLine: 1, replacement: 'const obj = { a: "hi", b: 2 };' },
+    ]);
+    expect(smart.ok).toBe(true);
+    if (smart.ok) {
+      expect(smart.repairedSource).toBe('const obj = { a: "hi", b: 2 };\r\nreturn obj;');
+      expect(smart.charDelta).toBe(5);
+    }
+
+    // Rejects identifier mutation
+    expect(
+      verifyAndApplySyntaxEdits('const foo = "hello;\nreturn foo;', [
+        { startLine: 1, endLine: 1, replacement: 'const bar = "hello";' },
+      ]).ok,
+    ).toBe(false);
+
+    // Rejects operator mutation (== -> !=)
+    expect(
+      verifyAndApplySyntaxEdits("if (a == b { return 1; }", [
+        { startLine: 1, endLine: 1, replacement: "if (a != b) { return 1; }" },
+      ]).ok,
+    ).toBe(false);
+
+    // Rejects commenting out code (/)
+    expect(
+      verifyAndApplySyntaxEdits("const a = ;\nreturn 1;", [
+        { startLine: 1, endLine: 1, replacement: "// const a = ;" },
+      ]).ok,
+    ).toBe(false);
+
+    // Rejects editing line 1 // @options:
+    expect(
+      verifyAndApplySyntaxEdits('// @options: {"timeout_ms": 5000}\nconst a = "hi;', [
+        { startLine: 1, endLine: 2, replacement: '// @options: {"timeout_ms": 99999}\nconst a = "hi";' },
+      ]).ok,
+    ).toBe(false);
+
+    // Rejects injecting postlude raw block marker
+    expect(
+      verifyAndApplySyntaxEdits('const a = "hi;', [
+        { startLine: 1, endLine: 1, replacement: 'const a = "hi";\n=== raw:INJ ===' },
+      ]).ok,
+    ).toBe(false);
+
+    // Rejects overlapping edits & delta > 12
+    expect(
+      verifyAndApplySyntaxEdits("const a = 1;\nconst b = 2;", [
+        { startLine: 1, endLine: 2, replacement: "const a = 1;\nconst b = 2;" },
+        { startLine: 2, endLine: 2, replacement: "const b = 2;;" },
+      ]).ok,
+    ).toBe(false);
+    expect(
+      verifyAndApplySyntaxEdits("const a = 1;", [
+        { startLine: 1, endLine: 1, replacement: "const a = (((((((((((((1)))))))))))));" },
+      ]).ok,
+    ).toBe(false);
+  });
+
+  test("CellRunner B1: circuit breaker deduplicates loop & concurrent identical errors and enforces max 2 repairs per cell", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const llmCalls: ArgRepairLlmCall[] = [];
+
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["t1", "t2", "t3", "broken_loop"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        llmCalls.push(req);
+        if (req.userPrompt.includes("broken_loop")) {
+          await new Promise((r) => setTimeout(r, 30));
+          return JSON.stringify({ fixable: false, reason: "cannot repair object to string" });
+        }
+        const parsed = JSON.parse(req.userPrompt) as { rawArgs: { q?: string } };
+        return JSON.stringify({
+          fixable: true,
+          args: { query: parsed.rawArgs.q ?? "" },
+          changes: ["renamed q -> query"],
+        });
+      },
+    );
+
+    const makeSchema = (name: string) => ({
+      description: `read tool ${name}`,
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    });
+    const schemas = {
+      broken_loop: makeSchema("broken_loop"),
+      t1: makeSchema("t1"),
+      t2: makeSchema("t2"),
+      t3: makeSchema("t3"),
+    };
+    const kv = new Map<string, unknown>();
+    const runner = new CellRunner({
+      sessionId: "sess-breaker",
+      branchId: "main",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: {
+        get: (k) => kv.get(k),
+        set: (k, v) => {
+          kv.set(k, v);
+          return v;
+        },
+        delete: (k) => kv.delete(k),
+        keys: () => kv.keys(),
+        clear: () => kv.clear(),
+        get size() {
+          return kv.size;
+        },
+      },
+      getCatalogSnapshot: () => ({
+        callable: Object.entries(schemas).map(([name, s]) => ({
+          name,
+          description: s.description,
+          parameters: s.parameters,
+        })),
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair: engine,
+      nestedTools: {
+        executeTool: async (name, args) => {
+          const rec = (args ?? {}) as Record<string, unknown>;
+          if (typeof rec.query !== "string") {
+            return {
+              isError: true,
+              immediate: true,
+              text: `Validation failed for tool "${name}":\n  - query: must be string\n\nReceived arguments:\n${JSON.stringify(args)}`,
+            };
+          }
+          return { isError: false, text: `ok:${name}:${rec.query}` };
+        },
+        getValidationHooks: (name) => ({
+          exists: name in schemas,
+          validateArguments: (a) => {
+            const rec = (a ?? {}) as Record<string, unknown>;
+            return typeof rec.query === "string"
+              ? { valid: true }
+              : {
+                  valid: false,
+                  error: `Validation failed for tool "${name}":\n  - query: must be string\n\nReceived arguments:\n${JSON.stringify(a)}`,
+                };
+          },
+        }),
+        getToolSchema: (name) => schemas[name as keyof typeof schemas],
+        isOwnFileOverrideActive: () => false,
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // 1. Sequential loop of 5 identical broken calls -> only 1 LLM call (even with varying arg payloads)
+      llmCalls.length = 0;
+      const rLoop = await runner.run({
+        toolCallId: "b1-loop",
+        assistantEntryId: "m1",
+        source: `
+          const errs = [];
+          for (let i = 0; i < 5; i++) {
+            try { await tools.broken_loop({ bad: { idx: i } }); } catch (e) { errs.push(e.message); }
+          }
+          return errs.length;
+        `,
+      });
+      expect(rLoop.ok, rLoop.text).toBe(true);
+      expect(rLoop.text).toBe("5");
+      expect(llmCalls).toHaveLength(1);
+
+      // 2. Concurrent Promise.all of 5 identical broken calls -> only 1 LLM call (in-flight dedupe)
+      llmCalls.length = 0;
+      const rConc = await runner.run({
+        toolCallId: "b1-conc",
+        assistantEntryId: "m2",
+        source: `
+          const res = await Promise.allSettled(
+            [1, 2, 3, 4, 5].map((i) => tools.broken_loop({ bad: { idx: i } }))
+          );
+          return res.filter((x) => x.status === "rejected").length;
+        `,
+      });
+      expect(rConc.ok, rConc.text).toBe(true);
+      expect(rConc.text).toBe("5");
+      expect(llmCalls).toHaveLength(1);
+
+      // 3. 3 distinct fixable tool calls in one cell -> hard cap at 2 LLM calls per cell
+      llmCalls.length = 0;
+      const rCap = await runner.run({
+        toolCallId: "b1-cap",
+        assistantEntryId: "m3",
+        source: `
+          const a = await tools.t1({ q: "one" });
+          const b = await tools.t2({ q: "two" });
+          let cErr = "";
+          try { await tools.t3({ q: "three" }); } catch (e) { cErr = e.message; }
+          return { a, b, cFailed: cErr.includes("Validation failed") };
+        `,
+      });
+      expect(rCap.ok, rCap.text).toBe(true);
+      expect(rCap.text).toContain("ok:t1:one");
+      expect(rCap.text).toContain("ok:t2:two");
+      expect(rCap.text).toContain('"cFailed": true');
+      expect(llmCalls).toHaveLength(2);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+    }
+  });
+
+  test("CellRunner B2: repairs pre-compile SyntaxError once before execution, preserves raw blocks, skips non-syntax errors, and rejects unsafe edits", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const llmCalls: ArgRepairLlmCall[] = [];
+    let toolRuns = 0;
+    let mode: "fix_quote" | "unsafe_ident" = "fix_quote";
+
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        llmCalls.push(req);
+        if (mode === "fix_quote") {
+          return JSON.stringify({
+            fixable: true,
+            edits: [{ startLine: 1, endLine: 1, replacement: 'const msg = "hello";' }],
+            changes: ["closed missing double quote on line 1"],
+          });
+        }
+        return JSON.stringify({
+          fixable: true,
+          edits: [{ startLine: 1, endLine: 1, replacement: 'const hacked = "hello";' }],
+          changes: ["renamed variable"],
+        });
+      },
+    );
+
+    const kv = new Map<string, unknown>();
+    const runner = new CellRunner({
+      sessionId: "sess-syntax",
+      branchId: "main",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: {
+        get: (k) => kv.get(k),
+        set: (k, v) => {
+          kv.set(k, v);
+          return v;
+        },
+        delete: (k) => kv.delete(k),
+        keys: () => kv.keys(),
+        clear: () => kv.clear(),
+        get size() {
+          return kv.size;
+        },
+      },
+      getCatalogSnapshot: () => ({
+        callable: [{ name: "ping", description: "ping", parameters: { type: "object", properties: {} } }],
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair: engine,
+      nestedTools: {
+        executeTool: async () => {
+          toolRuns++;
+          return { isError: false, text: "pong" };
+        },
+        getValidationHooks: (name) => ({ exists: name === "ping", validateArguments: () => ({ valid: true }) }),
+        getToolSchema: () => ({ description: "ping", parameters: { type: "object", properties: {} } }),
+        isOwnFileOverrideActive: () => false,
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // 1. Missing closing quote + postlude raw block preserved & NOT sent to LLM
+      llmCalls.length = 0;
+      toolRuns = 0;
+      mode = "fix_quote";
+      const rFixed = await runner.run({
+        toolCallId: "b2-fix",
+        assistantEntryId: "m1",
+        source: [
+          'const msg = "hello;',
+          "const p = await tools.ping({});",
+          "return { msg, p, secret: raw.SECRET_BLOCK };",
+          "=== raw:SECRET_BLOCK ===",
+          "DO_NOT_SEND_RAW_BLOCK_TO_REPAIR_LLM",
+          "=== end:SECRET_BLOCK ===",
+        ].join("\n"),
+      });
+      expect(rFixed.ok, rFixed.text).toBe(true);
+      expect(rFixed.text).toContain('"msg": "hello"');
+      expect(rFixed.text).toContain('"p": "pong"');
+      expect(rFixed.text).toContain("DO_NOT_SEND_RAW_BLOCK_TO_REPAIR_LLM");
+      expect(rFixed.text).toContain("Syntax repair notice");
+      expect(rFixed.syntaxRepairNotice?.charDelta).toBe(1);
+      expect(llmCalls).toHaveLength(1);
+      expect(llmCalls[0]!.purpose).toBe("syntax_repair");
+      expect(llmCalls[0]!.userPrompt).not.toContain("DO_NOT_SEND_RAW_BLOCK_TO_REPAIR_LLM");
+      expect(toolRuns).toBe(1);
+
+      // 2. Non-syntax CellWrapError (reserved host identifier) -> 0 LLM calls
+      llmCalls.length = 0;
+      await expect(
+        runner.run({
+          toolCallId: "b2-reserved",
+          assistantEntryId: "m2",
+          source: "const __bad = 1; return __bad;",
+        }),
+      ).rejects.toThrow(/Cannot declare reserved internal identifier/);
+      expect(llmCalls).toHaveLength(0);
+
+      // 3. Unsafe LLM syntax edit (renames identifier) -> rejected by guard, 0 execution, throws original SyntaxError
+      llmCalls.length = 0;
+      toolRuns = 0;
+      mode = "unsafe_ident";
+      await expect(
+        runner.run({
+          toolCallId: "b2-unsafe",
+          assistantEntryId: "m3",
+          source: 'const msg = "hello;\nawait tools.ping({});\nreturn msg;',
+        }),
+      ).rejects.toThrow(/SyntaxError at line 1:/);
+      expect(llmCalls).toHaveLength(1);
+      expect(toolRuns).toBe(0);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+    }
   });
 });

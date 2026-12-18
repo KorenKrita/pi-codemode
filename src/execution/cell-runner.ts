@@ -64,7 +64,7 @@ import {
 } from "../jobs/index.ts";
 import type { CellExecResult, CellOutputEvent, VarSummary, VmClient } from "../runtime/index.ts";
 import { describeEditMatches } from "../files/write-if.ts";
-import { CellOptionsError, CellWrapError, RawBlockError } from "../source/index.ts";
+import { CellOptionsError, CellWrapError, RawBlockError, stripPostludeRawBlocks, wrapCellSource } from "../source/index.ts";
 import { GraftPreflightError } from "../source/cell-wrapper.ts";
 import { rankSuggestions, suggestSiblingPaths, suggestUnknownArgKeys } from "./suggestions.ts";
 import { confirmBuiltinFindSentinel, FIND_NO_MATCH } from "./builtin-find.ts";
@@ -93,7 +93,10 @@ import {
 import {
   type ArgRepairEngine,
   type ArgRepairNotice,
+  type SyntaxRepairNotice,
   formatArgRepairNotice,
+  formatSyntaxRepairNotice,
+  stripValidationErrorEcho,
   summarizeArgsRedacted,
 } from "./arg-repair.ts";
 import {
@@ -277,6 +280,7 @@ export interface RunCodemodeCellResult {
   forgetAllRequested: boolean;
   forgetAllIncludeKept: boolean;
   argRepairNotices?: ArgRepairNotice[];
+  syntaxRepairNotice?: SyntaxRepairNotice;
   facts?: CodemodeCellFacts;
   touchedPaths?: ReadonlySet<string>;
   verifiedEffects?: VerifiedEffects;
@@ -552,8 +556,13 @@ export class CellRunner {
       }
     };
     const images: Array<{ data: string; mimeType: string; seg: BarrierSegment }> = [];
+    const MAX_ARG_REPAIR_ATTEMPTS_PER_CELL = 2;
     const argRepairNotices: Array<{ notice: ArgRepairNotice; seg: BarrierSegment }> = [];
+    const argRepairBlockedKeys = new Set<string>();
+    const argRepairInFlightKeys = new Set<string>();
     let argRepairAttempts = 0;
+    let syntaxRepairNotice: SyntaxRepairNotice | undefined;
+    let effectiveSource = source;
     let lastFailedToolName: string | undefined;
     let lastFailedErrorCode: string | undefined;
     const failedBashLogs = new Map<string, { path: string; wrapped: boolean; seg: BarrierSegment }>();
@@ -1145,25 +1154,42 @@ export class CellRunner {
           hooks.exists &&
           !WRAPPED_BUILTIN_HELP_NAMES.has(toolName) &&
           toolName !== "bash" &&
-          this.deps.argRepair?.isEnabled()
+          this.deps.argRepair?.isEnabled() &&
+          argRepairAttempts < MAX_ARG_REPAIR_ATTEMPTS_PER_CELL
         ) {
           const schemaForRepair = this.deps.nestedTools.getToolSchema(toolName);
-          if (schemaForRepair?.parameters && !schemaForRepair.isBuiltin) {
+          const rawValidationErr = cls.reason ?? outcome.text;
+          const repairErrKey = `${toolName}\0${stripValidationErrorEcho(rawValidationErr).slice(0, 240)}`;
+          if (
+            schemaForRepair?.parameters &&
+            !schemaForRepair.isBuiltin &&
+            !argRepairBlockedKeys.has(repairErrKey) &&
+            !argRepairInFlightKeys.has(repairErrKey)
+          ) {
             argRepairAttempts++;
-            const repair = await this.deps.argRepair.attemptRepair({
-              meta: {
-                name: toolName,
-                description: schemaForRepair.description,
-                parameters: schemaForRepair.parameters,
-                isBuiltin: schemaForRepair.isBuiltin,
-                annotations: schemaForRepair.annotations,
-              },
-              rawArgs: validationArgsSnapshot,
-              validationError: cls.reason ?? outcome.text,
-              hooks,
-              adapters,
-              signal: effectiveSignal ? AbortSignal.any([effectiveSignal, cellAbort.signal]) : cellAbort.signal,
-            });
+            argRepairInFlightKeys.add(repairErrKey);
+            let repair: Awaited<ReturnType<ArgRepairEngine["attemptRepair"]>>;
+            try {
+              repair = await this.deps.argRepair.attemptRepair({
+                meta: {
+                  name: toolName,
+                  description: schemaForRepair.description,
+                  parameters: schemaForRepair.parameters,
+                  isBuiltin: schemaForRepair.isBuiltin,
+                  annotations: schemaForRepair.annotations,
+                },
+                rawArgs: validationArgsSnapshot,
+                validationError: rawValidationErr,
+                hooks,
+                adapters,
+                signal: effectiveSignal ? AbortSignal.any([effectiveSignal, cellAbort.signal]) : cellAbort.signal,
+              });
+            } finally {
+              argRepairInFlightKeys.delete(repairErrKey);
+            }
+            if (repair.action === "none") {
+              argRepairBlockedKeys.add(repairErrKey);
+            }
             const telMax = this.deps.telemetry?.config.maxPayloadChars ?? 1_200;
             const afterArgs = repair.repairedArgs !== undefined ? repair.repairedArgs : repair.candidateArgs;
             const telPair = redactArgRepairPair(validationArgsSnapshot, afterArgs, telMax);
@@ -4288,7 +4314,7 @@ export class CellRunner {
       }
     });
 
-    const formatSourceSnippet = (lineNum: number, colNum?: number, showCaret = false, snippetSrc = source): string => {
+    const formatSourceSnippet = (lineNum: number, colNum?: number, showCaret = false, snippetSrc = effectiveSource): string => {
       const srcLines = snippetSrc.split(/\r\n|\r|\n|\u2028|\u2029/);
       if (lineNum < 1 || lineNum > srcLines.length) return "";
       const startIdx = Math.max(0, lineNum - 2);
@@ -4373,13 +4399,88 @@ export class CellRunner {
               (() => this.deps.getTargetKeepEntries ? undefined : new Set<string>()),
           }
         : undefined;
-      cellExec = await this.deps.vm.runCell({
-        source,
-        signal,
-        protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
-        measureVmRun: this.deps.measureVmRun,
-        acmGraft,
-      });
+      try {
+        cellExec = await this.deps.vm.runCell({
+          source: effectiveSource,
+          signal,
+          protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
+          measureVmRun: this.deps.measureVmRun,
+          acmGraft,
+        });
+      } catch (runErr) {
+        if (
+          runErr instanceof CellWrapError &&
+          runErr.isSyntaxError &&
+          !(runErr instanceof GraftPreflightError) &&
+          this.deps.argRepair?.isEnabled() &&
+          !signal?.aborted &&
+          !cellAbort.signal.aborted
+        ) {
+          const stripped = stripPostludeRawBlocks(effectiveSource);
+          const syntaxRepair = await this.deps.argRepair.attemptSyntaxRepair({
+            jsSource: stripped.jsSource,
+            syntaxError: runErr.message,
+            errorLine: runErr.line,
+            errorColumn: runErr.column,
+            validateSyntax: (candidateJs) => {
+              if (typeof this.deps.vm.validateCellSyntax === "function") {
+                return this.deps.vm.validateCellSyntax(candidateJs, {
+                  acmGraft,
+                  protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
+                });
+              }
+              try {
+                wrapCellSource(candidateJs, {}, { barrierAware: true, acmGraft });
+                return { ok: true };
+              } catch (e) {
+                return { ok: false, error: e instanceof Error ? e.message : String(e) };
+              }
+            },
+            signal: signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal,
+          });
+          emitTel({
+            event: "syntax_repair",
+            syntaxError: redactLedgerDetail(runErr.message, 300),
+            decision: syntaxRepair.decision,
+            ...(syntaxRepair.reason ? { rejectReason: redactLedgerDetail(syntaxRepair.reason, 300) } : {}),
+            ...(syntaxRepair.changes && syntaxRepair.changes.length > 0
+              ? { changes: syntaxRepair.changes.map((c) => redactLedgerDetail(c, 200)) }
+              : {}),
+            ...(syntaxRepair.editCount !== undefined ? { editCount: syntaxRepair.editCount } : {}),
+            ...(syntaxRepair.charDelta !== undefined ? { charDelta: syntaxRepair.charDelta } : {}),
+            model: syntaxRepair.model,
+            effort: syntaxRepair.effort,
+            elapsedMs: syntaxRepair.elapsedMs,
+          });
+          if (
+            syntaxRepair.action === "repaired" &&
+            syntaxRepair.repairedSource !== undefined &&
+            !signal?.aborted &&
+            !cellAbort.signal.aborted
+          ) {
+            effectiveSource = syntaxRepair.repairedSource;
+            syntaxRepairNotice = {
+              changes: syntaxRepair.changes ?? [],
+              diffSummary: syntaxRepair.diffSummary ?? "",
+              elapsedMs: syntaxRepair.elapsedMs,
+              editCount: syntaxRepair.editCount ?? 1,
+              charDelta: syntaxRepair.charDelta ?? 0,
+            };
+            cellExec = await this.deps.vm.runCell({
+              source: effectiveSource,
+              rawBlocks: stripped.rawBlocks,
+              signal,
+              protectedKeptNames: this.deps.getActiveKeepHelpers().keys(),
+              measureVmRun: this.deps.measureVmRun,
+              acmGraft,
+            });
+          } else {
+            throw runErr;
+          }
+        } else {
+          throw runErr;
+        }
+      }
     } catch (err) {
       let finalErr: unknown = err;
       if (err instanceof CellWrapError && !(err instanceof GraftPreflightError)) {
@@ -4639,13 +4740,15 @@ export class CellRunner {
             ? b.resultValue
             : safeJsonStringify(b.resultValue);
 
+      const preSyntaxRepairBlock = syntaxRepairNotice ? formatSyntaxRepairNotice(syntaxRepairNotice) : undefined;
       const preRepairBlock =
         preArgRepairs.length > 0
           ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${preArgRepairs.map(formatArgRepairNotice).join("\n")}`
           : undefined;
       const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
       const preSlowBlock = formatSlowLedgerEntries(preLedgerEntries) || undefined;
-      const prePreservedSuffix = [preRepairBlock, preRetainedBlock, preSlowBlock].filter(Boolean).join("\n\n") || undefined;
+      const prePreservedSuffix =
+        [preSyntaxRepairBlock, preRepairBlock, preRetainedBlock, preSlowBlock].filter(Boolean).join("\n\n") || undefined;
       const preBodySections: string[] = [];
       if (preOutText) preBodySections.push(preOutText);
       if (barrierResultText) preBodySections.push(barrierResultText);
@@ -4842,7 +4945,7 @@ export class CellRunner {
               Number(lineMatch[1]),
               lineMatch[2] ? Number(lineMatch[2]) : undefined,
               false,
-              cellExec.errorSnippetSource ?? source,
+              cellExec.errorSnippetSource ?? effectiveSource,
             )
           : "";
         const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens, true);
@@ -4862,7 +4965,7 @@ export class CellRunner {
           // hint for a mapped reference to a known cell binding, not for typos or TDZ failures.
           const missing = /^ReferenceError: '([$\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)' is not defined \(cell line (\d+):(\d+)\)$/u.exec(rawErrMsg);
           if (missing && cellExec.discardedBindings.includes(missing[1]!)) {
-            const line = (cellExec.errorSnippetSource ?? source).split(/\r\n|\r|\n|\u2028|\u2029/)[Number(missing[2]) - 1];
+            const line = (cellExec.errorSnippetSource ?? effectiveSource).split(/\r\n|\r|\n|\u2028|\u2029/)[Number(missing[2]) - 1];
             const ref = line?.slice(Number(missing[3]) - 1).match(/^[$\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/u)?.[0];
             if (ref === missing[1]) {
               postSections.push("If this name came from before the barrier, that binding was cleared (preserveVm is off). Recreate the needed value on the new branch; do not repeat the crossing.");
@@ -4933,6 +5036,7 @@ export class CellRunner {
         forgetAllRequested,
         forgetAllIncludeKept,
         ...(preArgRepairs.length > 0 ? { argRepairNotices: preArgRepairs } : {}),
+        ...(syntaxRepairNotice ? { syntaxRepairNotice } : {}),
         ...(barrierFacts ? { facts: barrierFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         ...(preVe ? { verifiedEffects: preVe } : {}),
@@ -5011,6 +5115,9 @@ export class CellRunner {
       sections.push(termOutcome.text);
       const plainArgRepairs = argRepairNotices.map((n) => n.notice);
       const plainImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
+      if (syntaxRepairNotice) {
+        sections.push(formatSyntaxRepairNotice(syntaxRepairNotice));
+      }
       if (plainArgRepairs.length > 0) {
         sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainArgRepairs.map(formatArgRepairNotice).join("\n")}`);
       }
@@ -5051,6 +5158,7 @@ export class CellRunner {
         forgetAllRequested,
         forgetAllIncludeKept,
         ...(plainArgRepairs.length > 0 ? { argRepairNotices: plainArgRepairs } : {}),
+        ...(syntaxRepairNotice ? { syntaxRepairNotice } : {}),
         ...(termFacts ? { facts: termFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         ...(termVe ? { verifiedEffects: termVe } : {}),
@@ -5066,6 +5174,9 @@ export class CellRunner {
       sections.push(`job_pending: implicit observation budget (${sealedWaitForMs}ms) expired; cell sealed. Active jobs: ${launchedJobIds.join(", ") || "none"}`);
       const plainArgRepairs = argRepairNotices.map((n) => n.notice);
       const plainImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
+      if (syntaxRepairNotice) {
+        sections.push(formatSyntaxRepairNotice(syntaxRepairNotice));
+      }
       if (plainArgRepairs.length > 0) {
         sections.push(`Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainArgRepairs.map(formatArgRepairNotice).join("\n")}`);
       }
@@ -5093,6 +5204,7 @@ export class CellRunner {
         forgetAllRequested,
         forgetAllIncludeKept,
         ...(plainArgRepairs.length > 0 ? { argRepairNotices: plainArgRepairs } : {}),
+        ...(syntaxRepairNotice ? { syntaxRepairNotice } : {}),
         ...(jobFacts ? { facts: jobFacts } : {}),
         ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
         ...(jobVe ? { verifiedEffects: jobVe } : {}),
@@ -5124,7 +5236,7 @@ export class CellRunner {
             Number(lineMatch[1]),
             lineMatch[2] ? Number(lineMatch[2]) : undefined,
             false,
-            cellExec.errorSnippetSource ?? source,
+            cellExec.errorSnippetSource ?? effectiveSource,
           )
         : "";
       const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens, true);
@@ -5138,6 +5250,9 @@ export class CellRunner {
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
       sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${discarded}${editPreflightHint("pre")}`);
+      if (syntaxRepairNotice) {
+        sections.push(formatSyntaxRepairNotice(syntaxRepairNotice));
+      }
       const plainErrRepairs = argRepairNotices.map((n) => n.notice);
       if (plainErrRepairs.length > 0) {
         sections.push(
@@ -5158,9 +5273,11 @@ export class CellRunner {
       plainOkRepairs.length > 0
         ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainOkRepairs.map(formatArgRepairNotice).join("\n")}`
         : undefined;
+    const plainOkSyntaxBlock = cellExec.ok && syntaxRepairNotice ? formatSyntaxRepairNotice(syntaxRepairNotice) : undefined;
     const plainOkRetainedBlock = cellExec.ok ? formatRetainedLedgerEntries(ledgerEntries) || undefined : undefined;
     const plainOkSlowBlock = cellExec.ok ? formatSlowLedgerEntries(ledgerEntries) || undefined : undefined;
-    const plainOkPreservedSuffix = [plainOkRepairBlock, plainOkRetainedBlock, plainOkSlowBlock].filter(Boolean).join("\n\n") || undefined;
+    const plainOkPreservedSuffix =
+      [plainOkSyntaxBlock, plainOkRepairBlock, plainOkRetainedBlock, plainOkSlowBlock].filter(Boolean).join("\n\n") || undefined;
     const rawJoined = sections.join("\n\n");
     const finalText = rawJoined || plainOkPreservedSuffix || "(no output)";
     let autoPageId: string | undefined;
@@ -5215,6 +5332,7 @@ export class CellRunner {
       forgetAllRequested,
       forgetAllIncludeKept,
       ...(plainFinalRepairs.length > 0 ? { argRepairNotices: plainFinalRepairs } : {}),
+      ...(syntaxRepairNotice ? { syntaxRepairNotice } : {}),
       ...(cellFacts ? { facts: cellFacts } : {}),
       ...(touchedPaths.size > 0 ? { touchedPaths } : {}),
       ...(finalVe ? { verifiedEffects: finalVe } : {}),

@@ -40,6 +40,14 @@ export type ArgRepairTelemetryDecision =
   | "skipped"
   | "error";
 
+export type SyntaxRepairTelemetryDecision =
+  | "repaired"
+  | "rejected_by_model"
+  | "rejected_by_guard"
+  | "rejected_by_validation"
+  | "skipped"
+  | "error";
+
 /** Nested wall measurements for the path through SessionController, not additive totals. */
 export interface ControllerTimings extends CheckpointPrepareTimings {
   runnerWallMs?: number;
@@ -68,6 +76,18 @@ export type TelemetryEvent =
       elapsedMs: number;
       replayOutcome: "ok" | "error" | "aborted" | "not_replayed";
       replayErrorHead?: string;
+    }
+  | {
+      event: "syntax_repair";
+      syntaxError: string;
+      decision: SyntaxRepairTelemetryDecision;
+      rejectReason?: string;
+      changes?: string[];
+      editCount?: number;
+      charDelta?: number;
+      model: string;
+      effort: string;
+      elapsedMs: number;
     }
   | {
       event: "schema_normalize";
@@ -222,6 +242,13 @@ function sanitizeEvent(ev: TelemetryEvent, maxChars: number): TelemetryEvent {
         ...(ev.repairedArgs !== undefined ? { repairedArgs: sanitizeString(ev.repairedArgs, maxChars) } : {}),
         ...(ev.changes !== undefined ? { changes: ev.changes.map((c) => sanitizeString(c, cap(200))) } : {}),
         ...(ev.replayErrorHead !== undefined ? { replayErrorHead: sanitizeString(ev.replayErrorHead, cap(300)) } : {}),
+      };
+    case "syntax_repair":
+      return {
+        ...ev,
+        syntaxError: sanitizeString(ev.syntaxError, cap(300)),
+        ...(ev.rejectReason !== undefined ? { rejectReason: sanitizeString(ev.rejectReason, cap(300)) } : {}),
+        ...(ev.changes !== undefined ? { changes: ev.changes.map((c) => sanitizeString(c, cap(200))) } : {}),
       };
     case "schema_normalize":
       return {
