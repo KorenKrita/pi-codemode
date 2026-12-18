@@ -8,7 +8,10 @@ import {
   CellRunner,
   EffectLedger,
   formatRetainedLedgerEntries,
+  formatSlowCallDuration,
+  formatSlowLedgerEntries,
   selectRetainedLedgerEntries,
+  selectSlowLedgerEntries,
   type CellRunnerDeps,
   type NestedToolExecutor,
   type NestedToolOutcome,
@@ -1122,6 +1125,135 @@ return "post-ok";`,
       });
       expect(rPageJsonConsumes.ok, rPageJsonConsumes.text).toBe(true);
       expect(rPageJsonConsumes.text).toBe("1");
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("slow calls: selects >=1s entries slowest-first, formats duration/status/cap, omits fast cells", () => {
+    expect(formatSlowCallDuration(999)).toBe("1.0s");
+    expect(formatSlowCallDuration(1_000)).toBe("1.0s");
+    expect(formatSlowCallDuration(3_420)).toBe("3.4s");
+    expect(formatSlowCallDuration(59_950)).toBe("1m0.0s");
+    expect(formatSlowCallDuration(103_900)).toBe("1m43.9s");
+
+    const fastOnly = [
+      { id: "e1", toolName: "read", op: "read", status: "ok" as const, retryAdvice: "none" as const, elapsedMs: 12, detail: "" },
+      { id: "e2", toolName: "grep", op: "grep", status: "ok" as const, retryAdvice: "none" as const, elapsedMs: 999, detail: "" },
+    ];
+    expect(selectSlowLedgerEntries(fastOnly)).toEqual([]);
+    expect(formatSlowLedgerEntries(fastOnly)).toBe("");
+
+    const mixed = [
+      { id: "e1", toolName: "read", op: "read", status: "ok" as const, retryAdvice: "none" as const, elapsedMs: 5, detail: "" },
+      {
+        id: "e2",
+        toolName: "mcp__t3-code__t3_thread_read",
+        op: "mcp_call",
+        status: "ok" as const,
+        retryAdvice: "none" as const,
+        location: { filename: "cell.js", line: 12, column: 7 },
+        elapsedMs: 3_420,
+        detail: "",
+      },
+      {
+        id: "e3",
+        toolName: "bash",
+        op: "bash",
+        status: "ok" as const,
+        retryAdvice: "none" as const,
+        location: { filename: "cell.js", line: 54, column: 3 },
+        elapsedMs: 103_900,
+        detail: "",
+      },
+      {
+        id: "e4",
+        toolName: "bash",
+        op: "job_wait_for",
+        status: "failed" as const,
+        retryAdvice: "verify_before_retry" as const,
+        location: { filename: "cell.js", line: 60, column: 5 },
+        elapsedMs: 4_200,
+        detail: "exit 1",
+      },
+    ];
+    expect(selectSlowLedgerEntries(mixed).map((e) => e.id)).toEqual(["e3", "e4", "e2"]);
+    expect(formatSlowLedgerEntries(mixed)).toBe(
+      "[slow calls: bash 1m43.9s (cell.js:54), bash[job_wait_for] 4.2s (cell.js:60; failed), mcp__t3-code__t3_thread_read 3.4s (cell.js:12)]",
+    );
+
+    const many = Array.from({ length: 10 }, (_, idx) => ({
+      id: `s${idx}`,
+      toolName: "llm",
+      op: "llm",
+      status: "ok" as const,
+      retryAdvice: "none" as const,
+      elapsedMs: 1_000 + idx * 500,
+      detail: "",
+    }));
+    const capped = formatSlowLedgerEntries(many, { maxEntries: 3 });
+    expect(capped).toBe("[slow calls: llm 5.5s, llm 5.0s, llm 4.5s, +7 more >=1.0s]");
+  });
+
+  test("CellRunner: appends [slow calls: ...] on normal return when an internal call takes >=1s", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-slow-"));
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const pageStore = new PageStore(join(dir, "pages-slow"));
+    const slowSchema = { description: "Delayed read tool", parameters: { type: "object", properties: { ms: { type: "number" } } } };
+    const catalogSnap: CatalogSnapshot = {
+      callable: [
+        { name: "slow_probe", description: "Delayed read tool", parameters: slowSchema.parameters },
+      ],
+    };
+    const runner = new CellRunner({
+      sessionId: "sess-slow",
+      branchId: "main",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: makeInMemoryKv(),
+      pageStore,
+      getCatalogSnapshot: () => catalogSnap,
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      nestedTools: {
+        executeTool: async (name, args) => {
+          if (name === "slow_probe") {
+            const ms = Number((args as Record<string, unknown>).ms ?? 0);
+            if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+            return { isError: false, text: `slept ${ms}` };
+          }
+          return { isError: true, text: `unknown tool ${name}` };
+        },
+        getValidationHooks: (name) => ({ exists: name === "slow_probe", validateArguments: () => ({ valid: true }) }),
+        getToolSchema: (name) => (name === "slow_probe" ? slowSchema : undefined),
+        isOwnFileOverrideActive: () => false,
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+    try {
+      const fast = await runner.run({
+        toolCallId: "slow-1",
+        assistantEntryId: "m1",
+        source: `const r = await tools.slow_probe({ ms: 10 }); return r;`,
+      });
+      expect(fast.ok, fast.text).toBe(true);
+      expect(fast.text).toBe("slept 10");
+
+      const slow = await runner.run({
+        toolCallId: "slow-2",
+        assistantEntryId: "m2",
+        source: `const r = await tools.slow_probe({ ms: 1050 }); return r;`,
+      });
+      expect(slow.ok, slow.text).toBe(true);
+      expect(slow.text).toContain("slept 1050");
+      expect(slow.text).toMatch(/\[slow calls: slow_probe 1\.\ds \(cell\.js:1\)\]/);
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();

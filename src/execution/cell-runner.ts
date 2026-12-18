@@ -101,6 +101,7 @@ import {
   classifyImmediateToolError,
   formatLedgerEntries,
   formatRetainedLedgerEntries,
+  formatSlowLedgerEntries,
   redactArgRepairPair,
   redactLedgerDetail,
   redactTextWithSecrets,
@@ -4062,7 +4063,7 @@ export class CellRunner {
         case "llm": {
           const helperName = op;
           const initiatedSeg = currentSegment();
-          const eff = startLedgerInSeg({ toolName: helperName, op: helperName }, initiatedSeg);
+          const eff = startLedgerInSeg({ toolName: helperName, op: helperName, ...(callLoc ? { location: callLoc } : {}) }, initiatedSeg);
           const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;
           const startedAt = Date.now();
           const resolveImageFile: ResolveHelperImageFile = async (filePath, index, toolName, resolveSignal) => {
@@ -4643,7 +4644,8 @@ export class CellRunner {
           ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${preArgRepairs.map(formatArgRepairNotice).join("\n")}`
           : undefined;
       const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
-      const prePreservedSuffix = [preRepairBlock, preRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+      const preSlowBlock = formatSlowLedgerEntries(preLedgerEntries) || undefined;
+      const prePreservedSuffix = [preRepairBlock, preRetainedBlock, preSlowBlock].filter(Boolean).join("\n\n") || undefined;
       const preBodySections: string[] = [];
       if (preOutText) preBodySections.push(preOutText);
       if (barrierResultText) preBodySections.push(barrierResultText);
@@ -4784,11 +4786,15 @@ export class CellRunner {
             ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`
             : undefined;
         const postRetainedBlock = formatRetainedLedgerEntries(postLedgerEntries) || undefined;
-        const postPreservedSuffix = [postRepairBlock, postRetainedBlock].filter(Boolean).join("\n\n") || undefined;
-        if (postSections.length === 0 && !postPreservedSuffix && (postLedgerEntries.length > 0 || postVe !== undefined)) {
+        const postBaseSuffix = [postRepairBlock, postRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+        const postEmittedFullLedger =
+          postSections.length === 0 && !postBaseSuffix && (postLedgerEntries.length > 0 || postVe !== undefined);
+        if (postEmittedFullLedger) {
           const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
           if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         }
+        const postSlowBlock = postEmittedFullLedger ? undefined : formatSlowLedgerEntries(postLedgerEntries) || undefined;
+        const postPreservedSuffix = [postRepairBlock, postRetainedBlock, postSlowBlock].filter(Boolean).join("\n\n") || undefined;
         if (postSections.length > 0 || postPreservedSuffix || postImages.length > 0 || postPageIdSet.size > 0) {
           postHasContent = true;
           if (postSections.length > 0) {
@@ -5153,7 +5159,8 @@ export class CellRunner {
         ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${plainOkRepairs.map(formatArgRepairNotice).join("\n")}`
         : undefined;
     const plainOkRetainedBlock = cellExec.ok ? formatRetainedLedgerEntries(ledgerEntries) || undefined : undefined;
-    const plainOkPreservedSuffix = [plainOkRepairBlock, plainOkRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+    const plainOkSlowBlock = cellExec.ok ? formatSlowLedgerEntries(ledgerEntries) || undefined : undefined;
+    const plainOkPreservedSuffix = [plainOkRepairBlock, plainOkRetainedBlock, plainOkSlowBlock].filter(Boolean).join("\n\n") || undefined;
     const rawJoined = sections.join("\n\n");
     const finalText = rawJoined || plainOkPreservedSuffix || "(no output)";
     let autoPageId: string | undefined;

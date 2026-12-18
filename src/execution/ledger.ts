@@ -440,6 +440,62 @@ export function formatRetainedLedgerEntries(
   return `Effect ledger (retained facts):\n${prefix}${formatted}`;
 }
 
+export const DEFAULT_SLOW_CALL_THRESHOLD_MS = 1_000;
+const DEFAULT_MAX_SLOW_LEDGER_ENTRIES = 8;
+
+export function formatSlowCallDuration(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  const totalTenths = Math.round(safeMs / 100);
+  if (totalTenths < 600) {
+    return `${(totalTenths / 10).toFixed(1)}s`;
+  }
+  const mins = Math.floor(totalTenths / 600);
+  const remSec = ((totalTenths % 600) / 10).toFixed(1);
+  return `${mins}m${remSec}s`;
+}
+
+export function selectSlowLedgerEntries(
+  entries: readonly EffectLedgerEntry[],
+  thresholdMs = DEFAULT_SLOW_CALL_THRESHOLD_MS,
+): EffectLedgerEntry[] {
+  const threshold = Number.isFinite(thresholdMs) && thresholdMs > 0 ? thresholdMs : DEFAULT_SLOW_CALL_THRESHOLD_MS;
+  return entries
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => Number.isFinite(entry.elapsedMs) && entry.elapsedMs >= threshold)
+    .sort((a, b) => b.entry.elapsedMs - a.entry.elapsedMs || a.index - b.index)
+    .map(({ entry }) => entry);
+}
+
+export function formatSlowLedgerEntries(
+  entries: readonly EffectLedgerEntry[],
+  opts?: { thresholdMs?: number; maxEntries?: number },
+): string {
+  const thresholdMs =
+    opts?.thresholdMs !== undefined && Number.isFinite(opts.thresholdMs) && opts.thresholdMs > 0
+      ? opts.thresholdMs
+      : DEFAULT_SLOW_CALL_THRESHOLD_MS;
+  const selected = selectSlowLedgerEntries(entries, thresholdMs);
+  if (selected.length === 0) return "";
+  const cap = Math.max(1, Math.trunc(opts?.maxEntries ?? DEFAULT_MAX_SLOW_LEDGER_ENTRIES));
+  const shown = selected.slice(0, cap);
+  const omitted = Math.max(0, selected.length - cap);
+  const parts = shown.map((e) => {
+    const opTag =
+      e.op && e.op !== e.toolName && e.op !== "mcp_call" && e.op !== "tool_call" && e.op !== "tool" && e.op !== "shell"
+        ? `[${e.op}]`
+        : "";
+    const meta: string[] = [];
+    if (e.location) meta.push(`${e.location.filename}:${e.location.line}`);
+    if (e.status !== "ok") meta.push(e.status);
+    const metaStr = meta.length > 0 ? ` (${meta.join("; ")})` : "";
+    return `${e.toolName}${opTag} ${formatSlowCallDuration(e.elapsedMs)}${metaStr}`;
+  });
+  if (omitted > 0) {
+    parts.push(`+${omitted} more >=${formatSlowCallDuration(thresholdMs)}`);
+  }
+  return `[slow calls: ${parts.join(", ")}]`;
+}
+
 function defaultRetryAdvice(status: EffectStatus): RetryAdvice {
   switch (status) {
     case "ok":
