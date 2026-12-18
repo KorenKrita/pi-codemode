@@ -51,7 +51,7 @@ export interface EffectLedgerEntry {
 
 const MAX_DETAIL_CHARS = 300;
 const SECRET_KEY_GROUP =
-  "\\b(?:[A-Za-z0-9_-]{0,32}(?:api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|secret|password|passwd|passphrase|private[_-]?key|credential|authorization)|(?:auth[_-]?|access[_-]?|refresh[_-]?|id[_-]?)?token|pwd)\\b";
+  "(?:\\b(?:[A-Za-z0-9_-]{0,32}(?:api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|secret|password|passwd|passphrase|private[_-]?key|credential|authorization)|(?:auth[_-]?|access[_-]?|refresh[_-]?|id[_-]?)?token|pwd)\\b|(?<![A-Za-z0-9_-])aws_session_token(?![A-Za-z0-9_-]))";
 const SECRET_KEY_NAME_RE = new RegExp(`^${SECRET_KEY_GROUP}$`, "i");
 const SECRET_PATTERNS = [
   /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,

@@ -1570,10 +1570,14 @@ export class CellRunner {
                     rec.output = fullRedacted;
                     rec.truncated = false;
                   } else {
-                    let tail = sliceTail(fullBuf, { bytes: MAX_JS_OUTPUT_BYTES });
+                    const truncPrefix = "… (truncated)\n";
+                    const tailBudget = Math.max(0, MAX_JS_OUTPUT_BYTES - Buffer.byteLength(truncPrefix, "utf8"));
+                    let start = Math.max(0, fullBuf.byteLength - tailBudget);
+                    while (start < fullBuf.byteLength && (fullBuf[start]! & 0xc0) === 0x80) start++;
+                    let tail = fullBuf.subarray(start).toString("utf8");
                     const nl = tail.indexOf("\n");
                     if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
-                    rec.output = `… (truncated)\n${tail}`;
+                    rec.output = `${truncPrefix}${tail}`;
                     rec.truncated = true;
                   }
                 }
@@ -2921,7 +2925,7 @@ export class CellRunner {
             }
             return safeSc;
           }
-          const wrapShell = (kind: "job" | "value", value: unknown) => (cfg.envelope ? { kind, value } : value);
+          const wrapShell = (kind: "job" | "value" | "lines", value: unknown) => (cfg.envelope ? { kind, value } : value);
           if (pending) {
             if (explicitWaitFor && waitForMs === 0) {
               // Explicit .waitFor(0) returns job handle WITHOUT sealing the cell (SPEC §6.2.2)
@@ -2990,9 +2994,10 @@ export class CellRunner {
                 );
               }
             }
+            let parsed: unknown;
             try {
               const cleanJson = jsonSource.startsWith("\uFEFF") ? jsonSource.slice(1) : jsonSource;
-              return wrapShell("value", JSON.parse(cleanJson));
+              parsed = JSON.parse(cleanJson);
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);
               throw Object.assign(
@@ -3000,10 +3005,34 @@ export class CellRunner {
                 { code: "INVALID_JSON", toolName: "bash", output: jsonSource, truncated: false },
               );
             }
+            const parsedBytes =
+              typeof parsed === "string"
+                ? Buffer.byteLength(parsed, "utf8")
+                : Buffer.byteLength(JSON.stringify(parsed) ?? "", "utf8");
+            if (parsedBytes > MAX_JS_OUTPUT_BYTES) {
+              const logPath = typeof sc.outputLogPath === "string" ? sc.outputLogPath : undefined;
+              const logHint = logPath
+                ? `full log: ${logPath} (use read.json(${JSON.stringify(logPath)}))`
+                : "redirect to a file and use read.json()";
+              throw Object.assign(
+                new Error(
+                  `bash .json(): parsed value exceeded the ${Math.round(MAX_JS_OUTPUT_BYTES / (1024 * 1024))} MiB JS cap (${parsedBytes} bytes); ${logHint}`,
+                ),
+                {
+                  code: "TRUNCATED_OUTPUT",
+                  toolName: "bash",
+                  truncated: true,
+                  outputBytes: sc.outputBytes,
+                  ...(logPath ? { outputLogPath: logPath } : {}),
+                },
+              );
+            }
+            return wrapShell("value", parsed);
           }
           if (cfg.mode === "lines") {
-            if (stdout === "") return wrapShell("value", []);
-            return wrapShell("value", stdout.replace(/\r?\n$/, "").split(/\r?\n/));
+            if (cfg.envelope) return wrapShell("lines", stdout);
+            if (stdout === "") return [];
+            return stdout.replace(/\r?\n$/, "").split(/\r?\n/);
           }
           if (cfg.quiet && sc && typeof sc === "object") {
             return safeSc;
@@ -3787,7 +3816,7 @@ export class CellRunner {
           const rawDetectedPageTrunc = detectTruncationFromRecord(res as unknown as Record<string, unknown>);
           const grepLimitReason =
             res.truncated && pageOpts?.grep !== undefined
-              ? `grep limit (${pageOpts.limit ?? 50}) reached`
+              ? "grep 16 MiB physical ceiling reached"
               : undefined;
           const detectedPageTrunc = rawDetectedPageTrunc
             ? {

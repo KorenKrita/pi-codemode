@@ -578,3 +578,155 @@ test("real Pi silent and empty barrier continuations are distinct telemetry samp
     await host.dispose();
   }
 });
+
+test("R1 A1/A2/A5/SC1/SC2 (real host): shell .json() 16 MiB value wall, bare-Pi 48K text cap, EXIT_NONZERO full redacted tail & AWS_SESSION_TOKEN, and 7.86M .lines()", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    queue: [
+      // A1: .json() rejects >16 MiB parsed string value even when full disk log <=64 MiB
+      {
+        tool: "codemode",
+        id: "r1_a1",
+        args: {
+          code: `
+            const over = await $("bun -e 'process.stdout.write(JSON.stringify(\\"x\\".repeat(16 * 1024 * 1024 + 1)))'").json().then(
+              () => ({ ok: true }),
+              (e) => ({ ok: false, code: e.code, truncated: e.truncated }),
+            );
+            const at = await $("bun -e 'process.stdout.write(JSON.stringify(\\"x\\".repeat(16 * 1024 * 1024)))'").json();
+            return { over, atLen: at.length };
+          `,
+        },
+      },
+      { text: "a1 done" },
+      // A5: tools.bash bare-Pi fallback stays <=48,000 chars while structuredContent stays full
+      {
+        tool: "codemode",
+        id: "r1_a5",
+        args: {
+          code: `
+            const r = await tools.bash({ command: "bun -e 'process.stdout.write(\\"Z\\".repeat(48001))'", nothrow: true });
+            return { len: r.output.length, truncated: r.truncated, exitCode: r.exitCode };
+          `,
+        },
+      },
+      { text: "a5 done" },
+      // SC1 + A2: EXIT_NONZERO redacts AWS_SESSION_TOKEN and preserves near-16 MiB tail when redaction crosses wall
+      {
+        tool: "codemode",
+        id: "r1_sc1_a2",
+        args: {
+          code: `
+            const r1 = await $("bun -e 'process.stdout.write(\\"AWS_SESSION_TOKEN=SYNTH_AWS_SESS_9999\\\\n\\" + \\"m\\".repeat(12000)); process.exit(7);'").then(
+              () => null,
+              (e) => ({ code: e.code, hasRaw: e.output.includes("SYNTH_AWS_SESS_9999"), redacted: e.output.includes("[REDACTED]"), len: e.output.length }),
+            );
+            const r2 = await $("python3 -c 'import sys; sys.stdout.buffer.write(bytes([112,97,115,115,119,111,114,100,61,97,10,112,97,115,115,119,111,114,100,61,98,10]) + bytes([113])*(16*1024*1024-22)); sys.stdout.buffer.flush(); sys.exit(7)'").then(
+              () => null,
+              (e) => ({ code: e.code, truncated: e.truncated, bytes: e.output.length }),
+            );
+            return { r1, r2 };
+          `,
+        },
+      },
+      { text: "sc1 a2 done" },
+      // SC2: 15 MiB / 7,864,320 short lines via .lines() succeeds inside default QuickJS VM heap
+      {
+        tool: "codemode",
+        id: "r1_sc2",
+        args: {
+          code: `
+            const lines = await $("bun -e 'const c = Buffer.from(\\"A\\\\n\\".repeat(65536)); for (let i = 0; i < 120; i++) process.stdout.write(c);'").lines();
+            return lines.length;
+          `,
+        },
+      },
+      { text: "sc2 done" },
+    ],
+  });
+  try {
+    await host.session.prompt("Run A1");
+    await host.session.prompt("Run A5");
+    await host.session.prompt("Run SC1 and A2");
+    await host.session.prompt("Run SC2");
+    await host.assertCleanHost();
+
+    const getRes = (id: string) =>
+      host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id,
+      ) as any;
+
+    const a1 = JSON.parse(getRes("r1_a1").message.content[0].text);
+    expect(a1.over).toEqual({ ok: false, code: "TRUNCATED_OUTPUT", truncated: true });
+    expect(a1.atLen).toBe(16 * 1024 * 1024);
+
+    const a5 = JSON.parse(getRes("r1_a5").message.content[0].text);
+    expect(a5).toEqual({ len: 48001, truncated: false, exitCode: 0 });
+
+    const sc1a2 = JSON.parse(getRes("r1_sc1_a2").message.content[0].text.split("\n\nEffect ledger")[0]);
+    expect(sc1a2.r1).toMatchObject({ code: "EXIT_NONZERO", hasRaw: false, redacted: true });
+    expect(sc1a2.r1.len).toBeGreaterThan(12000);
+    expect(sc1a2.r2.code).toBe("EXIT_NONZERO");
+    expect(sc1a2.r2.truncated).toBe(true);
+    expect(sc1a2.r2.bytes).toBeGreaterThan(16 * 1024 * 1024 - 1024);
+    expect(sc1a2.r2.bytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+
+    expect(getRes("r1_sc2").message.content[0].text).toBe("7864320");
+  } finally {
+    await host.dispose();
+  }
+}, 30_000);
+
+test("R2 A3/A4 (real host): exact AWS_SESSION_TOKEN boundary and .lines() standalone CR across 1 MiB threshold", async () => {
+  const { redactLedgerDetail } = await import("../src/execution/ledger.ts");
+  const kvSample = "CI-AWS_SESSION_TOKEN=CI_LABEL_z9\nAWS_SESSION_TOKEN=SYNTH_REAL_123\nAWS_SESSION_TOKEN_BACKUP=BK_LABEL_k2";
+  const kvOut = redactLedgerDetail(kvSample, Number.MAX_SAFE_INTEGER);
+  expect(kvOut).toContain("CI-AWS_SESSION_TOKEN=CI_LABEL_z9");
+  expect(kvOut).toContain("AWS_SESSION_TOKEN=[REDACTED]");
+  expect(kvOut).not.toContain("SYNTH_REAL_123");
+  expect(kvOut).toContain("AWS_SESSION_TOKEN_BACKUP=BK_LABEL_k2");
+  const jsonSample = JSON.stringify({ "CI-AWS_SESSION_TOKEN": "CI_LABEL_z9", AWS_SESSION_TOKEN: "SYNTH_REAL_123", AWS_SESSION_TOKEN_BACKUP: "BK_LABEL_k2" });
+  const jsonOut = redactLedgerDetail(jsonSample, Number.MAX_SAFE_INTEGER);
+  expect(jsonOut).toContain("CI_LABEL_z9");
+  expect(jsonOut).not.toContain("SYNTH_REAL_123");
+  expect(jsonOut).toContain("BK_LABEL_k2");
+
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    queue: [
+      {
+        tool: "codemode",
+        id: "r2_a4",
+        args: {
+          code: `
+            const run = async (len, suffix) => {
+              const pad = len - 1 - suffix.length;
+              const arr = await $("python3 -c 'import sys; sys.stdout.buffer.write(bytes([120])*" + pad + " + bytes([10]) + bytes([" + suffix.join(",") + "]))'").lines();
+              return { len: arr.length, last: arr[arr.length - 1] };
+            };
+            const crLow = await run(1048575, [13]);
+            const crHigh = await run(1048576, [13]);
+            const crlfLow = await run(1048575, [13, 13, 10]);
+            const crlfHigh = await run(1048576, [13, 13, 10]);
+            return { crLow, crHigh, crlfLow, crlfHigh };
+          `,
+        },
+      },
+      { text: "a4 done" },
+    ],
+  });
+  try {
+    await host.session.prompt("Run R2 A4");
+    await host.assertCleanHost();
+    const resEntry = host.sm.getEntries().find(
+      (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "r2_a4",
+    ) as any;
+    const out = JSON.parse(resEntry.message.content[0].text);
+    expect(out.crLow.last).toBe("\r");
+    expect(out.crHigh.last).toBe("\r");
+    expect(out.crlfLow.last).toBe("\r");
+    expect(out.crlfHigh.last).toBe("\r");
+  } finally {
+    await host.dispose();
+  }
+}, 30_000);

@@ -2114,12 +2114,47 @@ export const PRELUDE_SOURCE = `
     const run = () => {
       if (cfg.mode === "full") return callHost("shell", [cfg], activeStack()).then(attachShellJobMethods);
       const envCfg = Object.assign(Object.create(null), cfg, { envelope: true });
+      const splitShellLines = (text) => {
+        if (text === "") return [];
+        if (text.length < 1048576) return text.replace(/\\r?\\n$/, "").split(/\\r?\\n/);
+        let end = text.length;
+        if (end > 0 && text.charCodeAt(end - 1) === 10) {
+          end -= end > 1 && text.charCodeAt(end - 2) === 13 ? 2 : 1;
+        }
+        const out = [];
+        const intern = Object.create(null);
+        let internSize = 0;
+        let start = 0;
+        while (start <= end) {
+          const foundNl = text.indexOf("\\n", start);
+          const hasLf = foundNl !== -1 && foundNl < end;
+          const nl = hasLf ? foundNl : end;
+          const lineEnd = hasLf && nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+          const line = text.slice(start, lineEnd);
+          if (line.length <= 64 && internSize < 4096) {
+            let hit = intern[line];
+            if (hit === undefined) {
+              intern[line] = line;
+              internSize++;
+              hit = line;
+            }
+            out.push(hit);
+          } else {
+            out.push(line);
+          }
+          if (nl === end) break;
+          start = nl + 1;
+        }
+        return out;
+      };
       return callHost("shell", [envCfg], activeStack()).then((res) =>
         res && res.kind === "job"
           ? attachShellJobMethods(res.value)
-          : res && res.kind === "value"
-            ? res.value
-            : res,
+          : res && res.kind === "lines"
+            ? splitShellLines(res.value)
+            : res && res.kind === "value"
+              ? res.value
+              : res,
       );
     };
     const nextBuilder = (nextOpts) => makeShellBuilder(command, nextOpts, cellGen === activeCellGen ? callStack : "", cellGen === activeCellGen ? cellGen : activeCellGen);

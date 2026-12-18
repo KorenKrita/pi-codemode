@@ -74,6 +74,83 @@ export const DEFAULT_PAGE_READ_CHARS = 1_048_576;
 export const MAX_PAGE_GREP_BYTES = 16 * 1024 * 1024;
 const MAX_GREP_REGEX_LENGTH = 500;
 
+function readQuantifierAt(pattern: string, idx: number): { repeats: boolean; end: number } | null {
+  const ch = pattern[idx];
+  if (ch === "+" || ch === "*") {
+    const end = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
+    return { repeats: true, end };
+  }
+  if (ch === "?") {
+    const end = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
+    return { repeats: false, end };
+  }
+  if (ch === "{") {
+    const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(idx));
+    if (m) {
+      const min = Number(m[1]);
+      const hasComma = m[0].includes(",");
+      const maxStr = m[2];
+      const max = !hasComma ? min : (maxStr === "" || maxStr === undefined ? Number.POSITIVE_INFINITY : Number(maxStr));
+      let end = idx + m[0].length;
+      if (pattern[end] === "?") end++;
+      return { repeats: max > 1, end };
+    }
+  }
+  return null;
+}
+
+function hasNestedQuantifier(pattern: string): boolean {
+  const groupStack: boolean[] = [];
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      if (pattern[i + 1] === "^") i++;
+      if (pattern[i + 1] === "]") i++;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push(false);
+      if (pattern[i + 1] === "?") {
+        if (pattern[i + 2] === ":" || pattern[i + 2] === "=" || pattern[i + 2] === "!") i += 2;
+        else if (pattern[i + 2] === "<" && (pattern[i + 3] === "=" || pattern[i + 3] === "!")) i += 3;
+      }
+      continue;
+    }
+    if (ch === ")") {
+      const innerHasQuant = groupStack.pop() ?? false;
+      const q = readQuantifierAt(pattern, i + 1);
+      if (q) {
+        if (innerHasQuant && q.repeats) return true;
+        i = q.end - 1;
+        if ((innerHasQuant || q.repeats) && groupStack.length > 0) {
+          groupStack[groupStack.length - 1] = true;
+        }
+      } else if (innerHasQuant && groupStack.length > 0) {
+        groupStack[groupStack.length - 1] = true;
+      }
+      continue;
+    }
+    const q = readQuantifierAt(pattern, i);
+    if (q) {
+      if (q.repeats && groupStack.length > 0) {
+        groupStack[groupStack.length - 1] = true;
+      }
+      i = q.end - 1;
+    }
+  }
+  return false;
+}
+
 function invalidPageOption(message: string): Error {
   return Object.assign(new Error(`page(): ${message}`), {
     code: "INVALID_OPTION",
@@ -443,7 +520,7 @@ export class PageStore {
             toolName: "page",
           });
         }
-        if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)/.test(opts.grep)) {
+        if (hasNestedQuantifier(opts.grep)) {
           throw Object.assign(new Error(`page(): unsafe nested quantifier in regex ${JSON.stringify(opts.grep)}`), {
             code: "INVALID_REGEX",
             toolName: "page",
@@ -459,31 +536,54 @@ export class PageStore {
         }
       }
       const needle = ignoreCase ? opts.grep.toLowerCase() : opts.grep;
-      const matches: Array<{ line: number; text: string }> = [];
-      let usedBytes = 0;
-      let truncated = false;
       const maxGrepBytes = this.maxGrepBytes;
+      const grepHintText = `Results hit the ${Math.round(maxGrepBytes / (1024 * 1024)) || 1} MiB physical JS payload ceiling. Narrow the grep pattern via (await page("${rec.id}", { grep: "..." })).matches.`;
+      const baseFields = {
+        id: rec.id,
+        ref: rec.ref,
+        label: rec.label,
+        totalLines,
+        chars: rec.chars,
+        ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
+      };
+      const untruncatedBaseBytes = Buffer.byteLength(
+        JSON.stringify({ ...baseFields, truncated: false, matches: [] }),
+        "utf8",
+      );
+      const truncatedBaseBytes = Buffer.byteLength(
+        JSON.stringify({ ...baseFields, truncated: true, hint: grepHintText, matches: [] }),
+        "utf8",
+      );
+      const matches: Array<{ line: number; text: string }> = [];
+      const entryByteSizes: number[] = [];
+      let itemsBytes = 0;
+      let truncated = false;
       for (let i = 0; i < allLines.length; i++) {
         const l = allLines[i]!;
         const hit = matcher ? matcher.test(l) : (ignoreCase ? l.toLowerCase().includes(needle) : l.includes(needle));
         if (!hit) continue;
         const entry = { line: i + 1, text: l };
-        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
-        if (matches.length > 0 && usedBytes + entryBytes > maxGrepBytes) {
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+        const nextItemsBytes = itemsBytes + (matches.length > 0 ? 1 : 0) + entryBytes;
+        if (untruncatedBaseBytes + nextItemsBytes > maxGrepBytes) {
           truncated = true;
           break;
         }
         matches.push(entry);
-        usedBytes += entryBytes;
+        entryByteSizes.push(entryBytes);
+        itemsBytes = nextItemsBytes;
       }
-      const grepHint = truncated
-        ? `Results hit the ${Math.round(maxGrepBytes / (1024 * 1024)) || 1} MiB physical JS payload ceiling. Narrow the grep pattern via (await page("${rec.id}", { grep: "..." })).matches.`
-        : undefined;
+      if (truncated) {
+        while (matches.length > 0 && truncatedBaseBytes + itemsBytes > maxGrepBytes) {
+          const poppedBytes = entryByteSizes.pop()!;
+          matches.pop();
+          itemsBytes -= poppedBytes + (matches.length > 0 ? 1 : 0);
+        }
+      }
       return {
-        id: rec.id, ref: rec.ref, label: rec.label, totalLines, chars: rec.chars,
+        ...baseFields,
         truncated,
-        ...(grepHint ? { hint: grepHint } : {}),
-        ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}),
+        ...(truncated ? { hint: grepHintText } : {}),
         matches,
       };
     }

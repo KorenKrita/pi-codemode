@@ -682,7 +682,7 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
       expect(pages).toBeGreaterThanOrEqual(5);
 
       // 3. grep mode physical byte ceiling hint (no limit param)
-      const walledStore = new PageStore(join(dir, "pages-walled"), 120);
+      const walledStore = new PageStore(join(dir, "pages-walled"), 420);
       const manyHits = Array.from({ length: 10 }, (_, i) => `match-row-${i}-${"x".repeat(30)}`).join("\n");
       const mHits = walledStore.put(manyHits, { label: "hits", sourceEntryId: "e-1" });
       const rGrep = walledStore.read(mHits.id, { grep: "match-row" }, new Set(["e-1"]));
@@ -746,6 +746,42 @@ describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () =
         await jobManager.disposeAllAttached();
         await vm.dispose();
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 INC3: page grep regex guard allows character-class quantifiers and rejects grouped nested quantifiers", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-r1-inc3-"));
+    try {
+      const store = new PageStore(join(dir, "pages"));
+      const p = store.put("ok\n+++ WARN\nother\naaaa", { label: "ops", sourceEntryId: "e-1" });
+      const safe = store.read(p.id, { grep: "^([+*])+ WARN$", regex: true }, new Set(["e-1"]));
+      expect(safe.matches).toEqual([{ line: 2, text: "+++ WARN" }]);
+      expect(() => store.read(p.id, { grep: "^((?:a)+)+$", regex: true }, new Set(["e-1"]))).toThrow(/unsafe nested quantifier/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 A6: page grep excludes oversize first hit and counts full JSON envelope + hint within physical ceiling", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-r1-a6-"));
+    try {
+      const cap = 600;
+      const store = new PageStore(join(dir, "pages"), cap);
+      const p1 = store.put(`hit ${"q".repeat(700)}`, { label: "big", sourceEntryId: "e-1" });
+      const res1 = store.read(p1.id, { grep: "hit" }, new Set(["e-1"]));
+      expect(res1.truncated).toBe(true);
+      expect(res1.matches).toEqual([]);
+      expect(res1.hint).toContain("physical JS payload ceiling");
+      expect(Buffer.byteLength(JSON.stringify(res1), "utf8")).toBeLessThanOrEqual(cap);
+
+      const p2 = store.put(`hit ${"a".repeat(180)}\nhit ${"b".repeat(180)}\nhit ${"c".repeat(180)}`, { label: "multi", sourceEntryId: "e-1" });
+      const res2 = store.read(p2.id, { grep: "hit" }, new Set(["e-1"]));
+      expect(res2.truncated).toBe(true);
+      expect(res2.matches!.length).toBeGreaterThan(0);
+      expect(res2.matches!.length).toBeLessThan(3);
+      expect(Buffer.byteLength(JSON.stringify(res2), "utf8")).toBeLessThanOrEqual(cap);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

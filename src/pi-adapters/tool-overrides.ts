@@ -656,14 +656,22 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           }
           const redacted = redactLedgerDetail(rawForRedaction, Number.MAX_SAFE_INTEGER);
           const redactedBuf = Buffer.from(redacted, "utf8");
-          if (redactedBuf.byteLength > MAX_JS_OUTPUT_BYTES) {
-            let tail = sliceTail(redactedBuf, { bytes: MAX_JS_OUTPUT_BYTES });
+          const truncPrefix = "… (truncated)\n";
+          const truncPrefixBytes = Buffer.byteLength(truncPrefix, "utf8");
+          const needsClip =
+            redactedBuf.byteLength > MAX_JS_OUTPUT_BYTES ||
+            (droppedLeadingFragment && redactedBuf.byteLength + truncPrefixBytes > MAX_JS_OUTPUT_BYTES);
+          if (needsClip) {
+            const tailBudget = Math.max(0, MAX_JS_OUTPUT_BYTES - truncPrefixBytes);
+            let start = Math.max(0, redactedBuf.byteLength - tailBudget);
+            while (start < redactedBuf.byteLength && (redactedBuf[start]! & 0xc0) === 0x80) start++;
+            let tail = redactedBuf.subarray(start).toString("utf8");
             const nl = tail.indexOf("\n");
             if (nl >= 0 && nl < 256 && nl < tail.length - 1) tail = tail.slice(nl + 1);
-            safeOutput = `… (truncated)\n${tail}`;
+            safeOutput = `${truncPrefix}${tail}`;
             outputClipped = true;
           } else if (droppedLeadingFragment) {
-            safeOutput = `… (truncated)\n${redacted}`;
+            safeOutput = `${truncPrefix}${redacted}`;
             outputClipped = true;
           } else {
             safeOutput = redacted;
@@ -720,13 +728,17 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
         ? `(${["terminated", killedBy ?? (initial.status === "killed" ? "killed" : undefined), signalName].filter(Boolean).join(": ")})`
         : `(exited ${exitCode ?? "unknown"})`;
       const MAX_BASH_TEXT_FALLBACK_CHARS = 48_000;
+      const formatBashTextFallback = (text: string): string => {
+        if (text.length <= MAX_BASH_TEXT_FALLBACK_CHARS) return text;
+        const suffixFor = (n: number) => `\n… (truncated ${n} chars in text fallback; full output in structuredContent)`;
+        const cut = Math.max(0, MAX_BASH_TEXT_FALLBACK_CHARS - suffixFor(text.length).length);
+        return `${text.slice(0, cut)}${suffixFor(text.length - cut)}`;
+      };
       const fallbackText = params.quiet
         ? `${completion} (quiet)`
         : !visibleOutput
           ? completion
-          : visibleOutput.length > MAX_BASH_TEXT_FALLBACK_CHARS
-            ? `${visibleOutput.slice(0, MAX_BASH_TEXT_FALLBACK_CHARS)}\n… (truncated ${visibleOutput.length - MAX_BASH_TEXT_FALLBACK_CHARS} chars in text fallback; full output in structuredContent)`
-            : visibleOutput;
+          : formatBashTextFallback(visibleOutput);
       return {
         content: [{ type: "text" as const, text: fallbackText }],
         structuredContent: structured,
