@@ -1254,9 +1254,156 @@ return "post-ok";`,
       expect(slow.ok, slow.text).toBe(true);
       expect(slow.text).toContain("slept 1050");
       expect(slow.text).toMatch(/\[slow calls: slow_probe 1\.\ds \(cell\.js:1\)\]/);
+
+      // SC3: small max_output_tokens must keep short body directly and never exceed total char budget
+      const tinyBudget = await runner.run({
+        toolCallId: "slow-sc3",
+        assistantEntryId: "m3",
+        source: [
+          '// @options: {"max_output_tokens": 32}',
+          "await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(() => tools.slow_probe({ ms: 1020 })));",
+          'return "payload";',
+        ].join("\n"),
+      });
+      expect(tinyBudget.ok, tinyBudget.text).toBe(true);
+      expect(tinyBudget.text).toStartWith("payload");
+      expect(tinyBudget.text).not.toContain("@p");
+      expect(tinyBudget.text.length).toBeLessThanOrEqual(128);
+      expect(tinyBudget.text).toContain("[slow calls:");
+
+      // R2 A2: explicit small max_output_tokens=8 (32 chars) must not enforce 128-char floor
+      const lowBudgetWithBody = await runner.run({
+        toolCallId: "slow-a2-body",
+        assistantEntryId: "m4",
+        source: [
+          '// @options: {"max_output_tokens": 8}',
+          "await tools.slow_probe({ ms: 1050 });",
+          'return "payload";',
+        ].join("\n"),
+      });
+      expect(lowBudgetWithBody.ok, lowBudgetWithBody.text).toBe(true);
+      expect(lowBudgetWithBody.text).toStartWith("payload");
+      expect(lowBudgetWithBody.text).not.toContain("@p");
+      expect(lowBudgetWithBody.text.length).toBeLessThanOrEqual(32);
+
+      // R2 A2 sibling: same explicit budget with no explicit body keeps diagnostic <= 32 chars
+      const lowBudgetDiagOnly = await runner.run({
+        toolCallId: "slow-a2-diag",
+        assistantEntryId: "m5",
+        source: [
+          '// @options: {"max_output_tokens": 8}',
+          "await tools.slow_probe({ ms: 1050 });",
+        ].join("\n"),
+      });
+      expect(lowBudgetDiagOnly.ok, lowBudgetDiagOnly.text).toBe(true);
+      expect(lowBudgetDiagOnly.text.length).toBeLessThanOrEqual(32);
     } finally {
       await jobManager.disposeAllAttached();
       await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("A1: SessionController places stale-file notice before trailing [slow calls: ...] suffix", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-a1-stale-"));
+    const trackedPath = join(dir, "tracked.txt");
+    const logPath = join(dir, "historical.log");
+    await writeFile(trackedPath, "v1\n", "utf8");
+    const historicalTranscript = "check\n\n[slow calls: bash 1.5s (cell.js:1)]";
+    await writeFile(logPath, historicalTranscript, "utf8");
+    const { SessionController } = await import("../src/pi-adapters/session-controller.ts");
+    const { resolveCodemodeConfig } = await import("../src/pi-adapters/config.ts");
+    const slowSchema = {
+      description: "Delayed read tool",
+      parameters: { type: "object", properties: { ms: { type: "number" } } },
+    };
+    const fakePi = {
+      on: () => {},
+      registerTool: () => {},
+      getAllTools: () => [],
+      getActiveTools: () => [],
+      setActiveTools: () => {},
+      appendEntry: () => {},
+      sendMessage: () => {},
+      events: { on: () => {}, emit: () => {} },
+    };
+    const cfg = resolveCodemodeConfig(
+      { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "jobs"), snapshots: "off", undoStorage: "memory" } },
+      {},
+    );
+    const controller = new SessionController(fakePi as never, cfg, { ownToolMarker: Symbol("test") });
+    const ctx = {
+      cwd: dir,
+      hasUI: false,
+      model: undefined,
+      sessionManager: {
+        getSessionId: () => "sess-a1",
+        getSessionFile: () => undefined,
+        getBranch: () => [],
+        getEntries: () => [],
+      },
+      tools: [
+        { name: "read", description: "read file", parameters: { type: "object", properties: { path: { type: "string" } } } },
+        { name: "slow_probe", description: slowSchema.description, parameters: slowSchema.parameters },
+      ],
+      executeTool: async (name: string, args: unknown) => {
+        if (name === "read") {
+          const targetPath = String((args as Record<string, unknown>).path ?? trackedPath);
+          const text = await readFile(targetPath, "utf8");
+          return {
+            isError: false,
+            durationMs: 1,
+            result: { content: [{ type: "text", text }], structuredContent: { content: text, truncated: false }, details: {} },
+          };
+        }
+        if (name === "slow_probe") {
+          const ms = Number((args as Record<string, unknown>).ms ?? 0);
+          await new Promise((r) => setTimeout(r, ms));
+          return { isError: false, durationMs: ms, result: { content: [{ type: "text", text: "done" }], details: {} } };
+        }
+        return { isError: true, result: { content: [{ type: "text", text: `unknown ${name}` }], details: {} } };
+      },
+    };
+    try {
+      const r1 = await controller.executeCodemodeCall("a1-1", `await read(${JSON.stringify(trackedPath)}); return "r1";`, undefined, ctx as never);
+      expect(r1.ok, r1.text).toBe(true);
+      await writeFile(trackedPath, "v2-external-edit\n", "utf8");
+      const r2 = await controller.executeCodemodeCall(
+        "a1-2",
+        `await tools.slow_probe({ ms: 1050 }); return "ok";`,
+        undefined,
+        ctx as never,
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.text).toContain("[Stale files changed on disk since last read:");
+      expect(r2.text).toMatch(/\[Stale files changed on disk since last read:[\s\S]+\n\n\[slow calls: slow_probe 1\.\ds \(cell\.js:1\)\]$/);
+
+      // R2 A1: fast read echoing historical [slow calls: ...] must NOT be split by stale notice
+      await writeFile(trackedPath, "v3-external-edit\n", "utf8");
+      const r3 = await controller.executeCodemodeCall(
+        "a1-3",
+        `return await read(${JSON.stringify(logPath)});`,
+        undefined,
+        ctx as never,
+      );
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.text).toStartWith(`${historicalTranscript}\n\n[Stale files changed on disk since last read:`);
+
+      // R2 A1 sibling: echoing historical [slow calls: ...] + real slow call keeps historical intact,
+      // places stale notice before THIS turn's slow summary, and emits this turn's summary once
+      await writeFile(trackedPath, "v4-external-edit\n", "utf8");
+      const r4 = await controller.executeCodemodeCall(
+        "a1-4",
+        `const hist = await read(${JSON.stringify(logPath)}); await tools.slow_probe({ ms: 1050 }); return hist;`,
+        undefined,
+        ctx as never,
+      );
+      expect(r4.ok, r4.text).toBe(true);
+      expect(r4.text).toStartWith(`${historicalTranscript}\n\n[Stale files changed on disk since last read:`);
+      expect(r4.text).toMatch(/\[Stale files changed on disk since last read:[\s\S]+\n\n\[slow calls: slow_probe 1\.\ds \(cell\.js:1\)\]$/);
+      expect(r4.text.match(/\[slow calls: slow_probe/g)?.length).toBe(1);
+    } finally {
+      await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
     }
   });

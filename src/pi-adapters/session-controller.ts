@@ -69,6 +69,7 @@ import {
   type TerminalControlRequest,
 } from "../execution/index.ts";
 import { ABSENT_PREIMAGE, FileMutationQueue, StaleFileTracker, UndoStore, formatStaleFilesNotice } from "../files/index.ts";
+import { extractReachesTools } from "../source/index.ts";
 import { JobManager, parseColdWakeEnvelope } from "../jobs/index.ts";
 import { VmClient, type VarSummary, type VmMemoryStats } from "../runtime/index.ts";
 import { PRELUDE_HASH } from "../runtime/bootstrap-code.ts";
@@ -154,6 +155,20 @@ function findEntryLineNumber(entries: readonly RawBranchEntry[], entryId: string
     if (entries[i]!.id === entryId) return i + 2;
   }
   return null;
+}
+
+function appendStaleNotice(text: string, notice: string, slowCallsOffset?: number): string {
+  if (slowCallsOffset !== undefined && slowCallsOffset >= 0 && slowCallsOffset <= text.length) {
+    if (slowCallsOffset === 0) {
+      return text.length > 0 ? `${notice}\n\n${text}` : notice;
+    }
+    const prefixEnd =
+      slowCallsOffset >= 2 && text.slice(slowCallsOffset - 2, slowCallsOffset) === "\n\n"
+        ? slowCallsOffset - 2
+        : slowCallsOffset;
+    return `${text.slice(0, prefixEnd)}\n\n${notice}\n\n${text.slice(slowCallsOffset)}`;
+  }
+  return text.length > 0 ? `${text}\n\n${notice}` : notice;
 }
 
 export class SessionController {
@@ -265,6 +280,9 @@ export class SessionController {
   private agentRunActive = false;
   private hostIsIdle: (() => boolean) | null = null;
   private activeCodemodeCallId: string | null = null;
+  private pendingReadinessProbe:
+    | { parentToolCallId: string; code: string; capturedTools?: ExtensionToolContext["tools"] }
+    | undefined;
   private activeJobLaunchListener: ((jobId: string) => void) | null = null;
   private currentActiveKeepMap: Map<string, ActiveKeepHelper> | null = null;
   private cachedVarsInventoryLine: string | null = null;
@@ -2008,6 +2026,23 @@ export class SessionController {
     ctx: ExtensionToolContext,
     description?: string,
   ): Promise<RunCodemodeCellResult> {
+    if (
+      this.pendingReadinessProbe &&
+      this.pendingReadinessProbe.code === code &&
+      toolCallId.startsWith(`${this.pendingReadinessProbe.parentToolCallId}/`)
+    ) {
+      this.pendingReadinessProbe.capturedTools = ctx.tools;
+      return {
+        ok: true,
+        text: "",
+        images: [],
+        ledger: [],
+        outputs: [],
+        forgetUsed: false,
+        forgetAllRequested: false,
+        forgetAllIncludeKept: false,
+      };
+    }
     const timingCtx = this.timingContext(toolCallId, ctx);
     if (!timingCtx) return this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description);
     const startedAt = performance.now();
@@ -2110,13 +2145,15 @@ export class SessionController {
       maxKeepRevByName.set(ke.name, Math.max(maxKeepRevByName.get(ke.name) ?? 0, ke.revision));
     }
 
+    let liveTools = ctx.tools;
+    const findLiveTool = (name: string) =>
+      liveTools.find((tool) => tool.name === name) ??
+      this.lastLoadout?.callable.find((tool) => tool.name === name);
     const nestedTools: NestedToolExecutor = {
       isOwnFileOverrideActive: (name) =>
         checkOwnFileOverrideActive(this.pi, name, this.extensionPathHint, this.ownToolMarker),
       getToolSchema: (name) => {
-        const t =
-          ctx.tools.find((tool) => tool.name === name) ??
-          this.lastLoadout?.callable.find((tool) => tool.name === name);
+        const t = findLiveTool(name);
         // Pi's runtime wrapper (wrapToolDefinition) omits provenance AND annotations;
         // recover them (and fall back for outputSchema via Pi 1.9+'s pi.getAllTools()) from the registered tool inventory.
         const registered = this.pi.getAllTools?.().find((tool) => tool.name === name);
@@ -2141,9 +2178,7 @@ export class SessionController {
           : undefined;
       },
       getValidationHooks: (name) => {
-        const t =
-          ctx.tools.find((tool) => tool.name === name) ??
-          this.lastLoadout?.callable.find((tool) => tool.name === name);
+        const t = findLiveTool(name);
         if (!t) {
           return { exists: false, validateArguments: () => ({ valid: false, error: "Tool not found" }) };
         }
@@ -2208,7 +2243,7 @@ export class SessionController {
       if (this.lastLoadout) {
         const merged = new Map<string, { name: string; description?: string; parameters?: unknown; outputSchema?: unknown }>();
         for (const t of this.lastLoadout.callable) merged.set(t.name, t);
-        for (const t of ctx.tools) {
+        for (const t of liveTools) {
           const prev = merged.get(t.name);
           if (!prev) {
             merged.set(t.name, t);
@@ -2226,7 +2261,7 @@ export class SessionController {
         };
       }
       return {
-        callable: ctx.tools.map(withFallbackOutputSchema),
+        callable: liveTools.map(withFallbackOutputSchema),
         toolAdapters: this.config.toolAdapters,
         helpers: this.getHelperAvailability((ctx as { modelRegistry?: ModelHelperRegistry }).modelRegistry),
       };
@@ -2343,6 +2378,28 @@ export class SessionController {
       },
       toolAdapters: this.config.toolAdapters,
       argRepair: this.argRepair,
+      onSyntaxRepaired: async (repairedJs, callSignal) => {
+        const reach = extractReachesTools(repairedJs);
+        if (reach === "all" || (Array.isArray(reach) && reach.length > 0)) {
+          const probe: NonNullable<SessionController["pendingReadinessProbe"]> = {
+            parentToolCallId: toolCallId,
+            code: repairedJs,
+          };
+          this.pendingReadinessProbe = probe;
+          try {
+            await ctx.executeTool("codemode", { code: repairedJs }, { signal: callSignal });
+          } catch (err) {
+            if (callSignal?.aborted) throw err;
+          } finally {
+            if (this.pendingReadinessProbe === probe) {
+              this.pendingReadinessProbe = undefined;
+            }
+          }
+          if (probe.capturedTools) {
+            liveTools = probe.capturedTools;
+          }
+        }
+      },
       telemetry: this.telemetry,
       getTelemetryContext: () => this.buildTelemetryContext(ctx, toolCallId),
       nestedTools,
@@ -2812,9 +2869,9 @@ export class SessionController {
       if (stale.length > 0) {
         const notice = formatStaleFilesNotice(stale);
         if (result.postBarrier?.hasContent) {
-          result.postBarrier.text = `${result.postBarrier.text}\n\n${notice}`;
+          result.postBarrier.text = appendStaleNotice(result.postBarrier.text, notice, result.postBarrier.slowCallsOffset);
         } else {
-          result.text = `${result.text}\n\n${notice}`;
+          result.text = appendStaleNotice(result.text, notice, result.slowCallsOffset);
         }
       }
     }

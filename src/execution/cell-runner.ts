@@ -216,6 +216,7 @@ export interface CellRunnerDeps {
   appendKeepEntry: (entry: KeepBranchEntry) => void;
   toolAdapters?: readonly ToolAdapterSpec[];
   argRepair?: ArgRepairEngine;
+  onSyntaxRepaired?: (repairedJs: string, signal?: AbortSignal) => Promise<void>;
   telemetry?: CodemodeTelemetry;
   measureVmRun?: boolean;
   deferPostBarrierSummary?: (finish: (finalChars?: number) => void) => void;
@@ -253,6 +254,7 @@ export interface BarrierPostResult {
   ok: boolean;
   hasContent: boolean;
   text: string;
+  slowCallsOffset?: number;
   images?: Array<{ data: string; mimeType: string }>;
   pageIds?: string[];
   verifiedEffects?: VerifiedEffects;
@@ -264,6 +266,7 @@ export interface RunCodemodeCellResult {
   ok: boolean;
   skippedByLatch?: boolean;
   text: string;
+  slowCallsOffset?: number;
   images: Array<{ data: string; mimeType: string }>;
   ledger: EffectLedgerEntry[];
   outputs: CellOutputEvent[];
@@ -1159,37 +1162,37 @@ export class CellRunner {
         ) {
           const schemaForRepair = this.deps.nestedTools.getToolSchema(toolName);
           const rawValidationErr = cls.reason ?? outcome.text;
-          const repairErrKey = `${toolName}\0${stripValidationErrorEcho(rawValidationErr).slice(0, 240)}`;
+          const repairErrKey = `${toolName}\0${stripValidationErrorEcho(rawValidationErr)}`;
+          const repairMeta = schemaForRepair?.parameters
+            ? {
+                name: toolName,
+                description: schemaForRepair.description,
+                parameters: schemaForRepair.parameters,
+                isBuiltin: schemaForRepair.isBuiltin,
+                annotations: schemaForRepair.annotations,
+              }
+            : undefined;
           if (
-            schemaForRepair?.parameters &&
-            !schemaForRepair.isBuiltin &&
+            repairMeta &&
+            !schemaForRepair?.isBuiltin &&
             !argRepairBlockedKeys.has(repairErrKey) &&
-            !argRepairInFlightKeys.has(repairErrKey)
+            !argRepairInFlightKeys.has(repairErrKey) &&
+            this.deps.argRepair.canAttemptRepair(repairMeta, validationArgsSnapshot, rawValidationErr)
           ) {
             argRepairAttempts++;
             argRepairInFlightKeys.add(repairErrKey);
-            let repair: Awaited<ReturnType<ArgRepairEngine["attemptRepair"]>>;
             try {
-              repair = await this.deps.argRepair.attemptRepair({
-                meta: {
-                  name: toolName,
-                  description: schemaForRepair.description,
-                  parameters: schemaForRepair.parameters,
-                  isBuiltin: schemaForRepair.isBuiltin,
-                  annotations: schemaForRepair.annotations,
-                },
+              const repair = await this.deps.argRepair.attemptRepair({
+                meta: repairMeta,
                 rawArgs: validationArgsSnapshot,
                 validationError: rawValidationErr,
                 hooks,
                 adapters,
                 signal: effectiveSignal ? AbortSignal.any([effectiveSignal, cellAbort.signal]) : cellAbort.signal,
               });
-            } finally {
-              argRepairInFlightKeys.delete(repairErrKey);
-            }
-            if (repair.action === "none") {
-              argRepairBlockedKeys.add(repairErrKey);
-            }
+              if (repair.action === "none" && repair.decision !== "skipped") {
+                argRepairBlockedKeys.add(repairErrKey);
+              }
             const telMax = this.deps.telemetry?.config.maxPayloadChars ?? 1_200;
             const afterArgs = repair.repairedArgs !== undefined ? repair.repairedArgs : repair.candidateArgs;
             const telPair = redactArgRepairPair(validationArgsSnapshot, afterArgs, telMax);
@@ -1226,6 +1229,7 @@ export class CellRunner {
               // Re-check admission & abort AFTER awaiting the repair LLM so we never launch a tool
               // after the cell has been sealed (e.g. concurrent terminal control, timeout, or abort).
               if (!admission.isOpen || effectiveSignal?.aborted || cellAbort.signal.aborted) {
+                argRepairBlockedKeys.add(repairErrKey);
                 ledger.finish(effectId, {
                   status: cls.status,
                   retryAdvice: readOnlyFailAdvice,
@@ -1263,6 +1267,7 @@ export class CellRunner {
               try {
                 replayOutcome = await this.deps.nestedTools.executeTool(toolName, repair.repairedArgs, effectiveSignal);
               } catch (replayErr) {
+                argRepairBlockedKeys.add(repairErrKey);
                 const msg = replayErr instanceof Error ? replayErr.message : String(replayErr);
                 const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
                 const replayEntry = ledger.finish(replayEffectId, {
@@ -1336,6 +1341,7 @@ export class CellRunner {
                 await recordSucceededFact(toolName, repair.repairedArgs, replayOutcome, "ok", replayExit, runOpts, initiatedSeg);
                 return replayOutcome;
               }
+              argRepairBlockedKeys.add(repairErrKey);
               const replayStatus = effectiveSignal?.aborted ? "killed" : "failed";
               const replayFailEntry = ledger.finish(replayEffectId, {
                 status: replayStatus,
@@ -1374,6 +1380,9 @@ export class CellRunner {
               const safeChanges = (repair.changes ?? []).map((c) => redactTextWithSecrets(c, suggestPair.secretValues, 200));
               const changesLine = safeChanges.length > 0 ? `\nChanges: ${safeChanges.join("; ")}` : "";
               suggestBlock = `\n\nSuggested repaired arguments (NOT auto-executed because "${toolName}" is not read-only):\n${suggestedJson}${changesLine}`;
+            }
+            } finally {
+              argRepairInFlightKeys.delete(repairErrKey);
             }
           }
         }
@@ -4269,15 +4278,16 @@ export class CellRunner {
       ledger.attachJobIdToLatestBash(jobId);
     });
 
-    const initialAllTools = searchTools("", liveCatalog(), { limit: Number.MAX_SAFE_INTEGER }).map((t) => ({
-      call: t.call,
-      ...(t.backendCall ? { backendCall: t.backendCall } : {}),
-      name: t.name ?? t.call,
-      scriptName: t.scriptName ?? t.call,
-      ...(t.params ? { params: t.params } : {}),
-      description: t.description ?? "",
-      ...(t.namespace ? { namespace: t.namespace } : {}),
-    }));
+    const buildAllToolsSnapshot = () =>
+      searchTools("", liveCatalog(), { limit: Number.MAX_SAFE_INTEGER }).map((t) => ({
+        call: t.call,
+        ...(t.backendCall ? { backendCall: t.backendCall } : {}),
+        name: t.name ?? t.call,
+        scriptName: t.scriptName ?? t.call,
+        ...(t.params ? { params: t.params } : {}),
+        description: t.description ?? "",
+        ...(t.namespace ? { namespace: t.namespace } : {}),
+      }));
 
     this.deps.vm.setForgetListener((name, includeKept, all) => {
       forgetUsed = true;
@@ -4367,7 +4377,7 @@ export class CellRunner {
 
     let cellExec: CellExecResult;
     try {
-      await this.deps.vm.setAllTools(initialAllTools);
+      await this.deps.vm.setAllTools(buildAllToolsSnapshot());
       const adapterBindings = buildAdapterBindingsPayload(adapters);
       const terminalCallKeys: string[] = [];
       const terminalToolNames: string[] = [];
@@ -4466,6 +4476,19 @@ export class CellRunner {
               editCount: syntaxRepair.editCount ?? 1,
               charDelta: syntaxRepair.charDelta ?? 0,
             };
+            if (this.deps.onSyntaxRepaired) {
+              await this.deps.onSyntaxRepaired(
+                effectiveSource,
+                signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal,
+              );
+              if (signal?.aborted || cellAbort.signal.aborted) {
+                throw runErr;
+              }
+              await this.deps.vm.setAllTools(buildAllToolsSnapshot());
+            }
+            if (signal?.aborted || cellAbort.signal.aborted) {
+              throw runErr;
+            }
             cellExec = await this.deps.vm.runCell({
               source: effectiveSource,
               rawBlocks: stripped.rawBlocks,
@@ -4487,7 +4510,7 @@ export class CellRunner {
         const snippet = formatSourceSnippet(err.line, err.column, true);
         const hintSuffix = err.hint ? `\n${err.hint}` : "";
         if ((snippet || hintSuffix) && !err.message.includes("\n")) {
-          finalErr = new CellWrapError(`${err.message}${snippet}${hintSuffix}`, err.line, err.column, err.hint);
+          finalErr = new CellWrapError(`${err.message}${snippet}${hintSuffix}`, err.line, err.column, err.hint, err.isSyntaxError);
         }
       }
       const deliveredMsg = finalErr instanceof Error ? finalErr.message : String(finalErr);
@@ -4747,20 +4770,24 @@ export class CellRunner {
           : undefined;
       const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
       const preSlowBlock = formatSlowLedgerEntries(preLedgerEntries) || undefined;
-      const prePreservedSuffix =
-        [preSyntaxRepairBlock, preRepairBlock, preRetainedBlock, preSlowBlock].filter(Boolean).join("\n\n") || undefined;
+      const prePreservedSuffix = [preRepairBlock, preRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+      const preOptionalSuffixes: OptionalDiagnosticSuffix[] = [];
+      if (preSyntaxRepairBlock) preOptionalSuffixes.push({ kind: "syntax_repair", text: preSyntaxRepairBlock });
+      if (preSlowBlock) preOptionalSuffixes.push({ kind: "slow_calls", text: preSlowBlock });
       const preBodySections: string[] = [];
       if (preOutText) preBodySections.push(preOutText);
       if (barrierResultText) preBodySections.push(barrierResultText);
       let preTruncated = false;
       let preBoundMeta: BoundedDeliveryMeta | undefined;
       let preText: string;
+      let preSlowCallsOffset: number | undefined;
       if (preBodySections.length > 0) {
         const preDelivered = deliverBoundedSections({
           sections: preBodySections,
           jsonSectionIndex: preOutText ? 0 : -1,
           outputJsonSpans: preOutText ? extractTextJsonSpans(preOutputs, 0) : undefined,
           preservedSuffix: prePreservedSuffix,
+          optionalSuffixes: preOptionalSuffixes,
           maxOutputTokens: cellExec.maxOutputTokens,
           keepTailOnFallback: false,
           autoPage: (fullText, force) =>
@@ -4777,13 +4804,26 @@ export class CellRunner {
         preBoundMeta = preDelivered;
         if (preDelivered.pageId) prePageIds.push(preDelivered.pageId);
         preText = preDelivered.text;
+        preSlowCallsOffset = preDelivered.slowCallsOffset;
       } else {
-        preText = prePreservedSuffix ?? "(barrier crossed)";
+        const preBudget = computeSuccessCharBudget(cellExec.maxOutputTokens);
+        const preDiag = attachOptionalDiagnosticSuffixes(
+          prePreservedSuffix ?? "",
+          preOptionalSuffixes,
+          preBudget,
+        );
+        if (preDiag.text) {
+          preText = preDiag.text;
+          preSlowCallsOffset = preDiag.slowCallsOffset;
+        } else {
+          preText = fitPlaceholder("(barrier crossed)", preBudget);
+        }
       }
 
       let postOk = cellExec.ok;
       let postHasContent = false;
       let postDeliveredText = "";
+      let postSlowCallsOffset: number | undefined;
       let postErrorKind: CellExecResult["errorKind"] | undefined;
       let postErrorCode: string | undefined;
       let postBoundMeta: BoundedDeliveryMeta | undefined;
@@ -4897,8 +4937,11 @@ export class CellRunner {
           if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         }
         const postSlowBlock = postEmittedFullLedger ? undefined : formatSlowLedgerEntries(postLedgerEntries) || undefined;
-        const postPreservedSuffix = [postRepairBlock, postRetainedBlock, postSlowBlock].filter(Boolean).join("\n\n") || undefined;
-        if (postSections.length > 0 || postPreservedSuffix || postImages.length > 0 || postPageIdSet.size > 0) {
+        const postPreservedSuffix = postBaseSuffix;
+        const postOptionalSuffixes: OptionalDiagnosticSuffix[] = postSlowBlock
+          ? [{ kind: "slow_calls", text: postSlowBlock }]
+          : [];
+        if (postSections.length > 0 || postPreservedSuffix || postOptionalSuffixes.length > 0 || postImages.length > 0 || postPageIdSet.size > 0) {
           postHasContent = true;
           if (postSections.length > 0) {
             const postDelivered = deliverBoundedSections({
@@ -4906,6 +4949,7 @@ export class CellRunner {
               jsonSectionIndex: postReturnSectionIndex >= 0 ? postReturnSectionIndex : postSections.length === 1 ? 0 : -1,
               outputJsonSpans: postOutText ? extractTextJsonSpans(postOutputs, 0) : undefined,
               preservedSuffix: postPreservedSuffix,
+              optionalSuffixes: postOptionalSuffixes,
               maxOutputTokens: cellExec.maxOutputTokens,
               keepTailOnFallback: true,
               autoPage: (fullText, force) =>
@@ -4921,8 +4965,15 @@ export class CellRunner {
             postBoundMeta = postDelivered;
             if (postDelivered.pageId) postPageIdSet.add(postDelivered.pageId);
             postDeliveredText = postDelivered.text;
+            postSlowCallsOffset = postDelivered.slowCallsOffset;
           } else {
-            postDeliveredText = postPreservedSuffix ?? "";
+            const postDiag = attachOptionalDiagnosticSuffixes(
+              postPreservedSuffix ?? "",
+              postOptionalSuffixes,
+              computeSuccessCharBudget(cellExec.maxOutputTokens),
+            );
+            postDeliveredText = postDiag.text;
+            postSlowCallsOffset = postDiag.slowCallsOffset;
           }
         }
       } else {
@@ -4994,6 +5045,7 @@ export class CellRunner {
         ok: postOk,
         hasContent: postHasContent,
         text: postDeliveredText,
+        ...(postSlowCallsOffset !== undefined ? { slowCallsOffset: postSlowCallsOffset } : {}),
         ...(postImages.length > 0 ? { images: postImages } : {}),
         ...(postPageIds.length > 0 ? { pageIds: postPageIds } : {}),
         ...(postVe ? { verifiedEffects: postVe } : {}),
@@ -5016,6 +5068,7 @@ export class CellRunner {
       return {
         ok: true,
         text: preText,
+        ...(preSlowCallsOffset !== undefined ? { slowCallsOffset: preSlowCallsOffset } : {}),
         images: preImages,
         ledger: preLedgerEntries,
         outputs: preOutputs,
@@ -5276,12 +5329,14 @@ export class CellRunner {
     const plainOkSyntaxBlock = cellExec.ok && syntaxRepairNotice ? formatSyntaxRepairNotice(syntaxRepairNotice) : undefined;
     const plainOkRetainedBlock = cellExec.ok ? formatRetainedLedgerEntries(ledgerEntries) || undefined : undefined;
     const plainOkSlowBlock = cellExec.ok ? formatSlowLedgerEntries(ledgerEntries) || undefined : undefined;
-    const plainOkPreservedSuffix =
-      [plainOkSyntaxBlock, plainOkRepairBlock, plainOkRetainedBlock, plainOkSlowBlock].filter(Boolean).join("\n\n") || undefined;
+    const plainOkPreservedSuffix = [plainOkRepairBlock, plainOkRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+    const plainOkOptionalSuffixes: OptionalDiagnosticSuffix[] = [];
+    if (plainOkSyntaxBlock) plainOkOptionalSuffixes.push({ kind: "syntax_repair", text: plainOkSyntaxBlock });
+    if (plainOkSlowBlock) plainOkOptionalSuffixes.push({ kind: "slow_calls", text: plainOkSlowBlock });
     const rawJoined = sections.join("\n\n");
-    const finalText = rawJoined || plainOkPreservedSuffix || "(no output)";
     let autoPageId: string | undefined;
     let deliveredText: string;
+    let deliveredSlowCallsOffset: number | undefined;
     let wasTruncated: boolean;
     let finalBoundMeta: BoundedDeliveryMeta | undefined;
     if (cellExec.ok && rawJoined.length > 0) {
@@ -5290,6 +5345,7 @@ export class CellRunner {
         jsonSectionIndex: returnSectionIndex >= 0 ? returnSectionIndex : sections.length === 1 ? 0 : -1,
         outputJsonSpans: outText ? extractTextJsonSpans(cellExec.outputs, 0) : undefined,
         preservedSuffix: plainOkPreservedSuffix,
+        optionalSuffixes: plainOkOptionalSuffixes,
         maxOutputTokens: cellExec.maxOutputTokens,
         keepTailOnFallback: true,
         autoPage: (fullText, force) =>
@@ -5304,10 +5360,25 @@ export class CellRunner {
       });
       autoPageId = delivered.pageId;
       deliveredText = delivered.text;
+      deliveredSlowCallsOffset = delivered.slowCallsOffset;
       wasTruncated = delivered.truncated;
       finalBoundMeta = delivered;
+    } else if (cellExec.ok) {
+      const okBudget = computeSuccessCharBudget(cellExec.maxOutputTokens);
+      const diag = attachOptionalDiagnosticSuffixes(
+        plainOkPreservedSuffix ?? "",
+        plainOkOptionalSuffixes,
+        okBudget,
+      );
+      if (diag.text) {
+        deliveredText = diag.text;
+        deliveredSlowCallsOffset = diag.slowCallsOffset;
+      } else {
+        deliveredText = fitPlaceholder("(no output)", okBudget);
+      }
+      wasTruncated = deliveredText.includes("[output truncated");
     } else {
-      deliveredText = finalText;
+      deliveredText = rawJoined || "(no output)";
       wasTruncated = deliveredText.includes("[output truncated");
     }
     recordCellSummary({
@@ -5324,6 +5395,7 @@ export class CellRunner {
     return {
       ok: cellExec.ok,
       text: deliveredText,
+      ...(deliveredSlowCallsOffset !== undefined ? { slowCallsOffset: deliveredSlowCallsOffset } : {}),
       images: plainFinalImages,
       ledger: ledgerEntries,
       outputs: cellExec.outputs,
@@ -5858,6 +5930,19 @@ function computeCharBudget(maxOutputTokens?: number): number {
     : DEFAULT_MAX_OUTPUT_CHARS;
 }
 
+function computeSuccessCharBudget(maxOutputTokens?: number): number {
+  return maxOutputTokens !== undefined && maxOutputTokens > 0
+    ? Math.floor(maxOutputTokens * 4)
+    : DEFAULT_MAX_OUTPUT_CHARS;
+}
+
+function fitPlaceholder(placeholder: string, charBudget: number): string {
+  if (charBudget <= 0) return "";
+  return placeholder.length <= charBudget
+    ? placeholder
+    : sliceCodePointsAtOffsets(placeholder, 0, charBudget);
+}
+
 function makeTruncNoticeBase(originalLength: number, maxOutputTokens?: number): string {
   return maxOutputTokens !== undefined && maxOutputTokens > 0
     ? `… [output truncated to max_output_tokens=${maxOutputTokens}; original length ${originalLength} chars]`
@@ -5980,7 +6065,89 @@ function applySpanReplacements(
   return next;
 }
 
+function fitOptionalDiagnosticBlock(block: string, maxChars: number): string | null {
+  if (maxChars <= 0) return null;
+  if (block.length <= maxChars) return block;
+  if (block.startsWith("[slow calls: ") && block.endsWith("]")) {
+    const inner = block.slice("[slow calls: ".length, -1);
+    const items = inner.split(", ");
+    let existingMore = 0;
+    const moreMatch = /^\+(\d+) more >=([^,]+)$/.exec(items[items.length - 1] ?? "");
+    let thresh = "1.0s";
+    if (moreMatch) {
+      existingMore = Number(moreMatch[1]);
+      thresh = moreMatch[2]!;
+      items.pop();
+    }
+    for (let keep = items.length - 1; keep >= 1; keep--) {
+      const omitted = existingMore + (items.length - keep);
+      const candidate = `[slow calls: ${items.slice(0, keep).join(", ")}, +${omitted} more >=${thresh}]`;
+      if (candidate.length <= maxChars) return candidate;
+      const shortCandidate = `[slow calls: ${items.slice(0, keep).join(", ")}, +${omitted} more]`;
+      if (shortCandidate.length <= maxChars) return shortCandidate;
+    }
+    const countOnly = `[slow calls: ${items.length + existingMore} >=${thresh}]`;
+    return countOnly.length <= maxChars ? countOnly : null;
+  }
+  const firstLine = block.split(/\r?\n/, 1)[0] ?? block;
+  if (firstLine.length <= maxChars) return firstLine;
+  if (maxChars >= 28) {
+    return `${sliceCodePointsAtOffsets(firstLine, 0, maxChars - 3)}...`;
+  }
+  return null;
+}
+
+interface OptionalDiagnosticSuffix {
+  readonly kind: "syntax_repair" | "slow_calls";
+  readonly text: string;
+}
+
+function attachOptionalDiagnosticSuffixes(
+  baseText: string,
+  optionalSuffixes: readonly OptionalDiagnosticSuffix[] | undefined,
+  totalBudget: number,
+): { readonly text: string; readonly slowCallsOffset?: number } {
+  if (!optionalSuffixes || optionalSuffixes.length === 0) return { text: baseText };
+  let out = baseText;
+  let slowCallsOffset: number | undefined;
+  for (const item of optionalSuffixes) {
+    if (!item.text) continue;
+    const sep = out.length > 0 ? "\n\n" : "";
+    const remaining = totalBudget - out.length - sep.length;
+    if (remaining <= 0) break;
+    const fitted = fitOptionalDiagnosticBlock(item.text, remaining);
+    if (fitted) {
+      const startOffset = out.length + sep.length;
+      out = `${out}${sep}${fitted}`;
+      if (item.kind === "slow_calls") {
+        slowCallsOffset = startOffset;
+      }
+    }
+  }
+  return slowCallsOffset !== undefined ? { text: out, slowCallsOffset } : { text: out };
+}
+
 function deliverBoundedSections(opts: {
+  readonly sections: readonly string[];
+  readonly jsonSectionIndex: number;
+  readonly outputJsonSpans?: readonly TextJsonSpan[];
+  readonly preservedSuffix?: string;
+  readonly optionalSuffixes?: readonly OptionalDiagnosticSuffix[];
+  readonly maxOutputTokens?: number;
+  readonly keepTailOnFallback: boolean;
+  readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string };
+}): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string; readonly slowCallsOffset?: number } {
+  const { optionalSuffixes, ...coreOpts } = opts;
+  const totalBudget = computeSuccessCharBudget(opts.maxOutputTokens);
+  const core = deliverBoundedSectionsCore(coreOpts);
+  if (!optionalSuffixes || optionalSuffixes.length === 0) return core;
+  const withOpt = attachOptionalDiagnosticSuffixes(core.text, optionalSuffixes, totalBudget);
+  return withOpt.text === core.text && withOpt.slowCallsOffset === undefined
+    ? core
+    : { ...core, text: withOpt.text, ...(withOpt.slowCallsOffset !== undefined ? { slowCallsOffset: withOpt.slowCallsOffset } : {}) };
+}
+
+function deliverBoundedSectionsCore(opts: {
   readonly sections: readonly string[];
   readonly jsonSectionIndex: number;
   readonly outputJsonSpans?: readonly TextJsonSpan[];
@@ -5990,7 +6157,7 @@ function deliverBoundedSections(opts: {
   readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string };
 }): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
   const { sections, jsonSectionIndex, outputJsonSpans, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
-  const totalBudget = computeCharBudget(maxOutputTokens);
+  const totalBudget = computeSuccessCharBudget(maxOutputTokens);
   const fullBody = sections.join("\n\n");
   const fullWithSuffix = preservedSuffix ? `${fullBody}\n\n${preservedSuffix}` : fullBody;
   if (fullWithSuffix.length <= totalBudget) {
@@ -6173,7 +6340,7 @@ function deliverBoundedSections(opts: {
         if (scopedShortRef) return scopedShortRef;
         return bodyBudget > 0 ? sliceCodePointsAtOffsets(shortRefs[shortRefs.length - 1]!, 0, bodyBudget) : "";
       })()
-    : boundGuestText(fullBody, maxOutputTokens, keepTailOnFallback, chosenPageHint);
+    : boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, chosenPageHint);
   const delivered = preservedSuffix
     ? (deliveredBody ? `${deliveredBody}\n\n${preservedSuffix}` : preservedSuffix)
     : deliveredBody;

@@ -17,6 +17,11 @@ export interface ParseCellOptionsResult {
 
 const OPTIONS_LINE_RE = /^\s*\/\/\s*@options\s*:(.*)$/i;
 const BLOCK_OPTIONS_LINE_RE = /^\s*\/\*\s*@options\s*:/i;
+
+export function isOptionsDirectiveLine(line: string): boolean {
+  const clean = line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
+  return OPTIONS_LINE_RE.test(clean) || BLOCK_OPTIONS_LINE_RE.test(clean);
+}
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const ALLOWED_OPTION_KEYS = new Set(["timeout_ms", "max_output_tokens"]);
 

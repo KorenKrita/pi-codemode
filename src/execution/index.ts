@@ -45,6 +45,7 @@ export {
   ArgRepairEngine,
   checkBidirectionalValueConservation,
   isPureBoundsValidationError,
+  containsRawBlockMarkerLine,
   defaultLlmCaller,
   formatArgRepairNotice,
   formatSyntaxRepairNotice,

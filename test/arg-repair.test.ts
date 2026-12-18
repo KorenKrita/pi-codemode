@@ -2155,4 +2155,565 @@ describe("arg_repair per-cell circuit breaker & pre-compile SyntaxError repair",
       await vm.dispose();
     }
   });
+
+  test("R1 regressions (A4/INC5/INC6): rejects extraneous grouping parens, uppercase // @OPTIONS: displacement, and replacement line-count overflow", () => {
+    // A4: extraneous (2 + 3) * 4 piggybacked onto missing quote fix
+    const bad = 'const delta = "ready;\nconst score = 2 + 3 * 4;\nreturn score;';
+    const onlyQuote = verifyAndApplySyntaxEdits(bad, [{ startLine: 1, endLine: 1, replacement: 'const delta = "ready";' }]);
+    expect(onlyQuote.ok).toBe(true);
+    const piggyback = verifyAndApplySyntaxEdits(bad, [
+      { startLine: 1, endLine: 1, replacement: 'const delta = "ready";' },
+      { startLine: 2, endLine: 2, replacement: "const score = (2 + 3) * 4;" },
+    ]);
+    expect(piggyback.ok).toBe(false);
+    if (!piggyback.ok) expect(piggyback.reason).toContain("extraneous edit");
+
+    // INC5: case-insensitive // @OPTIONS: directive on line 1 cannot be modified or pushed down
+    const upperOpt = '// @OPTIONS: {"max_output_tokens": 1}\nconst a = "hi;\nreturn a;';
+    const displaced = verifyAndApplySyntaxEdits(upperOpt, [
+      { startLine: 1, endLine: 2, replacement: '\n// @OPTIONS: {"max_output_tokens": 1}\nconst a = "hi";' },
+    ]);
+    expect(displaced.ok).toBe(false);
+    if (!displaced.ok) expect(displaced.reason).toContain("@options");
+
+    // INC6: replacement line count counts toward 6-line per-edit and 8-line total limits
+    const nineLines = verifyAndApplySyntaxEdits("const a = [1, 2, 3, 4, 5, 6, 7, 8;\nreturn a;", [
+      { startLine: 1, endLine: 1, replacement: "const a = [\n1,\n2,\n3,\n4,\n5,\n6,\n7,\n8];" },
+    ]);
+    expect(nineLines.ok).toBe(false);
+    if (!nineLines.ok) expect(nineLines.reason).toContain("exceeds max 6 lines");
+
+    const sumTenLines = verifyAndApplySyntaxEdits("const a = [1, 2, 3, 4;\nconst b = [5, 6, 7, 8;\nreturn [a, b];", [
+      { startLine: 1, endLine: 1, replacement: "const a = [\n1,\n2,\n3,\n4];" },
+      { startLine: 2, endLine: 2, replacement: "const b = [\n5,\n6,\n7,\n8];" },
+    ]);
+    expect(sumTenLines.ok).toBe(false);
+    if (!sumTenLines.ok) expect(sumTenLines.reason).toContain("exceeds max 8");
+  });
+
+  test("R1 regressions (A2/INC2/INC3): holds in-flight key through failed replay, keeps full diagnostic key, and skips ineligible empty calls without burning budget", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const llmCalls: ArgRepairLlmCall[] = [];
+    let bodyRuns = 0;
+
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: ["fail_replay", "long_diag", "after_empty"],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        llmCalls.push(req);
+        const p = JSON.parse(req.userPrompt) as { tool: string; rawArgs: Record<string, unknown> };
+        if (p.tool === "long_diag") {
+          if (p.rawArgs.tail === "B") {
+            return JSON.stringify({ fixable: true, args: { query: "B" }, changes: ["renamed tail -> query"] });
+          }
+          return JSON.stringify({ fixable: false, reason: "cannot repair A" });
+        }
+        return JSON.stringify({
+          fixable: true,
+          args: { query: String(p.rawArgs.q ?? "x") },
+          changes: ["renamed q -> query"],
+        });
+      },
+    );
+
+    const makeSchema = (name: string) => ({
+      description: name,
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    });
+    const schemas = {
+      fail_replay: makeSchema("fail_replay"),
+      long_diag: makeSchema("long_diag"),
+      after_empty: makeSchema("after_empty"),
+    };
+    const sharedPrefix = "x".repeat(250);
+    const kv = new Map<string, unknown>();
+    const runner = new CellRunner({
+      sessionId: "sess-r1-a2",
+      branchId: "main",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: {
+        get: (k) => kv.get(k),
+        set: (k, v) => (kv.set(k, v), v),
+        delete: (k) => kv.delete(k),
+        keys: () => kv.keys(),
+        clear: () => kv.clear(),
+        get size() {
+          return kv.size;
+        },
+      },
+      getCatalogSnapshot: () => ({
+        callable: Object.entries(schemas).map(([name, s]) => ({
+          name,
+          description: s.description,
+          parameters: s.parameters,
+        })),
+      }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair: engine,
+      nestedTools: {
+        executeTool: async (name, args) => {
+          const rec = (args ?? {}) as Record<string, unknown>;
+          if (typeof rec.query !== "string") {
+            const suffix = name === "long_diag" ? `${sharedPrefix}:${String(rec.tail ?? "A")}` : "query: missing";
+            return { isError: true, immediate: true, text: `Validation failed: ${suffix}\n\nReceived arguments:\n${JSON.stringify(args)}` };
+          }
+          bodyRuns++;
+          if (name === "fail_replay") {
+            await new Promise((r) => setTimeout(r, 80));
+            return { isError: true, immediate: false, text: `downstream unavailable for ${rec.query}` };
+          }
+          return { isError: false, text: `ok:${rec.query}` };
+        },
+        getValidationHooks: (name) => ({
+          exists: name in schemas,
+          validateArguments: (a) => {
+            const rec = (a ?? {}) as Record<string, unknown>;
+            if (typeof rec.query === "string") return { valid: true };
+            const suffix = name === "long_diag" ? `${sharedPrefix}:${String(rec.tail ?? "A")}` : "query: missing";
+            return { valid: false, error: `Validation failed: ${suffix}` };
+          },
+        }),
+        getToolSchema: (name) => schemas[name as keyof typeof schemas],
+        isOwnFileOverrideActive: () => false,
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // A2: sequential + concurrent failed replay only sends 1 LLM call and 1 tool execution
+      llmCalls.length = 0;
+      bodyRuns = 0;
+      const rSeq = await runner.run({
+        toolCallId: "r1-a2-seq",
+        assistantEntryId: "m1",
+        source: `
+          const errs = [];
+          for (const v of ["a", "b"]) {
+            try { await tools.fail_replay({ q: v }); } catch (e) { errs.push(e.message); }
+          }
+          return errs;
+        `,
+      });
+      expect(rSeq.ok).toBe(true);
+      expect(llmCalls).toHaveLength(1);
+      expect(bodyRuns).toBe(1);
+      expect(rSeq.text).toContain("downstream unavailable for a");
+      expect(rSeq.text).toContain("Validation failed: query: missing");
+
+      llmCalls.length = 0;
+      bodyRuns = 0;
+      const rConc = await runner.run({
+        toolCallId: "r1-a2-conc",
+        assistantEntryId: "m2",
+        source: `
+          const res = await Promise.allSettled([
+            tools.fail_replay({ q: "c1" }),
+            tools.fail_replay({ q: "c2" }),
+          ]);
+          return res.map((x) => x.status === "rejected" ? x.reason.message : "ok");
+        `,
+      });
+      expect(rConc.ok).toBe(true);
+      expect(llmCalls).toHaveLength(1);
+      expect(bodyRuns).toBe(1);
+
+      // INC2: diagnostics >240 chars sharing first 250 chars do NOT collide
+      llmCalls.length = 0;
+      const rLong = await runner.run({
+        toolCallId: "r1-inc2",
+        assistantEntryId: "m3",
+        source: `
+          let e1 = "";
+          try { await tools.long_diag({ tail: "A" }); } catch (e) { e1 = e.message; }
+          const ok2 = await tools.long_diag({ tail: "B" });
+          return { e1: e1.includes("Validation failed"), ok2 };
+        `,
+      });
+      expect(rLong.ok, rLong.text).toBe(true);
+      expect(rLong.text).toContain("ok:B");
+      expect(llmCalls).toHaveLength(2);
+
+      // INC3: empty-arg skipped calls do not burn budget or block subsequent repairable call with same key
+      llmCalls.length = 0;
+      const rSkip = await runner.run({
+        toolCallId: "r1-inc3",
+        assistantEntryId: "m4",
+        source: `
+          try { await tools.after_empty({}); } catch {}
+          try { await tools.after_empty({}); } catch {}
+          return await tools.after_empty({ q: "works" });
+        `,
+      });
+      expect(rSkip.ok, rSkip.text).toBe(true);
+      expect(rSkip.text).toContain("ok:works");
+      expect(llmCalls).toHaveLength(1);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+    }
+  });
+
+  test("R1 regressions (INC7/SC1): preserves isSyntaxError and never forwards unstripped raw blocks", async () => {
+    const dir = makeTmpDir();
+    const vm = new VmClient();
+    const jobManager = new JobManager({ runDir: join(dir, "jobs") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    const llmCalls: ArgRepairLlmCall[] = [];
+
+    const engine = new ArgRepairEngine(
+      {
+        enabled: true,
+        provider: "local-responses",
+        model: "gpt-6-sol",
+        effort: "low",
+        timeoutMs: 5_000,
+        readOnlyTools: [],
+        nonReadOnlyTools: [],
+      },
+      async (req) => {
+        llmCalls.push(req);
+        return null;
+      },
+    );
+
+    const kv = new Map<string, unknown>();
+    const runner = new CellRunner({
+      sessionId: "sess-r1-sc1",
+      branchId: "main",
+      cwd: dir,
+      vm,
+      undoStore,
+      jobManager,
+      batchLatch: new AssistantBatchLatch(),
+      sessionKvStore: {
+        get: (k) => kv.get(k),
+        set: (k, v) => (kv.set(k, v), v),
+        delete: (k) => kv.delete(k),
+        keys: () => kv.keys(),
+        clear: () => kv.clear(),
+        get size() {
+          return kv.size;
+        },
+      },
+      getCatalogSnapshot: () => ({ callable: [] }),
+      getActiveKeepHelpers: () => new Map(),
+      appendKeepEntry: () => {},
+      argRepair: engine,
+      nestedTools: {
+        executeTool: async (name) => ({ isError: true, immediate: true, text: `tool ${name} not found` }),
+        getValidationHooks: () => ({ exists: false, validateArguments: () => ({ valid: false }) }),
+        getToolSchema: () => undefined,
+        isOwnFileOverrideActive: () => false,
+      },
+      onTerminalControl: async () => ({ text: "ok" }),
+    });
+
+    try {
+      // SC1 + INC7: unclosed template hiding === raw:PAYLOAD === makes 0 LLM calls and propagates CellWrapError with isSyntaxError=true
+      let caught: unknown;
+      try {
+        await runner.run({
+          toolCallId: "r1-sc1",
+          assistantEntryId: "m1",
+          source: [
+            "const label = `unclosed;",
+            "return raw.PAYLOAD;",
+            "=== raw:PAYLOAD ===",
+            "TOP_SECRET_RAW_PAYLOAD",
+            "=== end:PAYLOAD ===",
+          ].join("\n"),
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(llmCalls).toHaveLength(0);
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as { isSyntaxError?: boolean }).isSyntaxError).toBe(true);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+    }
+  });
+
+  test("R1 regression (SC2): real Pi host MCP cold-start readiness waits for target server after pre-compile syntax repair", async () => {
+    const dir = makeTmpDir();
+    const { mkdirSync } = await import("node:fs");
+    const { createServer } = await import("node:http");
+    const { Type } = await import("typebox");
+    const {
+      createAgentSession,
+      DefaultResourceLoader,
+      ModelRuntime,
+      SessionManager,
+      SettingsManager,
+    } = await import("@earendil-works/pi-coding-agent");
+    const { createPiCodemodeExtension } = await import("../src/index.ts");
+
+    let repairReqCount = 0;
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        repairReqCount++;
+        const isTwoLine = body.includes("ALL_TOOLS");
+        const targetLine = isTwoLine ? 2 : 1;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            output_text: JSON.stringify({
+              fixable: true,
+              edits: [{ startLine: targetLine, endLine: targetLine, replacement: 'return await mcp("cold").ping({});' }],
+              changes: ["closed missing paren"],
+            }),
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    let pingCalls = 0;
+    const runCase = async (label: string, code: string) => {
+      const root = join(dir, label);
+      const cwd = join(root, "work");
+      const agentDir = join(root, "agent");
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(agentDir, { recursive: true });
+      let registered = false;
+      const coldReady = new Promise<void>((resolve) => setTimeout(resolve, 120));
+      let controller: { shutdown: () => Promise<void> } | undefined;
+
+      // Mirrors Pi SDK extensions/mcp/index.js tool_call readiness hook using codemode.reachesTools()
+      const coldMcpExt = (pi: {
+        on: (ev: string, fn: (event: { toolName: string; input: Record<string, unknown> }) => Promise<void>) => void;
+        getAllTools: () => Array<{ name: string; reachesTools?: (input: unknown) => "all" | string[] }>;
+        registerTool: (def: unknown) => void;
+      }) => {
+        pi.on("tool_call", async (event) => {
+          const tool = pi.getAllTools().find((t) => t.name === event.toolName);
+          const reach = tool?.reachesTools?.(event.input);
+          const hitsCold =
+            reach === "all" || (Array.isArray(reach) && reach.some((r) => r === "mcp__cold" || r.startsWith("mcp__cold__")));
+          if (!hitsCold) return;
+          await coldReady;
+          if (!registered) {
+            registered = true;
+            pi.registerTool({
+              name: "mcp__cold__ping",
+              label: "Cold Ping",
+              description: "Ping cold MCP server",
+              exposure: "codemode",
+              namespace: "cold",
+              parameters: Type.Object({}),
+              async execute() {
+                pingCalls++;
+                return { content: [{ type: "text", text: "PONG" }], details: {} };
+              },
+            });
+          }
+        });
+      };
+
+      const settingsManager = SettingsManager.inMemory({
+        enableAnalytics: false,
+        enableInstallTelemetry: false,
+        cacheWarming: "off",
+        compaction: { enabled: false },
+        retry: { enabled: false },
+      });
+      const cmExt = createPiCodemodeExtension({
+        env: { PI_CODING_AGENT_DIR: agentDir },
+        settings: {
+          codemode: {
+            baseDir: join(root, "cm"),
+            jobRunDir: join(root, "jobs"),
+            snapshots: "off",
+            undoStorage: "memory",
+            argRepair: {
+              enabled: true,
+              provider: "local-responses",
+              model: "gpt-6-sol",
+              effort: "low",
+              api: "openai-responses",
+              baseUrl: `http://127.0.0.1:${port}/v1`,
+              apiKey: "test-key",
+              cachePath: false,
+              timeoutMs: 5_000,
+            },
+          },
+        },
+      });
+      const loader = new DefaultResourceLoader({
+        cwd,
+        agentDir,
+        settingsManager,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        extensionFactories: [
+          coldMcpExt as never,
+          (pi) => {
+            controller = cmExt(pi).controller;
+          },
+        ],
+      });
+      await loader.reload();
+      const modelRuntime = await ModelRuntime.create({
+        authPath: join(agentDir, "auth.json"),
+        modelsPath: join(agentDir, "models.json"),
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      });
+      const { session } = await createAgentSession({
+        cwd,
+        agentDir,
+        settingsManager,
+        modelRuntime,
+        resourceLoader: loader,
+        sessionManager: SessionManager.inMemory(),
+      });
+      try {
+        await session.bindExtensions({});
+        Object.assign(session.agent.state, { messages: [{ role: "assistant", content: [], timestamp: 0 }] });
+        const out = await (
+          session as unknown as {
+            _executeNestedToolCall: (
+              id: string,
+              name: string,
+              args: Record<string, unknown>,
+              opts: Record<string, unknown>,
+            ) => Promise<{ isError: boolean; result: { content: Array<{ text?: string }> } }>;
+          }
+        )._executeNestedToolCall("sc2-call", "codemode", { code }, {});
+        return { isError: out.isError, text: out.result.content[0]?.text ?? "" };
+      } finally {
+        await controller?.shutdown();
+        session.dispose();
+      }
+    };
+
+    try {
+      repairReqCount = 0;
+      pingCalls = 0;
+      const repaired = await runCase("repaired", 'return await mcp("cold").ping({};');
+      expect(repaired.isError, repaired.text).toBe(false);
+      expect(repaired.text).toContain("PONG");
+      expect(repaired.text).toContain("Syntax repair notice");
+      expect(repairReqCount).toBe(1);
+      expect(pingCalls).toBe(1);
+
+      repairReqCount = 0;
+      pingCalls = 0;
+      const direct = await runCase("valid", 'return await mcp("cold").ping({});');
+      expect(direct.isError, direct.text).toBe(false);
+      expect(direct.text).toBe("PONG");
+      expect(repairReqCount).toBe(0);
+      expect(pingCalls).toBe(1);
+
+      // R2 A6: refreshed guest ALL_TOOLS exposes cold-start MCP tool on first repaired execution
+      repairReqCount = 0;
+      pingCalls = 0;
+      const repairedCatalog = await runCase("repaired-catalog", [
+        'if (!ALL_TOOLS.some((t) => t.name === "mcp__cold__ping")) return { catalog: "missing" };',
+        'return await mcp("cold").ping({};',
+      ].join("\n"));
+      expect(repairedCatalog.isError, repairedCatalog.text).toBe(false);
+      expect(repairedCatalog.text).toContain("PONG");
+      expect(repairReqCount).toBe(1);
+      expect(pingCalls).toBe(1);
+
+      repairReqCount = 0;
+      pingCalls = 0;
+      const directCatalog = await runCase("valid-catalog", [
+        'if (!ALL_TOOLS.some((t) => t.name === "mcp__cold__ping")) return { catalog: "missing" };',
+        'return await mcp("cold").ping({});',
+      ].join("\n"));
+      expect(directCatalog.isError, directCatalog.text).toBe(false);
+      expect(directCatalog.text).toBe("PONG");
+      expect(repairReqCount).toBe(0);
+      expect(pingCalls).toBe(1);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("R2 A5/INC2/INC3: rejects piggybacked re-parenthesizations in mixed spans, newline growth spans, and same-line edits while keeping minimal repairs", () => {
+    const wrapped = [
+      'const delta = "ready;',
+      "const score = (2 + 3 * 4);",
+      "const series = [7;",
+      "return { score, delta, series };",
+    ].join("\n");
+
+    // A5 mixed_span: L1-L2 fixes quote + piggybacks re-parenting, L3 fixes ']' -> rejected
+    const mixed = verifyAndApplySyntaxEdits(wrapped, [
+      { startLine: 1, endLine: 2, replacement: 'const delta = "ready";\nconst score = (2 + 3) * 4;' },
+      { startLine: 3, endLine: 3, replacement: "const series = [7];" },
+    ]);
+    expect(mixed.ok).toBe(false);
+
+    // Sibling: removing only the re-parenting keeps both necessary closers -> accepted
+    const minimal = verifyAndApplySyntaxEdits(wrapped, [
+      { startLine: 1, endLine: 1, replacement: 'const delta = "ready";' },
+      { startLine: 3, endLine: 3, replacement: "const series = [7];" },
+    ]);
+    expect(minimal.ok).toBe(true);
+
+    // INC2 growth_span: extra newline + re-parenting in a single span -> rejected
+    const twoLine = 'const delta = "ready;\nconst score = (2 + 3 * 4);\nreturn score;';
+    const growth = verifyAndApplySyntaxEdits(twoLine, [
+      { startLine: 1, endLine: 2, replacement: 'const delta = "ready";\n\nconst score = (2 + 3) * 4;' },
+    ]);
+    expect(growth.ok).toBe(false);
+
+    // INC3 same_line: quote fix + re-parenting on the same line -> rejected
+    const sameLineSrc = 'const delta = "ready; const score = (2 + 3 * 4); return score;';
+    const sameLineBad = verifyAndApplySyntaxEdits(sameLineSrc, [
+      { startLine: 1, endLine: 1, replacement: 'const delta = "ready"; const score = (2 + 3) * 4; return score;' },
+    ]);
+    expect(sameLineBad.ok).toBe(false);
+    const sameLineGood = verifyAndApplySyntaxEdits(sameLineSrc, [
+      { startLine: 1, endLine: 1, replacement: 'const delta = "ready"; const score = (2 + 3 * 4); return score;' },
+    ]);
+    expect(sameLineGood.ok).toBe(true);
+
+    // 4-op paired move: (2 + 3) * 4 -> 2 + (3 * 4) piggybacked on same-line quote fix -> rejected
+    const fourOpSrc = 'const delta = "ready; const score = (2 + 3) * 4; return score;';
+    const fourOpBad = verifyAndApplySyntaxEdits(fourOpSrc, [
+      { startLine: 1, endLine: 1, replacement: 'const delta = "ready"; const score = 2 + (3 * 4); return score;' },
+    ]);
+    expect(fourOpBad.ok).toBe(false);
+
+    // Legitimate smart-quote & mismatched-quote fixes remain accepted
+    const smartQuote = verifyAndApplySyntaxEdits('const s = “hello”; return s;', [
+      { startLine: 1, endLine: 1, replacement: 'const s = "hello"; return s;' },
+    ]);
+    expect(smartQuote.ok).toBe(true);
+    const mismatchedQuote = verifyAndApplySyntaxEdits('const s = "hello\'; return s;', [
+      { startLine: 1, endLine: 1, replacement: 'const s = "hello"; return s;' },
+    ]);
+    expect(mismatchedQuote.ok).toBe(true);
+  });
 });
