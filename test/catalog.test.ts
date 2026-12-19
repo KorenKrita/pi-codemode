@@ -764,6 +764,22 @@ declare const tools: {
     expect(help("ffind", snap)).not.toContain("FfindArgs");
   });
 
+  test("search resolves MCP conflicts from all visible methods per request", () => {
+    let hide = false;
+    const snapshot: CatalogSnapshot = {
+      callable: [
+        { name: "mcp__one__get-a", description: "Primary" },
+        { name: "mcp__one__get_a", description: "Secondary" },
+        { name: "mcp__two__get_a", description: "Other" },
+      ],
+      getExposure: (name) => hide && name.endsWith("get-a") ? "hidden" : "deferred",
+    };
+    expect(searchTools("secondary", snapshot)[0]?.call).toBe('mcp("one").$call("get_a")');
+    expect(searchTools("", snapshot, { namespace: "two" })[0]?.call).toBe('mcp("two").get_a');
+    hide = true;
+    expect(searchTools("", snapshot, { full: true }).map(t => t.call)).toEqual(['mcp("one").get_a', 'mcp("two").get_a']);
+  });
+
   test("B8/A8: hyphenated and alias-colliding MCP methods preserve exact names and use $call across discovery APIs", () => {
     const snap = {
       callable: [

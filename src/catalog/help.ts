@@ -535,12 +535,13 @@ function resolveToolCallExpr(
   ns: string | undefined,
   adapters: readonly ToolAdapterSpec[] = DEFAULT_TOOL_ADAPTERS,
   snapshot?: CatalogSnapshot,
+  conflicts?: ReadonlySet<string>,
 ): { call: string; backendCall?: string } {
   const sName = scriptToolName(toolName);
   if (ns) {
     const shortNs = ns.replace(/^mcp__/, "").replace(/-/g, "_");
     const shortMethod = extractRawMcpMethod(toolName, ns);
-    const forceExact = snapshot ? hasConflictingMcpAlias(ns, shortMethod, snapshot) : false;
+    const forceExact = conflicts ? conflicts.has(scriptToolName(shortMethod)) : Boolean(snapshot && hasConflictingMcpAlias(ns, shortMethod, snapshot));
     return { call: formatMcpCallExpr(shortNs, shortMethod, false, forceExact) };
   }
   const toolsRef = formatToolsAccessor(toolName, snapshot);
@@ -586,122 +587,146 @@ export function searchTools(query: string, snapshot: CatalogSnapshot, opts: Sear
   const wordPrefixRes = tokens.map((tok) => new RegExp(`(?:^|[\\s_.])${escapeRegExp(tok)}`));
   const descWordRes = tokens.map((tok) => new RegExp(`(?:^|[^a-z0-9_])${escapeRegExp(tok)}(?:$|[^a-z0-9_])`));
 
+  // Alias ambiguity is determined by all discoverable methods, not just hits.
+  // The next query may have different exposure or namespace bindings.
+  const namespaces = new Map<string, string>();
+  const aliases = new Map<string, { methods: Map<string, string>; conflicts: Set<string> }>();
+  for (const { name } of tools) {
+    const ns = namespaceOf(name, snapshot);
+    if (!ns) continue;
+    namespaces.set(name, ns);
+    let group = aliases.get(ns);
+    if (!group) {
+      group = { methods: new Map(), conflicts: new Set() };
+      aliases.set(ns, group);
+    }
+    const method = extractRawMcpMethod(name, ns);
+    const alias = scriptToolName(method);
+    const previous = group.methods.get(alias);
+    if (previous !== undefined && previous !== method) group.conflicts.add(alias);
+    group.methods.set(alias, method);
+  }
   for (const tool of [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     if (seen.has(tool.name)) continue;
     seen.add(tool.name);
     // Exclude self-reference `codemode` unless explicitly queried.
     if (tool.name === "codemode" && qNorm !== "codemode" && !opts.full) continue;
-    const ns = namespaceOf(tool.name, snapshot);
+    const ns = namespaces.get(tool.name);
     if (namespace !== undefined && namespace !== ns) continue;
     const boundAdapter = findExactAdapterByTool(tool.name, adapters);
     if (adapterNamespace !== undefined && boundAdapter?.namespace !== adapterNamespace) continue;
     const rawDesc = tool.description ?? "";
     const sName = scriptToolName(tool.name);
-    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adapters, snapshot);
-    const lowerName = sName.toLowerCase();
-    const nsScript = ns ? scriptToolName(ns.toLowerCase()) : undefined;
-    const shortNsLower = nsScript ? nsScript.replace(/^mcp__/, "") : "";
-    const shortMethod = nsScript && lowerName.startsWith(`${nsScript}__`)
-      ? sName.slice(nsScript.length + 2)
-      : sName;
-    const shortMethodLower = shortMethod.toLowerCase();
-    const trimmedLower = trimmed.toLowerCase();
-    const normalizedLookup = trimmed ? normalizeToolLookupName(trimmed).toLowerCase() : "";
-    const exactCallMatch = Boolean(
-      trimmed &&
-      (callExpr.toLowerCase() === trimmedLower ||
-        backendCall?.toLowerCase() === trimmedLower ||
-        tool.name.toLowerCase() === trimmedLower ||
-        lowerName === trimmedLower ||
-        tool.name.toLowerCase() === normalizedLookup ||
-        lowerName === normalizedLookup ||
-        (shortNsLower && `${shortNsLower}.${shortMethodLower}` === normalizedLookup)),
-    );
-    const adapterHay = boundAdapter?.namespace && boundAdapter.method
-      ? `${boundAdapter.namespace}.${boundAdapter.method} ${boundAdapter.namespace}_${boundAdapter.method}`
-      : (boundAdapter?.global ?? "");
-    const nameHay = scriptToolName(`${tool.name} ${ns ?? ""} ${adapterHay}`.toLowerCase());
-    const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${adapterHay} ${rawDesc}`.toLowerCase());
-    if (!exactCallMatch) {
-      if (opts.nameOnly || opts.matchNameOnly) {
-        if (!wordPrefixRes.every((re) => re.test(nameHay))) continue;
-      } else if (!tokens.every((token) => fullHay.includes(token))) {
-        continue;
-      }
-    }
-
-    // Prioritize exact canonical call / method name (exactCall > exact > word-boundary > word-prefix > substring)
-    // over pure namespace-name or description-only hits so queries like "code" do not
-    // flood rank 1 with unrelated tools from `mcp__t3_code`.
+    const { call: callExpr, backendCall } = resolveToolCallExpr(tool.name, ns, adapters, snapshot, ns ? aliases.get(ns)!.conflicts : undefined);
     let rank = 5;
-    const adapterHayLower = scriptToolName(adapterHay.toLowerCase());
-    const adapterNsLower = boundAdapter?.namespace ? scriptToolName(boundAdapter.namespace.toLowerCase()) : "";
-    const exposedMethodLower = boundAdapter?.method
-      ? scriptToolName(boundAdapter.method.toLowerCase())
-      : boundAdapter?.global
-        ? scriptToolName(boundAdapter.global.toLowerCase())
-        : "";
-    const methodMatchesPrefix =
-      wordPrefixRes.every((re) => re.test(shortMethodLower)) ||
-      Boolean(adapterHayLower && wordPrefixRes.every((re) => re.test(adapterHayLower)));
-    const methodMatchesSub =
-      tokens.every((token) => shortMethodLower.includes(token)) ||
-      Boolean(adapterHayLower && tokens.every((token) => adapterHayLower.includes(token)));
-    const nsMatchesExact = Boolean(
-      (nsScript && (qNorm === nsScript || qNorm === shortNsLower)) ||
-        (adapterNsLower && qNorm === adapterNsLower),
-    );
-    const nsMatchesSub = Boolean(
-      (nsScript && tokens.every((token) => nsScript.includes(token))) ||
-        (adapterNsLower && tokens.every((token) => adapterNsLower.includes(token))),
-    );
-    let firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
-    if (shortNsLower) {
-      const nsPhraseRe = new RegExp(`\\b${shortNsLower.split("_").map(escapeRegExp).join("[\\s_-]+")}\\b`, "g");
-      firstSentLower = firstSentLower.replace(nsPhraseRe, " ");
-    }
-    const descWordHit = tokens.length > 0 && descWordRes.every((re) => re.test(firstSentLower));
-    if (exactCallMatch) {
-      rank = -1;
-    } else if (tokens.length > 0) {
-      const subjectPrefixRe = tokens.length === 1 ? new RegExp(`(?:^|_)${escapeRegExp(qNorm)}_`) : null;
-      const verbBeforeSubjectRe = tokens.length === 1
-        ? new RegExp(`^(?:list|get|read|find|search|create|update|delete|set|watch|unwatch|link|unlink|comment|run)_${escapeRegExp(qNorm)}_`)
-        : null;
-      const isSubjectPrefix = Boolean(
-        subjectPrefixRe &&
-          ((subjectPrefixRe.test(shortMethodLower) && !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(shortMethodLower))) ||
-            (exposedMethodLower &&
-              subjectPrefixRe.test(exposedMethodLower) &&
-              !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(exposedMethodLower)))),
+    let intentBias = 1;
+    let descWordHit = false;
+    if (trimmed) {
+      const lowerName = sName.toLowerCase();
+      const nsScript = ns ? scriptToolName(ns.toLowerCase()) : undefined;
+      const shortNsLower = nsScript ? nsScript.replace(/^mcp__/, "") : "";
+      const shortMethod = nsScript && lowerName.startsWith(`${nsScript}__`)
+        ? sName.slice(nsScript.length + 2)
+        : sName;
+      const shortMethodLower = shortMethod.toLowerCase();
+      const trimmedLower = trimmed.toLowerCase();
+      const normalizedLookup = trimmed ? normalizeToolLookupName(trimmed).toLowerCase() : "";
+      const exactCallMatch = Boolean(
+        trimmed &&
+        (callExpr.toLowerCase() === trimmedLower ||
+          backendCall?.toLowerCase() === trimmedLower ||
+          tool.name.toLowerCase() === trimmedLower ||
+          lowerName === trimmedLower ||
+          tool.name.toLowerCase() === normalizedLookup ||
+          lowerName === normalizedLookup ||
+          (shortNsLower && `${shortNsLower}.${shortMethodLower}` === normalizedLookup)),
       );
-      if (lowerName === qNorm || shortMethodLower === qNorm || (exposedMethodLower && exposedMethodLower === qNorm)) {
-        rank = 0;
-      } else if (isSubjectPrefix) {
-        rank = 0.5;
-      } else if (
-        wordBoundaryRe &&
-        (wordBoundaryRe.test(shortMethodLower) || (exposedMethodLower && wordBoundaryRe.test(exposedMethodLower)))
-      ) {
-        rank = 1;
-      } else if (methodMatchesPrefix) {
-        rank = 2;
-      } else if (methodMatchesSub || nsMatchesExact) {
-        rank = 3;
-      } else if (descWordHit) {
-        rank = 4;
-      } else if (nsMatchesSub) {
-        rank = 5;
-      } else {
-        rank = 6;
+      const adapterHay = boundAdapter?.namespace && boundAdapter.method
+        ? `${boundAdapter.namespace}.${boundAdapter.method} ${boundAdapter.namespace}_${boundAdapter.method}`
+        : (boundAdapter?.global ?? "");
+      const nameHay = scriptToolName(`${tool.name} ${ns ?? ""} ${adapterHay}`.toLowerCase());
+      const fullHay = scriptToolName(`${tool.name} ${ns ?? ""} ${adapterHay} ${rawDesc}`.toLowerCase());
+      if (!exactCallMatch) {
+        if (opts.nameOnly || opts.matchNameOnly) {
+          if (!wordPrefixRes.every((re) => re.test(nameHay))) continue;
+        } else if (!tokens.every((token) => fullHay.includes(token))) {
+          continue;
+        }
       }
+
+      // Prioritize exact canonical call / method name (exactCall > exact > word-boundary > word-prefix > substring)
+      // over pure namespace-name or description-only hits so queries like "code" do not
+      // flood rank 1 with unrelated tools from `mcp__t3_code`.
+      const adapterHayLower = scriptToolName(adapterHay.toLowerCase());
+      const adapterNsLower = boundAdapter?.namespace ? scriptToolName(boundAdapter.namespace.toLowerCase()) : "";
+      const exposedMethodLower = boundAdapter?.method
+        ? scriptToolName(boundAdapter.method.toLowerCase())
+        : boundAdapter?.global
+          ? scriptToolName(boundAdapter.global.toLowerCase())
+          : "";
+      const methodMatchesPrefix =
+        wordPrefixRes.every((re) => re.test(shortMethodLower)) ||
+        Boolean(adapterHayLower && wordPrefixRes.every((re) => re.test(adapterHayLower)));
+      const methodMatchesSub =
+        tokens.every((token) => shortMethodLower.includes(token)) ||
+        Boolean(adapterHayLower && tokens.every((token) => adapterHayLower.includes(token)));
+      const nsMatchesExact = Boolean(
+        (nsScript && (qNorm === nsScript || qNorm === shortNsLower)) ||
+          (adapterNsLower && qNorm === adapterNsLower),
+      );
+      const nsMatchesSub = Boolean(
+        (nsScript && tokens.every((token) => nsScript.includes(token))) ||
+          (adapterNsLower && tokens.every((token) => adapterNsLower.includes(token))),
+      );
+      let firstSentLower = compactFirstSentence(rawDesc, 160).toLowerCase();
+      if (shortNsLower) {
+        const nsPhraseRe = new RegExp(`\\b${shortNsLower.split("_").map(escapeRegExp).join("[\\s_-]+")}\\b`, "g");
+        firstSentLower = firstSentLower.replace(nsPhraseRe, " ");
+      }
+      descWordHit = descWordRes.every((re) => re.test(firstSentLower));
+      if (exactCallMatch) {
+        rank = -1;
+      } else {
+        const subjectPrefixRe = tokens.length === 1 ? new RegExp(`(?:^|_)${escapeRegExp(qNorm)}_`) : null;
+        const verbBeforeSubjectRe = tokens.length === 1
+          ? new RegExp(`^(?:list|get|read|find|search|create|update|delete|set|watch|unwatch|link|unlink|comment|run)_${escapeRegExp(qNorm)}_`)
+          : null;
+        const isSubjectPrefix = Boolean(
+          subjectPrefixRe &&
+            ((subjectPrefixRe.test(shortMethodLower) && !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(shortMethodLower))) ||
+              (exposedMethodLower &&
+                subjectPrefixRe.test(exposedMethodLower) &&
+                !(verbBeforeSubjectRe && verbBeforeSubjectRe.test(exposedMethodLower)))),
+        );
+        if (lowerName === qNorm || shortMethodLower === qNorm || (exposedMethodLower && exposedMethodLower === qNorm)) {
+          rank = 0;
+        } else if (isSubjectPrefix) {
+          rank = 0.5;
+        } else if (
+          wordBoundaryRe &&
+          (wordBoundaryRe.test(shortMethodLower) || (exposedMethodLower && wordBoundaryRe.test(exposedMethodLower)))
+        ) {
+          rank = 1;
+        } else if (methodMatchesPrefix) {
+          rank = 2;
+        } else if (methodMatchesSub || nsMatchesExact) {
+          rank = 3;
+        } else if (descWordHit) {
+          rank = 4;
+        } else if (nsMatchesSub) {
+          rank = 5;
+        } else {
+          rank = 6;
+        }
+      }
+      intentBias = Math.min(toolIntentBias(shortMethodLower), exposedMethodLower ? toolIntentBias(exposedMethodLower) : 2);
     }
     const wantCompact = Boolean(opts.compact);
     const wantNamesOnly = Boolean(opts.namesOnly) && !wantCompact;
     const params = summarizeParamsInline(tool.parameters) || undefined;
     ranked.push({
       rank,
-      intentBias: tokens.length > 0 ? Math.min(toolIntentBias(shortMethodLower), exposedMethodLower ? toolIntentBias(exposedMethodLower) : 2) : 1,
+      intentBias,
       descWordHit,
       result: wantNamesOnly
         ? { call: callExpr }
