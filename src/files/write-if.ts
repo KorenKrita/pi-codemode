@@ -232,24 +232,15 @@ export function inspectTextFormat(bytes: Buffer): {
   lineEndings: "lf" | "crlf" | "cr" | "mixed" | "none";
 } {
   const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
-  const text = bytes.toString("utf8", hasBom ? 3 : 0);
-  let hasCrlf = false;
-  let hasLf = false;
-  let hasCr = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    if (ch === 13) {
-      if (text.charCodeAt(i + 1) === 10) {
-        hasCrlf = true;
-        i++;
-      } else {
-        hasCr = true;
-      }
-    } else if (ch === 10) {
-      hasLf = true;
-    }
+  // CR and LF are single bytes and never part of a multibyte UTF-8 sequence.
+  let lf = bytes.indexOf(10);
+  let cr = bytes.indexOf(13);
+  if (cr < 0) return { hasBom, lineEndings: lf < 0 ? "none" : "lf" };
+  if (lf < 0) return { hasBom, lineEndings: "cr" };
+  // If both occur, only a perfect sequence of pairs can be uniform.
+  while (cr >= 0 && lf === cr + 1) {
+    cr = bytes.indexOf(13, lf + 1);
+    lf = bytes.indexOf(10, lf + 1);
   }
-  const kinds = Number(hasCrlf) + Number(hasLf) + Number(hasCr);
-  const lineEndings = kinds === 0 ? "none" : kinds > 1 ? "mixed" : hasCrlf ? "crlf" : hasLf ? "lf" : "cr";
-  return { hasBom, lineEndings };
+  return { hasBom, lineEndings: cr < 0 && lf < 0 ? "crlf" : "mixed" };
 }

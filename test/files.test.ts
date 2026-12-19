@@ -183,6 +183,20 @@ describe("line-preserving modify", () => {
     expect(() => modify(Buffer.from([0xc0, 0x80]), (s) => s)).toThrow(expect.objectContaining({ code: "INVALID_ENCODING" }));
   });
 
+  test("rewrites uniform EOLs with a BOM without changing the final terminator or calling twice", () => {
+    for (const eol of ["\n", "\r", "\r\n"]) for (const tail of ["", eol]) {
+      const bytes = b("\ufeff" + ["a", "a", "b"].join(eol) + tail);
+      let calls = 0;
+      const output = modify(bytes, view => {
+        calls++;
+        expect(view).toBe("a\na\nb" + (tail ? "\n" : ""));
+        return view.replaceAll("a", "😀\n");
+      });
+      expect(calls).toBe(1);
+      expect(output).toEqual(b("\ufeff" + ["😀", "", "😀", "", "b"].join(eol) + tail));
+    }
+  });
+
   test("adds a dominant terminator to a formerly final line but keeps no-EOF-newline", () => {
     expect(modify(b("a\r\nb\r\nc"), (s) => s + "\nd\ne\n")).toEqual(b("a\r\nb\r\nc\r\nd\r\ne"));
     expect(modify(b("a\r\nb\rc"), (s) => "start\n" + s + "\nd")).toEqual(b("start\na\r\nb\rc\nd"));

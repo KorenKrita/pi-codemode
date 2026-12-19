@@ -1,5 +1,5 @@
 import { TextDecoder } from "node:util";
-import { WriteIfError } from "./write-if.ts";
+import { inspectTextFormat, WriteIfError } from "./write-if.ts";
 
 type Eol = "\n" | "\r\n" | "\r";
 type Line = { text: string; eol: Eol | "" };
@@ -329,10 +329,19 @@ export function modify(bytes: Buffer | Uint8Array, fn: (lfText: string) => strin
   } catch (err) {
     throw new WriteIfError("INVALID_ENCODING", "Cannot modify a file that is not valid UTF-8", { cause: err });
   }
-  const before = splitLines(decoded);
-  const lfText = before.map(({ text, eol }) => text + (eol ? "\n" : "")).join("");
+  const lfText = decoded.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
   const nextText = fn(lfText);
   if (nextText === lfText) return input;
+  // Uniform EOL and unchanged trailing-newline style: no line alignment needed.
+  if (typeof nextText === "string" && !nextText.includes("\r") && lfText.endsWith("\n") === nextText.endsWith("\n")) {
+    const { lineEndings } = inspectTextFormat(input);
+    if (lineEndings !== "mixed") {
+      const eol = lineEndings === "crlf" ? "\r\n" : lineEndings === "cr" ? "\r" : "\n";
+      const body = Buffer.from(eol === "\n" ? nextText : nextText.replaceAll("\n", eol), "utf8");
+      return hasBom ? Buffer.concat([BOM, body]) : body;
+    }
+  }
+  const before = splitLines(decoded);
   const after = splitLines(nextText);
   const dominant = dominantEol(before);
   const result: Array<Line & { kept: boolean }> = [];
