@@ -2813,9 +2813,9 @@ export class CellRunner {
             }
             throw err;
           }
-          let undoToken: string;
+          let prepared;
           try {
-            undoToken = await this.deps.undoStore.prepareUndo({
+            prepared = await this.deps.undoStore.prepareUndoWithMetadata({
               sessionId: this.deps.sessionId,
               branchId: this.deps.branchId,
               branchAncestorIds: this.deps.branchAncestorIds,
@@ -2823,7 +2823,7 @@ export class CellRunner {
               filePath: abs,
               steps,
               currentHash: cur.hash,
-                });
+            });
           } catch (err) {
             if (cur.hash === ABSENT_PREIMAGE && this.trashedPaths.has(abs)) {
               throw Object.assign(
@@ -2836,6 +2836,7 @@ export class CellRunner {
             throw err;
           }
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
+          const { token: undoToken, bytes, format } = prepared;
           const undoMutation = Symbol();
           let outcome: NestedToolOutcome;
           try {
@@ -2856,8 +2857,6 @@ export class CellRunner {
           }
           const sc = outcome.structuredContent ?? {};
           const deleted = sc.hash === ABSENT_PREIMAGE;
-          const post = deleted ? null : await readLocalFileWithHash(abs);
-          const fmt = post && post.exists && post.bytes ? inspectTextFormatIfUtf8(post.bytes) : null;
           const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
           verifiedWrites.push({
             seg: undoSeg,
@@ -2872,8 +2871,8 @@ export class CellRunner {
             hash: restoredHash,
             preHash: cur.hash,
             deleted,
-            bytes: post && post.exists && post.bytes ? post.bytes.length : 0,
-            ...(fmt ? { hasBom: fmt.hasBom, lineEndings: fmt.lineEndings } : {}),
+            bytes,
+            ...format,
             detail: outcome.text,
           };
         }
@@ -6499,16 +6498,6 @@ function compileGlobPattern(glob: string): RegExp {
   }
   re += "$";
   return new RegExp(re);
-}
-
-function inspectTextFormatIfUtf8(bytes: Buffer): ReturnType<typeof inspectTextFormat> | null {
-  if (bytes.includes(0)) return null;
-  try {
-    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    return null;
-  }
-  return inspectTextFormat(bytes);
 }
 
 

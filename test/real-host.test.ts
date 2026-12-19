@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -267,6 +268,43 @@ const barrierFactory: ExtensionFactory = (pi) => {
 };
 
 describe("real Pi host integration (pi-codemode)", () => {
+  test("undo receipt describes the restored bytes even if a tool_result hook saves a newer file", async () => {
+    const restored = Buffer.from("\uFEFF甲\r\n乙\r\n");
+    const newer = Buffer.from("x\ny\nz\n");
+    let observed: Buffer | undefined;
+    const host = await createRealCodemodeHost({
+      snapshots: "off",
+      extraFactories: [(pi) => {
+        pi.on("tool_result", (event, ctx) => {
+          if (event.toolName !== "write" || event.isError || !Object.hasOwn(event.input, "undoToken")) return;
+          const path = join(ctx.cwd, "race.txt");
+          observed = readFileSync(path);
+          writeFileSync(`${path}.tmp`, newer);
+          renameSync(`${path}.tmp`, path);
+        });
+      }],
+      queue: [
+        { tool: "codemode", id: "undo-race", args: { code: `await write("race.txt", ${JSON.stringify(restored.toString())});
+          await write("race.txt", "last save\\n"); return await undo("race.txt");` } },
+        { text: "done" },
+      ],
+    });
+    try {
+      await host.session.prompt("Exercise an editor save immediately after undo");
+      expect(observed).toEqual(restored);
+      expect(readFileSync(join(host.cwd, "race.txt"))).toEqual(newer);
+      const entry = host.sm.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
+      if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("No undo result");
+      const content = entry.message.content[0];
+      if (content?.type !== "text") throw new Error("No undo receipt");
+      const hash = createHash("sha256").update(restored).digest("hex");
+      expect(JSON.parse(content.text)).toMatchObject({ hash, restoredHash: hash, bytes: restored.length, hasBom: true, lineEndings: "crlf" });
+      await host.assertCleanHost();
+    } finally {
+      await host.dispose();
+    }
+  });
+
   test("real codemode execution, SQLite snapshot commit, cross-restart restore, and loadout masking run with zero warnings", async () => {
     const sharedRoot = mkdtempSync(join(tmpdir(), "pi-codemode-real-restart-"));
 

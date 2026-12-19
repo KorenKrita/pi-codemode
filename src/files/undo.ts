@@ -11,7 +11,7 @@ import {
   type KeyStore,
 } from "../crypto/index.ts";
 import { resolveCanonicalQueueKey, resolvePathSymlinkSafe } from "./queue.ts";
-import { ABSENT_PREIMAGE, computeContentHash } from "./write-if.ts";
+import { ABSENT_PREIMAGE, computeContentHash, inspectTextFormat } from "./write-if.ts";
 
 const MAX_ENTRIES = 100;
 const MAX_BYTES = 50 * 1024 * 1024;
@@ -44,6 +44,27 @@ export interface UndoTarget {
   targetBytes: Buffer | null;
   targetHash: string;
   undoEntryIds: string[];
+}
+
+interface PrepareUndoOptions {
+  sessionId: string;
+  branchId: string;
+  branchAncestorIds?: ReadonlySet<string>;
+  branchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
+  filePath: string;
+  currentTargetPath?: string;
+  steps: number;
+  currentHash: string;
+}
+
+function inspectTextFormatIfUtf8(bytes: Buffer): ReturnType<typeof inspectTextFormat> | null {
+  if (bytes.includes(0)) return null;
+  try {
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  return inspectTextFormat(bytes);
 }
 
 interface UndoTokenRequest {
@@ -322,16 +343,11 @@ export class UndoStore {
     }, false);
   }
 
-  async prepareUndo(opts: {
-    sessionId: string;
-    branchId: string;
-    branchAncestorIds?: ReadonlySet<string>;
-    branchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
-    filePath: string;
-    currentTargetPath?: string;
-    steps: number;
-    currentHash: string;
-  }): Promise<string> {
+  async prepareUndo(opts: PrepareUndoOptions): Promise<string> {
+    return (await this.prepareUndoWithMetadata(opts)).token;
+  }
+
+  async prepareUndoWithMetadata(opts: PrepareUndoOptions) {
     const { sessionId, branchId, branchAncestorIds, branchFilter, steps, currentHash } = opts;
     const filePath = await resolvePathSymlinkSafe(opts.filePath);
     const currentTargetPath = opts.currentTargetPath ?? await resolveCanonicalQueueKey(filePath);
@@ -366,7 +382,10 @@ export class UndoStore {
       }
       const target = chain[0]!;
       const targetBytes = this.disk ? (await this.readEntry(target.meta.id)).preBytes! : target.preBytes!;
-      return this.vault.issue(sessionId, {
+      // Derive the receipt from the same preimage as the one-time token. A
+      // subsequent editor save can replace the path before tool_result returns.
+      const format = targetBytes === null ? null : inspectTextFormatIfUtf8(targetBytes);
+      const token = this.vault.issue(sessionId, {
         filePath,
         ...(boundTargetPath ? { targetPath: boundTargetPath } : {}),
         expectedHash: currentHash,
@@ -374,6 +393,7 @@ export class UndoStore {
         targetHash: target.meta.preHash,
         undoEntryIds: chain.map(({ meta }) => meta.id),
       });
+      return { token, bytes: targetBytes?.byteLength ?? 0, format };
     });
   }
 
