@@ -468,12 +468,23 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     for (let i = suffixStart; i < suffixEnd; i++) ops.push({ type: " ", text: linesA[i]! });
   }
 
-  // If the true final line is shared text in `ops` and trailing-newline state changed, expand it into -/+ ops
-  // so unified diff emits standard `\\ No newline at end of file` markers alongside other edits.
-  // When `suffixTruncated` is true, `ops[ops.length - 1]` is a mid-file context line — emit a dedicated EOF hunk below instead.
-  if (!opts.patch && !suffixTruncated && splitA.trailingNewline !== splitB.trailingNewline && ops.length > 0 && ops[ops.length - 1]!.type === " ") {
-    const sharedLast = ops.pop()!;
-    ops.push({ type: "-", text: sharedLast.text }, { type: "+", text: sharedLast.text });
+  // A shared line can be unterminated on just one side even when both files
+  // lack a final newline. Only the last shared op can meet either EOF.
+  if (!opts.patch && !suffixTruncated && (!splitA.trailingNewline || !splitB.trailingNewline)) {
+    let oldEOF = !splitA.trailingNewline;
+    let newEOF = !splitB.trailingNewline;
+    for (let i = ops.length - 1; i >= 0 && (oldEOF || newEOF); i--) {
+      const op = ops[i]!;
+      if (op.type === "-") oldEOF = false;
+      else if (op.type === "+") newEOF = false;
+      else {
+        if (oldEOF !== newEOF) {
+          ops[i] = { type: "-", text: op.text };
+          ops.splice(newEOF ? ops.length : i + 1, 0, { type: "+", text: op.text });
+        }
+        break;
+      }
+    }
   }
 
   // Merge changed intervals directly in O(N) without expanding context indices into a Set.

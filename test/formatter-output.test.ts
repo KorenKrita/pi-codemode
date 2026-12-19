@@ -73,6 +73,21 @@ describe("strict unified diff output", () => {
     expectPatchToApply("\uFEFFold\r\nlast", "", { labelB: "/dev/null" });
   });
 
+  test("display exposes the unterminated side when a final line becomes interior context", () => {
+    const marker = "\\ No newline at end of file";
+    for (const prefix of ["heading\n", "same\n".repeat(800)]) {
+      const a = `${prefix}last`;
+      for (const tail of ["added\n", "added"]) {
+        const b = `${a}\n${tail}`;
+        const forward = formatUnifiedDiff(a, b, { showFormat: true });
+        const reverse = formatUnifiedDiff(b, a, { showFormat: true });
+        expect(forward).toContain(`-last\n${marker}\n+last\n+added`);
+        expect(reverse).toContain(`-last\n-added${tail.endsWith("\n") ? "" : `\n${marker}`}\n+last\n${marker}`);
+        expect(forward.endsWith(`+added\n${marker}`)).toBe(!tail.endsWith("\n"));
+      }
+    }
+  });
+
   test("a patch accessor cannot change the display path when scanning LF-only input", () => {
     let reads = 0;
     const opts = { get patch() { return ++reads === 9; }, showFormat: true };
