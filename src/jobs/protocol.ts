@@ -390,17 +390,23 @@ export function collapseCarriageReturns(text: string): string {
   if (bareCr === -1) return text;
 
   const out: string[] = [];
-  let pos = 0;
+  let pos = text.lastIndexOf("\n", bareCr - 1) + 1;
+  if (pos > 0) out.push(text.slice(0, pos));
   const len = text.length;
+  let nextCr = bareCr;
   while (pos < len) {
+    if (nextCr < pos) nextCr = text.indexOf("\r", pos);
+    if (nextCr === -1) {
+      out.push(text.slice(pos));
+      break;
+    }
     const nl = text.indexOf("\n", pos);
     const lineEnd = nl === -1 ? len : nl;
     const hasCrlf = nl !== -1 && lineEnd > pos && text.charCodeAt(lineEnd - 1) === 13;
     const bodyEnd = hasCrlf ? lineEnd - 1 : lineEnd;
     const eolEnd = nl === -1 ? len : nl + 1;
 
-    const crInBody = text.indexOf("\r", pos);
-    if (crInBody === -1 || crInBody >= bodyEnd) {
+    if (nextCr >= bodyEnd) {
       out.push(text.slice(pos, eolEnd));
     } else {
       let segEnd = bodyEnd;

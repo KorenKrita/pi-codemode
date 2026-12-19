@@ -572,6 +572,9 @@ test("collapseCarriageReturns collapses progress bars while preserving CRLF, sta
   expect(collapseCarriageReturns("10%\r50%\r100%\r")).toBe("100%");
   expect(collapseCarriageReturns("\rDone")).toBe("Done");
   expect(collapseCarriageReturns("head\n10%\r50%\r100%\ntail\r\n")).toBe("head\n100%\ntail\r\n");
+  const sparse = "ok 中\n".repeat(16_000);
+  expect(collapseCarriageReturns(`before\r\n0\r1\n${sparse}2\r3\r\n${sparse}`))
+    .toBe(`before\r\n1\n${sparse}3\r\n${sparse}`);
   // Standalone CR-only lines (no overwritten text) and binary output stay untouched
   expect(collapseCarriageReturns("xxx\n\r")).toBe("xxx\n\r");
   expect(collapseCarriageReturns("xxx\n\r\r\n")).toBe("xxx\n\r\r\n");
