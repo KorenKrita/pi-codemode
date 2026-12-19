@@ -23,6 +23,15 @@ const root = mkdtempSync(join(tmpdir(), "pi-cm-compat-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("L2 PageStore (@pN) & thin generic extension compatibility layer", () => {
+  test("default reads preserve every separator, UTF-16 length and visibility check", () => {
+    const store = new PageStore(join(root, "default-read"));
+    for (const text of ["", "\r", "a\r\nb\nc\r\n", "😀\r中\n", "a".repeat(1_048_577)]) {
+      const page = store.put(text, { sourceEntryId: "src", truncatedUpstream: true });
+      expect(store.read(page.id)).toEqual(store.read(page.id, {}));
+      expect(() => store.read(page.id, undefined, null, new Set(["src"]))).toThrow(/not visible/);
+    }
+  });
+
   test("PageStore persists text/json pages, slices/greps losslessly, pins, and honors generic handedOffPageIds + context_edit(null)", () => {
     const store = new PageStore(join(root, "pages-1"));
     const m1 = store.put({ items: [1, 2, 3], tag: "P2_JSON_OK" }, { label: "payload", sourceCallId: "tc-1" });

@@ -466,6 +466,15 @@ export class PageStore {
         toolName: "page",
       });
     }
+    if (rawOpts === undefined && rec.text.length <= DEFAULT_PAGE_READ_CHARS) {
+      let totalLines = 1;
+      for (let i = rec.text.indexOf("\n"); i !== -1; i = rec.text.indexOf("\n", i + 1)) totalLines++;
+      return {
+        id: rec.id, ref: rec.ref, label: rec.label, totalLines, offset: 1, returnedLines: totalLines,
+        totalChars: rec.text.length, charOffset: 0, returnedChars: rec.text.length, chars: rec.chars,
+        truncated: false, ...(rec.truncatedUpstream ? { truncatedUpstream: true } : {}), text: rec.text,
+      };
+    }
     const splitParts = rec.text.split(/(\r?\n)/);
     const allLines: string[] = [];
     const lineSeps: string[] = [];
