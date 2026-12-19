@@ -761,38 +761,31 @@ export class SessionController {
 
   createUndoBranchFilter(currentOuterCallId?: string): (meta: { branchId: string; toolCallId?: string }) => boolean {
     const liveEntries = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
-    const ancestorIds = new Set<string>(["root"]);
-    const completedToolCallIds = new Set<string>();
-    const issuedToolCallIds = new Set<string>();
+    // Provider call IDs can repeat. Only a result in the issuing assistant's batch
+    // completes that call; a fork at the assistant alone does not inherit the write.
+    const pendingByEntry = new Map<string, Set<string>>();
+    let pending = new Set<string>();
     for (const entry of liveEntries) {
-      if (entry && typeof entry.id === "string") ancestorIds.add(entry.id);
-      const msg = entry?.message;
-      if (!msg) continue;
-      if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
-        completedToolCallIds.add(msg.toolCallId);
-      } else if (msg.role === "assistant" && Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (
-            part &&
-            typeof part === "object" &&
-            (part as { type?: unknown }).type === "toolCall" &&
-            typeof (part as { id?: unknown }).id === "string"
-          ) {
-            issuedToolCallIds.add((part as { id: string }).id);
+      const msg = entry.message;
+      if (msg?.role === "assistant" || msg?.role === "user") {
+        pending = new Set<string>();
+        if (msg.role === "assistant" && Array.isArray(msg.content)) {
+          for (const part of msg.content) {
+            if (part?.type !== "toolCall" || typeof part.id !== "string") continue;
+            pending.add(part.id);
           }
         }
+      } else if (msg?.role === "toolResult" && msg.toolCallId) {
+        pending.delete(msg.toolCallId);
       }
+      pendingByEntry.set(entry.id, pending);
     }
-    ancestorIds.add(this.branchId);
-
+    const leaf = this.sessionManagerRef?.getLeafId?.() ?? this.branchId;
     return (meta) => {
-      if (meta.toolCallId) {
-        if (currentOuterCallId && meta.toolCallId === currentOuterCallId) return true;
-        if (completedToolCallIds.has(meta.toolCallId)) return true;
-        // Shared assistant node on a sibling branch without this call's toolResult -> strictly excluded!
-        if (issuedToolCallIds.has(meta.toolCallId)) return false;
-      }
-      return ancestorIds.has(meta.branchId);
+      const batch = pendingByEntry.get(meta.branchId);
+      if (!batch) return meta.branchId === leaf || meta.branchId === "root";
+      if (!meta.toolCallId || !batch.has(meta.toolCallId)) return true;
+      return batch === pending && meta.toolCallId === currentOuterCallId;
     };
   }
 

@@ -268,6 +268,46 @@ const barrierFactory: ExtensionFactory = (pi) => {
 };
 
 describe("real Pi host integration (pi-codemode)", () => {
+  test.each([false, true])("a reused call ID cannot consume sibling undo (shared assistant: %s)", async (shared) => {
+    const queue: ScriptedReply[] = [];
+    const host = await createRealCodemodeHost({ queue, snapshots: "off", mistral: true });
+    const path = join(host.cwd, "note.txt");
+    const list = 'return (await undo.list("note.txt")).length;';
+    const cell = async (id: string, code: string) => {
+      queue.push({ tool: "codemode", id, args: { code } }, { text: "done" });
+      await host.session.prompt("Check branch history");
+      const entry = [...host.sm.getBranch()].reverse().find(e => e.type === "message" && e.message.role === "toolResult");
+      if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("No result");
+      const result = entry.message;
+      const part = result.content[0];
+      if (result.isError || part?.type !== "text") throw new Error("Unexpected cell failure");
+      return [result.toolCallId, JSON.parse(part.text)];
+    };
+    try {
+      writeFileSync(path, "original");
+      await cell("anchor001", list);
+      const base = host.sm.getLeafId()!;
+      // Mistral synthesizes toolcall0 for both missing IDs.
+      expect(await cell("null", 'await write("note.txt", "edited"); ' + list)).toEqual(["toolcall0", 1]);
+      const left = host.sm.getLeafId()!;
+      const issuer = host.sm.getBranch().find(e => e.type === "message" && e.message.role === "assistant" &&
+        e.message.content.some(p => p.type === "toolCall" && p.id === "toolcall0"));
+      if (!issuer) throw new Error("Missing issuing assistant");
+      await host.session.navigateTree(shared ? issuer.id : base, { summarize: false });
+      expect(await cell("null", `const count = (await undo.list("note.txt")).length;
+        try { await undo("note.txt"); return [count, true]; } catch { return [count, false]; }`))
+        .toEqual(["toolcall0", [0, false]]);
+      expect(await cell("control01", list)).toEqual(["control01", 0]);
+      expect(readFileSync(path, "utf8")).toBe("edited");
+      await host.session.navigateTree(left, { summarize: false });
+      expect(await cell("rejoin001", 'await undo("note.txt"); ' + list)).toEqual(["rejoin001", 0]);
+      expect(readFileSync(path, "utf8")).toBe("original");
+      await host.assertCleanHost();
+    } finally {
+      await host.dispose();
+    }
+  });
+
   test.each([false, true])("undo receipt describes the restored bytes after a tool_result save (replace hash: %s)", async (replaceHash) => {
     const restored = Buffer.from("\uFEFF甲\r\n乙\r\n");
     const newer = Buffer.from("x\ny\nz\n");
