@@ -68,6 +68,11 @@ describe("Markdown table output", () => {
     expect(bounded.length).toBeLessThanOrEqual(128);
   });
 
+  test("ASCII clipping ellipsis aligns with combining and wide text", () => {
+    const result = formatTable(["abcdef", "e\u0301", "中中"], { maxCellChars: 4 });
+    expect(result.split("\n")).toEqual(["| val… |", "| ---- |", "| abc… |", "| e\u0301    |", "| 中中 |"]);
+  });
+
   test("aligns CJK and ASCII columns by monospace display width", () => {
     const output = formatTable([
       { id: 1, name: "中文测试", status: "ok" },

@@ -109,6 +109,8 @@ function isWideCodePoint(cp: number): boolean {
 }
 
 function displayWidth(text: string): number {
+  // ASCII and the clipping ellipsis have one column per code unit.
+  if (!/[^\x00-\x7f…]/.test(text)) return text.length;
   let width = 0;
   for (const { segment } of graphemeSegmenter.segment(text)) {
     if (ZERO_WIDTH_CLUSTER_RE.test(segment)) continue;
