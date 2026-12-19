@@ -740,12 +740,16 @@ export class CellRunner {
             : typeof outcome.details?.hash === "string"
               ? outcome.details.hash
               : undefined;
-        if (writeHash === ABSENT_PREIMAGE) {
-          const removed = await this.deps.staleTracker?.recordDeleted(safePath, staleGen);
-          if (removed) for (const k of removed) touchedPaths.add(k);
-        } else {
-          const canonicalKey = await this.deps.staleTracker?.recordWrite(safePath, writeHash, staleGen);
-          if (canonicalKey) touchedPaths.add(canonicalKey);
+        // Our overrides already recorded the commit before tool_result hooks ran.
+        // Re-statting here would treat an intervening editor save as our own.
+        if ((toolName !== "write" && toolName !== "edit") || !this.deps.nestedTools.isOwnFileOverrideActive(toolName)) {
+          if (writeHash === ABSENT_PREIMAGE) {
+            const removed = await this.deps.staleTracker?.recordDeleted(safePath, staleGen);
+            if (removed) for (const k of removed) touchedPaths.add(k);
+          } else {
+            const canonicalKey = await this.deps.staleTracker?.recordWrite(safePath, writeHash, staleGen);
+            if (canonicalKey) touchedPaths.add(canonicalKey);
+          }
         }
         const wOp: VerifiedWriteReceipt["op"] = toolName === "edit" ? "edit" : "write";
         verifiedWrites.push({

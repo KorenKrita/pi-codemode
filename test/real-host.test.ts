@@ -308,6 +308,44 @@ describe("real Pi host integration (pi-codemode)", () => {
     }
   });
 
+  test.each([false, true])("a post-undo save is reported once on the next untouched cell (save: %s)", async (save) => {
+    const queue: ScriptedReply[] = [];
+    const host = await createRealCodemodeHost({
+      queue, snapshots: "off",
+      extraFactories: [(pi) => {
+        pi.on("tool_result", (event, ctx) => {
+          if (!save || event.toolName !== "write" || event.isError || !Object.hasOwn(event.input, "undoToken")) return;
+          const path = join(ctx.cwd, "tracked.txt");
+          writeFileSync(`${path}.tmp`, "editor save");
+          renameSync(`${path}.tmp`, path);
+        });
+      }],
+    });
+    try {
+      writeFileSync(join(host.cwd, "tracked.txt"), "before");
+      for (const [id, code] of [
+        ["track", 'await read("tracked.txt"); await write("tracked.txt", "after");'],
+        ["restore", 'await undo("tracked.txt");'], ["next", "return 1"], ["last", "return 2"],
+      ] as const) {
+        queue.push({ tool: "codemode", id, args: { code } }, { text: "done" });
+        await host.session.prompt("Check tracked file");
+      }
+      const notices: string[] = [];
+      for (const entry of host.sm.getBranch()) {
+        if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+        expect(entry.message.isError).toBe(false);
+        if (entry.message.content.some(p => p.type === "text" && p.text.includes("tracked.txt (modified)"))) {
+          notices.push(entry.message.toolCallId);
+        }
+      }
+      expect(readFileSync(join(host.cwd, "tracked.txt"), "utf8")).toBe(save ? "editor save" : "before");
+      expect(notices).toEqual(save ? ["next"] : []);
+      await host.assertCleanHost();
+    } finally {
+      await host.dispose();
+    }
+  });
+
   test.each([false, true])("undo receipt describes the restored bytes after a tool_result save (replace hash: %s)", async (replaceHash) => {
     const restored = Buffer.from("\uFEFF甲\r\n乙\r\n");
     const newer = Buffer.from("x\ny\nz\n");
