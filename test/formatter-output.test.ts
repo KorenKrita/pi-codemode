@@ -73,6 +73,16 @@ describe("strict unified diff output", () => {
     expectPatchToApply("\uFEFFold\r\nlast", "", { labelB: "/dev/null" });
   });
 
+  test("stable duplicate matching survives a trimmed suffix in both directions", () => {
+    const a = "a\n";
+    const b = "b\na\na\n";
+    expect(formatUnifiedDiff(a, b, { patch: true })).toBe("--- a\n+++ b\n@@ -1,1 +1,3 @@\n+b\n a\n+a\n");
+    expect(formatUnifiedDiff(b, a)).toBe("--- a\n+++ b\n@@ -1,3 +1,1 @@\n-b\n a\n-a");
+    expectPatchToApply(a, b);
+    expectPatchToApply(b, a);
+    expectPatchToApply("\ufeffa\r\na\na\r", "\ufeffa\r\nb\na\na\r");
+  });
+
   test("uses enough context for git apply even when zero was requested", () => {
     expectPatchToApply("one\nold\nthree\n", "one\nnew\nthree\n", { context: 0 });
   });

@@ -239,58 +239,28 @@ export interface DiffOptions {
  */
 type DiffLineEnding = "LF" | "CRLF" | "CR" | "mixed" | "none";
 
-function detectLineEnding(text: string): DiffLineEnding {
-  let crlf = 0;
-  let lf = 0;
-  let cr = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    if (ch === 13) {
-      if (text.charCodeAt(i + 1) === 10) {
-        crlf++;
-        i++;
-      } else {
-        cr++;
-      }
-    } else if (ch === 10) {
-      lf++;
-    }
-  }
-  const kinds = (crlf > 0 ? 1 : 0) + (lf > 0 ? 1 : 0) + (cr > 0 ? 1 : 0);
-  if (kinds === 0) return "none";
-  if (kinds > 1) return "mixed";
-  if (crlf > 0) return "CRLF";
-  if (lf > 0) return "LF";
-  return "CR";
-}
-
-function extractLineBreakSequence(text: string): string {
-  const breaks: string[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    if (ch === 13) {
-      if (text.charCodeAt(i + 1) === 10) {
-        breaks.push("C");
-        i++;
-      } else {
-        breaks.push("R");
-      }
-    } else if (ch === 10) {
-      breaks.push("L");
-    }
-  }
-  return breaks.join("");
-}
-
 function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean; hasBom: boolean; lineEndings: DiffLineEnding; eolSeq: string } {
   const hasBom = text.startsWith("\uFEFF");
-  const withoutBom = hasBom ? text.slice(1) : text;
-  const lineEndings = detectLineEnding(withoutBom);
-  const eolSeq = lineEndings === "mixed" ? extractLineBreakSequence(withoutBom) : "";
-  if (withoutBom.length === 0) return { lines: [], trailingNewline: false, hasBom, lineEndings, eolSeq };
-  const trailingNewline = /(?:\r\n|\n|\r)$/.test(withoutBom);
-  const body = trailingNewline ? withoutBom.replace(/(?:\r\n|\n|\r)$/, "") : withoutBom;
-  return { lines: body.split(/\r\n|\n|\r/), trailingNewline, hasBom, lineEndings, eolSeq };
+  const body = hasBom ? text.slice(1) : text;
+  if (!body) return { lines: [], trailingNewline: false, hasBom, lineEndings: "none", eolSeq: "" };
+  const trailingNewline = body.endsWith("\n") || body.endsWith("\r");
+  let lineEndings: DiffLineEnding;
+  let eolSeq = "";
+  if (!body.includes("\r")) lineEndings = body.includes("\n") ? "LF" : "none";
+  else if (!body.includes("\n")) lineEndings = "CR";
+  else {
+    // Per-line sequences are needed only when CR and LF are both present.
+    const breaks = body.match(/\r\n?|\n/g)!;
+    if (breaks.every((s) => s === "\r\n")) lineEndings = "CRLF";
+    else {
+      lineEndings = "mixed";
+      eolSeq = breaks.map((s) => s === "\r\n" ? "C" : s === "\r" ? "R" : "L").join("");
+    }
+  }
+  const lines = lineEndings === "mixed" ? body.replace(/\r\n?/g, "\n").split("\n")
+    : body.split(lineEndings === "CRLF" ? "\r\n" : lineEndings === "CR" ? "\r" : "\n");
+  if (trailingNewline) lines.pop();
+  return { lines, trailingNewline, hasBom, lineEndings, eolSeq };
 }
 
 function splitPatchLines(text: string): { lines: string[]; trailingNewline: boolean } {
@@ -350,17 +320,13 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
       // Display mode treats trailing \r or \n as ending the final line; patch mode splits on \n only.
       const endsWithBreak = opts.patch ? lastCode === 10 : lastCode === 10 || lastCode === 13;
       if (!endsWithBreak) total += 1;
-      for (let i = startIdx; i < len; i++) {
-        const ch = s.charCodeAt(i);
-        if (ch === 10) {
-          total += 1;
-          if (total > MAX_DIFF_INPUT_LINES) return true;
-        } else if (!opts.patch && ch === 13) {
-          // Count bare CR (skip CR immediately followed by LF, which is counted at the LF).
-          if (i + 1 >= len || s.charCodeAt(i + 1) !== 10) {
-            total += 1;
-            if (total > MAX_DIFF_INPUT_LINES) return true;
-          }
+      for (let i = s.indexOf("\n", startIdx); i !== -1; i = s.indexOf("\n", i + 1)) {
+        if (++total > MAX_DIFF_INPUT_LINES) return true;
+      }
+      if (!opts.patch) {
+        // Count only bare CR. Every CRLF has already contributed one LF.
+        for (let i = s.indexOf("\r", startIdx); i !== -1; i = s.indexOf("\r", i + 1)) {
+          if (s.charCodeAt(i + 1) !== 10 && ++total > MAX_DIFF_INPUT_LINES) return true;
         }
       }
       if (total > MAX_DIFF_INPUT_LINES) return true;
@@ -426,30 +392,50 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
   let skippedPrefix = 0;
   let suffixTruncated = false;
 
+  let prefix = 0;
+  while (prefix < linesA.length && prefix < linesB.length && linesA[prefix] === linesB[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < linesA.length - prefix &&
+    suffix < linesB.length - prefix &&
+    linesA[linesA.length - 1 - suffix] === linesB[linesB.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
   if (linesA.length * linesB.length <= maxDpCells) {
     const m = linesA.length;
     const n = linesB.length;
-    const dp = new Int32Array((m + 1) * (n + 1));
-    const idx = (i: number, j: number) => i * (n + 1) + j;
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        if (linesA[i] === linesB[j]) {
-          dp[idx(i, j)] = dp[idx(i + 1, j + 1)]! + 1;
+    // Trimming the common suffix subtracts the same score from both LCS choices.
+    const stride = n - prefix - suffix + 1;
+    const dp = new Int32Array((m - prefix - suffix + 1) * stride);
+    const idx = (i: number, j: number) => (i - prefix) * stride + j - prefix;
+    for (let i = m - suffix - 1; i >= prefix; i--) {
+      const line = linesA[i];
+      let pos = idx(i, n - suffix - 1);
+      for (let j = n - suffix - 1; j >= prefix; j--, pos--) {
+        if (line === linesB[j]) {
+          dp[pos] = dp[pos + stride + 1]! + 1;
         } else {
-          const down = dp[idx(i + 1, j)]!;
-          const right = dp[idx(i, j + 1)]!;
-          dp[idx(i, j)] = down >= right ? down : right;
+          const down = dp[pos + stride]!;
+          const right = dp[pos + 1]!;
+          dp[pos] = down >= right ? down : right;
         }
       }
     }
     let i = 0;
     let j = 0;
+    // At the suffix one remainder is a subsequence of the other. Skip from
+    // the longer on mismatch; greedily match duplicates exactly as before.
     while (i < m && j < n) {
       if (linesA[i] === linesB[j]) {
         ops.push({ type: " ", text: linesA[i]! });
         i++;
         j++;
-      } else if (dp[idx(i + 1, j)]! >= dp[idx(i, j + 1)]!) {
+      } else if (i >= m - suffix || j >= n - suffix
+        ? m - i > n - j
+        : dp[idx(i + 1, j)]! >= dp[idx(i, j + 1)]!) {
         ops.push({ type: "-", text: linesA[i]! });
         i++;
       } else {
@@ -460,18 +446,6 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     while (i < m) ops.push({ type: "-", text: linesA[i++]! });
     while (j < n) ops.push({ type: "+", text: linesB[j++]! });
   } else {
-    let prefix = 0;
-    while (prefix < linesA.length && prefix < linesB.length && linesA[prefix] === linesB[prefix]) {
-      prefix++;
-    }
-    let suffix = 0;
-    while (
-      suffix < linesA.length - prefix &&
-      suffix < linesB.length - prefix &&
-      linesA[linesA.length - 1 - suffix] === linesB[linesB.length - 1 - suffix]
-    ) {
-      suffix++;
-    }
     // Keep only bounded leading/trailing context lines instead of allocating ops for the full shared prefix/suffix.
     // When display mode also needs an EOF newline change and the shared suffix is small enough that a
     // separate EOF hunk would overlap the main hunk's trailing context, keep the full suffix so they merge cleanly.
