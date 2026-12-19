@@ -322,13 +322,17 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
       // Display mode treats trailing \r or \n as ending the final line; patch mode splits on \n only.
       const endsWithBreak = opts.patch ? lastCode === 10 : lastCode === 10 || lastCode === 13;
       if (!endsWithBreak) total += 1;
-      for (let i = s.indexOf("\n", startIdx); i !== -1; i = s.indexOf("\n", i + 1)) {
-        if (++total > MAX_DIFF_INPUT_LINES) return true;
-      }
-      if (!opts.patch) {
-        // Count only bare CR. Every CRLF has already contributed one LF.
-        for (let i = s.indexOf("\r", startIdx); i !== -1; i = s.indexOf("\r", i + 1)) {
-          if (s.charCodeAt(i + 1) !== 10 && ++total > MAX_DIFF_INPUT_LINES) return true;
+      for (let i = startIdx; i < len; i++) {
+        const ch = s.charCodeAt(i);
+        if (ch === 10) {
+          total += 1;
+          if (total > MAX_DIFF_INPUT_LINES) return true;
+        } else if (!opts.patch && ch === 13) {
+          // Count bare CR (skip CR immediately followed by LF, which is counted at the LF).
+          if (i + 1 >= len || s.charCodeAt(i + 1) !== 10) {
+            total += 1;
+            if (total > MAX_DIFF_INPUT_LINES) return true;
+          }
         }
       }
       if (total > MAX_DIFF_INPUT_LINES) return true;

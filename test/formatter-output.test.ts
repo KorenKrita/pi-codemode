@@ -73,6 +73,12 @@ describe("strict unified diff output", () => {
     expectPatchToApply("\uFEFFold\r\nlast", "", { labelB: "/dev/null" });
   });
 
+  test("a patch accessor cannot change the display path when scanning LF-only input", () => {
+    let reads = 0;
+    const opts = { get patch() { return ++reads === 9; }, showFormat: true };
+    expect(formatUnifiedDiff("\n", "\n", opts)).toBe("--- a\n+++ b\n# format: bom=no eol=LF eof_nl=yes (unchanged)");
+  });
+
   test("stable duplicate matching survives a trimmed suffix in both directions", () => {
     const a = "a\n";
     const b = "b\na\na\n";
