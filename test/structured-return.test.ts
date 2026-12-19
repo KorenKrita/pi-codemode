@@ -256,6 +256,22 @@ describe("structured-return: 5-level JSON shortening unit tests", () => {
     expect(parsed.cjkText).toContain("结尾");
   });
 
+  test("native shortening counts scalar cuts at both UTF-16 edges and preserves lone surrogates", () => {
+    const text = "\ud800 " + "😀中🚀".repeat(90) + " \udfff";
+    expect(utf8Length(text)).toBe(new TextEncoder().encode(text).length);
+    for (const budget of [90, 91, 92, 93, 94, 95]) {
+      const { text: output, report } = shortenStructuredJson(JSON.stringify([text]), budget);
+      expect(report.phase).toBe("strings");
+      expect(output.length).toBeLessThanOrEqual(budget);
+      const [start, count, end] = JSON.parse(output)[0].split(/…\[(\d+) chars cut\]…/);
+      expect(start.startsWith("\ud800 ") && end.endsWith(" \udfff")).toBe(true);
+      expect(start).not.toMatch(/[\ud800-\udbff]$/);
+      expect(end).not.toMatch(/^[\udc00-\udfff]/);
+      const removed = [...text].length - [...start].length - [...end].length;
+      expect([Number(count), report.cutChars]).toEqual([removed, removed]);
+    }
+  });
+
   test("fitStructuredNotice reduces path list from 3 down to 0 and respects maxNoticeChars", () => {
     const longPath = "$." + "segment_".repeat(18) + "leaf";
     const report = {

@@ -603,12 +603,16 @@ class Renderer {
   private cutString(node: StringNode, path: string | undefined): string {
     const maxMarkerLen = cutMarker(node.codePoints).length;
     const keep = Math.max(0, this.limits.L - maxMarkerLen);
-    const head = takeStartChars(node.value, Math.ceil(keep / 2));
-    const tail = takeEndChars(node.value, keep - head.units, head.end);
-    const cut = node.codePoints - head.codePoints - tail.codePoints;
+    let end = Math.ceil(keep / 2);
+    if (isSurrogatePairEnd(node.value, end)) end--;
+    let start = node.chars - (keep - end);
+    if (isSurrogatePairEnd(node.value, start)) start++;
+    const head = node.value.slice(0, end);
+    const tail = node.value.slice(start);
+    const cut = node.codePoints === node.chars ? start - end : node.codePoints - pointCount(head) - pointCount(tail);
     if (cut <= 0) return node.value;
     this.tally?.cut(path, cut);
-    return `${node.value.slice(0, head.end)}${cutMarker(cut)}${node.value.slice(tail.start)}`;
+    return `${head}${cutMarker(cut)}${tail}`;
   }
 
   private emitContainer(node: ArrayNode | ObjectNode, at: At, sink: Sink): void {
@@ -978,79 +982,21 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
-function codePointAt(
-  text: string,
-  index: number,
-): { readonly units: number; readonly bytes: number } {
-  const code = text.charCodeAt(index);
-  if (code < 0x80) return { units: 1, bytes: 1 };
-  if (code < 0x800) return { units: 1, bytes: 2 };
-  if (isHighSurrogate(code) && isLowSurrogate(text.charCodeAt(index + 1))) {
-    return { units: 2, bytes: 4 };
-  }
-  return { units: 1, bytes: 3 };
+// Every well-formed surrogate pair occupies two UTF-16 units but counts once.
+// Lone surrogates still count once. Avoid a per-match array even on emoji runs.
+function pointCount(text: string): number {
+  if (!/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text)) return text.length;
+  const single = text.replace(/(?:[\uD800-\uDBFF][\uDC00-\uDFFF])+/g, "").length;
+  return single + (text.length - single) / 2;
 }
 
 function measure(text: string): { readonly bytes: number; readonly codePoints: number } {
-  let bytes = 0;
-  let codePoints = 0;
-  for (let index = 0; index < text.length; ) {
-    const next = codePointAt(text, index);
-    bytes += next.bytes;
-    codePoints += 1;
-    index += next.units;
-  }
-  return { bytes, codePoints };
+  const bytes = utf8Length(text);
+  return { bytes, codePoints: bytes === text.length ? text.length : pointCount(text) };
 }
 
 export function utf8Length(text: string): number {
-  let bytes = 0;
-  for (let index = 0; index < text.length; index++) {
-    const code = text.charCodeAt(index);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (isHighSurrogate(code) && isLowSurrogate(text.charCodeAt(index + 1))) {
-      bytes += 4;
-      index += 1;
-    } else bytes += 3;
-  }
-  return bytes;
-}
-
-function takeStartChars(
-  text: string,
-  maxUnits: number,
-): { readonly end: number; readonly units: number; readonly codePoints: number } {
-  let end = 0;
-  let units = 0;
-  let codePoints = 0;
-  while (end < text.length) {
-    const next = codePointAt(text, end);
-    if (units + next.units > maxUnits) break;
-    units += next.units;
-    end += next.units;
-    codePoints += 1;
-  }
-  return { end, units, codePoints };
-}
-
-function takeEndChars(
-  text: string,
-  maxUnits: number,
-  floor: number,
-): { readonly start: number; readonly codePoints: number } {
-  let start = text.length;
-  let units = 0;
-  let codePoints = 0;
-  while (start > floor) {
-    const index = start - 1 > floor && isSurrogatePairEnd(text, start - 1) ? start - 2 : start - 1;
-    const next = codePointAt(text, index);
-    if (units + next.units > maxUnits) break;
-    units += next.units;
-    start = index;
-    codePoints += 1;
-  }
-  return { start, codePoints };
+  return Buffer.byteLength(text, "utf8");
 }
 
 function isSurrogatePairEnd(text: string, index: number): boolean {
