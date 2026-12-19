@@ -393,7 +393,7 @@ export class UndoStore {
         targetHash: target.meta.preHash,
         undoEntryIds: chain.map(({ meta }) => meta.id),
       });
-      return { token, bytes: targetBytes?.byteLength ?? 0, format };
+      return { token, targetHash: target.meta.preHash, bytes: targetBytes?.byteLength ?? 0, format };
     });
   }
 

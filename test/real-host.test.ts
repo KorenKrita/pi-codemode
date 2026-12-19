@@ -268,7 +268,7 @@ const barrierFactory: ExtensionFactory = (pi) => {
 };
 
 describe("real Pi host integration (pi-codemode)", () => {
-  test("undo receipt describes the restored bytes even if a tool_result hook saves a newer file", async () => {
+  test.each([false, true])("undo receipt describes the restored bytes after a tool_result save (replace hash: %s)", async (replaceHash) => {
     const restored = Buffer.from("\uFEFF甲\r\n乙\r\n");
     const newer = Buffer.from("x\ny\nz\n");
     let observed: Buffer | undefined;
@@ -281,6 +281,7 @@ describe("real Pi host integration (pi-codemode)", () => {
           observed = readFileSync(path);
           writeFileSync(`${path}.tmp`, newer);
           renameSync(`${path}.tmp`, path);
+          if (replaceHash) return { structuredContent: { hash: createHash("sha256").update(newer).digest("hex") } };
         });
       }],
       queue: [

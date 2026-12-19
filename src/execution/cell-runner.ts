@@ -2836,7 +2836,7 @@ export class CellRunner {
             throw err;
           }
           // Pass ONLY the one-time host-resident undoToken — NEVER plaintext preimage content (SPEC §5.4)!
-          const { token: undoToken, bytes, format } = prepared;
+          const { token: undoToken, targetHash: restoredHash, bytes, format } = prepared;
           const undoMutation = Symbol();
           let outcome: NestedToolOutcome;
           try {
@@ -2855,13 +2855,11 @@ export class CellRunner {
           } finally {
             this.deps.undoStore.releaseUndoToken(undoToken);
           }
-          const sc = outcome.structuredContent ?? {};
-          const deleted = sc.hash === ABSENT_PREIMAGE;
-          const restoredHash = typeof sc.hash === "string" ? sc.hash : undefined;
+          const deleted = restoredHash === ABSENT_PREIMAGE;
           verifiedWrites.push({
             seg: undoSeg,
             undoMutation,
-            receipt: { op: "undo", path: abs, ...(restoredHash && restoredHash !== ABSENT_PREIMAGE ? { sha256: restoredHash } : {}) },
+            receipt: { op: "undo", path: abs, ...(!deleted ? { sha256: restoredHash } : {}) },
           });
           emitVerifiedEffects();
           return {
