@@ -455,7 +455,10 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     // Keep only bounded leading/trailing context lines instead of allocating ops for the full shared prefix/suffix.
     // When display mode also needs an EOF newline change and the shared suffix is small enough that a
     // separate EOF hunk would overlap the main hunk's trailing context, keep the full suffix so they merge cleanly.
-    const keepPrefix = Math.max(ctx, 1);
+    // The EOF correction below can turn the last prefix line into an edit.
+    const prefixEndsAtEOF = !opts.patch &&
+      ((prefix === linesA.length && !splitA.trailingNewline) !== (prefix === linesB.length && !splitB.trailingNewline));
+    const keepPrefix = Math.max(ctx + Number(prefixEndsAtEOF), 1);
     skippedPrefix = Math.max(0, prefix - keepPrefix);
     const suffixStart = linesA.length - suffix;
     const mustKeepFullSuffix =

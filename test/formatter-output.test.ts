@@ -81,6 +81,10 @@ describe("strict unified diff output", () => {
         const b = `${a}\n${tail}`;
         const forward = formatUnifiedDiff(a, b, { showFormat: true });
         const reverse = formatUnifiedDiff(b, a, { showFormat: true });
+        if (prefix.length > 800) {
+          expect(forward).toContain("@@ -798,4 +798,5 @@");
+          expect(reverse).toContain("@@ -798,5 +798,4 @@");
+        }
         expect(forward).toContain(`-last\n${marker}\n+last\n+added`);
         expect(reverse).toContain(`-last\n-added${tail.endsWith("\n") ? "" : `\n${marker}`}\n+last\n${marker}`);
         expect(forward.endsWith(`+added\n${marker}`)).toBe(!tail.endsWith("\n"));
