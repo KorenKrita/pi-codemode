@@ -20,7 +20,7 @@ function isDeletedErr(err: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-async function resolveCanonicalFileKey(inputPath: string): Promise<string> {
+export async function resolveCanonicalFileKey(inputPath: string): Promise<string> {
   try {
     return await realpath(inputPath);
   } catch {

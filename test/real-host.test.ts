@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -322,10 +322,11 @@ describe("real Pi host integration (pi-codemode)", () => {
       }],
     });
     try {
+      symlinkSync(host.cwd, join(host.cwd, "alias"), "dir");
       writeFileSync(join(host.cwd, "tracked.txt"), "before");
       for (const [id, code] of [
-        ["track", 'await read("tracked.txt"); await write("tracked.txt", "after");'],
-        ["restore", 'await undo("tracked.txt");'], ["next", "return 1"], ["last", "return 2"],
+        ["track", 'await read("tracked.txt"); await write("alias/tracked.txt", "after");'],
+        ["restore", 'await undo("alias/tracked.txt");'], ["next", "return 1"], ["last", "return 2"],
       ] as const) {
         queue.push({ tool: "codemode", id, args: { code } }, { text: "done" });
         await host.session.prompt("Check tracked file");
