@@ -742,7 +742,9 @@ export class JobManager {
       ? this.snapshot(entry, "running", true, undefined, initiallyOwned)
       : this.snapshot(entry, entry.launching ? "starting" : "unknown", false, undefined, initiallyOwned);
     let cachedTail: WaitTail | undefined;
-    let legacyTail: { ownerBranchId: string; tail: string } | undefined;
+    let legacyTail: { ownerBranchId: string; adoptions: number; tail: string } | undefined;
+    const adoptionCount = () => entry.child && !entry.survived ? 0 :
+      readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), jobId)?.adoptions?.length;
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
       const exit = this.exit(entry);
@@ -774,8 +776,10 @@ export class JobManager {
             const tailBudget = deadline - performance.now();
             // Legacy output must be refreshed on every poll with budget left.
             if (tailBudget <= 0 && legacyTail) {
-              snapshot.tail = legacyTail.tail;
+              if (legacyTail.adoptions === adoptionCount()) snapshot.tail = legacyTail.tail;
             } else if (owned && branchId !== undefined && tailBudget > 0) {
+              // A surviving job may change hands and return between two status polls.
+              const adoptions = response.outputRevision === undefined ? adoptionCount() : undefined;
               const output = await this.control(
                 entry,
                 { type: "tail", branchId: response.ownerBranchId },
@@ -791,8 +795,8 @@ export class JobManager {
                     outputRevision: output.outputRevision, tail: output.tail,
                   };
                   if (entry.ownerBranchId === response.ownerBranchId && !this.exit(entry)) this.latestWaitTail = cachedTail;
-                } else if (response.outputRevision === undefined && output.outputRevision === undefined) {
-                  legacyTail = { ownerBranchId: response.ownerBranchId, tail: output.tail };
+                } else if (adoptions !== undefined && output.outputRevision === undefined) {
+                  legacyTail = { ownerBranchId: response.ownerBranchId, adoptions, tail: output.tail };
                 } else {
                   legacyTail = undefined;
                 }
