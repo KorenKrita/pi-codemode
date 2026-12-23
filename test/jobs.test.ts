@@ -203,6 +203,29 @@ posix("cross-branch callers get safe metadata and need an audited adoption for c
   }
 });
 
+posix("a stale manager cannot consume a wakeup after another manager adopts the job", async () => {
+  const { jobId } = await jobs.launch({
+    command: "while [ ! -f done ]; do sleep 0.05; done", cwd: runDir, branchId: "A", waitForMs: 0,
+    survive: true, allowUnsafeLinuxSurvive: true, killAfterMs: 3000,
+  });
+  const peer = new JobManager({ runDir });
+  await peer.adopt(jobId, "B");
+  expect(jobs.listNonTerminalOwnedJobIds("A")).not.toContain(jobId);
+  expect(jobs.getOwnerBranchId(jobId)).toBe("B");
+  await Bun.write(join(runDir, "done"), "");
+  await until(() => readReceipt<ExitReceipt>(receiptPath(jobId, "exit.json")));
+  expect(jobs.tryClaimWakeup(jobId, "delivered", "A")).toBe(false);
+  jobs.markWakeupConsumed(jobId, "suppressed", "A");
+  expect(jobs.isJobOwnedByBranch(jobId, "A")).toBe(false);
+  expect(peer.tryClaimWakeup(jobId, "hot_pending", "B")).toBe(true);
+  jobs.markWakeupConsumed(jobId, "delivered", "A");
+  expect(peer.readWakeupState(jobId)).toBe("hot_pending");
+  await peer.adopt(jobId, "C");
+  expect(jobs.isJobOwnedByBranch(jobId, "B")).toBe(false);
+  jobs.markWakeupConsumed(jobId, "delivered", "child", new Set(["C"]));
+  expect(peer.readWakeupState(jobId)).toBe("delivered");
+});
+
 posix("observation reuses an unchanged live tail across polls and waits, but not callers", async () => {
   const line = "x".repeat(1024);
   const job = await jobs.launch({

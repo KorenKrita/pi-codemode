@@ -549,6 +549,13 @@ describe("Full-project review & live-test regressions (Round 2)", () => {
       controller.enqueueJobWakeup({ jobId: "j-mine", text: "ok", sessionId: "sess-1", ownerBranchId: "leaf-1" });
       expect(sentMessages.map((m) => m.msg.details.jobId)).toEqual(["j-mine"]);
 
+      const manager = controller.getJobManager();
+      const { jobId } = await manager.launch({ command: "true", cwd: tmpDir, branchId: "leaf-1" });
+      const peer = new JobManager({ runDir: manager.runDir, receiptDir: manager.receiptDir });
+      await peer.adopt(jobId, "sibling-branch");
+      controller.enqueueJobWakeup({ jobId, text: "stale", ownerBranchId: "leaf-1" });
+      expect(sentMessages.map((m) => m.msg.details.jobId)).toEqual(["j-mine"]);
+
       // pi-codemode registers zero slash commands to keep the user's command palette clean
       expect(commands.size).toBe(0);
 

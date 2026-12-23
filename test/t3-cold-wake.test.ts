@@ -154,6 +154,78 @@ function createHarness(cwd: string, initialBranch = "branch-1", opts: { isIdle?:
 }
 
 describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion", () => {
+  test("ordinary wake intent follows a job adopted while the old controller is busy", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp("/tmp/cm-transfer-");
+    const ext = createPiCodemodeExtension({ settings: { codemode: { baseDir: dir, jobRunDir: join(dir, "run"), snapshots: "off", t3ColdWake: false } } });
+    const a = createHarness(dir, "A"), b = createHarness(dir, "B");
+    const old = ext(a.pi).controller, next = ext(b.pi).controller;
+    try {
+      next.syncSessionMeta(b.makeCtx() as any);
+      const busy = old.executeCodemodeCall("busy", `
+        const ids = [];
+        for (const wake of [true, false]) {
+          const job = await $("while [ ! -f ready ]; do sleep 0.05; done; echo transfer").timeout(4000).background({wake});
+          ids.push(job.jobId);
+        }
+        await write("ready", ids.join(","));
+        await $("while [ ! -f release ]; do sleep 0.05; done").timeout(4000).text();
+      `, undefined, a.makeCtx() as any);
+      const deadline = Date.now() + 3500;
+      while (!await Bun.file(join(dir, "ready")).exists() && Date.now() < deadline) await Bun.sleep(20);
+      const ids = (await readFile(join(dir, "ready"), "utf8")).split(",");
+      const jobs = old.getJobManager(), peer = next.getJobManager();
+      for (const id of ids) {
+        expect((await jobs.waitFor(id, 2000, undefined, "A")).outcome).toBe("finished");
+        await peer.adopt(id, "B");
+        next.handleJobAdopted(id);
+      }
+      await writeFile(join(dir, "release"), "");
+      expect((await busy).ok).toBe(true);
+      next.flushJobWakeups();
+      expect(a.sentMessages).toHaveLength(0);
+      expect(b.sentMessages.map(m => m.msg.details.jobId)).toEqual([ids[0]]);
+      expect(b.sentMessages[0]!.msg.content).toContain("transfer");
+      expect(peer.readWakeupState(ids[0]!)).toBe("delivered");
+      expect(peer.readWakeupState(ids[1]!)).toBe("suppressed");
+    } finally {
+      await Promise.all([old.shutdown(), next.shutdown()]);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 12000);
+
+  test("a staged handoff cannot take back jobs adopted by another manager before turn end", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp("/tmp/cm-staged-");
+    const h = createHarness(dir, "A");
+    const { controller } = createPiCodemodeExtension({ settings: { codemode: {
+      baseDir: dir, jobRunDir: join(dir, "run"), snapshots: "off",
+      toolAdapters: [{ tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier" }],
+    } } })(h.pi);
+    const ctx = h.makeCtx() as any;
+    controller.syncSessionMeta(ctx);
+    const jobs = controller.getJobManager();
+    const peer = new JobManager({ runDir: jobs.runDir, receiptDir: jobs.receiptDir });
+    const opts = { cwd: dir, branchId: "A", command: "sleep 8", waitForMs: 0, survive: true, allowUnsafeLinuxSurvive: true };
+    const live = await jobs.launch(opts), done = await jobs.launch(opts);
+    try {
+      controller.handleTopLevelTerminalEnd("acm_graft", "move", 1, ctx);
+      await peer.adopt(live.jobId, "B");
+      await peer.adopt(done.jobId, "B");
+      await peer.kill(done.jobId, "B");
+      const root = ctx.sessionManager.getBranch()[0];
+      const summary = { id: "anchor", type: "branch_summary", parentId: "A", fromId: "result" };
+      h.setBranch("anchor", [root, summary]);
+      ctx.sessionManager.getEntries = () => [root, { id: "result", type: "message", message: { role: "toolResult", toolCallId: "move" } }, summary];
+      await controller.handleTurnEnd(["result"], ctx);
+      expect([live, done].map(j => peer.getOwnerBranchId(j.jobId))).toEqual(["B", "B"]);
+    } finally {
+      await peer.kill(live.jobId, peer.getOwnerBranchId(live.jobId)!);
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("envelope parser requires strict verbatim match and rejects whitespace padding or injected lines", () => {
     const valid = formatColdWakeEnvelope({
       jobId: "3640d47e",

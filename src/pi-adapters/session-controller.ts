@@ -222,6 +222,7 @@ export class SessionController {
       kvEntries?: KvBranchEntry[];
       postBarrierJobIds?: string[];
       handoffJobIds?: string[];
+      handoffSource?: ReadonlySet<string>;
     }
   >();
   private pendingBarrierCheckpoints = new Map<
@@ -234,6 +235,7 @@ export class SessionController {
       kvEntries?: KvBranchEntry[];
       postBarrierJobIds?: string[];
       handoffJobIds?: string[];
+      handoffSource?: ReadonlySet<string>;
     }
   >();
   private pendingBarrierVmState: {
@@ -817,6 +819,9 @@ export class SessionController {
       !this.suppressedWakeupJobs.has(jobId) &&
       !this.jobManager.isWakeupConsumed(jobId)
     ) {
+      if (!this.jobManager.isColdWakeJob(jobId) && this.jobManager.isJobOwnedByBranch(jobId, watchedBranchId, watchedAncestors)) {
+        this.jobManager.registerOrdinaryWake(jobId);
+      }
       this.registeredWakeupJobs.set(jobId, {
         sessionId: watchedSessionId,
         ownerBranchId: watchedBranchId,
@@ -1083,6 +1088,10 @@ export class SessionController {
       }
       if (notice.ownerBranchId !== undefined && !ancestors.has(notice.ownerBranchId)) {
         deferred.push(notice);
+        continue;
+      }
+      if (!this.jobManager.isJobOwnedByBranch(notice.jobId, this.branchId, ancestors)) {
+        this.registeredWakeupJobs.delete(notice.jobId);
         continue;
       }
       if (notice.coldWake && !notice.hotClaimed) {
@@ -1382,7 +1391,8 @@ export class SessionController {
       if (exclude?.has(notice.jobId)) continue;
       if (notice.sessionId !== undefined && notice.sessionId !== this.sessionId) continue;
       if (this.suppressedWakeupJobs.has(notice.jobId) || this.jobManager.isWakeupConsumed(notice.jobId)) continue;
-      if (notice.ownerBranchId === undefined || ancestors.has(notice.ownerBranchId)) {
+      if ((notice.ownerBranchId === undefined || ancestors.has(notice.ownerBranchId)) &&
+          this.jobManager.isJobOwnedByBranch(notice.jobId, this.branchId, ancestors)) {
         ids.add(notice.jobId);
       }
     }
@@ -1390,7 +1400,7 @@ export class SessionController {
       if (exclude?.has(jobId)) continue;
       if (reg.sessionId !== this.sessionId) continue;
       if (this.suppressedWakeupJobs.has(jobId) || this.jobManager.isWakeupConsumed(jobId)) continue;
-      if (ancestors.has(reg.ownerBranchId)) {
+      if (ancestors.has(reg.ownerBranchId) && this.jobManager.isJobOwnedByBranch(jobId, this.branchId, ancestors)) {
         ids.add(jobId);
       }
     }
@@ -1444,6 +1454,8 @@ export class SessionController {
           ownerAncestors: nextAncestors,
         });
       }
+    } else if (!reg && canWatch && this.jobManager.hasOrdinaryWake(jobId)) {
+      this.watchJobForWakeup(jobId);
     } else if (
       !reg &&
       canWatch &&
@@ -1474,6 +1486,7 @@ export class SessionController {
       if (!anchorId || !liveIds.has(anchorId)) continue;
       if (isHandoff) {
         const currentOwner = this.jobManager.getOwnerBranchId(jobId);
+        if (currentOwner !== undefined && !pending.handoffSource?.has(currentOwner)) return;
         const anchorAncestors = this.collectAnchorAncestors(anchorId, liveBranch, liveIds);
         if (currentOwner !== undefined && anchorAncestors.has(currentOwner)) return;
       }
@@ -1488,13 +1501,14 @@ export class SessionController {
     anchorAncestors: ReadonlySet<string>,
     anchorIsLive: boolean,
     auditNote: string,
-    skipIfAlreadyOwned = false,
+    handoffSource?: ReadonlySet<string>,
   ): Promise<void> {
     const uniqueIds = Array.from(new Set(jobIds));
     await Promise.allSettled(
       uniqueIds.map(async (jobId) => {
         const reg = this.registeredWakeupJobs.get(jobId);
-        const currentOwner = skipIfAlreadyOwned ? this.jobManager.getOwnerBranchId(jobId) : undefined;
+        const currentOwner = handoffSource ? this.jobManager.getOwnerBranchId(jobId) : undefined;
+        if (currentOwner !== undefined && !handoffSource?.has(currentOwner)) return;
         const alreadyOwned = currentOwner !== undefined && anchorAncestors.has(currentOwner);
         const effectiveOwnerId = alreadyOwned ? currentOwner : anchorId;
         if (!alreadyOwned) {
@@ -1633,12 +1647,12 @@ export class SessionController {
           const postSet = new Set(pending.postBarrierJobIds ?? []);
           const handoffOnly = pending.handoffJobIds!.filter((id) => !postSet.has(id));
           if (handoffOnly.length > 0) {
-            await this.migrateBarrierJobs(handoffOnly, anchorId, anchorAncestors, anchorIsLive, "barrier handoff", true);
+            await this.migrateBarrierJobs(handoffOnly, anchorId, anchorAncestors, anchorIsLive, "barrier handoff", pending.handoffSource);
             migratedAnyJobs = true;
           }
         }
         if (hasPostJobs) {
-          await this.migrateBarrierJobs(pending.postBarrierJobIds!, anchorId, anchorAncestors, anchorIsLive, "post-barrier commit", false);
+          await this.migrateBarrierJobs(pending.postBarrierJobIds!, anchorId, anchorAncestors, anchorIsLive, "post-barrier commit");
           migratedAnyJobs = true;
         }
       }
@@ -2116,6 +2130,7 @@ export class SessionController {
     const prevKeepMap = this.currentActiveKeepMap;
     this.activeCodemodeCallId = toolCallId;
     this.touchActivity();
+    const sourceAncestors = this.getBranchAncestorIds();
     let result: RunCodemodeCellResult;
     let runnerStart: number | undefined;
     let barrierCrossedInCell = false;
@@ -2263,7 +2278,7 @@ export class SessionController {
     const runner = new CellRunner({
       sessionId: this.sessionId,
       branchId: this.branchId,
-      branchAncestorIds: this.getBranchAncestorIds(),
+      branchAncestorIds: sourceAncestors,
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
       onJobWatchForWakeup: (jobId, opts) => this.watchJobForWakeup(jobId, opts),
       onJobRegisteredColdWake: (jobId) => this.registerColdWakeJob(jobId),
@@ -2475,7 +2490,7 @@ export class SessionController {
         ...(postBarrierKeepEntries ? { keepEntries: postBarrierKeepEntries } : {}),
         ...(postBarrierKvEntries ? { kvEntries: postBarrierKvEntries } : {}),
         ...(postBarrierJobIds ? { postBarrierJobIds } : {}),
-        ...(handoffJobIds ? { handoffJobIds } : {}),
+        ...(handoffJobIds ? { handoffJobIds, handoffSource: sourceAncestors } : {}),
       });
     }
 
@@ -3176,7 +3191,7 @@ export class SessionController {
           ...(stagedEntry.keepEntries ? { keepEntries: stagedEntry.keepEntries } : {}),
           ...(stagedEntry.kvEntries ? { kvEntries: stagedEntry.kvEntries } : {}),
           ...(stagedEntry.postBarrierJobIds ? { postBarrierJobIds: stagedEntry.postBarrierJobIds } : {}),
-          ...(stagedEntry.handoffJobIds ? { handoffJobIds: stagedEntry.handoffJobIds } : {}),
+          ...(stagedEntry.handoffJobIds ? { handoffJobIds: stagedEntry.handoffJobIds, handoffSource: stagedEntry.handoffSource } : {}),
         });
         continue;
       }
@@ -3277,7 +3292,7 @@ export class SessionController {
       this.pendingStagedByCallId.set(toolCallId, {
         vmGeneration: this.vmGeneration,
         isBarrierCrossed: true,
-        ...(handoffJobIds.length > 0 ? { handoffJobIds } : {}),
+        ...(handoffJobIds.length > 0 ? { handoffJobIds, handoffSource: this.getBranchAncestorIds() } : {}),
       });
     }
   }

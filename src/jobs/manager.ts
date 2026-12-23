@@ -281,7 +281,12 @@ export class JobManager {
   }
 
   getOwnerBranchId(jobId: string): string | undefined {
-    return this.lookup(jobId)?.ownerBranchId;
+    // Another manager may have adopted this job since our last status check.
+    const entry = this.lookup(jobId);
+    if (!entry) return undefined;
+    return this.exit(entry)?.ownerBranchId ??
+      readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), jobId)?.ownerBranchId ??
+      entry.ownerBranchId;
   }
 
   private terminal(entry: Entry, receipt: ExitReceipt, owned = false) {
@@ -927,7 +932,7 @@ export class JobManager {
       this.adoptTerminalReceipt(entry, existingExit, newBranchId, auditNote);
       return true;
     }
-    if (entry.ownerBranchId === newBranchId) {
+    if (this.getOwnerBranchId(jobId) === newBranchId) {
       return false;
     }
     await this.adopt(jobId, newBranchId, auditNote);
@@ -956,12 +961,7 @@ export class JobManager {
     branchId: string,
     branchAncestorIds?: ReadonlySet<string>,
   ): boolean {
-    const existing = this.jobs.get(jobId);
-    const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
-    const ownerBranchId =
-      existing?.ownerBranchId ??
-      readReceipt<ExitReceipt>(join(receiptDir, "exit.json"), jobId)?.ownerBranchId ??
-      readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId)?.ownerBranchId;
+    const ownerBranchId = this.getOwnerBranchId(jobId);
     if (ownerBranchId === undefined) return true;
     return this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds);
   }
@@ -979,7 +979,7 @@ export class JobManager {
     const out: string[] = [];
     for (const [jobId, entry] of this.jobs) {
       if (this.exit(entry) !== undefined) continue;
-      if (this.isBranchOwned(entry.ownerBranchId, branchId, branchAncestorIds)) {
+      if (this.isJobOwnedByBranch(jobId, branchId, branchAncestorIds)) {
         out.push(jobId);
       }
     }
@@ -1013,15 +1013,7 @@ export class JobManager {
     const existing = this.jobs.get(jobId);
     const receiptDir = existing?.receiptDir ?? join(this.receiptDir, jobId);
     if (!existsSync(receiptDir)) return null;
-    if (branchId !== undefined) {
-      const ownerBranchId =
-        existing?.ownerBranchId ??
-        readReceipt<ExitReceipt>(join(receiptDir, "exit.json"), jobId)?.ownerBranchId ??
-        readReceipt<HandoffReceipt>(join(receiptDir, "handoff.json"), jobId)?.ownerBranchId;
-      if (ownerBranchId !== undefined && !this.isBranchOwned(ownerBranchId, branchId, branchAncestorIds)) {
-        return null;
-      }
-    }
+    if (branchId !== undefined && !this.isJobOwnedByBranch(jobId, branchId, branchAncestorIds)) return null;
     return join(receiptDir, "wakeup.done");
   }
 
@@ -1055,6 +1047,18 @@ export class JobManager {
     }
   }
 
+  // Ordinary watchers live in one controller; a peer adopting the job needs
+  // to distinguish an explicit watch from a silent job, even after exit.
+  registerOrdinaryWake(jobId: string): void {
+    const entry = this.lookup(jobId);
+    if (entry) closeSync(openSync(join(entry.receiptDir, "wake.requested"), "a", 0o600));
+  }
+
+  hasOrdinaryWake(jobId: string): boolean {
+    const entry = this.lookup(jobId);
+    return !!entry && existsSync(join(entry.receiptDir, "wake.requested"));
+  }
+
   isColdWakeJob(jobId: string): boolean {
     const existing = this.jobs.get(jobId);
     if (existing?.coldWake) return true;
@@ -1075,7 +1079,7 @@ export class JobManager {
       return;
     }
     if (this.exit(entry)) return;
-    const owner = entry.ownerBranchId;
+    const owner = this.getOwnerBranchId(jobId) ?? entry.ownerBranchId;
     if (!this.isBranchOwned(owner, branchId, branchAncestorIds)) return;
     try {
       await this.control(entry, { type: "suppress_wakeup", branchId: owner });
