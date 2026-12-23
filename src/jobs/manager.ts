@@ -418,7 +418,13 @@ export class JobManager {
     };
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(SystemRoot|ComSpec|PATH|TEMP|TMP|WINDIR)$/i.test(key)));
-    const child = spawn(process.execPath, [resolvePackageFile("./supervisor.ts", import.meta.url, "src/jobs/supervisor.ts")], {
+    const supervisor = resolvePackageFile("./supervisor.ts", import.meta.url, "src/jobs/supervisor.ts");
+    // On macOS Pi-Bolt's spawn helper can kill its direct child on T3 idle
+    // reclaim, even when detached. Let a shell wait on the real supervisor.
+    const isolate = opts.survive && process.platform === "darwin";
+    const child = spawn(isolate ? "/bin/sh" : process.execPath, isolate
+      ? ["-c", '"$@"; exit $?', "sh", process.execPath, supervisor]
+      : [supervisor], {
       detached: true, env: { ...env, BUN_BE_BUN: "1" }, stdio: ["pipe", "pipe", "pipe"],
     });
     let diagnostic = "";

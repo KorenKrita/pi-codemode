@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   createPiCodemodeExtension,
@@ -205,6 +206,49 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  const bolt = process.platform === "darwin" && Bun.which("pi-bolt");
+  test.skipIf(!bolt)("Pi-Bolt idle group reclamation preserves the exit receipt and cold notification", async () => {
+    const dir = await mkdtemp("/tmp/cm-reclaim-");
+    const { binPath, logPath } = await createMockT3Cli(dir);
+    const extension = join(dir, "probe.ts");
+    await writeFile(extension, `
+      import { JobManager } from ${JSON.stringify(join(import.meta.dir, "../src/jobs/manager.ts"))};
+      export default pi => pi.on("session_start", async () => {
+        const dir = process.cwd(), mgr = new JobManager({ runDir: dir + '/r' });
+        const opts = { cwd: dir, branchId: 'a' };
+        // Exercise Bolt's reused spawn helpers, not just its first spawn.
+        for (const command of ['pwd', 'date']) await mgr.launch({ ...opts, command });
+        const job = await mgr.launch({ ...opts, command: 'while [ ! -f finish ]; do sleep 0.05; done; exit 7',
+          waitForMs: 0, killAfterMs: 12000, survive: true,
+          coldWake: { threadId: 'mcp:test-thread-1', t3BinPath: ${JSON.stringify(binPath)}, homeDir: dir } });
+        await Bun.write('ready', job.jobId);
+      });`);
+    const host = spawn(String(bolt), ["--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "-e", extension], {
+      cwd: dir, detached: true, stdio: ["pipe", "ignore", "inherit"],
+      env: { HOME: dir, PATH: process.env.PATH, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: dir, PI_CODEMODE_ROOT: join(import.meta.dir, "..") },
+    });
+    if (!host.pid || host.pid <= 1) throw new Error("Pi-Bolt did not start in a private process group");
+    const group = -host.pid;
+    try {
+      const until = Date.now() + 6000;
+      while (!await Bun.file(join(dir, "ready")).exists() && Date.now() < until) await Bun.sleep(25);
+      const jobId = await readFile(join(dir, "ready"), "utf8");
+      process.kill(group, "SIGTERM");
+      await Bun.sleep(1000);
+      try { process.kill(group, "SIGKILL"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+      await writeFile(join(dir, "finish"), "");
+      const calls = await waitForLogLines(logPath, 3, 3500);
+      expect(JSON.parse(await readFile(join(dir, "r", "receipts", jobId, "exit.json"), "utf8"))).toMatchObject({ exitCode: 7 });
+      expect(calls).toHaveLength(3);
+      expect(calls[2]!.args.slice(0, 4)).toEqual(["thread", "send", "--no-answer", "mcp:test-thread-1"]);
+      expect(parseColdWakeEnvelope(calls[2]!.args[4]!)).toMatchObject({ jobId, status: "exited", exitCode: 7 });
+    } finally {
+      host.stdin.end();
+      if (host.exitCode === null && host.signalCode === null) host.kill("SIGKILL");
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15000);
 
   test("supervisor delivers minimal envelope via mock t3 CLI with base-dir and strips command/output", async () => {
     if (process.platform === "win32") return;
