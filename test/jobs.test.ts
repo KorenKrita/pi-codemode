@@ -292,6 +292,29 @@ posix("observation reuses an unchanged live tail across polls and waits, but not
   }
 });
 
+posix("a late legacy status preserves only this wait's authorized tail", async () => {
+  const job = await jobs.launch({ command: "echo second; sleep 30", cwd: runDir, branchId: "A", waitForMs: 0 });
+  const control = jobs["control"].bind(jobs);
+  try {
+    await until(() => job.tail().then(tail => tail === "second\n" ? true : undefined));
+    let polls = 0, transfers = 0;
+    jobs["control"] = async (...args) => {
+      const response = await control(...args);
+      if (response.type === "status" && ++polls >= 2) await Bun.sleep(args[2]! + 5);
+      if (response.type === "tail") transfers++;
+      return { ...response, outputRevision: undefined };
+    };
+    const wait = () => jobs.waitFor(job.jobId, 250, undefined, "descendant", new Set(["A"]));
+    expect(await wait()).toMatchObject({ outcome: "pending", tail: "second\n" });
+    expect(polls).toBe(2);
+    expect(await wait()).not.toHaveProperty("tail");
+    expect(transfers).toBe(1);
+  } finally {
+    jobs["control"] = control;
+    await job.kill();
+  }
+});
+
 posix("an in-progress wait drops its cached tail when another branch adopts the job", async () => {
   const job = await jobs.launch({ command: "printf 'before\\n'; sleep 30", cwd: runDir, branchId: "A", waitForMs: 0 });
   await until(() => job.tail().then(tail => tail || undefined));

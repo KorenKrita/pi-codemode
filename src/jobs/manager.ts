@@ -742,6 +742,7 @@ export class JobManager {
       ? this.snapshot(entry, "running", true, undefined, initiallyOwned)
       : this.snapshot(entry, entry.launching ? "starting" : "unknown", false, undefined, initiallyOwned);
     let cachedTail: WaitTail | undefined;
+    let legacyTail: { ownerBranchId: string; tail: string } | undefined;
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
       const exit = this.exit(entry);
@@ -762,13 +763,19 @@ export class JobManager {
           // Only reuse output after this poll has independently confirmed ownership and revision.
           const matches = (tail?: WaitTail) => tail?.entry === entry && tail.branchId === branchId &&
             tail.ownerBranchId === response.ownerBranchId && tail.outputRevision === response.outputRevision;
+          if (!owned || response.outputRevision !== undefined || legacyTail?.ownerBranchId !== response.ownerBranchId) {
+            legacyTail = undefined;
+          }
           if (!owned) cachedTail = undefined;
           else if (!matches(cachedTail)) cachedTail = matches(this.latestWaitTail) ? this.latestWaitTail : undefined;
           if (cachedTail) {
             snapshot.tail = cachedTail.tail;
           } else {
             const tailBudget = deadline - performance.now();
-            if (owned && branchId !== undefined && tailBudget > 0) {
+            // Legacy output must be refreshed on every poll with budget left.
+            if (tailBudget <= 0 && legacyTail) {
+              snapshot.tail = legacyTail.tail;
+            } else if (owned && branchId !== undefined && tailBudget > 0) {
               const output = await this.control(
                 entry,
                 { type: "tail", branchId: response.ownerBranchId },
@@ -784,6 +791,10 @@ export class JobManager {
                     outputRevision: output.outputRevision, tail: output.tail,
                   };
                   if (entry.ownerBranchId === response.ownerBranchId && !this.exit(entry)) this.latestWaitTail = cachedTail;
+                } else if (response.outputRevision === undefined && output.outputRevision === undefined) {
+                  legacyTail = { ownerBranchId: response.ownerBranchId, tail: output.tail };
+                } else {
+                  legacyTail = undefined;
                 }
               }
             }
@@ -795,6 +806,7 @@ export class JobManager {
         if (this.exit(entry)) continue;
         snapshot = this.snapshot(entry, "unknown", false);
         cachedTail = undefined;
+        legacyTail = undefined;
         this.forgetWaitTail(entry);
       }
       const left = deadline - performance.now();
