@@ -194,6 +194,46 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
     }
   }, 12000);
 
+  test("a returning owner gets the full ordinary wake once after finishing under another manager", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp("/tmp/cm-return-");
+    const ext = createPiCodemodeExtension({ settings: { codemode: { baseDir: dir, jobRunDir: join(dir, "run"), snapshots: "off", t3ColdWake: false } } });
+    const a = createHarness(dir, "A"), b = createHarness(dir, "B");
+    const old = ext(a.pi).controller, next = ext(b.pi).controller;
+    try {
+      next.syncSessionMeta(b.makeCtx() as any);
+      const busy = old.executeCodemodeCall("busy", `
+        const job = await $("while [ ! -f go ]; do sleep 0.05; done; echo back-$((7*6)); exit 7").timeout(4000).survive().background({wake:true});
+        await write("ready", job.jobId);
+        await $("while [ ! -f release ]; do sleep 0.05; done").timeout(4000).text();
+        await job.adopt();
+      `, undefined, a.makeCtx() as any);
+      const deadline = Date.now() + 3500;
+      while (!await Bun.file(join(dir, "ready")).exists() && Date.now() < deadline) await Bun.sleep(20);
+      const id = await readFile(join(dir, "ready"), "utf8");
+      const peer = next.getJobManager();
+      while (!peer.getOwnerBranchId(id) && Date.now() < deadline) await Bun.sleep(20);
+      await peer.adopt(id, "B");
+      await writeFile(join(dir, "go"), "");
+      expect((await peer.waitFor(id, 2000, undefined, "B")).receipt?.exitCode).toBe(7);
+      while (old["watchedWakeupJobs"].has(id) && Date.now() < deadline) await Bun.sleep(20);
+      expect(old["watchedWakeupJobs"].has(id)).toBe(false);
+      expect(peer.readWakeupState(id)).toBe("absent");
+      await writeFile(join(dir, "release"), "");
+      expect((await busy).ok).toBe(true);
+      old.flushJobWakeups();
+      next.flushJobWakeups();
+      expect(a.sentMessages).toHaveLength(1);
+      expect(a.sentMessages[0]!.msg.content).toContain("back-42");
+      expect(a.sentMessages[0]!.msg.content).toContain("exit_code=7");
+      expect(b.sentMessages).toHaveLength(0);
+      expect(peer.readWakeupState(id)).toBe("delivered");
+    } finally {
+      await Promise.all([old.shutdown(), next.shutdown()]);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 12000);
+
   test("a staged handoff cannot take back jobs adopted by another manager before turn end", async () => {
     if (process.platform === "win32") return;
     const dir = await mkdtemp("/tmp/cm-staged-");

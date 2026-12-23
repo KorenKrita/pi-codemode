@@ -857,7 +857,10 @@ export class SessionController {
           );
           if (combined.signal.aborted || this.disposed) return;
           if (res.outcome === "finished") {
-            const exitCode = res.receipt?.exitCode;
+            // A foreign completion is metadata only. Leave the registration available
+            // for adoption to restart the watch with the new owner's permissions.
+            if (!res.receipt) return;
+            const exitCode = res.receipt.exitCode;
             const rawCmd = !isQuiet && typeof res.receipt?.commandSummary === "string"
               ? res.receipt.commandSummary.replace(/\s+/g, " ").trim()
               : "";
