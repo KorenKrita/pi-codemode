@@ -370,6 +370,32 @@ describe("Guarded VM idle hibernation", () => {
     }
   });
 
+  test("a job finished under another manager does not block idle hibernation", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTmp("cm-hib-transferred-");
+    const messages: unknown[] = [];
+    const h = makeHarness(dir, { onSendMessage: m => messages.push(m) });
+    const peer = makeHarness(dir, { vmIdleHibernateMs: 0 });
+    try {
+      peer.ctrl.syncSessionMeta(peer.ctx);
+      const { res } = await h.runCommittedCell("transfer",
+        'return (await $("while [ ! -f go ]; do sleep .04; done; echo done").timeout(4000).survive().background({ wake: true })).jobId;');
+      expect(res.ok, res.text).toBe(true);
+      const id = res.cellExec!.value as string;
+      const jobs = peer.ctrl.getJobManager();
+      await jobs.adopt(id, "B");
+      writeFileSync(join(dir, "go"), "");
+      expect((await jobs.waitFor(id, 2000, undefined, "B")).receipt?.exitCode).toBe(0);
+      expect(await waitFor(() => !h.ctrl["watchedWakeupJobs"].has(id))).toBe(true);
+      await h.ctrl.handleAgentSettled(h.ctx);
+      expect(await waitFor(() => h.ctrl["vmHibernated"], 1500)).toBe(true);
+      expect(messages).toHaveLength(0);
+      expect(jobs.readWakeupState(id)).toBe("absent");
+    } finally {
+      await Promise.all([h.ctrl.shutdown(), peer.ctrl.shutdown()]);
+    }
+  });
+
   test("blocks hibernation when a sibling branch has an unconsumed completion notice (INC2)", async () => {
     const dir = makeTmp("cm-hib-inc2-");
     const delivered: unknown[] = [];

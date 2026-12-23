@@ -458,6 +458,8 @@ export class SessionController {
     }
     for (const [jobId, reg] of this.registeredWakeupJobs) {
       if (reg.sessionId !== this.sessionId) continue;
+      if (!this.jobManager.isJobOwnedByBranch(jobId, reg.ownerBranchId, reg.ownerAncestors) &&
+          !this.jobManager.isJobOwnedByBranch(jobId, this.branchId, this.getBranchAncestorIds())) continue;
       if (!this.suppressedWakeupJobs.has(jobId) && !this.jobManager.isWakeupConsumed(jobId)) {
         return true;
       }
