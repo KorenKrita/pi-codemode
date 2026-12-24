@@ -132,6 +132,7 @@ interface Entry extends JobMetadata {
   launchSettled?: Promise<void>;
   launching?: boolean;
   survived?: boolean;
+  localAdoptions?: number;
   coldWake?: boolean;
 }
 
@@ -743,7 +744,7 @@ export class JobManager {
       : this.snapshot(entry, entry.launching ? "starting" : "unknown", false, undefined, initiallyOwned);
     let cachedTail: WaitTail | undefined;
     let legacyTail: { ownerBranchId: string; adoptions: number; tail: string } | undefined;
-    const adoptionCount = () => entry.child && !entry.survived ? 0 :
+    const adoptionCount = () => entry.child && !entry.survived ? entry.localAdoptions ?? 0 :
       readReceipt<HandoffReceipt>(join(entry.receiptDir, "handoff.json"), jobId)?.adoptions?.length;
     for (;;) {
       if (signal?.aborted) return { outcome: "cancelled", ...snapshot };
@@ -906,6 +907,7 @@ export class JobManager {
     try {
       const response = await this.control(entry, { type: "adopt", newBranchId, auditNote });
       if (response.type !== "adopt") throw new Error("Unexpected adoption response");
+      if (entry.child && !entry.survived) entry.localAdoptions = (entry.localAdoptions ?? 0) + 1;
       this.forgetWaitTail(entry);
       entry.ownerBranchId = newBranchId;
       return response.adoption;
