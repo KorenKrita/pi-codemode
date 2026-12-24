@@ -3671,7 +3671,7 @@ export class SessionController {
         (this.coldWakeJobs.has(id) || this.jobManager.isColdWakeJob(id)) &&
         !this.watchedWakeupJobs.has(id) &&
         !this.suppressedWakeupJobs.has(id) &&
-        this.jobManager.readWakeupState(id) === "absent",
+        ["absent", "hot_pending"].includes(this.jobManager.readWakeupState(id)),
     );
     if (candidates.length === 0) return;
     const ancestors = this.getBranchAncestorIds();
@@ -3684,9 +3684,12 @@ export class SessionController {
     if (this.disposed || this.shutdownAbort.signal.aborted || this.sessionId !== expectedSessionId) return;
     const currentAncestors = this.getBranchAncestorIds();
     for (const { id, snap } of snaps) {
-      if (!snap || (snap.status !== "running" && snap.status !== "starting")) continue;
-      if (this.watchedWakeupJobs.has(id) || this.suppressedWakeupJobs.has(id)) continue;
-      if (this.jobManager.readWakeupState(id) !== "absent") continue;
+      if (!snap || this.watchedWakeupJobs.has(id) || this.suppressedWakeupJobs.has(id)) continue;
+      // A terminal hot_pending claim already excluded supervisor delivery, but its in-memory notice may be lost.
+      const state = this.jobManager.readWakeupState(id);
+      const live = snap.status === "running" || snap.status === "starting";
+      const terminal = snap.status === "exited" || snap.status === "killed";
+      if (!(state === "absent" && live) && !(state === "hot_pending" && terminal)) continue;
       const ownerBranchId = this.jobManager.getOwnerBranchId(id);
       if (ownerBranchId === undefined || !currentAncestors.has(ownerBranchId)) continue;
       this.registerColdWakeJob(id);

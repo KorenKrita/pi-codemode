@@ -1404,6 +1404,78 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
     }
   }, 20000);
 
+  test("resume delivers adopted terminal hot_pending jobs once to the final owner, respecting quiet", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-resume-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const resume = async (branch: string) => {
+        const harness = createHarness(dir, branch, { isIdle: () => true });
+        const { controller } = createPiCodemodeExtension({
+          settings: { codemode: {
+            baseDir: join(dir, ".cm"), jobRunDir: join(dir, "r"), snapshots: "off",
+            t3ColdWake: true, t3BinPath: binPath,
+          } },
+          env: {
+            PATH: process.env.PATH, HOME: dir, T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+            T3CODE_THREAD_ID: "mcp:test-thread-1",
+          },
+        })(harness.pi);
+        for (const fn of harness.handlers.get("session_start") ?? []) {
+          await fn({ reason: "resume" }, harness.makeCtx());
+        }
+        return { controller, messages: harness.sentMessages };
+      };
+
+      const initial = await resume("A");
+      const mgr = initial.controller.getJobManager();
+      const ids: string[] = [];
+      try {
+        for (const quiet of [false, true]) {
+          const job = await mgr.launch({
+            command: quiet ? "echo SECRET_QUIET_PAYLOAD; exit 3" : "echo done-$((6*7)); exit 7",
+            cwd: dir, branchId: "A", killAfterMs: 4000, waitForMs: 0, survive: true, quiet,
+            coldWake: { threadId: "mcp:test-thread-1", t3BinPath: binPath, homeDir: dir, hotWakeGraceMs: 3000 },
+          });
+          expect((await job.waitFor(4000)).outcome).toBe("finished");
+          expect(mgr.tryAcquireHotPendingWakeup(job.jobId, "A")).toBe(true);
+          await mgr.adopt(job.jobId, "B");
+          ids.push(job.jobId);
+        }
+      } finally {
+        // Stop at the durable adoption boundary, before the adopter's in-memory watcher can flush.
+        await initial.controller.shutdown();
+      }
+      expect(initial.messages).toHaveLength(0);
+      const former = await resume("A");
+      await former.controller.shutdown();
+      expect(former.messages).toHaveLength(0);
+      expect(ids.map((id) => mgr.readWakeupState(id))).toEqual(["hot_pending", "hot_pending"]);
+
+      const owner = await resume("B");
+      try {
+        const deadline = Date.now() + 2000;
+        while (owner.messages.length < 2 && Date.now() < deadline) await Bun.sleep(15);
+        expect(owner.messages).toHaveLength(2);
+        const [normal, quiet] = ids.map((id) => owner.messages.find(({ msg }) => msg.details.jobId === id)!.msg.content);
+        expect(normal).toContain("done-42");
+        expect(normal).toContain("exit_code=7");
+        expect(quiet).toContain("exit_code=3");
+        expect(quiet).toContain("(quiet)");
+        expect(quiet).not.toContain("SECRET_QUIET_PAYLOAD");
+        expect(ids.map((id) => mgr.readWakeupState(id))).toEqual(["delivered", "delivered"]);
+      } finally {
+        await owner.controller.shutdown();
+      }
+      const replay = await resume("B");
+      await replay.controller.shutdown();
+      expect(replay.messages).toHaveLength(0);
+      expect(await waitForLogLines(logPath, 1, 100)).toHaveLength(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
   test("A1 regression: job(id).adopt() does not trigger an implicit status query that suppresses hot_pending while adopter stays in-cell", async () => {
     if (process.platform === "win32") return;
     const dir = await mkdtemp(join("/tmp", "cm-cw-a1-"));
