@@ -3103,8 +3103,12 @@ export const PRELUDE_SOURCE = `
       if (!jid) {
         throw invalidOptionError("job", "job(id) requires a non-empty jobId string. Call jobs() to list jobs.");
       }
-      const p = callHost("job", [jid]).then(attachLookupJobMethods);
-      return Object.assign(p, {
+      let started = null;
+      const start = () => (started ??= callHost("job", [jid]).then(attachLookupJobMethods));
+      return {
+        then(onFulfilled, onRejected) { return start().then(onFulfilled, onRejected); },
+        catch(onRejected) { return start().catch(onRejected); },
+        finally(onFinally) { return start().finally(onFinally); },
         waitFor: async (ms) => {
           validateJobWaitFor(ms);
           return attachLookupJobMethods(await callHost("job_wait_for", ms === undefined ? [jid] : [jid, Math.trunc(ms)]));
@@ -3113,7 +3117,7 @@ export const PRELUDE_SOURCE = `
         kill: () => callHost("job_kill", [jid]),
         status: () => callHost("job_status", [jid]).then(attachLookupJobMethods),
         adopt: (reason) => callHost("job_adopt", [jid, reason]),
-      });
+      };
     },
     undo: undoFn,
     trash: trashFn,

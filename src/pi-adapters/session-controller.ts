@@ -886,7 +886,8 @@ export class SessionController {
                 this.registeredWakeupJobs.delete(jobId);
                 return;
               }
-              if (!this.isAgentBusy()) {
+              const hotPending = watchedJobManager.readWakeupState(jobId) === "hot_pending";
+              if (!hotPending && !this.isAgentBusy()) {
                 // Idle Pi yields to supervisor T3 cold-wake so T3 initiates a fresh turn cleanly.
                 this.registeredWakeupJobs.delete(jobId);
                 return;
@@ -897,7 +898,7 @@ export class SessionController {
                 return;
               }
               if (this.activeCodemodeCallId !== null) {
-                if (!watchedJobManager.tryClaimWakeup(jobId, "hot_pending", this.branchId, currentAncestors)) {
+                if (!watchedJobManager.tryAcquireHotPendingWakeup(jobId, this.branchId, currentAncestors)) {
                   this.registeredWakeupJobs.delete(jobId);
                   return;
                 }
@@ -917,6 +918,7 @@ export class SessionController {
                 sessionId: watchedSessionId,
                 ownerBranchId: watchedBranchId,
                 coldWake: true,
+                ...(hotPending ? { hotClaimed: true } : {}),
               });
               return;
             }
@@ -1099,14 +1101,9 @@ export class SessionController {
         this.registeredWakeupJobs.delete(notice.jobId);
         continue;
       }
-      if (notice.coldWake && !notice.hotClaimed) {
-        if (!this.isAgentBusy()) {
-          // Became idle before claiming: yield to supervisor cold-wake.
-          this.registeredWakeupJobs.delete(notice.jobId);
-          continue;
-        }
-        if (!this.jobManager.tryClaimWakeup(notice.jobId, "delivered", this.branchId, ancestors)) {
-          // Supervisor (cold_dispatched) or cancel (suppressed) already won the atomic claim.
+      if (notice.coldWake) {
+        if (!this.jobManager.tryDeliverHotWakeup(notice.jobId, this.branchId, ancestors, this.isAgentBusy())) {
+          // Idle before claiming, supervisor/cancel won the claim, or ownership changed.
           this.registeredWakeupJobs.delete(notice.jobId);
           continue;
         }
@@ -1464,10 +1461,11 @@ export class SessionController {
     } else if (
       !reg &&
       canWatch &&
-      this.isT3ColdWakeEligible() &&
       this.jobManager.isColdWakeJob(jobId) &&
-      this.jobManager.readWakeupState(jobId) === "absent" &&
-      !this.jobManager.hasTerminalReceipt(jobId)
+      (this.jobManager.readWakeupState(jobId) === "hot_pending" ||
+        (this.isT3ColdWakeEligible() &&
+          this.jobManager.readWakeupState(jobId) === "absent" &&
+          !this.jobManager.hasTerminalReceipt(jobId)))
     ) {
       this.registerColdWakeJob(jobId);
       this.watchJobForWakeup(jobId, {

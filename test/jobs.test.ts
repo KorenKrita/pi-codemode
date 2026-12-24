@@ -219,11 +219,17 @@ posix("a stale manager cannot consume a wakeup after another manager adopts the 
   expect(jobs.isJobOwnedByBranch(jobId, "A")).toBe(false);
   expect(peer.tryClaimWakeup(jobId, "hot_pending", "B")).toBe(true);
   jobs.markWakeupConsumed(jobId, "delivered", "A");
+  expect(jobs.tryAcquireHotPendingWakeup(jobId, "A")).toBe(false);
+  expect(jobs.tryDeliverHotWakeup(jobId, "A")).toBe(false);
   expect(peer.readWakeupState(jobId)).toBe("hot_pending");
   await peer.adopt(jobId, "C");
   expect(jobs.isJobOwnedByBranch(jobId, "B")).toBe(false);
-  jobs.markWakeupConsumed(jobId, "delivered", "child", new Set(["C"]));
+  expect(peer.tryAcquireHotPendingWakeup(jobId, "B")).toBe(false);
+  expect(peer.tryDeliverHotWakeup(jobId, "B")).toBe(false);
+  expect(jobs.tryAcquireHotPendingWakeup(jobId, "child", new Set(["C"]))).toBe(true);
+  expect(jobs.tryDeliverHotWakeup(jobId, "child", new Set(["C"]), false)).toBe(true);
   expect(peer.readWakeupState(jobId)).toBe("delivered");
+  expect(jobs.tryDeliverHotWakeup(jobId, "child", new Set(["C"]), true)).toBe(false);
 });
 
 posix("observation reuses an unchanged live tail across polls and waits, but not callers", async () => {

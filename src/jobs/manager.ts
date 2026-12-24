@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -1044,6 +1044,49 @@ export class JobManager {
     const markerPath = this.resolveWakeupMarkerIfOwned(jobId, branchId, branchAncestorIds);
     if (!markerPath) return false;
     return tryClaimWakeupMarker(markerPath, reason);
+  }
+
+  tryAcquireHotPendingWakeup(
+    jobId: string,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+  ): boolean {
+    const markerPath = this.resolveWakeupMarkerIfOwned(jobId, branchId, branchAncestorIds);
+    if (!markerPath) return false;
+    return tryClaimWakeupMarker(markerPath, "hot_pending") || readWakeupMarkerReason(markerPath) === "hot_pending";
+  }
+
+  tryDeliverHotWakeup(
+    jobId: string,
+    branchId?: string,
+    branchAncestorIds?: ReadonlySet<string>,
+    allowAbsent = true,
+  ): boolean {
+    const markerPath = this.resolveWakeupMarkerIfOwned(jobId, branchId, branchAncestorIds);
+    if (!markerPath) return false;
+    if (allowAbsent && tryClaimWakeupMarker(markerPath, "delivered")) return true;
+    if (readWakeupMarkerReason(markerPath) !== "hot_pending") return false;
+    const claimPath = `${markerPath}.deliver`;
+    const deadline = performance.now() + 5;
+    while (!tryClaimWakeupMarker(claimPath, "delivered")) {
+      if (readWakeupMarkerReason(markerPath) !== "hot_pending" || performance.now() >= deadline) {
+        return false;
+      }
+    }
+    if (
+      (branchId !== undefined && !this.isJobOwnedByBranch(jobId, branchId, branchAncestorIds)) ||
+      readWakeupMarkerReason(markerPath) !== "hot_pending"
+    ) {
+      try { unlinkSync(claimPath); } catch {}
+      return false;
+    }
+    try {
+      writeWakeupMarkerAtomic(markerPath, "delivered");
+      return true;
+    } catch {
+      try { unlinkSync(claimPath); } catch {}
+      return false;
+    }
   }
 
   markWakeupConsumed(

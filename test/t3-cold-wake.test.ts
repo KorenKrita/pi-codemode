@@ -1161,4 +1161,497 @@ describe("T3 cold-wake protocol, supervisor delivery, and input-hook conversion"
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("cold-wake hot_pending transfers to the final adopted owner once (returning owner and fresh quiet peer) without cold-wake duplication", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-hot-move-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, "r"),
+          snapshots: "off" as const,
+          t3KeepAliveMs: 80,
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const makeSide = async (branch: string) => {
+        const harness = createHarness(dir, branch, { isIdle: () => false });
+        const { controller } = ext(harness.pi) as { controller: any };
+        const ctx = harness.makeCtx();
+        for (const ev of ["session_start", "agent_start"]) {
+          for (const fn of harness.handlers.get(ev) ?? []) await fn({ reason: "new", type: ev }, ctx);
+        }
+        return {
+          harness,
+          controller,
+          call: async (code: string) => {
+            const res = await controller.executeCodemodeCall(crypto.randomUUID(), code, undefined, ctx);
+            if (!res.ok) throw new Error(JSON.stringify(res).slice(0, 700));
+            return res;
+          },
+        };
+      };
+      const waitUntil = async (pred: () => boolean, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred() && Date.now() < deadline) await Bun.sleep(15);
+      };
+
+      const a = await makeSide("A");
+      const b = await makeSide("B");
+      const c = await makeSide("C");
+      try {
+        // 1) A launches -> B adopts -> B claims hot_pending mid-cell -> A adopts before B flushes.
+        await a.call(`const j = await $("while [ ! -f go1 ]; do sleep 0.02; done; echo done-$((6*7)); exit 7").timeout(4000).survive().background({ wake: true }); await write("id1", j.jobId);`);
+        const id1 = (await readFile(join(dir, "id1"), "utf8")).trim();
+        const mgrA = a.controller.getJobManager();
+        const mgrB = b.controller.getJobManager();
+        expect(mgrA.isColdWakeJob(id1)).toBe(true);
+        await waitUntil(() => Boolean(mgrB.getOwnerBranchId(id1)));
+        await b.call(`await job("${id1}").adopt();`);
+
+        const busyB1 = b.call(`await write("go1", ""); await $("while [ ! -f rel1 ]; do sleep 0.02; done").timeout(4000).text();`);
+        await waitUntil(() => mgrA.readWakeupState(id1) === "hot_pending");
+        expect(mgrA.readWakeupState(id1)).toBe("hot_pending");
+        expect(a.harness.sentMessages).toHaveLength(0);
+        expect(b.harness.sentMessages).toHaveLength(0);
+
+        // A takes ownership before B exits its cell.
+        await a.call(`await job("${id1}").adopt();`);
+        await writeFile(join(dir, "rel1"), "");
+        await busyB1;
+        await waitUntil(() => a.harness.sentMessages.length === 1);
+        for (const side of [a, b, c]) side.controller.flushJobWakeups();
+
+        expect(mgrA.readWakeupState(id1)).toBe("delivered");
+        expect(mgrA.getOwnerBranchId(id1)).toBe("A");
+        expect(a.harness.sentMessages).toHaveLength(1);
+        expect(a.harness.sentMessages[0]!.msg.details.jobId).toBe(id1);
+        expect(a.harness.sentMessages[0]!.msg.content).toContain("done-42");
+        expect(a.harness.sentMessages[0]!.msg.content).toContain("exit_code=7");
+        expect(a.harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(b.harness.sentMessages).toHaveLength(0);
+
+        // 2) B launches a quiet cold-wake job -> B claims hot_pending mid-cell -> fresh peer C (!reg) adopts.
+        const quietHandle = await mgrB.launch({
+          command: "while [ ! -f go2 ]; do sleep 0.02; done; echo SECRET_QUIET_PAYLOAD; exit 3",
+          cwd: dir,
+          branchId: "B",
+          killAfterMs: 4000,
+          waitForMs: 0,
+          survive: true,
+          quiet: true,
+          coldWake: { threadId: "mcp:test-thread-1", t3BinPath: binPath, homeDir: dir },
+        });
+        const id2 = quietHandle.jobId;
+        b.controller.registerColdWakeJob(id2);
+        b.controller.watchJobForWakeup(id2, { quiet: true });
+        const mgrC = c.controller.getJobManager();
+        expect(mgrB.isColdWakeJob(id2)).toBe(true);
+        await waitUntil(() => Boolean(mgrC.getOwnerBranchId(id2)));
+
+        const busyB2 = b.call(`await write("go2", ""); await $("while [ ! -f rel2 ]; do sleep 0.02; done").timeout(4000).text();`);
+        await waitUntil(() => mgrB.readWakeupState(id2) === "hot_pending");
+        expect(mgrB.readWakeupState(id2)).toBe("hot_pending");
+
+        await c.call(`await job("${id2}").adopt();`);
+        await writeFile(join(dir, "rel2"), "");
+        await busyB2;
+        await waitUntil(() => c.harness.sentMessages.length === 1);
+        for (const side of [a, b, c]) side.controller.flushJobWakeups();
+
+        expect(mgrC.readWakeupState(id2)).toBe("delivered");
+        expect(mgrC.getOwnerBranchId(id2)).toBe("C");
+        expect(c.harness.sentMessages).toHaveLength(1);
+        expect(c.harness.sentMessages[0]!.msg.details.jobId).toBe(id2);
+        expect(c.harness.sentMessages[0]!.msg.content).toContain("exit_code=3");
+        expect(c.harness.sentMessages[0]!.msg.content).toContain("(quiet)");
+        expect(c.harness.sentMessages[0]!.msg.content).not.toContain("SECRET_QUIET_PAYLOAD");
+        expect(c.harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(b.harness.sentMessages).toHaveLength(0);
+
+        // Zero supervisor cold-wake CLI invocations for both hot_pending jobs.
+        await Bun.sleep(350);
+        const cliCalls = await waitForLogLines(logPath, 1, 100);
+        expect(cliCalls).toHaveLength(0);
+      } finally {
+        await Promise.all([a.controller.shutdown(), b.controller.shutdown(), c.controller.shutdown()]);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("adopted cold-wake jobs still respect cold_dispatched mutex, mid-cell suppression, and silent wake:false", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-hot-guard-"));
+    try {
+      const { binPath } = await createMockT3Cli(dir);
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, "r"),
+          snapshots: "off" as const,
+          t3KeepAliveMs: 80,
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const makeSide = async (branch: string) => {
+        const harness = createHarness(dir, branch, { isIdle: () => false });
+        const { controller } = ext(harness.pi) as { controller: any };
+        const ctx = harness.makeCtx();
+        for (const ev of ["session_start", "agent_start"]) {
+          for (const fn of harness.handlers.get(ev) ?? []) await fn({ reason: "new", type: ev }, ctx);
+        }
+        return {
+          harness,
+          controller,
+          call: async (code: string) => {
+            const res = await controller.executeCodemodeCall(crypto.randomUUID(), code, undefined, ctx);
+            if (!res.ok) throw new Error(JSON.stringify(res).slice(0, 700));
+            return res;
+          },
+        };
+      };
+      const waitUntil = async (pred: () => boolean, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred() && Date.now() < deadline) await Bun.sleep(15);
+      };
+
+      const a = await makeSide("A");
+      const b = await makeSide("B");
+      try {
+        const mgrA = a.controller.getJobManager();
+        const mgrB = b.controller.getJobManager();
+
+        // 1) cold_dispatched already won -> A adopts -> zero hot steer, RPC envelope delivers once on A.
+        await a.call(`const j = await $("while [ ! -f go_cold ]; do sleep 0.02; done; echo COLD_ONLY").timeout(4000).survive().background({ wake: true }); await write("id_cold", j.jobId);`);
+        const idCold = (await readFile(join(dir, "id_cold"), "utf8")).trim();
+        await waitUntil(() => Boolean(mgrB.getOwnerBranchId(idCold)));
+        await b.call(`await job("${idCold}").adopt();`);
+        expect(tryClaimWakeupMarker(join(mgrA.receiptDir, idCold, "wakeup.done"), "cold_dispatched")).toBe(true);
+        await writeFile(join(dir, "go_cold"), "");
+        await waitUntil(() => mgrA.hasTerminalReceipt(idCold));
+        await a.call(`await job("${idCold}").adopt();`);
+        await Bun.sleep(120);
+        for (const side of [a, b]) side.controller.flushJobWakeups();
+        expect(a.harness.sentMessages).toHaveLength(0);
+        expect(b.harness.sentMessages).toHaveLength(0);
+        expect(mgrA.readWakeupState(idCold)).toBe("cold_dispatched");
+
+        const inputHandlerA = (a.harness.handlers.get("input") ?? [])[0]!;
+        const envText = formatColdWakeEnvelope({ jobId: idCold, exitCode: 0, signal: null, killedBy: null, elapsedMs: 50 });
+        expect(await inputHandlerA({ text: envText, source: "rpc" }, a.harness.makeCtx())).toEqual({ action: "handled" });
+        expect(a.harness.sentMessages).toHaveLength(1);
+        expect(a.harness.sentMessages[0]!.msg.content).toContain("COLD_ONLY");
+        expect(mgrA.readWakeupState(idCold)).toBe("delivered");
+
+        // 2) B claims hot_pending then observes via waitFor (suppressed) -> A adopts -> zero messages.
+        await a.call(`const j = await $("while [ ! -f go_sup ]; do sleep 0.02; done; echo SUPPRESSED_OUT").timeout(4000).survive().background({ wake: true }); await write("id_sup", j.jobId);`);
+        const idSup = (await readFile(join(dir, "id_sup"), "utf8")).trim();
+        await waitUntil(() => Boolean(mgrB.getOwnerBranchId(idSup)));
+        await b.call(`await job("${idSup}").adopt();`);
+        const busySup = b.call(`await write("go_sup", ""); await $("while [ ! -f wait_sup ]; do sleep 0.02; done").timeout(4000).text(); await job("${idSup}").waitFor(1000);`);
+        await waitUntil(() => mgrA.readWakeupState(idSup) === "hot_pending");
+        await writeFile(join(dir, "wait_sup"), "");
+        await busySup;
+        expect(mgrA.readWakeupState(idSup)).toBe("suppressed");
+        await a.call(`await job("${idSup}").adopt();`);
+        await Bun.sleep(100);
+        for (const side of [a, b]) side.controller.flushJobWakeups();
+        expect(a.harness.sentMessages).toHaveLength(1); // still only idCold
+        expect(b.harness.sentMessages).toHaveLength(0);
+
+        // 3) Silent background({ wake: false }) -> B adopts -> A adopts -> zero messages.
+        await a.call(`const j = await $("while [ ! -f go_sil ]; do sleep 0.02; done; echo SILENT_OUT").timeout(4000).survive().background({ wake: false }); await write("id_sil", j.jobId);`);
+        const idSil = (await readFile(join(dir, "id_sil"), "utf8")).trim();
+        await waitUntil(() => Boolean(mgrB.getOwnerBranchId(idSil)));
+        await b.call(`await job("${idSil}").adopt();`);
+        await writeFile(join(dir, "go_sil"), "");
+        await waitUntil(() => mgrA.hasTerminalReceipt(idSil));
+        await a.call(`await job("${idSil}").adopt();`);
+        await Bun.sleep(100);
+        for (const side of [a, b]) side.controller.flushJobWakeups();
+        expect(a.harness.sentMessages).toHaveLength(1); // still only idCold
+        expect(b.harness.sentMessages).toHaveLength(0);
+        expect(mgrA.readWakeupState(idSil)).toBe("suppressed");
+      } finally {
+        await Promise.all([a.controller.shutdown(), b.controller.shutdown()]);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("A1 regression: job(id).adopt() does not trigger an implicit status query that suppresses hot_pending while adopter stays in-cell", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-a1-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, "r"),
+          snapshots: "off" as const,
+          t3KeepAliveMs: 60000,
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const makeSide = async (branch: string) => {
+        const harness = createHarness(dir, branch, { isIdle: () => false });
+        const { controller } = ext(harness.pi) as { controller: any };
+        const ctx = harness.makeCtx();
+        for (const ev of ["session_start", "agent_start"]) {
+          for (const fn of harness.handlers.get(ev) ?? []) await fn({ reason: "new", type: ev }, ctx);
+        }
+        return {
+          harness,
+          controller,
+          call: async (code: string) => {
+            const res = await controller.executeCodemodeCall(crypto.randomUUID(), code, undefined, ctx);
+            if (!res.ok) throw new Error(JSON.stringify(res).slice(0, 700));
+            return res;
+          },
+        };
+      };
+      const waitUntil = async (pred: () => boolean, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred() && Date.now() < deadline) await Bun.sleep(15);
+      };
+
+      const a = await makeSide("A");
+      const b = await makeSide("B");
+      try {
+        await a.call(`const j = await $("while [ ! -f go ]; do sleep 0.02; done; echo done-$((6*7)); exit 7").timeout(4000).survive().background({ wake: true }); await write("id", j.jobId);`);
+        const id = (await readFile(join(dir, "id"), "utf8")).trim();
+        const mgrA = a.controller.getJobManager();
+        const mgrB = b.controller.getJobManager();
+        await waitUntil(() => Boolean(mgrB.getOwnerBranchId(id)));
+        await b.call(`await job("${id}").adopt();`);
+
+        const busyB = b.call(`await write("go", ""); await sleep(300);`);
+        await waitUntil(() => mgrA.readWakeupState(id) === "hot_pending");
+
+        // A adopts and keeps its cell active past B's exit; calling job(id).adopt() again must still not suppress.
+        await a.call(`await job("${id}").adopt(); await sleep(400); await job("${id}").adopt();`);
+        await busyB;
+        await waitUntil(() => a.harness.sentMessages.length === 1);
+        a.controller.flushJobWakeups();
+        b.controller.flushJobWakeups();
+
+        expect(mgrA.readWakeupState(id)).toBe("delivered");
+        expect(mgrA.getOwnerBranchId(id)).toBe("A");
+        expect(a.harness.sentMessages).toHaveLength(1);
+        expect(a.harness.sentMessages[0]!.msg.details.jobId).toBe(id);
+        expect(a.harness.sentMessages[0]!.msg.content).toContain("done-42");
+        expect(a.harness.sentMessages[0]!.msg.content).toContain("exit_code=7");
+        expect(a.harness.sentMessages[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(b.harness.sentMessages).toHaveLength(0);
+
+        await Bun.sleep(300);
+        expect(await waitForLogLines(logPath, 1, 100)).toHaveLength(0);
+      } finally {
+        await Promise.all([a.controller.shutdown(), b.controller.shutdown()]);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  test("A3 regression: concurrent same-branch processes adopting a hot_pending job deliver exactly once across processes", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join("/tmp", "cm-cw-a3-"));
+    try {
+      const { binPath, logPath } = await createMockT3Cli(dir);
+      const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+      const session = SessionManager.inMemory(dir);
+      const addMsg = () => session.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
+      const root = addMsg();
+      const origLeaf = addMsg();
+      session.branch(root);
+      const targetLeaf = addMsg();
+      session.branch(origLeaf);
+
+      const isolatedSettings = {
+        codemode: {
+          baseDir: join(dir, ".cm"),
+          jobRunDir: join(dir, "r"),
+          snapshots: "off" as const,
+          t3KeepAliveMs: 60000,
+          t3ColdWake: true,
+          t3BinPath: binPath,
+        },
+      };
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        T3_MCP_URL: "http://127.0.0.1:9999/mcp",
+        T3CODE_THREAD_ID: "mcp:test-thread-1",
+        PI_CODEMODE_T3_COLD_WAKE: "true",
+        PI_CODEMODE_T3_BIN: binPath,
+      };
+      const ext = createPiCodemodeExtension({ settings: isolatedSettings, env: isolatedEnv });
+      const handlers = new Map<string, Array<(e: any, c: any) => any>>();
+      const coordMsgs: Array<{ msg: any; opts: any }> = [];
+      const tools: ToolDefinition[] = [];
+      const ctx: any = {
+        cwd: dir,
+        sessionManager: session,
+        isIdle: () => false,
+        tools,
+        async executeTool(name: string, args: unknown, opts?: { signal?: AbortSignal }) {
+          const def = tools.find((t) => t.name === name)!;
+          return { isError: false, durationMs: 1, result: await def.execute("nested", args as any, opts?.signal, undefined, ctx) };
+        },
+        ui: { confirm: async () => true, notify: () => {} },
+      };
+      const pi = {
+        registerTool(t: ToolDefinition) { tools.push(t); },
+        registerCommand() {},
+        on(ev: string, fn: any) { const l = handlers.get(ev) ?? []; l.push(fn); handlers.set(ev, l); return () => {}; },
+        events: { on: () => () => {}, emit: () => {} },
+        appendEntry() {},
+        sendMessage(msg: any, opts?: any) { coordMsgs.push({ msg, opts }); },
+        getAllTools: () => [],
+      } as unknown as ExtensionAPI;
+
+      const { controller } = ext(pi) as { controller: any };
+      for (const ev of ["session_start", "agent_start"]) {
+        for (const fn of handlers.get(ev) ?? []) await fn({ type: ev, reason: "new" }, ctx);
+      }
+      const callCoord = async (code: string) => {
+        const res = await controller.executeCodemodeCall(crypto.randomUUID(), code, undefined, ctx);
+        if (!res.ok) throw new Error(JSON.stringify(res).slice(0, 700));
+        return res;
+      };
+      const workerScript = join(dir, "peer-worker.ts");
+      await writeFile(
+        workerScript,
+        `import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createPiCodemodeExtension } from ${JSON.stringify(join(import.meta.dir, "../src/index.ts"))};
+const E = process.env;
+const s = SessionManager.inMemory(E.D!, undefined, JSON.parse(E.H!));
+s.branch(E.LEAF!);
+const handlers = new Map<string, any[]>();
+const msgs: any[] = [];
+const tools: any[] = [];
+const ctx: any = {
+  cwd: E.D!,
+  sessionManager: s,
+  isIdle: () => false,
+  tools,
+  async executeTool(n: string, a: unknown, o?: any) {
+    return { isError: false, durationMs: 1, result: await tools.find((t) => t.name === n).execute("nested", a, o?.signal, undefined, ctx) };
+  },
+  ui: { confirm: async () => true, notify: () => {} },
+};
+const pi: any = {
+  registerTool(t: any) { tools.push(t); },
+  registerCommand() {},
+  on(k: string, f: any) { const l = handlers.get(k) ?? []; l.push(f); handlers.set(k, l); return () => {}; },
+  events: { on: () => () => {}, emit: () => {} },
+  appendEntry() {},
+  sendMessage(msg: any, opts?: any) { msgs.push({ msg, opts }); },
+  getAllTools: () => [],
+};
+const c = createPiCodemodeExtension({
+  settings: { codemode: { baseDir: E.D! + "/.cm", jobRunDir: E.D! + "/r", snapshots: "off", t3KeepAliveMs: 60000, t3ColdWake: true, t3BinPath: E.BIN! } },
+  env: { PATH: E.PATH, HOME: E.D!, T3_MCP_URL: "http://127.0.0.1:9999/mcp", T3CODE_THREAD_ID: "mcp:test-thread-1", PI_CODEMODE_T3_COLD_WAKE: "true", PI_CODEMODE_T3_BIN: E.BIN! },
+})(pi).controller;
+for (const k of ["session_start", "agent_start"]) for (const f of handlers.get(k) ?? []) await f({ type: k, reason: "new" }, ctx);
+try {
+  await Bun.sleep(Math.max(0, Number(E.T) - Date.now() - 600));
+  const r = await c.executeCodemodeCall(crypto.randomUUID(), "await job(" + JSON.stringify(E.J) + ").adopt(); await sleep(Math.max(1, " + E.T + " - Date.now() - 20)); while (Date.now() < " + E.T + ") {}", undefined, ctx);
+  if (!r.ok) throw new Error(JSON.stringify(r).slice(0, 600));
+  await Bun.sleep(80);
+  c.flushJobWakeups();
+  console.log(JSON.stringify({ msgs }));
+} finally {
+  await c.shutdown();
+}
+`,
+        "utf8",
+      );
+
+      try {
+        const launchRes = await callCoord(`const j = await $("sleep 0.25; echo done-$((6*7)); exit 7").timeout(4000).survive().background({ wake: true }); return j.jobId;`);
+        const jobId = launchRes.ledger[0].jobId as string;
+        const mgr = controller.getJobManager();
+        const busyCoord = callCoord(`await $("while [ ! -f rel ]; do sleep 0.02; done").timeout(12000).text();`);
+        const deadline = Date.now() + 4000;
+        while (mgr.readWakeupState(jobId) !== "hot_pending" && Date.now() < deadline) await Bun.sleep(15);
+        expect(mgr.readWakeupState(jobId)).toBe("hot_pending");
+
+        const targetTs = String(Date.now() + 2500);
+        const historyJson = JSON.stringify([session.getHeader(), ...session.getEntries()]);
+        const workers = await Promise.all(
+          [0, 1].map(async () => {
+            const proc = Bun.spawn([process.execPath, workerScript], {
+              cwd: join(import.meta.dir, ".."),
+              env: { ...process.env, HOME: dir, TMPDIR: dir, D: dir, H: historyJson, LEAF: targetLeaf, J: jobId, T: targetTs, BIN: binPath },
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            const [stdout, stderr, code] = await Promise.all([
+              new Response(proc.stdout).text(),
+              new Response(proc.stderr).text(),
+              proc.exited,
+            ]);
+            expect(code, stderr).toBe(0);
+            return JSON.parse(stdout.trim().split("\n").pop()!) as { msgs: Array<{ msg: any; opts: any }> };
+          }),
+        );
+        await writeFile(join(dir, "rel"), "");
+        await busyCoord;
+        controller.flushJobWakeups();
+
+        const allPeerMsgs = workers.flatMap((w) => w.msgs);
+        expect(allPeerMsgs).toHaveLength(1);
+        expect(allPeerMsgs[0]!.msg.details.jobId).toBe(jobId);
+        expect(allPeerMsgs[0]!.msg.content).toContain("done-42");
+        expect(allPeerMsgs[0]!.msg.content).toContain("exit_code=7");
+        expect(allPeerMsgs[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+        expect(coordMsgs).toHaveLength(0);
+        expect(mgr.readWakeupState(jobId)).toBe("delivered");
+        expect(mgr.getOwnerBranchId(jobId)).toBe(targetLeaf);
+        await Bun.sleep(300);
+        expect(await waitForLogLines(logPath, 1, 100)).toHaveLength(0);
+      } finally {
+        await controller.shutdown();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20000);
 });
