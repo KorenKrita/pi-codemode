@@ -2377,9 +2377,10 @@ export const PRELUDE_SOURCE = `
     let pendingSubOpen = false;
     let pendingSubOuterQuote = "";
     let pendingParen = false;
-    let pendingArithClose = false;
-    const pending = [];
+    let arithCloseState = 0;
+    let pending = [];
     let active = null;
+    let physBuf = "";
     let lineBuf = "";
     let awaitingDelim = null;
     const topFrame = () => (frames.length > 0 ? frames[frames.length - 1] : null);
@@ -2396,7 +2397,6 @@ export const PRELUDE_SOURCE = `
           delim: awaitingDelim.delim,
           stripTabs: awaitingDelim.stripTabs,
           quoted: awaitingDelim.quoted,
-          continued: false,
         });
       }
       awaitingDelim = null;
@@ -2406,6 +2406,7 @@ export const PRELUDE_SOURCE = `
       atWordStart = true;
       if (pending.length > 0) {
         active = pending.shift();
+        physBuf = "";
         lineBuf = "";
       }
     };
@@ -2416,27 +2417,27 @@ export const PRELUDE_SOURCE = `
           const ch = text[i];
           if (active !== null) {
             if (ch === "\\n") {
-              let line = lineBuf.endsWith("\\r") ? lineBuf.slice(0, -1) : lineBuf;
-              lineBuf = "";
+              const phys = physBuf.endsWith("\\r") ? physBuf.slice(0, -1) : physBuf;
+              physBuf = "";
               if (!active.quoted) {
                 let bs = 0;
-                for (let k = line.length - 1; k >= 0 && line[k] === "\\\\"; k--) bs++;
+                for (let k = phys.length - 1; k >= 0 && phys[k] === "\\\\"; k--) bs++;
                 if (bs % 2 === 1) {
-                  active.continued = true;
+                  lineBuf += phys.slice(0, -1);
                   continue;
                 }
               }
-              if (active.continued) {
-                active.continued = false;
-                continue;
-              }
-              if (active.stripTabs) line = line.replace(/^\\t+/, "");
-              if (line === active.delim) {
+              let logical = lineBuf + phys;
+              lineBuf = "";
+              if (active.stripTabs) logical = logical.replace(/^\\t+/, "");
+              if (logical === active.delim) {
                 active = pending.length > 0 ? pending.shift() : null;
+                physBuf = "";
+                lineBuf = "";
                 atWordStart = true;
               }
             } else {
-              lineBuf += ch;
+              physBuf += ch;
             }
             continue;
           }
@@ -2482,7 +2483,8 @@ export const PRELUDE_SOURCE = `
               atWordStart = true;
               continue;
             }
-            frames.push({ kind: "cmdsub", outerQuote, parenDepth: 0 });
+            frames.push({ kind: "cmdsub", outerQuote, parenDepth: 0, outerPending: pending });
+            pending = [];
             quote = "";
             atWordStart = true;
             i--;
@@ -2501,14 +2503,41 @@ export const PRELUDE_SOURCE = `
             i--;
             continue;
           }
-          if (pendingArithClose) {
-            pendingArithClose = false;
-            if (ch === ")") {
-              const popped = frames.pop();
-              quote = popped ? popped.outerQuote : "";
-              atWordStart = quote === "";
+          if (arithCloseState !== 0) {
+            if (arithCloseState === 1) {
+              if (ch === ")") {
+                arithCloseState = 0;
+                const popped = frames.pop();
+                quote = popped ? popped.outerQuote : "";
+                atWordStart = quote === "";
+                continue;
+              }
+              if (ch === "\\\\") {
+                arithCloseState = 2;
+                continue;
+              }
+              arithCloseState = 0;
+              i--;
               continue;
             }
+            if (arithCloseState === 2) {
+              if (ch === "\\n") {
+                arithCloseState = 1;
+                continue;
+              }
+              if (ch === "\\r") {
+                arithCloseState = 3;
+                continue;
+              }
+              arithCloseState = 0;
+              atWordStart = false;
+              continue;
+            }
+            if (ch === "\\n") {
+              arithCloseState = 1;
+              continue;
+            }
+            arithCloseState = 0;
             i--;
             continue;
           }
@@ -2627,7 +2656,7 @@ export const PRELUDE_SOURCE = `
               if (tf.parenDepth > 0) {
                 tf.parenDepth--;
               } else {
-                pendingArithClose = true;
+                arithCloseState = 1;
               }
               atWordStart = true;
               continue;
@@ -2638,6 +2667,7 @@ export const PRELUDE_SOURCE = `
               } else {
                 frames.pop();
                 quote = tf.outerQuote;
+                pending = tf.outerPending;
               }
               atWordStart = quote === "";
               continue;

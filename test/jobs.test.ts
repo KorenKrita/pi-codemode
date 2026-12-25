@@ -799,3 +799,17 @@ test("JobManager.launch redacts full multi-word sensitive argv values in command
   expect(exitJson2).not.toContain("demo");
   expect(exitJson2).not.toContain("77");
 });
+
+test("JobManager.launch redacts plain-shell secret starting with [REDACTED] without leaking suffix (R2 A2)", async () => {
+  const h = await jobs.launch({
+    command: "true password=[REDACTED]'suffix' --keep",
+    cwd: runDir,
+    branchId: "A",
+    quiet: true,
+    waitForMs: 5000,
+  });
+  const exitJson = readFileSync(receiptPath(h.jobId, "exit.json"), "utf8");
+  expect(h.initial.commandSummary).toBe("true password=[REDACTED] --keep");
+  expect(h.initial.commandSummary).not.toContain("suffix");
+  expect(exitJson).not.toContain("suffix");
+});

@@ -807,4 +807,42 @@ describe("DP1 src/source: CELL_WRAPPER_HASH completeness", () => {
       /Invalid raw block opener "=== raw\.A ===" at line 2: use a colon with no spaces \("=== raw:A ==="\)/,
     );
   });
+
+  test("ignores === end:A === inside comments or templates when disambiguating === raw.A === (R2 A4)", () => {
+    const withComment = [
+      "return raw.expected",
+      "=== raw.A ===",
+      "true",
+      "/*",
+      "=== end:A ===",
+      "*/",
+      "=== raw:expected ===",
+      "x",
+      "=== end:expected ===",
+      "=== raw:A ===",
+      "x",
+      "=== end:A ===",
+    ].join("\n");
+    const strippedComment = stripPostludeRawBlocks(withComment);
+    expect(strippedComment.hasRawBlocks).toBe(true);
+    expect(strippedComment.rawBlocks).toEqual({ expected: "x", A: "x" });
+
+    const withTemplate = [
+      "const s = `",
+      "=== end:A ===",
+      "`;",
+      "return raw.expected",
+      "=== raw.A ===",
+      "true",
+      "=== raw:expected ===",
+      "x",
+      "=== end:expected ===",
+      "=== raw:A ===",
+      "x",
+      "=== end:A ===",
+    ].join("\n");
+    const strippedTemplate = stripPostludeRawBlocks(withTemplate);
+    expect(strippedTemplate.hasRawBlocks).toBe(true);
+    expect(strippedTemplate.rawBlocks).toEqual({ expected: "x", A: "x" });
+  });
 });

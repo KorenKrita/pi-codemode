@@ -22,12 +22,18 @@ function redactArgvElement(arg: string): string {
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
 }
 
+function formatSummaryText(text: string): string {
+  const flat = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t").trim();
+  if (!flat) return "Shell command";
+  return flat.length > 80 ? `${flat.slice(0, 77)}...` : flat;
+}
+
 function summarizeCommand(command: string): string {
   const flat = command.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t").trim();
   if (!flat) return "Shell command";
   const redacted = flat
     .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, "$1[REDACTED]")
-    .replace(/(\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*)(?!\[REDACTED\](?:['"]|(?=\s|$)))(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi, "$1[REDACTED]")
+    .replace(/(\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi, "$1[REDACTED]")
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
   return redacted.length > 80 ? `${redacted.slice(0, 77)}...` : redacted;
 }
@@ -431,7 +437,9 @@ export class JobManager {
     }
     const jobId = randomBytes(4).toString("hex");
     const receiptDir = join(this.receiptDir, jobId);
-    const summary = summarizeCommand(opts.argv ? formatArgvCommand(opts.argv.map(redactArgvElement)) : opts.command);
+    const summary = opts.argv
+      ? formatSummaryText(formatArgvCommand(opts.argv.map(redactArgvElement)))
+      : summarizeCommand(opts.command);
     const entry: Entry = {
       jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
       ...(opts.quiet ? { quiet: true } : {}),

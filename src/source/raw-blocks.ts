@@ -136,25 +136,6 @@ function scanLineSpans(source: string, fromOffset: number, startingLineNumber: n
  * occurring in top-level JS code (strictly outside strings, template literals,
  * comments, and regex literals).
  */
-function hasMatchingClosingRawMarkerBeforeValidOpener(source: string, fromOffset: number, name: string): boolean {
-  const len = source.length;
-  let pos = fromOffset;
-  if (pos < len && source[pos] === "\r" && source[pos + 1] === "\n") pos += 2;
-  else if (pos < len && (source[pos] === "\n" || source[pos] === "\r")) pos += 1;
-  while (pos < len) {
-    let end = pos;
-    while (end < len && source[end] !== "\n" && source[end] !== "\r") end++;
-    const line = source.slice(pos, end);
-    if (RAW_OPEN_RE.test(line)) return false;
-    const nearEnd = RAW_END_NEAR_RE.exec(line);
-    if (nearEnd && nearEnd[2] === name) return true;
-    if (end < len && source[end] === "\r" && source[end + 1] === "\n") pos = end + 2;
-    else if (end < len) pos = end + 1;
-    else break;
-  }
-  return false;
-}
-
 function findPostludeStart(source: string): { offset: number; lineNumber: number } | null {
   const len = source.length;
   let i = 0;
@@ -172,6 +153,7 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
   const braceExprStack: boolean[] = [];
   let lastTokenKind: "none" | "punct" | "value" | "keyword" | "control_kw" | "control_paren" = "none";
   let lastToken = "";
+  const pendingDotTypos = new Map<string, { lineText: string; lineNumber: number }>();
 
   const isObjectLiteralStart = (): boolean => {
     if (lastTokenKind === "none" || lastTokenKind === "control_paren") return false;
@@ -202,6 +184,16 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
         if (RAW_OPEN_RE.test(lineText)) {
           return { offset: i, lineNumber };
         }
+        const nearEnd = RAW_END_NEAR_RE.exec(lineText);
+        if (nearEnd) {
+          const pendingTypo = pendingDotTypos.get(nearEnd[2]!);
+          if (pendingTypo) {
+            throw new RawBlockError(
+              `Invalid raw block opener "${pendingTypo.lineText}" at line ${pendingTypo.lineNumber}: use a colon with no spaces ("=== raw:${nearEnd[2]!} ===")`,
+              pendingTypo.lineNumber,
+            );
+          }
+        }
         const typoMatch = RAW_OPEN_TYPO_RE.exec(lineText);
         if (typoMatch) {
           const dotName = typoMatch[1];
@@ -210,16 +202,15 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
             lastTokenKind === "value" ||
             (lastTokenKind === "punct" &&
               (lastToken === ")" || lastToken === "]" || lastToken === "++" || lastToken === "--"));
-          if (
-            !dotName ||
-            !canPrecedeStrictEq ||
-            hasMatchingClosingRawMarkerBeforeValidOpener(source, lineEnd, dotName)
-          ) {
+          if (!dotName || !canPrecedeStrictEq) {
             const name = dotName ?? spaceName!;
             throw new RawBlockError(
               `Invalid raw block opener "${lineText}" at line ${lineNumber}: use a colon with no spaces ("=== raw:${name} ===")`,
               lineNumber,
             );
+          }
+          if (!pendingDotTypos.has(dotName)) {
+            pendingDotTypos.set(dotName, { lineText, lineNumber });
           }
         }
       }
@@ -649,7 +640,6 @@ export const RAW_BLOCKS_HASH = createHash("sha256")
       isIdentPart.toString(),
       isRegexAllowedAfter.toString(),
       scanLineSpans.toString(),
-      hasMatchingClosingRawMarkerBeforeValidOpener.toString(),
       findPostludeStart.toString(),
       stripPostludeRawBlocks.toString(),
     ].join("\0"),

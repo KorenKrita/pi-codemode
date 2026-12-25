@@ -4583,4 +4583,144 @@ END\`.text();
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("tagged $ heredoc guard isolates pending queues across command substitutions (R2 A6)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-r2-a6-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const r = await controller.executeCodemodeCall(
+        "r2-a6",
+        `
+          const v = "a b";
+          const okOut = await $\`printf '%s|' <<OUT "$(cat <<IN
+inner
+IN
+)"
+outer
+OUT
+printf '%s' \${v}\`.text();
+          const okAfterOut = await $\`printf '%s|' "$(cat <<IN
+inner
+IN
+)" <<OUT
+outer
+OUT
+printf '%s' \${v}\`.text();
+          let blockedOuter = null;
+          try {
+            await $\`cat <<OUT "$(cat <<IN
+inner
+IN
+)"
+\${v}
+OUT\`.text();
+          } catch (e) { blockedOuter = e.code; }
+          let blockedInner = null;
+          try {
+            await $\`cat <<OUT "$(cat <<IN
+\${v}
+IN
+)"
+outer
+OUT\`.text();
+          } catch (e) { blockedInner = e.code; }
+          return { okOut, okAfterOut, blockedOuter, blockedInner };
+        `,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(r.ok, r.text).toBe(true);
+      expect(JSON.parse(r.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        okOut: "inner|a b",
+        okAfterOut: "inner|a b",
+        blockedOuter: "INVALID_OPTION",
+        blockedInner: "INVALID_OPTION",
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tagged $ heredoc guard folds backslash-newline logical lines for unquoted delimiters (R2 A7)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-r2-a7-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const r = await controller.executeCodemodeCall(
+        "r2-a7",
+        `
+          const v = "a b";
+          const leadBsOut = await $\`cat <<END
+\\\\
+END
+printf '%s' \${v}\`.text();
+          const splitDelimOut = await $\`cat <<END
+E\\\\
+ND
+printf '%s' \${v}\`.text();
+          let prefixBlocked = null;
+          try {
+            await $\`cat <<END
+prefix\\\\
+END
+\${v}
+END\`.text();
+          } catch (e) { prefixBlocked = e.code; }
+          return { leadBsOut, splitDelimOut, prefixBlocked };
+        `,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(r.ok, r.text).toBe(true);
+      expect(JSON.parse(r.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        leadBsOut: "a b",
+        splitDelimOut: "a b",
+        prefixBlocked: "INVALID_OPTION",
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tagged $ heredoc guard keeps arithmetic close across backslash-newline continuations (R2 A8)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-r2-a8-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const r = await controller.executeCodemodeCall(
+        "r2-a8",
+        `
+          const v = "a b";
+          let blockedAfterCont = null;
+          try {
+            await $\`echo $(( (1 + (2)) << 3 )\\\\
+)
+cat <<END
+\${v}
+END\`.text();
+          } catch (e) { blockedAfterCont = e.code; }
+          const okAfterCont = await $\`echo $(( (1 + (2)) << 3 )\\\\
+)
+printf '%s' \${v}\`.text();
+          return { blockedAfterCont, okAfterCont };
+        `,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(r.ok, r.text).toBe(true);
+      expect(JSON.parse(r.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        blockedAfterCont: "INVALID_OPTION",
+        okAfterCont: "24\na b",
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
