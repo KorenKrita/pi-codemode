@@ -140,6 +140,7 @@ export interface SnapshotExportResult {
 export interface VmInitInfo {
   jitWarmupMs: number;
   jitHealthy: boolean;
+  runtimeExecPath?: string;
   fingerprints: VmArtifactFingerprints;
   memoryStats: VmMemoryStats;
 }

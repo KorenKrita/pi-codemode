@@ -10,7 +10,7 @@ import {
 } from "./protocol.ts";
 
 /**
- * Isolated JIT child host process (`BUN_BE_BUN=1 <process.execPath> vm-host.ts`).
+ * Isolated JIT child host process (prefers external `bun`, falls back to `BUN_BE_BUN=1 <process.execPath>`).
  *
  * The main thread ONLY relays IPC and flips the `SharedArrayBuffer` cancel bit
  * via `Atomics.store`, so synchronous infinite loops or microtask drains inside

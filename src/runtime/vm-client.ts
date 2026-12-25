@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { dirname } from "node:path";
 import { resolvePackageFile } from "../resolve-package-file.ts";
+import { recordObservedRuntimeExecPath, resolveChildRuntime } from "../resolve-runtime.ts";
 import { MAX_JS_OUTPUT_BYTES } from "../jobs/protocol.ts";
 
 function sliceUtf8Tail(buffer: Buffer, maxBytes: number): string {
@@ -97,7 +98,8 @@ interface PendingReq {
 }
 
 export class VmClient {
-  private readonly execPath: string;
+  private readonly explicitExecPath?: string;
+  private activeExecPath: string | null = null;
   private readonly memoryLimitBytes?: number;
   private readonly defaultCpuBudgetMs: number;
   private readonly defaultWallTimeoutMs: number;
@@ -130,7 +132,7 @@ export class VmClient {
   private activeWallExtender: ((minRemainingMs: number) => boolean) | null = null;
 
   constructor(options: VmClientOptions = {}) {
-    this.execPath = options.execPath ?? process.execPath;
+    this.explicitExecPath = options.execPath;
     this.memoryLimitBytes = options.memoryLimitBytes;
     this.defaultCpuBudgetMs = options.defaultCpuBudgetMs ?? 30_000;
     this.defaultWallTimeoutMs = options.defaultWallTimeoutMs ?? 120_000;
@@ -175,6 +177,10 @@ export class VmClient {
     return this.initInfo;
   }
 
+  get runtimeExecPath(): string | null {
+    return this.initInfo?.runtimeExecPath ?? this.activeExecPath;
+  }
+
   private rejectPendingForChild(target: ChildProcess, reason: string): void {
     for (const [reqId, req] of this.pendingReqs) {
       if (req.child === target) {
@@ -184,14 +190,25 @@ export class VmClient {
     }
   }
 
-  private spawnHostChild(): { child: ChildProcess; logFd: number | null } {
+  private spawnHostChild(): { child: ChildProcess; logFd: number | null; launchedExecPath: string; isFallbackSelf: boolean } {
     let logFd: number | null = null;
     const hostPath = resolvePackageFile("./vm-host.ts", import.meta.url, "src/runtime/vm-host.ts");
     const stderrTarget: "ignore" | number = this.stderrLogPath
       ? (logFd = openSync(this.stderrLogPath, "a", 0o600))
       : "ignore";
+    let runtime: { execPath: string; isFallbackSelf: boolean };
+    if (this.explicitExecPath !== undefined) {
+      if (!this.explicitExecPath.trim()) {
+        throw new Error(`VmClient execPath cannot be empty (runtime=${this.explicitExecPath})`);
+      }
+      runtime = { execPath: this.explicitExecPath, isFallbackSelf: false };
+    } else {
+      runtime = resolveChildRuntime();
+    }
+    const launchedExecPath = runtime.execPath;
+    this.activeExecPath = launchedExecPath;
 
-    const child = spawn(this.execPath, [hostPath], {
+    const child = spawn(launchedExecPath, [hostPath], {
       cwd: dirname(hostPath),
       env: scrubVmChildEnv(process.env),
       stdio: ["ignore", "ignore", stderrTarget, "ipc"],
@@ -205,7 +222,7 @@ export class VmClient {
     });
 
     child.on("error", (err: Error) => {
-      const reason = `vm-host spawn error: ${err?.message ?? String(err)}`;
+      const reason = `vm-host spawn error (runtime=${launchedExecPath}): ${err?.message ?? String(err)}`;
       if (this.child === child) {
         this.child = null;
         this.initInfo = null;
@@ -217,7 +234,7 @@ export class VmClient {
     });
 
     child.on("exit", (code, signal) => {
-      const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+      const reason = `vm-host exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}, runtime=${launchedExecPath})`;
       if (this.child === child) {
         this.child = null;
         this.initInfo = null;
@@ -228,7 +245,7 @@ export class VmClient {
       this.rejectPendingForChild(child, reason);
     });
 
-    return { child, logFd };
+    return { child, logFd, launchedExecPath, isFallbackSelf: runtime.isFallbackSelf };
   }
 
   async ensureStarted(): Promise<VmInitInfo> {
@@ -263,6 +280,9 @@ export class VmClient {
             // ignore
           }
           throw new Error(this.disposed ? "VmClient has been disposed" : "vm-host was replaced during startup");
+        }
+        if (this.explicitExecPath === undefined && !res.isFallbackSelf && info.runtimeExecPath) {
+          recordObservedRuntimeExecPath(res.launchedExecPath, info.runtimeExecPath);
         }
         this.initInfo = info;
         this.cachedMeta = {};
@@ -678,10 +698,10 @@ export class VmClient {
       throw new Error("VmClient has been disposed");
     }
     let logFd: number | null = null;
-    let spawnedDirectly: ChildProcess | null = null;
+    let spawnedDirectly: { child: ChildProcess; launchedExecPath: string; isFallbackSelf: boolean } | null = null;
     if (!this.child) {
       const s = this.spawnHostChild();
-      spawnedDirectly = s.child;
+      spawnedDirectly = { child: s.child, launchedExecPath: s.launchedExecPath, isFallbackSelf: s.isFallbackSelf };
       logFd = s.logFd;
     } else if (this.startingPromise) {
       await this.startingPromise;
@@ -690,7 +710,7 @@ export class VmClient {
     this.lastAllToolsJson = null;
     this.lastAdapterGlobalsJson = null;
     try {
-      const targetChild = spawnedDirectly ?? this.child!;
+      const targetChild = spawnedDirectly?.child ?? this.child!;
       const res = (await this.sendRequestForChild(targetChild, {
         type: "restore_snapshot",
         snapshotBase64: Buffer.from(snapshotBytes).toString("base64"),
@@ -700,14 +720,19 @@ export class VmClient {
         memoryStats: VmMemoryStats;
         vars: VarSummary[];
         meta?: Record<string, BindingKind>;
+        runtimeExecPath?: string;
       };
       if (this.disposed || this.child !== targetChild) {
         throw new Error(this.disposed ? "VmClient has been disposed" : "vm-host was replaced during restore");
+      }
+      if (spawnedDirectly && this.explicitExecPath === undefined && !spawnedDirectly.isFallbackSelf && res.runtimeExecPath) {
+        recordObservedRuntimeExecPath(spawnedDirectly.launchedExecPath, res.runtimeExecPath);
       }
       if (!this.initInfo) {
         this.initInfo = {
           jitWarmupMs: 0,
           jitHealthy: true,
+          ...(res.runtimeExecPath ? { runtimeExecPath: res.runtimeExecPath } : {}),
           fingerprints: res.fingerprints,
           memoryStats: res.memoryStats,
         };
@@ -715,15 +740,15 @@ export class VmClient {
       this.cachedMeta = res.meta ? { ...res.meta } : null;
       return { fingerprints: res.fingerprints, memoryStats: res.memoryStats, vars: res.vars };
     } catch (err) {
-      if (spawnedDirectly && this.child === spawnedDirectly) {
+      if (spawnedDirectly && this.child === spawnedDirectly.child) {
         this.child = null;
         this.initInfo = null;
         try {
-          spawnedDirectly.kill("SIGKILL");
+          spawnedDirectly.child.kill("SIGKILL");
         } catch {
           // ignore
         }
-        this.rejectPendingForChild(spawnedDirectly, err instanceof Error ? err.message : String(err));
+        this.rejectPendingForChild(spawnedDirectly.child, err instanceof Error ? err.message : String(err));
       }
       throw err;
     } finally {
@@ -779,14 +804,16 @@ export class VmClient {
 
   private sendRequest(msgWithoutReqId: Record<string, unknown>): Promise<unknown> {
     if (!this.child || !this.child.connected) {
-      return Promise.reject(new Error("vm-host IPC channel is not connected"));
+      const suffix = this.activeExecPath ? ` (runtime=${this.activeExecPath})` : "";
+      return Promise.reject(new Error(`vm-host IPC channel is not connected${suffix}`));
     }
     return this.sendRequestForChild(this.child, msgWithoutReqId);
   }
 
   private sendRequestForChild(child: ChildProcess, msgWithoutReqId: Record<string, unknown>): Promise<unknown> {
     if (!child.connected) {
-      return Promise.reject(new Error("vm-host IPC channel is not connected"));
+      const suffix = this.activeExecPath ? ` (runtime=${this.activeExecPath})` : "";
+      return Promise.reject(new Error(`vm-host IPC channel is not connected${suffix}`));
     }
     const reqId = `r${this.reqSeq++}`;
     return new Promise((resolve, reject) => {

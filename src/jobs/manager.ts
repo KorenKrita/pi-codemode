@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
+import { isLikelyShimPath, resolveChildRuntime } from "../resolve-runtime.ts";
 import {
   checkSurviveSupport, collapseCarriageReturns, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
   MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
@@ -422,14 +423,17 @@ export class JobManager {
       ...(opts.maxJsOutputBytes !== undefined ? { maxJsOutputBytes: opts.maxJsOutputBytes } : {}),
       ...(opts.maxOutputLogBytes !== undefined ? { maxOutputLogBytes: opts.maxOutputLogBytes } : {}),
     };
+    const runtime = resolveChildRuntime();
+    const keepShimEnv = isLikelyShimPath(runtime.execPath);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-      /^(SystemRoot|ComSpec|PATH|TEMP|TMP|WINDIR)$/i.test(key)));
+      /^(SystemRoot|ComSpec|PATH|TEMP|TMP|WINDIR)$/i.test(key) ||
+      (keepShimEnv && /^(HOME|USERPROFILE|MISE_DATA_DIR|MISE_CONFIG_DIR|ASDF_DATA_DIR|VOLTA_HOME|XDG_DATA_HOME)$/i.test(key))));
     const supervisor = resolvePackageFile("./supervisor.ts", import.meta.url, "src/jobs/supervisor.ts");
     // On macOS Pi-Bolt's spawn helper can kill its direct child on T3 idle
     // reclaim, even when detached. Let a shell wait on the real supervisor.
     const isolate = opts.survive && process.platform === "darwin";
-    const child = spawn(isolate ? "/bin/sh" : process.execPath, isolate
-      ? ["-c", '"$@"; exit $?', "sh", process.execPath, supervisor]
+    const child = spawn(isolate ? "/bin/sh" : runtime.execPath, isolate
+      ? ["-c", '"$@"; exit $?', "sh", runtime.execPath, supervisor]
       : [supervisor], {
       detached: true, env: { ...env, BUN_BE_BUN: "1" }, stdio: ["pipe", "pipe", "pipe"],
     });
@@ -462,7 +466,10 @@ export class JobManager {
 
     const terminalHandle = (receipt = this.exit(entry)) => {
       if (receipt) return handle(this.finished(entry, receipt, opts.branchId));
-      throw new Error(`Supervisor closed without an exit receipt${diagnostic ? `: ${diagnostic.trim()}` : ""}`);
+      if (!entry.ready) {
+        this.jobs.delete(jobId);
+      }
+      throw new Error(`Supervisor closed without an exit receipt (runtime=${runtime.execPath})${diagnostic ? `: ${diagnostic.trim()}` : ""}`);
     };
     const cancel = async (duringCommit: boolean) => {
       try {

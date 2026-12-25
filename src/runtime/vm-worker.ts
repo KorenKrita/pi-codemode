@@ -1369,6 +1369,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         respond(cmd.reqId, true, {
           jitWarmupMs,
           jitHealthy,
+          runtimeExecPath: process.execPath,
           fingerprints,
           memoryStats,
         });
@@ -2174,7 +2175,7 @@ async function handleCommand(cmd: WorkerCommand): Promise<void> {
         lastCellHadUnsettledHostCalls = false;
         prevCellHadRawBlocks = true;
         const memoryStats = sampleMemoryStatsTracked(vm);
-        respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVarsSafe(vm) ?? [], meta: readMetaSafe(vm) });
+        respond(cmd.reqId, true, { fingerprints, memoryStats, vars: readVarsSafe(vm) ?? [], meta: readMetaSafe(vm), runtimeExecPath: process.execPath });
         if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
           Bun.gc(false);
         }
