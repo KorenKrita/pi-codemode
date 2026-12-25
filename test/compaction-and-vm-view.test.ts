@@ -2038,4 +2038,101 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await vm.dispose();
     }
   });
+
+  test("jobs() list snapshots reject text/lines/json with INVALID_OPERATION and survive vm_compact (A5)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-a5-"));
+    const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const tools = new Map<string, any>();
+    const branch: any[] = [];
+    const pi = {
+      registerTool(def: any) { tools.set(def.name, def); },
+      registerCommand() {},
+      on() { return () => {}; },
+      events: { on: () => () => {}, emit: () => {} },
+      appendEntry(customType: string, data?: unknown) { branch.push({ id: `e${branch.length + 1}`, type: "custom", customType, data }); },
+      sendMessage() {},
+      getSettings: () => settings,
+      getAllTools: () => [...tools.values()].map((t) => ({ name: t.name, description: t.description, parameters: t.parameters, exposure: "direct" })),
+    } as any;
+    const makeCtx = (): any => ({
+      cwd: dir,
+      sessionManager: { getSessionId: () => "sess-a5", getLeafId: () => "leaf-a5", getBranch: () => branch },
+      ui: { notify() {}, async confirm() { return true; } },
+      tools: [...tools.values()],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        const def = tools.get(name);
+        if (!def) return { isError: true, durationMs: 1, result: { content: [{ type: "text", text: "missing" }] } };
+        const res = await def.execute("nested", args, options?.signal, undefined, makeCtx());
+        return { isError: false, durationMs: 1, result: res };
+      },
+    });
+    const { controller } = createPiCodemodeExtension({ settings })(pi);
+    const ctx = makeCtx();
+    try {
+      const r1 = await controller.executeCodemodeCall(
+        "a5-1",
+        `
+          await $("printf hi");
+          const list = await jobs();
+          const filtered = await jobs({ status: "exited" });
+          const item = list[0];
+          const fItem = filtered[0];
+          const codes = ["text", "lines", "json"].map((m) => {
+            try { item[m](); return "OK"; } catch (e) { return e.code; }
+          });
+          { const junk = new Uint8Array(24 * 1024 * 1024); junk[0] = 1; }
+          var savedItem = item;
+          var savedFiltered = fItem;
+          return { codes, status: item.status, idMatch: item.id === item.jobId, fStatus: fItem.status, fIdMatch: fItem.id === fItem.jobId };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(r1.ok, r1.text).toBe(true);
+      expect(JSON.parse(r1.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        codes: ["INVALID_OPERATION", "INVALID_OPERATION", "INVALID_OPERATION"],
+        status: "exited",
+        idMatch: true,
+        fStatus: "exited",
+        fIdMatch: true,
+      });
+
+      const comp = await (controller as any).vm.compactVm({ force: true });
+      expect(comp.compacted, JSON.stringify(comp)).toBe(true);
+
+      const r2 = await controller.executeCodemodeCall(
+        "a5-2",
+        `
+          const codes = ["text", "lines", "json"].map((m) => {
+            try { savedItem[m](); return "OK"; } catch (e) { return e.code; }
+          });
+          const fCodes = ["text", "lines", "json"].map((m) => {
+            try { savedFiltered[m](); return "OK"; } catch (e) { return e.code; }
+          });
+          return {
+            codes,
+            fCodes,
+            status: savedItem.status,
+            idMatch: savedItem.id === savedItem.jobId,
+            fStatus: savedFiltered.status,
+            fIdMatch: savedFiltered.id === savedFiltered.jobId,
+          };
+        `,
+        undefined,
+        ctx,
+      );
+      expect(r2.ok, r2.text).toBe(true);
+      expect(JSON.parse(r2.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        codes: ["INVALID_OPERATION", "INVALID_OPERATION", "INVALID_OPERATION"],
+        fCodes: ["INVALID_OPERATION", "INVALID_OPERATION", "INVALID_OPERATION"],
+        status: "exited",
+        idMatch: true,
+        fStatus: "exited",
+        fIdMatch: true,
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -748,4 +748,54 @@ test("stdin pipes UTF-8 payloads (empty, multiline, 256 KiB delayed read) and re
   // Invalid argv / oversized stdin rejected before creating receipt dir
   await expect(jobs.launch({ command: "", argv: [], cwd: runDir, branchId: "A" })).rejects.toThrow(/non-empty/);
   await expect(jobs.launch({ command: "", argv: ["echo", "a\0b"], cwd: runDir, branchId: "A" })).rejects.toThrow(/NUL/);
+});
+
+test("JobManager.launch cleans up stdin.data if runtime resolution fails before spawn (SC1)", async () => {
+  const prevRuntime = process.env.PI_CODEMODE_RUNTIME;
+  process.env.PI_CODEMODE_RUNTIME = "missing-bveg-runtime-binary";
+  try {
+    await expect(
+      jobs.launch({ command: "cat", stdin: "secret-stdin-payload", cwd: runDir, branchId: "A" }),
+    ).rejects.toThrow(/PI_CODEMODE_RUNTIME|not found|executable/i);
+  } finally {
+    if (prevRuntime === undefined) delete process.env.PI_CODEMODE_RUNTIME;
+    else process.env.PI_CODEMODE_RUNTIME = prevRuntime;
+  }
+  const leftover = readdirSync(jobs.receiptDir).filter((d) => existsSync(join(jobs.receiptDir, d, "stdin.data")));
+  expect(leftover).toEqual([]);
+
+  const h = await jobs.launch({ command: "cat", stdin: "secret-stdin-payload", cwd: runDir, branchId: "A", waitForMs: 5000 });
+  expect(h.initial.outcome).toBe("finished");
+  expect(h.initial.output).toBe("secret-stdin-payload");
+  expect(existsSync(receiptPath(h.jobId, "stdin.data"))).toBe(false);
+});
+
+test("JobManager.launch redacts full multi-word sensitive argv values in commandSummary and exit.json (SC2)", async () => {
+  const h1 = await jobs.launch({
+    command: "/usr/bin/true '--password=demo secret-77'",
+    argv: ["/usr/bin/true", "--password=demo secret-77"],
+    cwd: runDir,
+    branchId: "A",
+    quiet: true,
+    waitForMs: 5000,
+  });
+  const exitJson1 = readFileSync(receiptPath(h1.jobId, "exit.json"), "utf8");
+  expect(h1.initial.commandSummary).not.toContain("secret-77");
+  expect(h1.initial.commandSummary).not.toContain("demo");
+  expect(exitJson1).not.toContain("secret-77");
+  expect(exitJson1).not.toContain("demo");
+
+  const h2 = await jobs.launch({
+    command: "/usr/bin/true '--password=demo '\''s'\'' 77'",
+    argv: ["/usr/bin/true", "--password=demo 's' 77"],
+    cwd: runDir,
+    branchId: "A",
+    quiet: true,
+    waitForMs: 5000,
+  });
+  const exitJson2 = readFileSync(receiptPath(h2.jobId, "exit.json"), "utf8");
+  expect(h2.initial.commandSummary).not.toContain("demo");
+  expect(h2.initial.commandSummary).not.toContain("77");
+  expect(exitJson2).not.toContain("demo");
+  expect(exitJson2).not.toContain("77");
 });

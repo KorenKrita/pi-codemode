@@ -1380,7 +1380,7 @@ export const PRELUDE_SOURCE = `
           });
         }
         if (n.t === "job") {
-          reattachJobHandle(target, n.jk === "lookup" ? "lookup" : "shell", Boolean(n.ho), Boolean(n.he), Boolean(n.q));
+          reattachJobHandle(target, n.jk === "lookup" ? "lookup" : n.jk === "list" ? "list" : "shell", Boolean(n.ho), Boolean(n.he), Boolean(n.q));
         }
       } else if (n.t === "arr") {
         for (let j = 0; j < n.v.length; j++) {
@@ -1973,23 +1973,29 @@ export const PRELUDE_SOURCE = `
       nativeObjectDefineProperty(val, k, desc);
       attached.set(k, desc);
     };
-    const methods = {
-      waitFor: async (ms) => {
-        validateJobWaitFor(ms);
-        return attachFn(await callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]));
-      },
-      tail: async (opts) => callHost("job_tail", [id, validateJobTail(opts)]),
-      kill: () => callHost("job_kill", [id]),
-      status: () => callHost("job_status", [id]).then(attachFn),
-      adopt: async (reason) => {
-        if (reason !== undefined && typeof reason !== "string") {
-          throw invalidOptionError("bash", "handle.adopt(reason?) requires a string reason when provided");
-        }
-        return callHost("job_adopt", [id, reason]);
-      },
-    };
-    for (const [mk, mv] of Object.entries(methods)) {
-      defineAttached(mk, { value: mv, enumerable: false, writable: true, configurable: true });
+    if (kind === "list") {
+      if (typeof val.state === "string") {
+        defineAttached("status", { get: () => val.state, enumerable: false, configurable: true });
+      }
+    } else {
+      const methods = {
+        waitFor: async (ms) => {
+          validateJobWaitFor(ms);
+          return attachFn(await callHost("job_wait_for", ms === undefined ? [id] : [id, Math.trunc(ms)]));
+        },
+        tail: async (opts) => callHost("job_tail", [id, validateJobTail(opts)]),
+        kill: () => callHost("job_kill", [id]),
+        status: () => callHost("job_status", [id]).then(attachFn),
+        adopt: async (reason) => {
+          if (reason !== undefined && typeof reason !== "string") {
+            throw invalidOptionError("bash", "handle.adopt(reason?) requires a string reason when provided");
+          }
+          return callHost("job_adopt", [id, reason]);
+        },
+      };
+      for (const [mk, mv] of Object.entries(methods)) {
+        defineAttached(mk, { value: mv, enumerable: false, writable: true, configurable: true });
+      }
     }
     defineAttached("id", { get: () => val.jobId, enumerable: false, configurable: true });
     if (hasOutput) {
@@ -2049,10 +2055,17 @@ export const PRELUDE_SOURCE = `
     };
     return attach;
   };
+  const attachListJobDescriptors = (val) =>
+    !val || typeof val !== "object" || typeof val.jobId !== "string"
+      ? val
+      : attachJobHandleDescriptors(val, "list", LOOKUP_JOB_BAD_METHOD_MSG, attachLookupJobMethods, false, false, false);
   const attachShellJobMethods = makeJobHandleAttach("shell", SHELL_JOB_BAD_METHOD_MSG, false);
   const attachQuietShellJobMethods = makeJobHandleAttach("shell", SHELL_JOB_BAD_METHOD_MSG, true);
   const attachLookupJobMethods = makeJobHandleAttach("lookup", LOOKUP_JOB_BAD_METHOD_MSG, false);
   const reattachJobHandle = (val, kind, hasOutput, hasExitCode, isQuiet = false) => {
+    if (kind === "list") {
+      return attachListJobDescriptors(val);
+    }
     if (kind === "lookup") {
       return attachJobHandleDescriptors(val, "lookup", LOOKUP_JOB_BAD_METHOD_MSG, attachLookupJobMethods, hasOutput, hasExitCode, false);
     }
@@ -2358,11 +2371,19 @@ export const PRELUDE_SOURCE = `
     let escaped = false;
     let inComment = false;
     let atWordStart = true;
-    let arithDepth = 0;
+    const frames = [];
+    let pendingLt = 0;
+    let pendingDollar = false;
+    let pendingSubOpen = false;
+    let pendingSubOuterQuote = "";
+    let pendingParen = false;
+    let pendingArithClose = false;
     const pending = [];
     let active = null;
     let lineBuf = "";
     let awaitingDelim = null;
+    const topFrame = () => (frames.length > 0 ? frames[frames.length - 1] : null);
+    const inArith = () => frames.length > 0 && frames[frames.length - 1].kind === "arith";
     const isDelimStop = (ch) =>
       ch === "\\n" || ch === "\\r" || ch === " " || ch === "\\t" ||
       ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">" || ch === "(" || ch === ")";
@@ -2370,8 +2391,13 @@ export const PRELUDE_SOURCE = `
       ch === " " || ch === "\\t" || ch === "\\n" || ch === "\\r" ||
       ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "<" || ch === ">";
     const finishDelim = () => {
-      if (awaitingDelim && awaitingDelim.delim.length > 0) {
-        pending.push({ delim: awaitingDelim.delim, stripTabs: awaitingDelim.stripTabs });
+      if (awaitingDelim && awaitingDelim.started) {
+        pending.push({
+          delim: awaitingDelim.delim,
+          stripTabs: awaitingDelim.stripTabs,
+          quoted: awaitingDelim.quoted,
+          continued: false,
+        });
       }
       awaitingDelim = null;
     };
@@ -2391,8 +2417,20 @@ export const PRELUDE_SOURCE = `
           if (active !== null) {
             if (ch === "\\n") {
               let line = lineBuf.endsWith("\\r") ? lineBuf.slice(0, -1) : lineBuf;
-              if (active.stripTabs) line = line.replace(/^\\t+/, "");
               lineBuf = "";
+              if (!active.quoted) {
+                let bs = 0;
+                for (let k = line.length - 1; k >= 0 && line[k] === "\\\\"; k--) bs++;
+                if (bs % 2 === 1) {
+                  active.continued = true;
+                  continue;
+                }
+              }
+              if (active.continued) {
+                active.continued = false;
+                continue;
+              }
+              if (active.stripTabs) line = line.replace(/^\\t+/, "");
               if (line === active.delim) {
                 active = pending.length > 0 ? pending.shift() : null;
                 atWordStart = true;
@@ -2400,6 +2438,78 @@ export const PRELUDE_SOURCE = `
             } else {
               lineBuf += ch;
             }
+            continue;
+          }
+          if (pendingLt > 0) {
+            if (ch === "<") {
+              if (pendingLt === 1) {
+                pendingLt = 2;
+                continue;
+              }
+              // Third '<' completes a here-string ('<<<'), not a heredoc.
+              pendingLt = 0;
+              atWordStart = true;
+              continue;
+            }
+            const count = pendingLt;
+            pendingLt = 0;
+            if (count === 2) {
+              awaitingDelim = { stripTabs: false, canStripTabs: true, started: false, quoted: false, delim: "", delimQuote: "", delimEsc: false };
+              atWordStart = false;
+            } else {
+              atWordStart = true;
+            }
+            i--;
+            continue;
+          }
+          if (pendingDollar) {
+            pendingDollar = false;
+            if (ch === "(") {
+              pendingSubOpen = true;
+              pendingSubOuterQuote = quote;
+              continue;
+            }
+            i--;
+            continue;
+          }
+          if (pendingSubOpen) {
+            pendingSubOpen = false;
+            const outerQuote = pendingSubOuterQuote;
+            pendingSubOuterQuote = "";
+            if (ch === "(") {
+              frames.push({ kind: "arith", outerQuote, parenDepth: 0 });
+              quote = "";
+              atWordStart = true;
+              continue;
+            }
+            frames.push({ kind: "cmdsub", outerQuote, parenDepth: 0 });
+            quote = "";
+            atWordStart = true;
+            i--;
+            continue;
+          }
+          if (pendingParen) {
+            pendingParen = false;
+            if (ch === "(") {
+              frames.push({ kind: "arith", outerQuote: "", parenDepth: 0 });
+              atWordStart = true;
+              continue;
+            }
+            const tf = topFrame();
+            if (tf && tf.kind === "cmdsub") tf.parenDepth++;
+            atWordStart = true;
+            i--;
+            continue;
+          }
+          if (pendingArithClose) {
+            pendingArithClose = false;
+            if (ch === ")") {
+              const popped = frames.pop();
+              quote = popped ? popped.outerQuote : "";
+              atWordStart = quote === "";
+              continue;
+            }
+            i--;
             continue;
           }
           if (awaitingDelim !== null) {
@@ -2417,6 +2527,7 @@ export const PRELUDE_SOURCE = `
               awaitingDelim.delim += ch;
               awaitingDelim.delimEsc = false;
               awaitingDelim.started = true;
+              awaitingDelim.quoted = true;
               continue;
             }
             if (awaitingDelim.delimQuote === "'") {
@@ -2437,18 +2548,19 @@ export const PRELUDE_SOURCE = `
                 handleNewline();
                 continue;
               }
-              // Fall through to process operator char in normal mode
               i--;
               continue;
             }
             if (ch === "'" || ch === '"') {
               awaitingDelim.delimQuote = ch;
               awaitingDelim.started = true;
+              awaitingDelim.quoted = true;
               continue;
             }
             if (ch === "\\\\") {
               awaitingDelim.delimEsc = true;
               awaitingDelim.started = true;
+              awaitingDelim.quoted = true;
               continue;
             }
             awaitingDelim.delim += ch;
@@ -2472,6 +2584,7 @@ export const PRELUDE_SOURCE = `
           if (quote === '"') {
             if (ch === "\\\\") escaped = true;
             else if (ch === '"') quote = "";
+            else if (ch === "$") pendingDollar = true;
             atWordStart = false;
             continue;
           }
@@ -2485,7 +2598,7 @@ export const PRELUDE_SOURCE = `
             atWordStart = false;
             continue;
           }
-          if (ch === "#" && atWordStart) {
+          if (ch === "#" && atWordStart && !inArith()) {
             inComment = true;
             continue;
           }
@@ -2493,26 +2606,47 @@ export const PRELUDE_SOURCE = `
             handleNewline();
             continue;
           }
-          if (ch === "(" && text[i + 1] === "(") {
-            arithDepth++;
-            i++;
-            atWordStart = true;
+          if (ch === "$") {
+            pendingDollar = true;
+            atWordStart = false;
             continue;
           }
-          if (ch === ")" && text[i + 1] === ")" && arithDepth > 0) {
-            arithDepth--;
-            i++;
-            atWordStart = true;
+          if (ch === "(") {
+            const tf = topFrame();
+            if (tf && tf.kind === "arith") {
+              tf.parenDepth++;
+              atWordStart = true;
+            } else {
+              pendingParen = true;
+            }
             continue;
           }
-          if (ch === "<" && text[i + 1] === "<" && arithDepth === 0) {
-            if (text[i + 2] === "<") {
-              i += 2;
+          if (ch === ")") {
+            const tf = topFrame();
+            if (tf && tf.kind === "arith") {
+              if (tf.parenDepth > 0) {
+                tf.parenDepth--;
+              } else {
+                pendingArithClose = true;
+              }
               atWordStart = true;
               continue;
             }
-            i += 1;
-            awaitingDelim = { stripTabs: false, canStripTabs: true, started: false, delim: "", delimQuote: "", delimEsc: false };
+            if (tf && tf.kind === "cmdsub") {
+              if (tf.parenDepth > 0) {
+                tf.parenDepth--;
+              } else {
+                frames.pop();
+                quote = tf.outerQuote;
+              }
+              atWordStart = quote === "";
+              continue;
+            }
+            atWordStart = true;
+            continue;
+          }
+          if (ch === "<" && !inArith()) {
+            pendingLt = 1;
             atWordStart = false;
             continue;
           }
@@ -3386,12 +3520,8 @@ export const PRELUDE_SOURCE = `
               delete item.status;
               if (st !== undefined) {
                 item.state = st;
-                Object.defineProperty(item, "status", { get: () => item.state, enumerable: false, configurable: true });
               }
-              if (typeof item.jobId === "string") {
-                Object.defineProperty(item, "id", { get: () => item.jobId, enumerable: false, configurable: true });
-              }
-              return item;
+              return attachListJobDescriptors(item);
             })
           : list,
       );

@@ -15,12 +15,19 @@ import {
   type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions, type WakeupMarkerReason,
 } from "./protocol.ts";
 
+function redactArgvElement(arg: string): string {
+  return arg
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, "$1[REDACTED]")
+    .replace(/(\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*)[\s\S]+$/i, "$1[REDACTED]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
+}
+
 function summarizeCommand(command: string): string {
   const flat = command.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t").trim();
   if (!flat) return "Shell command";
   const redacted = flat
     .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, "$1[REDACTED]")
-    .replace(/(\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi, "$1[REDACTED]")
+    .replace(/(\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*)(?!\[REDACTED\](?:['"]|(?=\s|$)))(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi, "$1[REDACTED]")
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
   return redacted.length > 80 ? `${redacted.slice(0, 77)}...` : redacted;
 }
@@ -424,7 +431,7 @@ export class JobManager {
     }
     const jobId = randomBytes(4).toString("hex");
     const receiptDir = join(this.receiptDir, jobId);
-    const summary = summarizeCommand(opts.command || (opts.argv ? formatArgvCommand(opts.argv) : ""));
+    const summary = summarizeCommand(opts.argv ? formatArgvCommand(opts.argv.map(redactArgvElement)) : opts.command);
     const entry: Entry = {
       jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
       ...(opts.quiet ? { quiet: true } : {}),
@@ -435,31 +442,8 @@ export class JobManager {
     const handle = (initial: WaitResult) => new JobHandle(this, jobId, opts.branchId, Boolean(entry.survived), initial, Boolean(entry.coldWake && entry.survived));
     if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false, undefined, true) });
     resolveControlEndpoint(this.runDir, jobId);
-    mkdirSync(receiptDir, { mode: 0o700 });
-    let stdinPath: string | undefined;
-    if (stdinBytes !== undefined) {
-      stdinPath = join(receiptDir, "stdin.data");
-      writeFileSync(stdinPath, stdinBytes, { mode: 0o600 });
-    }
-    const cleanupStdinFile = () => {
-      if (!stdinPath) return;
-      try { unlinkSync(stdinPath); } catch {}
-    };
     const token = randomBytes(32).toString("hex");
     const { shell, shellArgs } = resolveJobShell(opts.shellPath ?? this.defaultShellPath);
-    const init: SupervisorInit = {
-      jobId, commandSummary: entry.commandSummary, ownerBranchId: opts.branchId, startedAt: entry.startedAt, ...(opts.quiet ? { quiet: true } : {}),
-      command: opts.command,
-      ...(opts.argv ? { argv: opts.argv } : {}),
-      ...(stdinPath ? { stdinPath } : {}),
-      ...(shell ? { shell, shellArgs } : {}), cwd: opts.cwd,
-      env: { ...process.env, ...opts.env } as Record<string, string>, token,
-      killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
-      requestSurvive: opts.survive === true, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive,
-      ...(opts.coldWake && opts.survive === true ? { coldWake: opts.coldWake } : {}),
-      ...(opts.maxJsOutputBytes !== undefined ? { maxJsOutputBytes: opts.maxJsOutputBytes } : {}),
-      ...(opts.maxOutputLogBytes !== undefined ? { maxOutputLogBytes: opts.maxOutputLogBytes } : {}),
-    };
     const runtime = resolveChildRuntime();
     const keepShimEnv = isLikelyShimPath(runtime.execPath);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -469,37 +453,70 @@ export class JobManager {
     // On macOS Pi-Bolt's spawn helper can kill its direct child on T3 idle
     // reclaim, even when detached. Let a shell wait on the real supervisor.
     const isolate = opts.survive && process.platform === "darwin";
-    const child = spawn(isolate ? "/bin/sh" : runtime.execPath, isolate
-      ? ["-c", '"$@"; exit $?', "sh", runtime.execPath, supervisor]
-      : [supervisor], {
-      detached: true, env: { ...env, BUN_BE_BUN: "1" }, stdio: ["pipe", "pipe", "pipe"],
-    });
+    mkdirSync(receiptDir, { mode: 0o700 });
+    let stdinPath: string | undefined;
+    const cleanupStdinFile = () => {
+      if (!stdinPath) return;
+      try { unlinkSync(stdinPath); } catch {}
+    };
+    let child: ChildProcessWithoutNullStreams;
     let diagnostic = "";
-    child.stderr.on("data", chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
-    child.stdin.on("error", () => {});
-    child.once("error", error => { diagnostic = error.message; });
-    const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+    let closed: Promise<void>;
     const launchSettled = Promise.withResolvers<void>();
-    Object.assign(entry, { child, closed, token, launching: true, launchSettled: launchSettled.promise });
-    void closed.then(() => {
-      entry.child = undefined;
-      this.forgetWaitTail(entry);
-    }).catch(() => {});
-    this.jobs.set(jobId, entry);
-    opts.onJobLaunched?.(jobId);
     const ready = Promise.withResolvers<ReadyMessage>();
     const committed = Promise.withResolvers<void>();
-    readJsonLines(child.stdout, value => {
-      const msg = value as SupervisorMessage;
-      if (msg.type === "ready") {
-        entry.ready = msg;
-        ready.resolve(msg);
-      } else if (msg.type === "committed") committed.resolve();
-    }, error => {
-      diagnostic = error.message;
-      child.stdin.end();
-    });
-    child.stdin.write(encodeJsonLine(init));
+    try {
+      if (stdinBytes !== undefined) {
+        stdinPath = join(receiptDir, "stdin.data");
+        writeFileSync(stdinPath, stdinBytes, { mode: 0o600 });
+      }
+      const init: SupervisorInit = {
+        jobId, commandSummary: entry.commandSummary, ownerBranchId: opts.branchId, startedAt: entry.startedAt, ...(opts.quiet ? { quiet: true } : {}),
+        command: opts.command,
+        ...(opts.argv ? { argv: opts.argv } : {}),
+        ...(stdinPath ? { stdinPath } : {}),
+        ...(shell ? { shell, shellArgs } : {}), cwd: opts.cwd,
+        env: { ...process.env, ...opts.env } as Record<string, string>, token,
+        killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
+        requestSurvive: opts.survive === true, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive,
+        ...(opts.coldWake && opts.survive === true ? { coldWake: opts.coldWake } : {}),
+        ...(opts.maxJsOutputBytes !== undefined ? { maxJsOutputBytes: opts.maxJsOutputBytes } : {}),
+        ...(opts.maxOutputLogBytes !== undefined ? { maxOutputLogBytes: opts.maxOutputLogBytes } : {}),
+      };
+      child = spawn(isolate ? "/bin/sh" : runtime.execPath, isolate
+        ? ["-c", '"$@"; exit $?', "sh", runtime.execPath, supervisor]
+        : [supervisor], {
+        detached: true, env: { ...env, BUN_BE_BUN: "1" }, stdio: ["pipe", "pipe", "pipe"],
+      });
+      child.stderr.on("data", chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
+      child.stdin.on("error", () => {});
+      child.once("error", error => { diagnostic = error.message; });
+      closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+      Object.assign(entry, { child, closed, token, launching: true, launchSettled: launchSettled.promise });
+      void closed.then(() => {
+        entry.child = undefined;
+        this.forgetWaitTail(entry);
+      }).catch(() => {});
+      this.jobs.set(jobId, entry);
+      opts.onJobLaunched?.(jobId);
+      readJsonLines(child.stdout, value => {
+        const msg = value as SupervisorMessage;
+        if (msg.type === "ready") {
+          entry.ready = msg;
+          ready.resolve(msg);
+        } else if (msg.type === "committed") committed.resolve();
+      }, error => {
+        diagnostic = error.message;
+        child.stdin.end();
+      });
+      child.stdin.write(encodeJsonLine(init));
+    } catch (error) {
+      cleanupStdinFile();
+      this.jobs.delete(jobId);
+      entry.launching = false;
+      launchSettled.resolve();
+      throw error;
+    }
 
     const terminalHandle = (receipt = this.exit(entry)) => {
       cleanupStdinFile();
@@ -560,6 +577,9 @@ export class JobManager {
         child.stderr.destroy();
         child.unref();
       }
+    } catch (error) {
+      if (!entry.ready) cleanupStdinFile();
+      throw error;
     } finally {
       entry.launching = false;
       launchSettled.resolve();

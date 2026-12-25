@@ -761,4 +761,50 @@ describe("DP1 src/source: CELL_WRAPPER_HASH completeness", () => {
       /all JS code must come BEFORE the first raw block at line 2/,
     );
   });
+
+  test("TypeScript fallback reports original source line and column for dynamic import() (A2)", () => {
+    const tsSource = 'interface Info {\n  a: string;\n}\nconst fs = await import("node:fs");';
+    try {
+      wrapCellSource(tsSource);
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      const e = err as CellWrapError;
+      expect(e.message).toContain('Dynamic import("node:fs") is not supported at line 4:18');
+      expect(e.line).toBe(4);
+      expect(e.column).toBe(18);
+    }
+
+    try {
+      wrapCellSource("const x: any = await import('abc');");
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      const e = err as CellWrapError;
+      expect(e.line).toBe(1);
+      expect(e.column).toBe(22);
+    }
+  });
+
+  test("multiline strict equality '=== raw.A ===' before valid raw postlude parses as JS while real dot typo still fails (A3)", () => {
+    const validJs = [
+      "return raw.expected",
+      "=== raw.A ===",
+      "true",
+      "=== raw:expected ===",
+      "x",
+      "=== end:expected ===",
+      "=== raw:A ===",
+      "x",
+      "=== end:A ===",
+    ].join("\n");
+    const stripped = stripPostludeRawBlocks(validJs);
+    expect(stripped.hasRawBlocks).toBe(true);
+    expect(stripped.rawBlocks).toEqual({ expected: "x", A: "x" });
+    expect(stripped.jsSource.trim()).toBe("return raw.expected\n=== raw.A ===\ntrue");
+
+    expect(() => stripPostludeRawBlocks("const x = raw.A\n=== raw.A ===\nhello\n=== end:A ===")).toThrow(
+      /Invalid raw block opener "=== raw\.A ===" at line 2: use a colon with no spaces \("=== raw:A ==="\)/,
+    );
+  });
 });

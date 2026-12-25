@@ -366,6 +366,25 @@ function collectEscapeLintWarnings(node: AcornNode | null | undefined, warnings:
  * - Rewrites a trailing ExpressionStatement into `return (<expr>);` without adding newlines so `_` captures it.
  */
 const TS_BODY_SENTINEL = "__cm_ts_body_start__";
+function findOriginalImportExpressionLoc(rawJsSource: string): { line: number; column: number } | null {
+  try {
+    const it = acorn.tokenizer(rawJsSource, { ecmaVersion: "latest", locations: true });
+    let prevLabel = "";
+    let prevTok: acorn.Token | null = null;
+    for (let tok = it.getToken(); tok.type.label !== "eof"; tok = it.getToken()) {
+      if (prevTok && prevTok.type.label === "import" && tok.type.label === "(" && prevLabel !== "." && prevLabel !== "?.") {
+        const loc = prevTok.loc?.start;
+        if (loc) return { line: loc.line, column: loc.column + 1 };
+      }
+      prevLabel = prevTok ? prevTok.type.label : "";
+      prevTok = tok;
+    }
+  } catch {
+    // Fall back to transpiled coordinates if raw TS cannot be tokenized.
+  }
+  return null;
+}
+
 export function tryStripTypeScriptBody(rawJsSource: string): string | null {
   const bunGlobal = (globalThis as {
     Bun?: {
@@ -620,9 +639,10 @@ export function wrapCellSource(
   ): void => {
     if (!node || typeof node !== "object") return;
     if (node.type === "ImportExpression") {
+      const origLoc = tsTranspiledBody !== undefined ? findOriginalImportExpressionLoc(rawJsSource) : null;
       const loc = node.loc?.start;
-      const line = loc ? Math.max(1, loc.line - 1) : 1;
-      const column = loc ? loc.column + 1 : 1;
+      const line = origLoc ? origLoc.line : loc ? Math.max(1, loc.line - 1) : 1;
+      const column = origLoc ? origLoc.column : loc ? loc.column + 1 : 1;
       const src = node.source as AcornNode | undefined;
       const spec = src && src.type === "Literal" && typeof src.value === "string" ? JSON.stringify(src.value) : "...";
       throw new CellWrapError(

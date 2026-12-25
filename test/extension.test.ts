@@ -4473,4 +4473,114 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       await rm(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("tagged $ heredoc guard catches double-quoted command substitution heredoc (A10)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-a10-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const r = await controller.executeCodemodeCall(
+        "a10",
+        `
+          const v = "a b";
+          let blockedCode = null;
+          try {
+            await $\`printf '%s' "$(cat <<END
+\${v}
+END
+)"\`.text();
+          } catch (e) { blockedCode = e.code; }
+          const rawOut = await $\`printf '%s' "$(cat <<END
+\${$.raw(v)}
+END
+)"\`.text();
+          return { blockedCode, rawOut };
+        `,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(r.ok, r.text).toBe(true);
+      expect(JSON.parse(r.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        blockedCode: "INVALID_OPTION",
+        rawOut: "a b",
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tagged $ heredoc guard folds backslash-newline continuation only in unquoted heredocs (INC1)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-inc1-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const r = await controller.executeCodemodeCall(
+        "inc1",
+        `
+          const v = "a b";
+          let unquotedCode = null;
+          try {
+            await $\`cat <<END
+prefix\\\\
+END
+\${v}
+END\`.text();
+          } catch (e) { unquotedCode = e.code; }
+          const quotedOut = await $\`cat <<'END'
+prefix\\\\
+END
+printf '%s' \${v}\`.text();
+          return { unquotedCode, quotedOut };
+        `,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(r.ok, r.text).toBe(true);
+      expect(JSON.parse(r.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        unquotedCode: "INVALID_OPTION",
+        quotedOut: "prefix\\\na b",
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tagged $ heredoc guard balances nested parentheses inside arithmetic expansion (INC2)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-inc2-"));
+    const settings = { codemode: { snapshots: "off", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const r = await controller.executeCodemodeCall(
+        "inc2",
+        `
+          const v = "a b";
+          const arithOut = await $\`echo $(( (1 + (2)) << 3 ))
+printf '%s' \${v}\`.text();
+          let afterArithHeredoc = null;
+          try {
+            await $\`echo $(( (1 + (2)) << 3 ))
+cat <<END
+\${v}
+END\`.text();
+          } catch (e) { afterArithHeredoc = e.code; }
+          return { arithOut, afterArithHeredoc };
+        `,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect(r.ok, r.text).toBe(true);
+      expect(JSON.parse(r.text.split("\n\nEffect ledger (retained facts):")[0]!)).toEqual({
+        arithOut: "24\na b",
+        afterArithHeredoc: "INVALID_OPTION",
+      });
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
