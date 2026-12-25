@@ -31,7 +31,7 @@ import {
   writeIfLocal,
   writeInvalidBase64Error,
 } from "../files/index.ts";
-import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, MAX_ERROR_MESSAGE_OUTPUT_BYTES, MAX_JS_OUTPUT_BYTES, MAX_TAIL_BYTES, sliceTail, type JobManager } from "../jobs/index.ts";
+import { checkSurviveSupport, DEFAULT_WAIT_FOR_MS, formatArgvCommand, MAX_ERROR_MESSAGE_OUTPUT_BYTES, MAX_JS_OUTPUT_BYTES, MAX_STDIN_BYTES, MAX_TAIL_BYTES, sliceTail, type JobManager } from "../jobs/index.ts";
 import { readTextRange } from "../files/read-range.ts";
 import { redactLedgerDetail } from "../execution/ledger.ts";
 import type { CodemodeConfig } from "./config.ts";
@@ -106,6 +106,8 @@ const EDIT_PARAMS = Type.Object({
 
 const BASH_PARAMS = Type.Object({
   command: Type.String({ description: "Shell command to execute" }),
+  argv: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Direct exec argv without shell parsing (shell: false); command must match canonical escaped argv" })),
+  stdin: Type.Optional(Type.String({ description: "UTF-8 text piped to process stdin (up to 16 MiB)" })),
   cwd: Type.Optional(Type.String({ description: "Working directory" })),
   mode: Type.Optional(Type.String({ description: "'job' for unified job execution" })),
   timeout: Type.Optional(Type.Number({ minimum: 0.001, description: "Pi-native timeout in seconds" })),
@@ -563,8 +565,29 @@ export function registerToolOverrides(pi: ExtensionAPI, refs: OverrideRuntimeRef
           platform: process.platform,
           allowUnsafeLinuxSurvive: refs.config.allowUnsafeLinuxSurvive,
         }).supported;
+      if (params.argv !== undefined) {
+        if (!Array.isArray(params.argv) || params.argv.length === 0 || typeof params.argv[0] !== "string" || !params.argv[0].trim()) {
+          throw makeCodedError("bash argv must be a non-empty string array with a non-empty executable", { code: "INVALID_OPTION", toolName: "bash" });
+        }
+        for (const arg of params.argv) {
+          if (typeof arg !== "string" || arg.includes("\0")) {
+            throw makeCodedError("bash argv elements must be strings without NUL bytes", { code: "INVALID_OPTION", toolName: "bash" });
+          }
+        }
+        if (params.command !== formatArgvCommand(params.argv)) {
+          throw makeCodedError("bash command must match the canonical shell-escaped form of argv", { code: "INVALID_OPTION", toolName: "bash" });
+        }
+      }
+      if (params.stdin !== undefined) {
+        const stdinLen = Buffer.byteLength(params.stdin, "utf8");
+        if (stdinLen > MAX_STDIN_BYTES) {
+          throw makeCodedError(`bash stdin exceeds ${MAX_STDIN_BYTES} byte limit (${stdinLen} bytes)`, { code: "INVALID_OPTION", toolName: "bash" });
+        }
+      }
       const handle = await jobManager.launch({
         command: params.command,
+        ...(params.argv ? { argv: params.argv } : {}),
+        ...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
         cwd: params.cwd ? resolve(ctx.cwd, expandHomePath(params.cwd)) : ctx.cwd,
         branchId,
         killAfterMs,

@@ -20,6 +20,14 @@ export const MAX_JS_OUTPUT_BYTES = 16 * 1024 * 1024;
 export const MAX_OUTPUT_LOG_BYTES = 64 * 1024 * 1024;
 /** Short tail preview budget for Error.message summaries (err.output itself receives up to MAX_JS_OUTPUT_BYTES). */
 export const MAX_ERROR_MESSAGE_OUTPUT_BYTES = 8 * 1024;
+/** Physical ceiling for UTF-8 stdin payloads passed to shell/argv jobs via .stdin(text). */
+export const MAX_STDIN_BYTES = 16 * 1024 * 1024;
+
+const SAFE_SHELL_ARG_RE = /^[A-Za-z0-9_./:@%+=,-]+$/;
+/** Render a direct-exec argv array into its canonical POSIX single-quoted display command. */
+export function formatArgvCommand(argv: readonly string[]): string {
+  return argv.map((arg) => (SAFE_SHELL_ARG_RE.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`)).join(" ");
+}
 
 export interface JobMetadata {
   jobId: string;
@@ -101,6 +109,8 @@ export function writeWakeupMarkerAtomic(markerPath: string, reason: WakeupMarker
 export interface SupervisorInit extends Partial<Omit<JobMetadata, "jobId">> {
   jobId: string;
   command: string;
+  argv?: string[];
+  stdinPath?: string;
   shell?: string;
   shellArgs?: string[];
   cwd: string;

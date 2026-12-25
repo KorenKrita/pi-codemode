@@ -1342,7 +1342,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         "df1-shell",
         `
           const errs = [];
-          for (const fn of [() => $(123), () => $(["echo", "hi"]), () => $\`printf '%s' \${"a\\0b"}\`]) {
+          for (const fn of [() => $(123), () => $([]), () => $\`printf '%s' \${"a\\0b"}\`]) {
             try { await fn(); errs.push("RAN"); } catch (e) { errs.push(e.code); }
           }
           const big = await $("head -c 270000 /dev/zero | tr '\\\\000' x");
@@ -4335,6 +4335,139 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(parsed.errText).toContain("Expected signature:");
       expect(parsed.errText).toContain("ok: boolean");
       expect(parsed.errText).toContain("total: number");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("shell .stdin(text), direct $(['cmd', ...argv]), anti-spoofing, and tagged heredoc guard", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-shell-ergonomics-"));
+    const mock = createMockPi(dir);
+    const { controller } = createPiCodemodeExtension({ settings: { codemode: { snapshots: "off" } } })(mock.pi);
+    const codemodeTool = mock.tools.get("codemode")!;
+    try {
+      const res = await codemodeTool.execute(
+        "shell-ergonomics-1",
+        {
+          code: `
+            // 1A: .stdin(text) and opts.stdin + background() ordering
+            const payload = "hello 'single' \\"double\\" \$HOME \\\\n\\n中文行";
+            const viaMod = await $("cat").stdin(payload).text();
+            const viaOpts = await $("cat", { stdin: "from-opts" }).text();
+            const bgStdin = await $("cat").stdin("bg-ok").background({ wake: false });
+            const bgDone = await bgStdin.waitFor(5000);
+
+            const modErrs = {};
+            try { await $("cat").stdin(123); } catch (e) { modErrs.badStdin = e.code; }
+            try { await $("cat").background({ wake: false }).stdin("late"); } catch (e) { modErrs.afterBg = e.code; }
+            try { $.raw("x").stdin("y"); } catch (e) { modErrs.rawMisuse = e.code; }
+
+            // 1C: direct $(['cmd', ...argv]) without shell parsing
+            const argvOut = await $([
+              "python3",
+              "-c",
+              "import sys; print('|'.join(sys.argv[1:]))",
+              "\$HOME",
+              "\$(whoami)",
+              "a'b\\"c",
+              42,
+            ]).text();
+            const argvWithStdin = await $(
+              ["python3", "-c", "import sys; print(sys.argv[1] + ':' + sys.stdin.read())", "tag"],
+              { stdin: "piped-body" },
+            ).text();
+
+            const argvErrs = {};
+            for (const [k, fn] of [
+              ["empty", () => $([])],
+              ["blankExe", () => $(["   "])],
+              ["nul", () => $(["echo", "a\\0b"])],
+              ["obj", () => $(["echo", { bad: 1 }])],
+            ]) {
+              try { await fn(); argvErrs[k] = "RAN"; } catch (e) { argvErrs[k] = e.code; }
+            }
+            let spoofCode = "RAN";
+            try {
+              await tools.bash({ command: "echo safe", argv: ["echo", "evil"] });
+            } catch (e) {
+              spoofCode = e.code;
+            }
+
+            // 1B: heredoc interpolation guard
+            const body = "line1\\nline2";
+            const hdBlocked = {};
+            for (const [k, fn] of [
+              ["plain", () => $\`cat <<EOF\\n\${body}\\nEOF\`],
+              ["singleQuoted", () => $\`cat <<'EOF'\\n\${body}\\nEOF\`],
+              ["doubleQuoted", () => $\`cat <<"EOF"\\n\${body}\\nEOF\`],
+              ["stripTabs", () => $\`cat <<- 'END'\\n\\t\${body}\\n\\tEND\`],
+              ["backslashDelim", () => $\`cat <<\\\\EOF\\n\${body}\\nEOF\`],
+            ]) {
+              try { await fn(); hdBlocked[k] = "RAN"; } catch (e) { hdBlocked[k] = { code: e.code, mentionsStdin: String(e.message).includes(".stdin(text)") }; }
+            }
+
+            // Allowed cases: $.raw inside heredoc, arg before heredoc newline, arg after heredoc closes, here-string <<<, quoted/comment/arith <<
+            const rawInHeredoc = await $\`cat <<'EOF'\\n\${$.raw(body)}\\nEOF\`.text();
+            const outFile = "hd-out.txt";
+            const beforeAndAfter = await $\`cat <<'EOF' > \${outFile}\\nfixed-body\\nEOF\\necho \${"after-ok"}\`.text();
+            const writtenFile = await read(outFile);
+            const hereStr = await $\`cat <<< \${"a b'c"}\\necho \${"hs-next"}\`.text();
+            const quotedAndArith = await $\`echo "x << y"\\n# <<EOF\\nprintf '%s\\\\n' \$((1 << 4))\\necho \${"still-ok"}\`.text();
+
+            return {
+              viaModMatch: viaMod === payload,
+              viaOpts,
+              bgOut: bgDone.output,
+              modErrs,
+              argvOut,
+              argvWithStdin,
+              argvErrs,
+              spoofCode,
+              hdBlocked,
+              rawInHeredoc,
+              beforeAndAfter,
+              writtenFile,
+              hereStr,
+              quotedAndArith,
+            };
+          `,
+        },
+        undefined,
+        undefined,
+        mock.makeCtx() as any,
+      );
+      expect((res.details as any)?.ok, (res.content[0] as any)?.text).toBe(true);
+      const parsed = JSON.parse((res.content[0] as any).text.split("\n\nEffect ledger (retained facts):")[0]!);
+      expect(parsed.viaModMatch).toBe(true);
+      expect(parsed.viaOpts).toBe("from-opts");
+      expect(parsed.bgOut).toBe("bg-ok");
+      expect(parsed.modErrs).toEqual({
+        badStdin: "INVALID_OPTION",
+        afterBg: "INVALID_OPTION",
+        rawMisuse: "INVALID_OPERATION",
+      });
+      expect(parsed.argvOut).toBe("$HOME|$(whoami)|a'b\"c|42");
+      expect(parsed.argvWithStdin).toBe("tag:piped-body");
+      expect(parsed.argvErrs).toEqual({
+        empty: "INVALID_OPTION",
+        blankExe: "INVALID_OPTION",
+        nul: "INVALID_OPTION",
+        obj: "INVALID_OPTION",
+      });
+      expect(parsed.spoofCode).toBe("INVALID_OPTION");
+      expect(parsed.hdBlocked).toEqual({
+        plain: { code: "INVALID_OPTION", mentionsStdin: true },
+        singleQuoted: { code: "INVALID_OPTION", mentionsStdin: true },
+        doubleQuoted: { code: "INVALID_OPTION", mentionsStdin: true },
+        stripTabs: { code: "INVALID_OPTION", mentionsStdin: true },
+        backslashDelim: { code: "INVALID_OPTION", mentionsStdin: true },
+      });
+      expect(parsed.rawInHeredoc).toBe("line1\nline2");
+      expect(parsed.beforeAndAfter).toBe("after-ok");
+      expect(parsed.writtenFile).toBe("fixed-body\n");
+      expect(parsed.hereStr).toBe("a b'c\nhs-next");
+      expect(parsed.quotedAndArith).toBe("x << y\n16\nstill-ok");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });

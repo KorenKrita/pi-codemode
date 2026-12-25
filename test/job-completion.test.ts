@@ -92,6 +92,7 @@ posix("a failed spawn never invents a code or signal", async () => {
     command: "exit 0", cwd: runDir, shellPath: badShell, branchId: "A", waitForMs: 2000,
   });
   expect(job.initial).toMatchObject({
-    outcome: "finished", status: "killed", receipt: { exitCode: null, signal: null, killedBy: "supervisor_error" }, tail: "",
+    outcome: "finished", status: "killed", receipt: { exitCode: null, signal: null, killedBy: "supervisor_error" },
   });
+  expect(job.initial.tail).toMatch(/EACCES|permission denied/i);
 });

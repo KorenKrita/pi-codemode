@@ -669,3 +669,83 @@ posix("shell progress bars collapse in output and live tail while keeping raw ou
   expect(done.outcome).toBe("finished");
   expect(done.output).toContain("done");
 });
+
+test("direct argv execution (shell: false) preserves metacharacters and surfaces ENOENT promptly", async () => {
+  const handle = await jobs.launch({
+    command: "",
+    argv: [
+      "python3",
+      "-c",
+      "import sys; print('|'.join(sys.argv[1:]))",
+      "$HOME",
+      "$(whoami)",
+      "`id`",
+      "a'b\"c",
+      "line1\nline2",
+      "*",
+    ],
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(handle.initial.outcome).toBe("finished");
+  expect(handle.initial.receipt?.exitCode).toBe(0);
+  expect(handle.initial.output).toBe("$HOME|$(whoami)|`id`|a'b\"c|line1\nline2|*\n");
+
+  const missing = await jobs.launch({
+    command: "__pcm_missing_binary_xyz_999__",
+    argv: ["__pcm_missing_binary_xyz_999__", "--flag"],
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(missing.initial.outcome).toBe("finished");
+  expect(missing.initial.status).toBe("killed");
+  expect(missing.initial.receipt?.killedBy).toBe("supervisor_error");
+  expect(missing.initial.output).toMatch(/ENOENT|not found/i);
+});
+
+test("stdin pipes UTF-8 payloads (empty, multiline, 256 KiB delayed read) and removes stdin.data", async () => {
+  const payload = "line1 'single' \"double\" $HOME \\n\n第二行 🚀\n";
+  const h1 = await jobs.launch({
+    command: "cat",
+    stdin: payload,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(h1.initial.outcome).toBe("finished");
+  expect(h1.initial.receipt?.exitCode).toBe(0);
+  expect(h1.initial.output).toBe(payload);
+  expect(existsSync(receiptPath(h1.jobId, "stdin.data"))).toBe(false);
+
+  // Delayed consumer reading 256 KiB proves child inherited fd even after supervisor closes/unlinks it
+  const bigPayload = "x".repeat(256 * 1024);
+  const hBig = await jobs.launch({
+    command: "sleep 0.1; wc -c",
+    stdin: bigPayload,
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(hBig.initial.outcome).toBe("finished");
+  expect(hBig.initial.receipt?.exitCode).toBe(0);
+  expect(Number(hBig.initial.output?.trim())).toBe(256 * 1024);
+  expect(existsSync(receiptPath(hBig.jobId, "stdin.data"))).toBe(false);
+
+  // Empty stdin gives immediate EOF
+  const hEmpty = await jobs.launch({
+    command: "wc -c",
+    stdin: "",
+    cwd: runDir,
+    branchId: "A",
+    waitForMs: 5000,
+  });
+  expect(hEmpty.initial.outcome).toBe("finished");
+  expect(Number(hEmpty.initial.output?.trim())).toBe(0);
+  expect(existsSync(receiptPath(hEmpty.jobId, "stdin.data"))).toBe(false);
+
+  // Invalid argv / oversized stdin rejected before creating receipt dir
+  await expect(jobs.launch({ command: "", argv: [], cwd: runDir, branchId: "A" })).rejects.toThrow(/non-empty/);
+  await expect(jobs.launch({ command: "", argv: ["echo", "a\0b"], cwd: runDir, branchId: "A" })).rejects.toThrow(/NUL/);
+});

@@ -54,6 +54,7 @@ import {
 import { resolveCanonicalFileKey } from "../files/stale-tracker.ts";
 import {
   DEFAULT_WAIT_FOR_MS,
+  formatArgvCommand,
   MAX_ERROR_MESSAGE_OUTPUT_BYTES,
   MAX_JS_OUTPUT_BYTES,
   MAX_OUTPUT_LOG_BYTES,
@@ -379,6 +380,8 @@ interface PreparedModify {
 
 interface ShellBuilderConfig {
   command: string;
+  argv?: string[];
+  stdin?: string;
   cwd?: string;
   timeoutMs?: number;
   waitForMs?: number;
@@ -2910,12 +2913,16 @@ export class CellRunner {
           let bashEffectId: string | undefined;
           if (shellSeg === "pre") activePreShellCalls++;
           let outcome: NestedToolOutcome;
+          const argv = Array.isArray(cfg.argv) && cfg.argv.length > 0 ? cfg.argv : undefined;
+          const command = argv ? formatArgvCommand(argv) : cfg.command;
           try {
             outcome = await runNestedToolAtCall(
               "bash",
               "shell",
               {
-                command: cfg.command,
+                command,
+                ...(argv ? { argv } : {}),
+                ...(cfg.stdin !== undefined ? { stdin: cfg.stdin } : {}),
                 cwd: cfg.cwd ? resolvePath(cfg.cwd) : this.deps.cwd,
                 mode: "job",
                 timeoutMs: cfg.timeoutMs,

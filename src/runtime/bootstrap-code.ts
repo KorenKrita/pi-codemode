@@ -2194,9 +2194,13 @@ export const PRELUDE_SOURCE = `
     const cellGen = activeCellGen;
     const cfg = Object.create(null);
     cfg.command = command;
+    const optArgv = (opts?.["argv"]);
+    const optStdin = (opts?.["stdin"]);
     const optCwd = (opts?.["cwd"]);
     const optTimeoutMs = (opts?.["timeoutMs"]);
     const optWaitForMs = (opts?.["waitForMs"]);
+    if (optArgv !== undefined) cfg.argv = optArgv;
+    if (optStdin !== undefined) cfg.stdin = optStdin;
     if (optCwd !== undefined) cfg.cwd = optCwd;
     if (optTimeoutMs !== undefined) cfg.timeoutMs = optTimeoutMs;
     if (optWaitForMs !== undefined) cfg.waitForMs = optWaitForMs;
@@ -2269,12 +2273,12 @@ export const PRELUDE_SOURCE = `
           catch(onRejected) { return start().catch(onRejected); },
           finally(onFinally) { return start().finally(onFinally); },
         };
-        for (const m of ["cwd", "timeout", "waitFor", "nothrow", "quiet", "survive", "text", "lines", "json", "background"]) {
+        for (const m of ["cwd", "timeout", "waitFor", "nothrow", "quiet", "survive", "stdin", "text", "lines", "json", "background"]) {
           Object.defineProperty(lazyHandle, m, {
             value: () => {
               throw invalidOptionError(
                 "bash",
-                "background() is terminal: no modifiers can be chained after it. Put .cwd()/.timeout()/.nothrow()/.survive() before it; .quiet(true), .waitFor(), .text(), .lines(), and .json() cannot be combined with background().",
+                "background() is terminal: no modifiers can be chained after it. Put .cwd()/.timeout()/.nothrow()/.survive()/.stdin() before it; .quiet(true), .waitFor(), .text(), .lines(), and .json() cannot be combined with background().",
               );
             },
             enumerable: false,
@@ -2282,6 +2286,12 @@ export const PRELUDE_SOURCE = `
           });
         }
         return lazyHandle;
+      },
+      stdin(text) {
+        if (typeof text !== "string") {
+          throw invalidOptionError("bash", ".stdin(text) requires a string");
+        }
+        return nextBuilder({ ...cfg, stdin: text });
       },
       nothrow(flag = true) { return setBoolFlag("nothrow", flag); },
       quiet(flag = true) { return setBoolFlag("quiet", flag); },
@@ -2343,6 +2353,237 @@ export const PRELUDE_SOURCE = `
     }
     return shellEscapeArg(arg);
   };
+  const createHeredocScanner = () => {
+    let quote = "";
+    let escaped = false;
+    let inComment = false;
+    let atWordStart = true;
+    let arithDepth = 0;
+    const pending = [];
+    let active = null;
+    let lineBuf = "";
+    let awaitingDelim = null;
+    const isDelimStop = (ch) =>
+      ch === "\\n" || ch === "\\r" || ch === " " || ch === "\\t" ||
+      ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">" || ch === "(" || ch === ")";
+    const isWordSep = (ch) =>
+      ch === " " || ch === "\\t" || ch === "\\n" || ch === "\\r" ||
+      ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "<" || ch === ">";
+    const finishDelim = () => {
+      if (awaitingDelim && awaitingDelim.delim.length > 0) {
+        pending.push({ delim: awaitingDelim.delim, stripTabs: awaitingDelim.stripTabs });
+      }
+      awaitingDelim = null;
+    };
+    const handleNewline = () => {
+      inComment = false;
+      atWordStart = true;
+      if (pending.length > 0) {
+        active = pending.shift();
+        lineBuf = "";
+      }
+    };
+    return {
+      inHeredocBody: () => active !== null,
+      scan(text) {
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          if (active !== null) {
+            if (ch === "\\n") {
+              let line = lineBuf.endsWith("\\r") ? lineBuf.slice(0, -1) : lineBuf;
+              if (active.stripTabs) line = line.replace(/^\\t+/, "");
+              lineBuf = "";
+              if (line === active.delim) {
+                active = pending.length > 0 ? pending.shift() : null;
+                atWordStart = true;
+              }
+            } else {
+              lineBuf += ch;
+            }
+            continue;
+          }
+          if (awaitingDelim !== null) {
+            if (awaitingDelim.canStripTabs) {
+              awaitingDelim.canStripTabs = false;
+              if (ch === "-") {
+                awaitingDelim.stripTabs = true;
+                continue;
+              }
+            }
+            if (!awaitingDelim.started && (ch === " " || ch === "\\t")) {
+              continue;
+            }
+            if (awaitingDelim.delimEsc) {
+              awaitingDelim.delim += ch;
+              awaitingDelim.delimEsc = false;
+              awaitingDelim.started = true;
+              continue;
+            }
+            if (awaitingDelim.delimQuote === "'") {
+              if (ch === "'") awaitingDelim.delimQuote = "";
+              else awaitingDelim.delim += ch;
+              continue;
+            }
+            if (awaitingDelim.delimQuote === '"') {
+              if (ch === '"') awaitingDelim.delimQuote = "";
+              else if (ch === "\\\\") awaitingDelim.delimEsc = true;
+              else awaitingDelim.delim += ch;
+              continue;
+            }
+            if (isDelimStop(ch)) {
+              finishDelim();
+              atWordStart = isWordSep(ch);
+              if (ch === "\\n") {
+                handleNewline();
+                continue;
+              }
+              // Fall through to process operator char in normal mode
+              i--;
+              continue;
+            }
+            if (ch === "'" || ch === '"') {
+              awaitingDelim.delimQuote = ch;
+              awaitingDelim.started = true;
+              continue;
+            }
+            if (ch === "\\\\") {
+              awaitingDelim.delimEsc = true;
+              awaitingDelim.started = true;
+              continue;
+            }
+            awaitingDelim.delim += ch;
+            awaitingDelim.started = true;
+            continue;
+          }
+          if (inComment) {
+            if (ch === "\\n") handleNewline();
+            continue;
+          }
+          if (escaped) {
+            escaped = false;
+            atWordStart = false;
+            continue;
+          }
+          if (quote === "'") {
+            if (ch === "'") quote = "";
+            atWordStart = false;
+            continue;
+          }
+          if (quote === '"') {
+            if (ch === "\\\\") escaped = true;
+            else if (ch === '"') quote = "";
+            atWordStart = false;
+            continue;
+          }
+          if (ch === "\\\\") {
+            escaped = true;
+            atWordStart = false;
+            continue;
+          }
+          if (ch === "'" || ch === '"') {
+            quote = ch;
+            atWordStart = false;
+            continue;
+          }
+          if (ch === "#" && atWordStart) {
+            inComment = true;
+            continue;
+          }
+          if (ch === "\\n") {
+            handleNewline();
+            continue;
+          }
+          if (ch === "(" && text[i + 1] === "(") {
+            arithDepth++;
+            i++;
+            atWordStart = true;
+            continue;
+          }
+          if (ch === ")" && text[i + 1] === ")" && arithDepth > 0) {
+            arithDepth--;
+            i++;
+            atWordStart = true;
+            continue;
+          }
+          if (ch === "<" && text[i + 1] === "<" && arithDepth === 0) {
+            if (text[i + 2] === "<") {
+              i += 2;
+              atWordStart = true;
+              continue;
+            }
+            i += 1;
+            awaitingDelim = { stripTabs: false, canStripTabs: true, started: false, delim: "", delimQuote: "", delimEsc: false };
+            atWordStart = false;
+            continue;
+          }
+          atWordStart = isWordSep(ch);
+        }
+      },
+    };
+  };
+
+  const normalizeShellOpts = (rawOpts, label) => {
+    assertPlainOpts("bash", rawOpts, label + " options must be an object");
+    if (!rawOpts) return {};
+    const o = {};
+    if (rawOpts.cwd !== undefined) {
+      if (typeof rawOpts.cwd !== "string" || !rawOpts.cwd.trim()) {
+        throw invalidOptionError("bash", label + ": cwd must be a non-empty directory path string");
+      }
+      o.cwd = rawOpts.cwd;
+    }
+    if (rawOpts.timeoutMs !== undefined) {
+      if (typeof rawOpts.timeoutMs !== "number" || !Number.isFinite(rawOpts.timeoutMs) || rawOpts.timeoutMs < 1 || rawOpts.timeoutMs > 14400000) {
+        throw invalidOptionError("bash", label + ": timeoutMs must be a finite number from 1 to 14400000");
+      }
+      o.timeoutMs = Math.trunc(rawOpts.timeoutMs);
+    }
+    if (rawOpts.waitForMs !== undefined) {
+      if (typeof rawOpts.waitForMs !== "number" || !Number.isFinite(rawOpts.waitForMs) || rawOpts.waitForMs < 0 || rawOpts.waitForMs > 2147483647) {
+        throw invalidOptionError("bash", label + ": waitForMs must be a finite number from 0 to 2147483647");
+      }
+      o.waitForMs = Math.trunc(rawOpts.waitForMs);
+    }
+    if (rawOpts.stdin !== undefined) {
+      if (typeof rawOpts.stdin !== "string") {
+        throw invalidOptionError("bash", label + ": stdin must be a string");
+      }
+      o.stdin = rawOpts.stdin;
+    }
+    for (const bk of ["nothrow", "quiet", "survive"]) {
+      if (rawOpts[bk] !== undefined) {
+        if (typeof rawOpts[bk] !== "boolean") throw invalidOptionError("bash", label + ": " + bk + " must be a boolean");
+        o[bk] = rawOpts[bk];
+      }
+    }
+    return o;
+  };
+
+  const validateShellArgv = (rawArgv) => {
+    if (!Array.isArray(rawArgv) || rawArgv.length === 0) {
+      throw invalidOptionError("bash", "$(argv) requires a non-empty array like $(['cmd', 'arg1'])");
+    }
+    const exe = rawArgv[0];
+    if (typeof exe !== "string" || exe.trim() === "" || exe.indexOf("\\0") !== -1) {
+      throw invalidOptionError("bash", "$(argv) executable (argv[0]) must be a non-empty string without NUL bytes");
+    }
+    const out = [exe];
+    for (let i = 1; i < rawArgv.length; i++) {
+      const el = rawArgv[i];
+      if (typeof el === "string") {
+        if (el.indexOf("\\0") !== -1) {
+          throw invalidOptionError("bash", "$(argv) element at index " + i + " must not contain NUL bytes");
+        }
+        out.push(el);
+      } else if (typeof el === "number" && Number.isFinite(el)) {
+        out.push(String(el));
+      } else {
+        throw invalidOptionError("bash", "$(argv) elements must be strings or finite numbers (got " + (el === null ? "null" : typeof el) + " at index " + i + ")");
+      }
+    }
+    return out;
+  };
+
   const dollarFn = (first, ...rest) => {
     if (Array.isArray(first) && Object.hasOwn(first, "raw")) {
       if (first.some((part) => part === undefined)) {
@@ -2350,54 +2591,43 @@ export const PRELUDE_SOURCE = `
         e.code = "INVALID_OPTION"; e.toolName = "bash";
         throw e;
       }
+      const scanner = createHeredocScanner();
       let cmd = first[0] ?? "";
+      scanner.scan(cmd);
       for (let i = 0; i < rest.length; i++) {
-        const rendered = renderShellArg(rest[i], null);
+        const val = rest[i];
+        const isRawToken = Boolean(val && typeof val === "object" && rawShellTokens.has(val));
+        if (scanner.inHeredocBody() && !isRawToken) {
+          throw invalidOptionError(
+            "bash",
+            "Tagged $ template auto-quotes interpolations inside heredoc bodies (corrupting literal text). Use .stdin(text), $(['cmd', ...argv]), $(raw.NAME), or wrap raw heredoc content in $.raw(val).",
+          );
+        }
+        const rendered = renderShellArg(val, null);
         if (rendered.indexOf("\\0") !== -1) {
           const e = new TypeError("Interpolated value in tagged $ template contains a NUL (\\\\0) byte; pass binary data via files or base64");
           e.code = "INVALID_OPTION"; e.toolName = "bash";
           throw e;
         }
-        cmd += rendered + (first[i + 1] ?? "");
+        scanner.scan(rendered);
+        const tail = first[i + 1] ?? "";
+        scanner.scan(tail);
+        cmd += rendered + tail;
       }
       return makeShellBuilder(validateShellCmd(cmd));
     }
+    if (Array.isArray(first)) {
+      const argv = validateShellArgv(first);
+      const normalizedOpts = normalizeShellOpts(rest[0], "$(argv, opts?)");
+      const displayCmd = argv.map(shellEscapeArg).join(" ");
+      return makeShellBuilder(displayCmd, { ...normalizedOpts, argv });
+    }
     if (typeof first !== "string") {
-      const e = new TypeError("$(cmd) requires a command string or tagged $ template, not " + (Array.isArray(first) ? "an array" : typeof first));
+      const e = new TypeError("$(cmd) requires a command string, non-empty argv array, or tagged $ template, not " + typeof first);
       e.code = "INVALID_OPTION"; e.toolName = "bash";
       throw e;
     }
-    const rawOpts = rest[0];
-    assertPlainOpts("bash", rawOpts, "$(cmd, opts?) options must be an object");
-    let normalizedOpts = {};
-    if (rawOpts) {
-      const o = {};
-      if (rawOpts.cwd !== undefined) {
-        if (typeof rawOpts.cwd !== "string" || !rawOpts.cwd.trim()) {
-          throw invalidOptionError("bash", "$(cmd, opts): cwd must be a non-empty directory path string");
-        }
-        o.cwd = rawOpts.cwd;
-      }
-      if (rawOpts.timeoutMs !== undefined) {
-        if (typeof rawOpts.timeoutMs !== "number" || !Number.isFinite(rawOpts.timeoutMs) || rawOpts.timeoutMs < 1 || rawOpts.timeoutMs > 14400000) {
-          throw invalidOptionError("bash", "$(cmd, opts): timeoutMs must be a finite number from 1 to 14400000");
-        }
-        o.timeoutMs = Math.trunc(rawOpts.timeoutMs);
-      }
-      if (rawOpts.waitForMs !== undefined) {
-        if (typeof rawOpts.waitForMs !== "number" || !Number.isFinite(rawOpts.waitForMs) || rawOpts.waitForMs < 0 || rawOpts.waitForMs > 2147483647) {
-          throw invalidOptionError("bash", "$(cmd, opts): waitForMs must be a finite number from 0 to 2147483647");
-        }
-        o.waitForMs = Math.trunc(rawOpts.waitForMs);
-      }
-      for (const bk of ["nothrow", "quiet", "survive"]) {
-        if (rawOpts[bk] !== undefined) {
-          if (typeof rawOpts[bk] !== "boolean") throw invalidOptionError("bash", "$(cmd, opts): " + bk + " must be a boolean");
-          o[bk] = rawOpts[bk];
-        }
-      }
-      normalizedOpts = o;
-    }
+    const normalizedOpts = normalizeShellOpts(rest[0], "$(cmd, opts?)");
     return makeShellBuilder(validateShellCmd(first), normalizedOpts);
   };
   dollarFn.raw = (val) => {
@@ -2411,7 +2641,7 @@ export const PRELUDE_SOURCE = `
       e.toolName = "bash";
       throw e;
     };
-    for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "background", "cwd", "survive", "then"]) {
+    for (const m of ["text", "lines", "json", "nothrow", "quiet", "timeout", "waitFor", "background", "cwd", "survive", "stdin", "then"]) {
       Object.defineProperty(marker, m, { value: misuse, enumerable: false, configurable: false });
     }
     const frozen = Object.freeze(marker);

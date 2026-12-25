@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -8,8 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolvePackageFile } from "../resolve-package-file.ts";
 import { isLikelyShimPath, resolveChildRuntime } from "../resolve-runtime.ts";
 import {
-  checkSurviveSupport, collapseCarriageReturns, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
-  MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
+  checkSurviveSupport, collapseCarriageReturns, DEFAULT_WAIT_FOR_MS, encodeJsonLine, formatArgvCommand, formatMiddleTruncatedOutput, HEAD_CAPTURE_BYTES,
+  MAX_JS_OUTPUT_BYTES, MAX_OUTPUT_LOG_BYTES, MAX_STDIN_BYTES, MAX_TAIL_BYTES, readJsonLines, readWakeupMarkerReason, resolveControlEndpoint, sliceTail,
   tryClaimWakeupMarker, validateKillAfterMs, writeReceipt, writeWakeupMarkerAtomic,
   type Adoption, type ColdWakeConfig, type ControlRequest, type ControlResponse, type ExitReceipt, type HandoffReceipt, type JobMetadata,
   type JobStatus, type ReadyMessage, type SupervisorInit, type SupervisorMessage, type TailOptions, type WakeupMarkerReason,
@@ -88,6 +88,8 @@ export interface JobManagerOptions {
 
 export interface LaunchOptions {
   command: string;
+  argv?: string[];
+  stdin?: string;
   cwd: string;
   env?: Record<string, string>;
   branchId: string;
@@ -374,6 +376,29 @@ export class JobManager {
     const killAfterMs = validateKillAfterMs(opts.killAfterMs);
     const waitForMs = opts.waitForMs ?? DEFAULT_WAIT_FOR_MS;
     this.validateWait(waitForMs);
+    if (opts.argv !== undefined) {
+      if (!Array.isArray(opts.argv) || opts.argv.length === 0 || typeof opts.argv[0] !== "string" || !opts.argv[0].trim()) {
+        throw Object.assign(new TypeError("argv must be a non-empty string array with a non-empty executable"), { code: "INVALID_OPTION", toolName: "bash" });
+      }
+      for (const arg of opts.argv) {
+        if (typeof arg !== "string" || arg.includes("\0")) {
+          throw Object.assign(new TypeError("argv elements must be strings without NUL bytes"), { code: "INVALID_OPTION", toolName: "bash" });
+        }
+      }
+    }
+    let stdinBytes: Buffer | undefined;
+    if (opts.stdin !== undefined) {
+      if (typeof opts.stdin !== "string") {
+        throw Object.assign(new TypeError("stdin must be a string"), { code: "INVALID_OPTION", toolName: "bash" });
+      }
+      stdinBytes = Buffer.from(opts.stdin, "utf8");
+      if (stdinBytes.byteLength > MAX_STDIN_BYTES) {
+        throw Object.assign(
+          new RangeError(`stdin exceeds ${MAX_STDIN_BYTES} byte limit (${stdinBytes.byteLength} bytes)`),
+          { code: "INVALID_OPTION", toolName: "bash" },
+        );
+      }
+    }
     if (opts.survive) {
       const support = checkSurviveSupport({ platform: process.platform, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive });
       if (!support.supported) throw new Error(support.reason);
@@ -399,7 +424,7 @@ export class JobManager {
     }
     const jobId = randomBytes(4).toString("hex");
     const receiptDir = join(this.receiptDir, jobId);
-    const summary = summarizeCommand(opts.command);
+    const summary = summarizeCommand(opts.command || (opts.argv ? formatArgvCommand(opts.argv) : ""));
     const entry: Entry = {
       jobId, commandSummary: summary, ownerBranchId: opts.branchId, startedAt: Date.now(), receiptDir,
       ...(opts.quiet ? { quiet: true } : {}),
@@ -411,11 +436,23 @@ export class JobManager {
     if (opts.signal?.aborted) return handle({ outcome: "finished", ...this.snapshot(entry, "killed", false, undefined, true) });
     resolveControlEndpoint(this.runDir, jobId);
     mkdirSync(receiptDir, { mode: 0o700 });
+    let stdinPath: string | undefined;
+    if (stdinBytes !== undefined) {
+      stdinPath = join(receiptDir, "stdin.data");
+      writeFileSync(stdinPath, stdinBytes, { mode: 0o600 });
+    }
+    const cleanupStdinFile = () => {
+      if (!stdinPath) return;
+      try { unlinkSync(stdinPath); } catch {}
+    };
     const token = randomBytes(32).toString("hex");
     const { shell, shellArgs } = resolveJobShell(opts.shellPath ?? this.defaultShellPath);
     const init: SupervisorInit = {
       jobId, commandSummary: entry.commandSummary, ownerBranchId: opts.branchId, startedAt: entry.startedAt, ...(opts.quiet ? { quiet: true } : {}),
-      command: opts.command, ...(shell ? { shell, shellArgs } : {}), cwd: opts.cwd,
+      command: opts.command,
+      ...(opts.argv ? { argv: opts.argv } : {}),
+      ...(stdinPath ? { stdinPath } : {}),
+      ...(shell ? { shell, shellArgs } : {}), cwd: opts.cwd,
       env: { ...process.env, ...opts.env } as Record<string, string>, token,
       killAfterMs, runDir: this.runDir, receiptDir, outputLogPath: join(receiptDir, "output.log"),
       requestSurvive: opts.survive === true, allowUnsafeLinuxSurvive: opts.allowUnsafeLinuxSurvive,
@@ -465,6 +502,7 @@ export class JobManager {
     child.stdin.write(encodeJsonLine(init));
 
     const terminalHandle = (receipt = this.exit(entry)) => {
+      cleanupStdinFile();
       if (receipt) return handle(this.finished(entry, receipt, opts.branchId));
       if (!entry.ready) {
         this.jobs.delete(jobId);

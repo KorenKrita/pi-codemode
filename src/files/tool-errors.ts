@@ -117,6 +117,7 @@ export function classifyFileToolErrorCode(
   if (errnoPrefix) return errnoPrefix[1];
   if (/^Working directory not found:|^File not found:|^Cannot edit "[\s\S]*": file does not exist$/.test(detail)) return "ENOENT";
   if (/^Working directory is not a directory:/.test(detail)) return "ENOTDIR";
+  if (/^INVALID_OPTION:\s|^bash (?:argv |command must match |stdin exceeds )/.test(detail)) return "INVALID_OPTION";
   if (/^write\.base64\("[\s\S]*"\) received invalid base64 data$/.test(detail)) return "EINVAL";
   if (/^Expected \S+, found \S+ for /.test(detail)) return "HASH_MISMATCH";
   if (/^(?:File already exists:|Cannot write through dangling symlink)/.test(detail)) return "ALREADY_EXISTS";

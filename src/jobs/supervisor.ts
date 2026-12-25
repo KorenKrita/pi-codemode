@@ -236,6 +236,9 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
         try { closeSync(logFd); } catch {}
         logFd = null;
       }
+      if (init.stdinPath) {
+        try { unlinkSync(init.stdinPath); } catch {}
+      }
       if (logWrapped && head.length > 0) {
         try {
           writeFileSync(join(receiptDir, "head.log"), head, { mode: 0o600 });
@@ -356,12 +359,42 @@ function supervise(init: SupervisorInit): { commit: () => void; disconnect: () =
       void finish("host_exit");
       return;
     }
-    child = init.shell
-      ? spawn(init.shell, [...(init.shellArgs ?? ["-c"]), command], { cwd, env: init.env ?? {}, detached: !windows, stdio: ["ignore", "pipe", "pipe"] })
-      : spawn(command, { cwd, env: init.env ?? {}, detached: !windows, shell: true, stdio: ["ignore", "pipe", "pipe"] });
-    drained = new Promise(resolve => child!.once("close", () => resolve()));
+    let stdinFd: number | undefined;
+    try {
+      if (init.stdinPath) {
+        stdinFd = openSync(init.stdinPath, "r");
+      }
+      const stdio: [number | "ignore", "pipe", "pipe"] = [stdinFd ?? "ignore", "pipe", "pipe"];
+      if (init.argv && init.argv.length > 0) {
+        const [exe, ...exeArgs] = init.argv;
+        child = spawn(exe!, exeArgs, { cwd, env: init.env ?? {}, detached: !windows, shell: false, stdio });
+      } else {
+        child = init.shell
+          ? spawn(init.shell, [...(init.shellArgs ?? ["-c"]), command], { cwd, env: init.env ?? {}, detached: !windows, stdio })
+          : spawn(command, { cwd, env: init.env ?? {}, detached: !windows, shell: true, stdio });
+      }
+    } catch (spawnErr) {
+      const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+      if (msg) capture(Buffer.from(`${msg}\n`, "utf8"));
+      result = Promise.resolve({ exitCode: null, signal: null });
+      void finish("supervisor_error");
+      return;
+    } finally {
+      if (stdinFd !== undefined) {
+        try { closeSync(stdinFd); } catch {}
+      }
+      if (!windows && init.stdinPath) {
+        try { unlinkSync(init.stdinPath); } catch {}
+      }
+    }
+    drained = new Promise(resolve => {
+      child!.once("close", () => resolve());
+      child!.once("error", () => resolve());
+    });
     result = new Promise(resolve => {
-      child!.once("error", () => {
+      child!.once("error", (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg) capture(Buffer.from(`${msg}\n`, "utf8"));
         resolve({ exitCode: null, signal: null });
         void finish("supervisor_error");
       });

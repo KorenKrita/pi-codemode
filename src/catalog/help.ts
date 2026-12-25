@@ -43,10 +43,12 @@ export interface ToolSearchResult {
 const TOPICS = {
   files: "",
   jobs: [
-    "Shell execution & unified jobs ($(cmd) or $`...` in configured bash shell from settings.json shellPath, falling back to bash/sh):",
+    "Shell execution & unified jobs ($(cmd), $(['cmd', ...argv]), or $`...` in configured bash shell from settings.json shellPath, falling back to bash/sh):",
+    "- Direct argv execution: $(['cmd', ...argv], opts?) spawns argv[0] directly with shell: false (no shell quoting or expansion; ideal for regexes, SQL, or inline scripts).",
     "- Lazy execution: nothing runs until awaited, and each await on the same builder launches a new job (save the resolved handle to re-observe).",
-    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; arrays expand each element into a space-separated quoted arg, supporting nested arrays and $.raw() elements); wrap raw shell syntax in $.raw(val). Use $(String.raw`...`) or raw('NAME') / raw.NAME for backslashes.",
+    "- Quoting: tagged $ templates auto-quote interpolated values (strings/numbers directly; arrays expand each element into a space-separated quoted arg, supporting nested arrays and $.raw() elements); wrap raw shell syntax in $.raw(val). Unwrapped ${val} inside heredoc bodies is rejected to prevent silent quoting corruption (use .stdin(text), $(['cmd', ...argv]), $(raw.NAME), or $.raw(val)). Use $(String.raw`...`) or raw('NAME') / raw.NAME for backslashes.",
     "- Modifiers (chain before await):",
+    "  - .stdin(text): pipe a UTF-8 string (up to 16 MiB) to process stdin (also accepted via opts.stdin; chain before .background()).",
     "  - .cwd(dir): working directory (expands ~, relative to host cwd).",
     "  - .timeout(ms): kill deadline 1..14400000 (finite number truncated to ms; when used without .waitFor()/.background(), also raises the sync wait window up to min(timeout + 5s, 30 min) and extends the default cell wall timeout unless // @options sets timeout_ms; cell timeout does not kill running jobs).",
     "  - .waitFor(ms): observation window 0..2147483647 (default 45000; explicit waits past 45s also extend the default cell wall timeout); positive waitFor schedules a wakeup if still running at expiry; waitFor(0) launches without registering a wakeup.",
@@ -60,7 +62,7 @@ const TOPICS = {
     "- Background jobs: await $(cmd).background({ wake: true | false }) is lazy (must await) and terminal — put .cwd/.timeout/.nothrow/.survive before it. Wakeups arrive coalesced after the current turn ends; observing completion via handle.status()/waitFor() cancels not-yet-queued wakeups while jobs() does not. Use .background({ wake: false }) for guaranteed silent waits.",
     "- T3 keep-alive: in T3 Code, running background jobs trigger a periodic 'Keep-alive' follow-up every ~25 minutes (.quiet() jobs are redacted) to prevent idle cutoff; when one arrives, reply with one short status line and end the turn without starting new work (configured via codemode.t3KeepAliveMs or PI_CODEMODE_KEEPALIVE_MS).",
     "- Return shapes & handles:",
-    "  - Plain await $(cmd) -> { jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, outputLogPath?, signal?, killedBy? } (non-enumerable waitFor/tail/kill/status/adopt + .id/.stdout/.exit_code aliases; do not call .text() on a resolved handle).",
+    "  - Plain await $(cmd) -> { jobId, state, exitCode?: number | null, output, truncated?, outputBytes?, outputLogPath?, signal?, killedBy? } (non-enumerable waitFor/tail/kill/status/adopt + .id/.stdout/.exit_code aliases; finished non-quiet results also support .text()/.lines()/.json()).",
     "  - jobs(opts?: { running: boolean } | { status: 'starting' | 'running' | 'exited' | 'killed' | 'unknown' }): Promise<Array<{ jobId, commandSummary, state, exitCode?, signal?, killedBy?, elapsedMs, reachable, receipt?: { startedAt, finishedAt, outputBytes?, truncated?, adoptions } }>>.",
     "  - job(id): synchronously validates non-empty string and returns chainable handle/thenable (unknown IDs reject asynchronously with JOB_NOT_FOUND; handle.tail/waitFor/adopt reject asynchronously on invalid arguments).",
     "  - handle.waitFor(ms?): Promise<{ outcome: 'finished' | 'pending', jobId, state, exitCode?, output?, reachable, ... }> (default 45000, never throws on nonzero); handle.tail({ bytes?, lines? }): Promise<string>; handle.kill(); handle.status(); handle.adopt(reason?: string).",
@@ -83,7 +85,7 @@ const TOPICS = {
 type GlobalDoc = [signature: string, usage: string];
 
 const GLOBALS = {
-  $: ['$(command: string, opts?: ShellOptions); $`command ${value}`', "Shell builder: .background({ wake: boolean }), .text(), .json(), .lines(), .nothrow(), .quiet(), .timeout(ms), .waitFor(ms), .cwd(dir), .survive(flag?). See help(\"jobs\")."],
+  $: ['$(command: string | string[], opts?: ShellOptions); $`command ${value}`', "Shell builder ($(['cmd', ...argv]) runs with shell: false): .stdin(text), .background({ wake: boolean }), .text(), .json(), .lines(), .nothrow(), .quiet(), .timeout(ms), .waitFor(ms), .cwd(dir), .survive(flag?). See help(\"jobs\")."],
   ALL_TOOLS: ["ALL_TOOLS: Array<{ call, backendCall?, name, scriptName, params?, description, namespace? }>", "Sync snapshot of all live callable tools. For built-ins wrapped by codemode ($/read/write/edit), params & description reflect the underlying backendCall (see help('files') / help('jobs') for the ergonomic wrapper signatures). Prefer searchTools() or describeNamespace() for filtered discovery."],
   _: ["_: unknown", "Result of the previous expression."],
   advisor: ["advisor()", "Consult the advisor and end this cell."],
