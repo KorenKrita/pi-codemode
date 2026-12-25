@@ -288,7 +288,7 @@ export const PRELUDE_SOURCE = `
   const nativeMapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
   const nativeSetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
   const nativeObjectProto = Object.prototype;
-  const mcpProxies = new WeakSet();
+  const mcpProxies = new WeakMap();
   const jobHandleMeta = new WeakMap();
   const pureFnMeta = new WeakMap();
   const nativeAsyncFnProto = Object.getPrototypeOf(async function () {});
@@ -1053,8 +1053,17 @@ export const PRELUDE_SOURCE = `
         placeholder.v = items;
         return finishNode(id, placeholder);
       }
-      // Reject live MCP proxy handles created by mcp(serverName) without invoking traps.
-      if (mcpProxies.has(val)) return UNPORTABLE;
+      // Portable live MCP proxy handles created by mcp(serverName) (no custom target mutations).
+      const mcpServerName = mcpProxies.get(val);
+      if (mcpServerName !== undefined) {
+        if (proto !== null || !nativeObjectIsExtensible(val) || nativeReflectOwnKeys(val).length !== 0) {
+          return UNPORTABLE;
+        }
+        if (!addBudget(utf8ByteLength(mcpServerName) + 16)) return BUDGET_EXCEEDED;
+        placeholder.t = "mcp";
+        placeholder.s = mcpServerName;
+        return finishNode(id, placeholder);
+      }
       // Portable shell/lookup job handle objects created by makeJobHandleAttach()
       const jhMeta = jobHandleMeta.get(val);
       if (jhMeta && proto === nativeObjectProto) {
@@ -1225,6 +1234,10 @@ export const PRELUDE_SOURCE = `
           break;
         case "job":
           decodedNodes[i] = {};
+          break;
+        case "mcp":
+          if (typeof n.s !== "string" || !n.s.trim()) throw new Error("Invalid portable mcp node");
+          decodedNodes[i] = mcpFn(n.s);
           break;
         case "fn": {
           try {
@@ -2082,7 +2095,7 @@ export const PRELUDE_SOURCE = `
         return (args, extra) => callHost("mcp_call", extra === undefined ? [serverName, prop, args ?? {}] : [serverName, prop, args, false, extra]);
       },
     });
-    mcpProxies.add(proxy);
+    mcpProxies.set(proxy, serverName);
     return proxy;
   };
 

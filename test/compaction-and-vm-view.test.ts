@@ -1976,4 +1976,67 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await vm.dispose();
     }
   });
+
+  test("mcp(serverName) proxies survive vm_compact (repeatedly) and exportPortableData while rejecting mutated proxies", async () => {
+    const seenCalls: Array<{ op: string; args: unknown[] }> = [];
+    const vm = new VmClient({
+      bridge: async (op: string, args: unknown[]) => {
+        seenCalls.push({ op, args });
+        if (op === "mcp_call") return { echoed: args };
+        if (op === "mcp_tools") return ["ping"];
+        throw new Error(`unexpected host call: ${op}`);
+      },
+    });
+    try {
+      await vm.ensureStarted();
+      const r1 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 1; }
+          const t3 = mcp("t3_code");
+          const bag = { same: t3, exa: mcp("exa") };
+          return await t3.ping({ step: 1 });
+        `,
+      });
+      expect(r1.ok, r1.error).toBe(true);
+      expect(r1.value).toEqual({ echoed: ["t3_code", "ping", { step: 1 }] });
+
+      // First compaction succeeds and reclaims memory
+      const c1 = await vm.compactVm();
+      expect(c1.compacted, JSON.stringify(c1)).toBe(true);
+      expect(c1.afterLinearBytes).toBeLessThan(12 * 1024 * 1024);
+
+      const r2 = await vm.runCell({
+        source: `
+          { const junk = new Uint8Array(40 * 1024 * 1024); junk[0] = 2; }
+          const sameRef = bag.same === t3;
+          const resT3 = await t3.ping({ step: 2 });
+          const resExa = await bag.exa.$tools();
+          return { sameRef, resT3, resExa };
+        `,
+      });
+      expect(r2.ok, r2.error).toBe(true);
+      expect(r2.value).toEqual({
+        sameRef: true,
+        resT3: { echoed: ["t3_code", "ping", { step: 2 }] },
+        resExa: ["ping"],
+      });
+
+      // Repeated compaction and data_only export both succeed
+      const c2 = await vm.compactVm();
+      expect(c2.compacted, JSON.stringify(c2)).toBe(true);
+      const exported = await vm.exportPortableData();
+      const parsed = JSON.parse(exported.payloadJson);
+      expect(parsed.dropped).toEqual([]);
+      expect(parsed.entries.map((e: any) => e.name).sort()).toEqual(["bag", "resExa", "resT3", "sameRef", "t3"]);
+
+      // Mutating a proxy target with custom properties stays unportable so properties are never silently lost
+      await vm.runCell({ source: `t3.customFlag = 123;` });
+      const cMut = await vm.compactVm();
+      expect(cMut.compacted).toBe(false);
+      expect(cMut.reason).toBe("unportable");
+      expect(cMut.blockers).toContain("t3");
+    } finally {
+      await vm.dispose();
+    }
+  });
 });
