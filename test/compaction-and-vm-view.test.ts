@@ -1194,8 +1194,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
         source: `
           const shTail = await sh.tail({ lines: 5 });
           const lkTail = await lk.tail();
-          let shBadMsg = "";
-          try { sh.text(); } catch (e) { shBadMsg = e.message; }
+          const shText = sh.text();
           let lkBadMsg = "";
           try { lk.json(); } catch (e) { lkBadMsg = e.message; }
           return {
@@ -1204,7 +1203,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
             lkFields: [lk.jobId, lk.id, lk.state, lk.output, lk.stdout, "exit_code" in lk],
             shTail,
             lkTail,
-            shBadMsg,
+            shText,
             lkBadMsg,
           };
         `,
@@ -1216,7 +1215,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
         lkFields: ["job-lookup-2", "job-lookup-2", "running", "partial log", "partial log", false],
         shTail: { output: "tail:job-shell-1" },
         lkTail: { output: "tail:job-lookup-2" },
-        shBadMsg: expect.stringContaining("already-resolved job object"),
+        shText: "hello from shell",
         lkBadMsg: expect.stringContaining("job snapshot object"),
       });
       expect(tailCalls).toEqual(["job-shell-1", "job-lookup-2"]);

@@ -731,4 +731,34 @@ describe("DP1 src/source: CELL_WRAPPER_HASH completeness", () => {
       expect(wrapErr.hint).toContain('multiple "=== end:DOC ===" markers at lines 2, 4');
     }
   });
+
+  test("dynamic import() throws clear CellWrapError and raw block typos surface targeted diagnostics", () => {
+    expect(() => wrapCellSource('const fs = await import("node:fs");')).toThrow(CellWrapError);
+    try {
+      wrapCellSource('async function f() { return await import("fs"); }');
+      throw new Error("expected CellWrapError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CellWrapError);
+      const e = err as CellWrapError;
+      expect(e.message).toContain('Dynamic import("fs") is not supported');
+      expect(e.hint).toContain("read/write/edit");
+    }
+
+    // Raw block opener dot typo
+    expect(() => stripPostludeRawBlocks("return raw.X;\n=== raw.X ===\nhello\n=== end:X ===")).toThrow(
+      /use a colon with no spaces \("=== raw:X ==="\)/,
+    );
+    // Raw block opener space typo
+    expect(() => stripPostludeRawBlocks("return raw.X;\n=== raw: X ===\nhello\n=== end:X ===")).toThrow(
+      /use a colon with no spaces \("=== raw:X ==="\)/,
+    );
+    // Raw block near-miss closer
+    expect(() => stripPostludeRawBlocks("return raw.X;\n=== raw:X ===\nhello\n=== end.X ===")).toThrow(
+      /found "=== end\.X ===" at line 4/,
+    );
+    // JS after closing marker
+    expect(() => stripPostludeRawBlocks("const a = raw.X;\n=== raw:X ===\nhello\n=== end:X ===\nreturn a;")).toThrow(
+      /all JS code must come BEFORE the first raw block at line 2/,
+    );
+  });
 });

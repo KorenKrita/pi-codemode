@@ -1108,6 +1108,7 @@ export const PRELUDE_SOURCE = `
         placeholder.jk = jhMeta.kind;
         if (jhMeta.hasOutput) placeholder.ho = 1;
         if (jhMeta.hasExitCode) placeholder.he = 1;
+        if (jhMeta.quiet) placeholder.q = 1;
         if (!nativeObjectIsExtensible(val)) placeholder.ne = 1;
         placeholder.e = jEntries;
         return finishNode(id, placeholder);
@@ -1379,7 +1380,7 @@ export const PRELUDE_SOURCE = `
           });
         }
         if (n.t === "job") {
-          reattachJobHandle(target, n.jk === "lookup" ? "lookup" : "shell", Boolean(n.ho), Boolean(n.he));
+          reattachJobHandle(target, n.jk === "lookup" ? "lookup" : "shell", Boolean(n.ho), Boolean(n.he), Boolean(n.q));
         }
       } else if (n.t === "arr") {
         for (let j = 0; j < n.v.length; j++) {
@@ -1902,8 +1903,70 @@ export const PRELUDE_SOURCE = `
     "Cannot call ." + m + "() on an already-resolved job object; read .output instead, or chain ." + m + "() before awaiting (e.g. await $(cmd)." + m + "())";
   const LOOKUP_JOB_BAD_METHOD_MSG = (m) =>
     "Cannot call ." + m + "() on a job snapshot object; read .output or call .tail() instead";
+  const QUIET_JOB_BAD_METHOD_MSG = (m) =>
+    "Cannot call ." + m + "() on a quiet() shell result; remove .quiet() or use handle.tail() instead";
 
-  const attachJobHandleDescriptors = (val, kind, badMethodMsg, attachFn, hasOutput, hasExitCode) => {
+  const splitShellLines = (text) => {
+    if (text === "") return [];
+    if (text.length < 1048576) return text.replace(/\\r?\\n$/, "").split(/\\r?\\n/);
+    let end = text.length;
+    if (end > 0 && text.charCodeAt(end - 1) === 10) {
+      end -= end > 1 && text.charCodeAt(end - 2) === 13 ? 2 : 1;
+    }
+    const out = [];
+    const intern = Object.create(null);
+    let internSize = 0;
+    let start = 0;
+    while (start <= end) {
+      const foundNl = text.indexOf("\\n", start);
+      const hasLf = foundNl !== -1 && foundNl < end;
+      const nl = hasLf ? foundNl : end;
+      const lineEnd = hasLf && nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      const line = text.slice(start, lineEnd);
+      if (line.length <= 64 && internSize < 4096) {
+        let hit = intern[line];
+        if (hit === undefined) {
+          intern[line] = line;
+          internSize++;
+          hit = line;
+        }
+        out.push(hit);
+      } else {
+        out.push(line);
+      }
+      if (nl === end) break;
+      start = nl + 1;
+    }
+    return out;
+  };
+
+  const parseResolvedShellJson = (val) => {
+    if (val.truncated) {
+      const logHint = val.outputLogPath
+        ? "full log: " + val.outputLogPath + " (use read.json(" + JSON.stringify(val.outputLogPath) + "))"
+        : "redirect to a file and use read.json()";
+      const e = new Error("bash .json(): output was truncated; " + logHint);
+      e.code = "TRUNCATED_OUTPUT";
+      e.toolName = "bash";
+      e.truncated = true;
+      if (typeof val.outputBytes === "number") e.outputBytes = val.outputBytes;
+      if (val.outputLogPath) e.outputLogPath = val.outputLogPath;
+      throw e;
+    }
+    const rawStr = String(val.output);
+    try {
+      return JSON.parse(rawStr.startsWith("\\uFEFF") ? rawStr.slice(1) : rawStr);
+    } catch (err) {
+      const e = new Error("bash .json(): invalid JSON output: " + (err && err.message ? err.message : String(err)));
+      e.code = "INVALID_JSON";
+      e.toolName = "bash";
+      e.output = rawStr;
+      e.truncated = false;
+      throw e;
+    }
+  };
+
+  const attachJobHandleDescriptors = (val, kind, badMethodMsg, attachFn, hasOutput, hasExitCode, isQuiet = false) => {
     const id = val.jobId;
     const attached = new nativeMapCtor();
     const defineAttached = (k, desc) => {
@@ -1935,24 +1998,33 @@ export const PRELUDE_SOURCE = `
     if (hasExitCode) {
       defineAttached("exit_code", { get: () => val.exitCode, enumerable: false, configurable: true });
     }
-    for (const badMethod of ["text", "lines", "json"]) {
-      defineAttached(badMethod, {
-        value: () => {
-          const e = new TypeError(badMethodMsg(badMethod));
-          e.code = "INVALID_OPERATION";
-          e.toolName = "bash";
-          throw e;
-        },
+    const canParseOutput =
+      kind === "shell" && !isQuiet && hasOutput && val.state !== "running" && val.state !== "detached";
+    const effectiveBadMsg = isQuiet ? QUIET_JOB_BAD_METHOD_MSG : badMethodMsg;
+    for (const methodName of ["text", "lines", "json"]) {
+      defineAttached(methodName, {
+        value: canParseOutput
+          ? methodName === "text"
+            ? () => String(val.output).replace(/\\r?\\n$/, "")
+            : methodName === "lines"
+              ? () => splitShellLines(String(val.output))
+              : () => parseResolvedShellJson(val)
+          : () => {
+              const e = new TypeError(effectiveBadMsg(methodName));
+              e.code = "INVALID_OPERATION";
+              e.toolName = "bash";
+              throw e;
+            },
         enumerable: false,
         writable: true,
         configurable: true,
       });
     }
-    jobHandleMeta.set(val, { kind, id, attached, hasOutput, hasExitCode });
+    jobHandleMeta.set(val, { kind, id, attached, hasOutput, hasExitCode, quiet: Boolean(isQuiet) });
     return val;
   };
 
-  const makeJobHandleAttach = (kind, badMethodMsg) => {
+  const makeJobHandleAttach = (kind, badMethodMsg, isQuiet = false) => {
     const attach = (val) => {
       if (!val || typeof val !== "object" || typeof val.jobId !== "string") return val;
       const state = typeof val.status === "string" ? val.status : (typeof val.state === "string" ? val.state : undefined);
@@ -1973,17 +2045,26 @@ export const PRELUDE_SOURCE = `
         ...(output !== undefined ? { output } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
-      return attachJobHandleDescriptors(val, kind, badMethodMsg, attach, output !== undefined, exitCode !== undefined);
+      return attachJobHandleDescriptors(val, kind, badMethodMsg, attach, output !== undefined, exitCode !== undefined, isQuiet);
     };
     return attach;
   };
-  const attachShellJobMethods = makeJobHandleAttach("shell", SHELL_JOB_BAD_METHOD_MSG);
-  const attachLookupJobMethods = makeJobHandleAttach("lookup", LOOKUP_JOB_BAD_METHOD_MSG);
-  const reattachJobHandle = (val, kind, hasOutput, hasExitCode) => {
+  const attachShellJobMethods = makeJobHandleAttach("shell", SHELL_JOB_BAD_METHOD_MSG, false);
+  const attachQuietShellJobMethods = makeJobHandleAttach("shell", SHELL_JOB_BAD_METHOD_MSG, true);
+  const attachLookupJobMethods = makeJobHandleAttach("lookup", LOOKUP_JOB_BAD_METHOD_MSG, false);
+  const reattachJobHandle = (val, kind, hasOutput, hasExitCode, isQuiet = false) => {
     if (kind === "lookup") {
-      return attachJobHandleDescriptors(val, "lookup", LOOKUP_JOB_BAD_METHOD_MSG, attachLookupJobMethods, hasOutput, hasExitCode);
+      return attachJobHandleDescriptors(val, "lookup", LOOKUP_JOB_BAD_METHOD_MSG, attachLookupJobMethods, hasOutput, hasExitCode, false);
     }
-    return attachJobHandleDescriptors(val, "shell", SHELL_JOB_BAD_METHOD_MSG, attachShellJobMethods, hasOutput, hasExitCode);
+    return attachJobHandleDescriptors(
+      val,
+      "shell",
+      SHELL_JOB_BAD_METHOD_MSG,
+      isQuiet ? attachQuietShellJobMethods : attachShellJobMethods,
+      hasOutput,
+      hasExitCode,
+      isQuiet,
+    );
   };
   const validateDescribeToolOpts = (toolName, _label, opts) => {
     assertPlainOpts(toolName, opts, toolName + " options must be an object");
@@ -2024,10 +2105,10 @@ export const PRELUDE_SOURCE = `
   ]);
   const missingRawBlockError = (name) => {
     const avail = Object.keys(currentRaw);
-    const availText = avail.length ? "available: " + avail.join(", ") : "no raw blocks declared in this cell";
-    const err = new Error(
-      'Raw block "' + name + '" not found (' + availText + "; append === raw:" + name + " === ... === end:" + name + " === after the JS)",
-    );
+    const detail = avail.length
+      ? "available: " + avail.join(", ") + "; check spelling or append === raw:" + name + " === ... === end:" + name + " === after the JS"
+      : "no raw blocks declared in this cell — raw blocks are cell-scoped and do not persist across cells; append === raw:" + name + " === ... === end:" + name + " === after the JS, or store the string in a top-level variable";
+    const err = new Error('Raw block "' + name + '" not found (' + detail + ")");
     err.code = "RAW_BLOCK_NOT_FOUND";
     err.toolName = "raw";
     return err;
@@ -2125,44 +2206,12 @@ export const PRELUDE_SOURCE = `
     cfg.mode = (opts?.["mode"]) || "full";
     const activeStack = () => (cellGen === activeCellGen ? callStack : (new Error().stack || ""));
     const run = () => {
-      if (cfg.mode === "full") return callHost("shell", [cfg], activeStack()).then(attachShellJobMethods);
+      const attachResolved = cfg.quiet ? attachQuietShellJobMethods : attachShellJobMethods;
+      if (cfg.mode === "full") return callHost("shell", [cfg], activeStack()).then(attachResolved);
       const envCfg = Object.assign(Object.create(null), cfg, { envelope: true });
-      const splitShellLines = (text) => {
-        if (text === "") return [];
-        if (text.length < 1048576) return text.replace(/\\r?\\n$/, "").split(/\\r?\\n/);
-        let end = text.length;
-        if (end > 0 && text.charCodeAt(end - 1) === 10) {
-          end -= end > 1 && text.charCodeAt(end - 2) === 13 ? 2 : 1;
-        }
-        const out = [];
-        const intern = Object.create(null);
-        let internSize = 0;
-        let start = 0;
-        while (start <= end) {
-          const foundNl = text.indexOf("\\n", start);
-          const hasLf = foundNl !== -1 && foundNl < end;
-          const nl = hasLf ? foundNl : end;
-          const lineEnd = hasLf && nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-          const line = text.slice(start, lineEnd);
-          if (line.length <= 64 && internSize < 4096) {
-            let hit = intern[line];
-            if (hit === undefined) {
-              intern[line] = line;
-              internSize++;
-              hit = line;
-            }
-            out.push(hit);
-          } else {
-            out.push(line);
-          }
-          if (nl === end) break;
-          start = nl + 1;
-        }
-        return out;
-      };
       return callHost("shell", [envCfg], activeStack()).then((res) =>
         res && res.kind === "job"
-          ? attachShellJobMethods(res.value)
+          ? attachResolved(res.value)
           : res && res.kind === "lines"
             ? splitShellLines(res.value)
             : res && res.kind === "value"
@@ -2704,8 +2753,14 @@ export const PRELUDE_SOURCE = `
   const editFn = async (path, oldOrBatch, newStr) => {
     const p = requirePathArg("edit(path, oldStr, newStr)", path);
     if (Array.isArray(oldOrBatch)) {
+      if (newStr !== undefined) {
+        throw invalidOptionError("edit", "edit(path, [[old, new], ...]) takes only 2 arguments (do not pass a 3rd argument with an array)");
+      }
       if (oldOrBatch.length === 0) {
         throw invalidOptionError("edit", "edit(path, [[old, new], ...]) requires at least one [old, new] pair");
+      }
+      if (oldOrBatch.length === 2 && typeof oldOrBatch[0] === "string" && typeof oldOrBatch[1] === "string") {
+        return callHost("edit", [p, oldOrBatch[0], oldOrBatch[1]]);
       }
       for (let i = 0; i < oldOrBatch.length; i++) {
         const pair = oldOrBatch[i];

@@ -619,6 +619,19 @@ export function wrapCellSource(
     parent?: AcornNode,
   ): void => {
     if (!node || typeof node !== "object") return;
+    if (node.type === "ImportExpression") {
+      const loc = node.loc?.start;
+      const line = loc ? Math.max(1, loc.line - 1) : 1;
+      const column = loc ? loc.column + 1 : 1;
+      const src = node.source as AcornNode | undefined;
+      const spec = src && src.type === "Literal" && typeof src.value === "string" ? JSON.stringify(src.value) : "...";
+      throw new CellWrapError(
+        `Dynamic import(${spec}) is not supported at line ${line}:${column} (sandboxed QuickJS has no Node/Bun module loader)`,
+        line,
+        column,
+        "Use built-in helpers instead: read/write/edit/modify/trash/grep/find for files, $ for shell/node/bun scripts, or crypto.getRandomValues / $ for hashing.",
+      );
+    }
     if (opts.acmGraft?.terminalToolNames && !inFunction && node.type === "MemberExpression" &&
         !node.computed && !node.optional && parent?.type === "CallExpression" && parent.callee === node && !parent.optional) {
       const obj = node.object as AcornNode;

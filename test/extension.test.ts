@@ -695,9 +695,36 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           const tableUndef = await table([{ a: 1, d: undefined }]);
 
           const resolvedJob = await $("echo hi");
+          const resolvedText = resolvedJob.text();
+          const resolvedLines = (await $("printf 'a\\nb\\n'")).lines();
+          const resolvedJson = (await $("printf '\\x7b\\x22k\\x22:42\\x7d'")).json();
+
+          const quietJob = await $("echo secret").quiet();
+          let quietTextErr;
+          try { quietJob.text(); } catch (e) {
+            quietTextErr = { code: e.code, toolName: e.toolName, msg: e.message };
+          }
+
+          const runningJob = await $("sleep 5").background({ wake: false });
           let jobTextErr;
-          try { resolvedJob.text(); } catch (e) {
+          try { runningJob.text(); } catch (e) {
             jobTextErr = { code: e.code, toolName: e.toolName, msg: e.message };
+          } finally {
+            await runningJob.kill();
+          }
+
+          // edit(path, [old, new]) single-pair shorthand & invalid 3-arg array rejection
+          await edit("short.txt", ["a", "A"]);
+          const editedShort = await read("short.txt");
+          let edit3ArgErr;
+          try { await edit("short.txt", ["A", "B"], "extra"); } catch (e) {
+            edit3ArgErr = { code: e.code, toolName: e.toolName };
+          }
+
+          // cross-cell missing raw block error clarifies cell scope
+          let rawMissingMsg = "";
+          try { void raw.NO_SUCH_BLOCK; } catch (e) {
+            rawMissingMsg = e.message;
           }
 
           let timeoutErr;
@@ -705,7 +732,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
             timeoutErr = { code: e.code, toolName: e.toolName, signal: e.signal, killedBy: e.killedBy, msg: e.message };
           }
 
-          return { readValErr, tableBadErr, tableUndef, jobTextErr, timeoutErr };
+          return { readValErr, tableBadErr, tableUndef, resolvedText, resolvedLines, resolvedJson, quietTextErr, jobTextErr, editedShort, edit3ArgErr, rawMissingMsg, timeoutErr };
         `,
         undefined,
         ctx,
@@ -718,8 +745,16 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       // verify table, resolved job .text(), and timeout directly here.
       expect(data.tableBadErr).toMatchObject({ code: "INVALID_OPTION", toolName: "table" });
       expect(data.tableUndef).toContain("| a   | d   |");
+      expect(data.resolvedText).toBe("hi");
+      expect(data.resolvedLines).toEqual(["a", "b"]);
+      expect(data.resolvedJson).toEqual({ k: 42 });
+      expect(data.quietTextErr).toMatchObject({ code: "INVALID_OPERATION", toolName: "bash" });
+      expect(data.quietTextErr.msg).toContain("quiet()");
       expect(data.jobTextErr).toMatchObject({ code: "INVALID_OPERATION", toolName: "bash" });
       expect(data.jobTextErr.msg).toContain(".output");
+      expect(data.editedShort).toBe("A\nb\n");
+      expect(data.edit3ArgErr).toMatchObject({ code: "INVALID_OPTION", toolName: "edit" });
+      expect(data.rawMissingMsg).toContain("cell-scoped");
       expect(data.timeoutErr).toMatchObject({ code: "ETIMEDOUT", toolName: "bash", signal: "SIGTERM", killedBy: "timeout" });
       expect(data.timeoutErr.msg).not.toContain("exit_code=unknown");
     } finally {

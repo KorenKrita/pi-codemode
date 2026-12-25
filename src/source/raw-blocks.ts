@@ -17,6 +17,8 @@ export interface StripRawBlocksResult {
 }
 
 const RAW_OPEN_RE = /^=== raw:([A-Za-z0-9_$-]+) ===$/;
+const RAW_OPEN_TYPO_RE = /^===\s*raw(?:\.([A-Za-z0-9_$-]+)|:\s+([A-Za-z0-9_$-]+))\s*===$/;
+const RAW_END_NEAR_RE = /^===\s*end([.:])\s*([A-Za-z0-9_$-]+)\s*===$/;
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
@@ -172,7 +174,7 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
     const next = source[i + 1];
 
     if (state === "code") {
-      if (atLineStart && templateExprBraceDepths.length === 0 && ch === "=" && source.startsWith("=== raw:", i)) {
+      if (atLineStart && templateExprBraceDepths.length === 0 && ch === "=" && source.startsWith("===", i)) {
         let lineEnd = i;
         while (lineEnd < len && source[lineEnd] !== "\n" && source[lineEnd] !== "\r") {
           lineEnd++;
@@ -180,6 +182,14 @@ function findPostludeStart(source: string): { offset: number; lineNumber: number
         const lineText = source.slice(i, lineEnd);
         if (RAW_OPEN_RE.test(lineText)) {
           return { offset: i, lineNumber };
+        }
+        const typoMatch = RAW_OPEN_TYPO_RE.exec(lineText);
+        if (typoMatch) {
+          const name = typoMatch[1] ?? typoMatch[2]!;
+          throw new RawBlockError(
+            `Invalid raw block opener "${lineText}" at line ${lineNumber}: use a colon with no spaces ("=== raw:${name} ===")`,
+            lineNumber,
+          );
         }
       }
 
@@ -530,8 +540,16 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
           );
         }
       }
+      const typoMatch = RAW_OPEN_TYPO_RE.exec(line.text);
+      if (typoMatch) {
+        const name = typoMatch[1] ?? typoMatch[2]!;
+        throw new RawBlockError(
+          `Invalid raw block opener "${line.text}" at line ${line.lineNumber}: use a colon with no spaces ("=== raw:${name} ===")`,
+          line.lineNumber,
+        );
+      }
       throw new RawBlockError(
-        `Unexpected content in raw block postlude at line ${line.lineNumber}: postlude raw blocks must appear at the end of the cell`,
+        `Unexpected content after raw block postlude at line ${line.lineNumber}: all JS code must come BEFORE the first raw block at line ${postlude.lineNumber} (postlude raw blocks must appear at the end of the cell)`,
         line.lineNumber,
       );
     }
@@ -546,6 +564,7 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
     idx++;
 
     let closed = false;
+    let nearEnd: { text: string; lineNumber: number } | null = null;
     while (idx < spans.length) {
       const cur = spans[idx]!;
       if (cur.text === closeMarker) {
@@ -561,12 +580,16 @@ export function stripPostludeRawBlocks(source: string): StripRawBlocksResult {
         idx++;
         break;
       }
+      if (!nearEnd && RAW_END_NEAR_RE.test(cur.text)) {
+        nearEnd = { text: cur.text, lineNumber: cur.lineNumber };
+      }
       idx++;
     }
 
     if (!closed) {
+      const nearHint = nearEnd ? `; found "${nearEnd.text}" at line ${nearEnd.lineNumber}` : "";
       throw new RawBlockError(
-        `Unclosed raw block "${blockName}" opened at line ${line.lineNumber} (expected standalone "${closeMarker}")`,
+        `Unclosed raw block "${blockName}" opened at line ${line.lineNumber} (expected standalone "${closeMarker}"${nearHint})`,
         line.lineNumber,
       );
     }
@@ -580,6 +603,10 @@ export const RAW_BLOCKS_HASH = createHash("sha256")
     [
       RAW_OPEN_RE.source,
       RAW_OPEN_RE.flags,
+      RAW_OPEN_TYPO_RE.source,
+      RAW_OPEN_TYPO_RE.flags,
+      RAW_END_NEAR_RE.source,
+      RAW_END_NEAR_RE.flags,
       JSON.stringify([...REGEX_PRECEDING_KEYWORDS]),
       JSON.stringify([...CONTROL_COND_KEYWORDS]),
       UNICODE_ID_START_RE.source,
