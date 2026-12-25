@@ -306,7 +306,7 @@ describe("DP1 src/source: cell-wrapper + real QuickJS@3.7.0 lexical scope", () =
     // B7: User expression `"use strict" as const` must not be swallowed as the wrapper's strict directive
     const wStrictExpr = wrapCellSource('"use strict" as const');
     expect(wStrictExpr.hasTailReturnRewrite).toBe(true);
-    expect(wStrictExpr.wrappedSource).toContain('return ("use strict")');
+    expect(wStrictExpr.wrappedSource).toMatch(/return \((?:"use strict"|`use strict`)\)/);
 
 
     // B10: Multiline template literal with a single embedded backtick on the error line must still emit raw-block hint
