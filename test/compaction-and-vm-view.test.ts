@@ -376,7 +376,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       expect(r2.ok, r2.text).toBe(true);
       // Post-cell auto-compaction shrunk linear memory dramatically!
       expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
-      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+      expect(r2.text).not.toContain("<codemode_vm>");
       h.pushBranch({ id: "tr2", type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode" } });
       await ctrl.handleTurnEnd(["tr2"], ctx, "a2");
 
@@ -459,8 +459,10 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await run(`const rows = Array.from({length:23000}, (_,i) => ({id:i,text:'中文测试'+i})); const staging = rows.slice(0,100);`);
       await run(`{ const junk = new Uint8Array(35 * 1024 * 1024); } return rows.length`);
       const blocked = await run(`forget('staging'); let inc = (() => { let n = 40; return () => ++n; })(); return inc()`);
-      expect(blocked.text).toBe("41");
-      expect((await run(`return inc()`)).text).toBe("42");
+      expect(blocked.cellExec?.value).toBe(41);
+      const stillBlocked = await run(`return inc()`);
+      expect(stillBlocked.cellExec?.value).toBe(42);
+      expect(stillBlocked.text).toContain("<codemode_vm>");
       const unlocked = await run(`inc = 99; return inc`);
       expect(unlocked.text).toBe("99");
       expect(unlocked.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(blocked.cellExec!.memoryStats.linearMemoryBytes);
@@ -615,14 +617,14 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
     }
   });
 
-  test("ephemeral <codemode_vm>: blocker reporting, persistent checkpoint errors, one-shot loss lifecycle, idempotency, ACM coexistence, and message targeting", async () => {
+  test("append-only <codemode_vm>: blocker reporting, persistent checkpoint errors, one-shot loss consumption, and zero context_with_system hook", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-ephemeral-"));
     const settings = { codemode: { snapshots: "on", baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
     const h = createHarness(dir, settings);
     const ctrl = new SessionController(h.pi, h.config, { keyStore: makeMemKeyStore() });
     const ctx = h.makeCtx();
     try {
-      // 1. Closure + 68 MiB bloat -> auto-compaction blocked by closure -> <codemode_vm> names exact blocker!
+      // 1. Closure + 68 MiB bloat -> auto-compaction blocked by closure -> <codemode_vm> appended directly to cell result!
       h.pushBranch({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode" }] } });
       const r1 = await ctrl.executeCodemodeCall(
         "c1",
@@ -635,57 +637,32 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
         ctx,
       );
       expect(r1.ok, r1.text).toBe(true);
-      expect(r1.text).toBe("1"); // zero persisted banner!
+      expect(r1.text).toContain("1");
+      expect(r1.text).toContain("<codemode_vm>");
+      expect(r1.text).toContain("blockerFn");
+      expect(r1.text).toContain("forget(name)");
 
-      const priorUser = { role: "user", content: "hello" };
-      const toolMsg = { role: "toolResult", content: [{ type: "text", text: r1.text }], __acmViewInjected: true };
-      const sysUpdate = { role: "system", toolsAdded: [{ name: "foo" }] };
-      const customMsg = { role: "custom", content: "ui-only" };
-      const msgs = [priorUser, toolMsg, sysUpdate, customMsg];
-
-      // Targets toolResult behind trailing system tool-update + custom messages, coexists with __acmViewInjected
-      const p1 = ctrl.projectEphemeralContext(msgs);
-      expect(p1).toBeDefined();
-      expect(p1!.messages[0]).toBe(priorUser); // prior messages untouched
-      expect(p1!.messages[1]).not.toBe(toolMsg); // cloned
-      expect((toolMsg.content as any[]).length).toBe(1); // original unmutated
-      const injectedMsg = p1!.messages[1] as any;
-      expect(injectedMsg.__cmVmViewInjected).toBe(true);
-      expect(injectedMsg.__acmViewInjected).toBe(true);
-      const injectedText = injectedMsg.content[1].text as string;
-      expect(injectedText).toContain("<codemode_vm>");
-      expect(injectedText).toContain("blockerFn");
-      expect(injectedText).toContain("forget(name)");
-
-      // Idempotent on re-entry
-      expect(ctrl.projectEphemeralContext(p1!.messages)).toBeUndefined();
-
-      // Forgetting the blocker automatically compacts VM and clears <codemode_vm>!
+      // Forgetting the blocker automatically compacts VM and clears <codemode_vm> on the next cell result!
       const r2 = await ctrl.executeCodemodeCall("c2", `return forget("blockerFn");`, undefined, ctx);
       expect(r2.ok, r2.text).toBe(true);
       expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
-      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+      expect(r2.text).not.toContain("<codemode_vm>");
 
-      // 2. One-shot loss notice survives turn #1 turn_end (before shown), shows in context_with_system, and clears on turn #2 turn_end!
-      (ctrl as any).oneShotVmNotice = { text: "VM restarted (test_loss); lost bindings: foo.", shownInContext: false };
-      await ctrl.handleTurnEnd([], ctx); // turn #1 end before LLM sees it -> MUST survive!
-      const pLoss1 = ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }]);
-      expect(pLoss1).toBeDefined();
-      expect((pLoss1!.messages[0] as { content: string }).content).toContain("lost bindings: foo");
-
-      // Re-calling on fresh un-projected array BEFORE turn #2 end (e.g. LLM retry) still shows it!
-      const pLossRetry = ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }]);
-      expect(pLossRetry).toBeDefined();
-
-      // Turn #2 end AFTER shownInContext=true -> clears!
-      await ctrl.handleTurnEnd([], ctx);
-      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }])).toBeUndefined();
+      // 2. One-shot loss notice attaches once to the cell result and does not repeat on the next cell!
+      (ctrl as any).oneShotVmNotice = "VM restarted (test_loss); lost bindings: foo.";
+      const rLoss1 = await ctrl.executeCodemodeCall("c3", `return "ok";`, undefined, ctx);
+      expect(rLoss1.ok, rLoss1.text).toBe(true);
+      expect(rLoss1.text).toContain("<codemode_vm>");
+      expect(rLoss1.text).toContain("lost bindings: foo");
+      const rLoss2 = await ctrl.executeCodemodeCall("c4", `return "ok2";`, undefined, ctx);
+      expect(rLoss2.ok, rLoss2.text).toBe(true);
+      expect(rLoss2.text).not.toContain("<codemode_vm>");
     } finally {
       await ctrl.shutdown();
       await rm(dir, { recursive: true, force: true });
     }
 
-    // 3. Persistent key_store_unavailable surfaces in <codemode_vm>, wired via pi.on("context_with_system")
+    // 3. Persistent key_store_unavailable surfaces directly in <codemode_vm> on cell results
     const dir2 = await mkdtemp(join(tmpdir(), "pi-cm-keystore-err-"));
     const settings2 = { codemode: { snapshots: "on", baseDir: join(dir2, "cm"), jobRunDir: join(dir2, "run") } };
     const h2 = createHarness(dir2, settings2);
@@ -694,29 +671,22 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
     try {
       const r = await ctrl2.executeCodemodeCall("k1", `const a = 1; return a;`, undefined, ctx2);
       expect(r.ok, r.text).toBe(true);
-      expect(r.text).toBe("1");
-      const p = ctrl2.projectEphemeralContext([{ role: "toolResult", content: r.text }]);
-      expect(p).toBeDefined();
-      expect((p!.messages[0] as { content: string }).content).toContain("key_store_unavailable");
+      expect(r.text).toContain("1");
+      expect(r.text).toContain("<codemode_vm>");
+      expect(r.text).toContain("key_store_unavailable");
     } finally {
       await ctrl2.shutdown();
       await rm(dir2, { recursive: true, force: true });
     }
 
-    // 4. Verify createPiCodemodeExtension registers context_with_system hook
+    // 4. Verify createPiCodemodeExtension registers NO context_with_system hook (preserves prompt cache prefix)
     const dir3 = await mkdtemp(join(tmpdir(), "pi-cm-ext-hook-"));
     const h3 = createHarness(dir3, { codemode: { snapshots: "off", baseDir: join(dir3, "cm"), jobRunDir: join(dir3, "run") } });
     const ext = createPiCodemodeExtension({ settings: { codemode: { snapshots: "off", baseDir: join(dir3, "cm"), jobRunDir: join(dir3, "run") } } });
     const { controller: extCtrl } = ext(h3.pi);
     try {
       const hookList = h3.listeners.get("context_with_system") ?? [];
-      expect(hookList.length).toBe(1);
-      expect(hookList[0]!({ messages: [{ role: "user", content: "hi" }] })).toBeUndefined();
-      (extCtrl as any).oneShotVmNotice = { text: "VM restarted (test); lost bindings: z.", shownInContext: false };
-      const hooked = hookList[0]!({ messages: [{ role: "user", content: "hi" }] });
-      expect(hooked).toBeDefined();
-      expect(hooked.messages[0].content).toContain("<codemode_vm>");
-      expect(hooked.messages[0].content).toContain("lost bindings: z");
+      expect(hookList.length).toBe(0);
     } finally {
       await extCtrl.shutdown();
       await rm(dir3, { recursive: true, force: true });
@@ -802,7 +772,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       const r2 = await ctrl.executeCodemodeCall("b2", `box.payload = 9; return box.payload;`, undefined, ctx);
       expect(r2.ok, r2.text).toBe(true);
       expect(r2.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(12 * 1024 * 1024);
-      expect(ctrl.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+      expect(r2.text).not.toContain("<codemode_vm>");
     } finally {
       await ctrl.shutdown();
       await rm(dir, { recursive: true, force: true });
@@ -961,7 +931,7 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       const r3 = await ctrlReopen.executeCodemodeCall("c3", `return { vars: vars(), t: typeof picked };`, undefined, ctxReopen);
       expect(r3.ok, r3.text).toBe(true);
       expect(JSON.parse(r3.text)).toEqual({ vars: [], t: "undefined" });
-      expect(ctrlReopen.projectEphemeralContext([{ role: "toolResult", content: r3.text }], ctxReopen)).toBeUndefined();
+      expect(r3.text).not.toContain("<codemode_vm>");
     } finally {
       await ctrlReopen.shutdown();
     }
@@ -982,29 +952,8 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       await ctrl35.handleTurnEnd([], ctx35);
       const b = await ctrl35.executeCodemodeCall("p2", `return v + 3;`, undefined, ctx35);
       expect(b.ok, b.text).toBe(true);
-      const pAfterB = ctrl35.projectEphemeralContext([{ role: "toolResult", content: b.text }], ctx35);
-      expect(pAfterB).toBeDefined();
-      expect((pAfterB!.messages[0] as any).content).toContain("personal_library_integrity_failed");
-
-      // A39: Trailing host system message with only `sections` is skipped to target preceding toolResult,
-      // while never crossing an assistant message.
-      const msgsWithSections = [
-        { role: "user", content: "go" },
-        { role: "assistant", content: "running" },
-        { role: "toolResult", content: "13" },
-        { role: "system", content: "", sections: { preamble: "p", cwd: dir } },
-      ];
-      const pSec = ctrl35.projectEphemeralContext(msgsWithSections, ctx35);
-      expect(pSec).toBeDefined();
-      expect((pSec!.messages[2] as any).content).toContain("<codemode_vm>");
-      expect((pSec!.messages[3] as any).content).toBe("");
-
-      const msgsAfterAssistant = [
-        { role: "user", content: "go" },
-        { role: "assistant", content: "done" },
-        { role: "system", content: "", sections: { cwd: dir } },
-      ];
-      expect(ctrl35.projectEphemeralContext(msgsAfterAssistant, ctx35)).toBeUndefined();
+      expect(b.text).toContain("<codemode_vm>");
+      expect(b.text).toContain("personal_library_integrity_failed");
 
     } finally {
       await ctrl35.shutdown();
@@ -1053,11 +1002,14 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       h38b.setBranch([...branch38]);
       const rg2 = await ctrl38b.executeCodemodeCall("gc2", `return "grafting";`, undefined, ctx38b);
       expect(rg2.ok, rg2.text).toBe(true);
-      // Do NOT call projectEphemeralContext on old branch (notice remains unshown).
-      // Commit graft branch_summary onto root as ACM does at turn_end.
+      // One-shot loss notice surfaced on old-branch cell rg2 and was consumed;
+      // committing graft branch_summary onto root starts the new branch cleanly with no leaked notice.
+      expect(rg2.text).toContain("<codemode_vm>");
       h38b.setBranch([{ id: "bs-graft", type: "branch_summary", fromId: "ga2", summary: "grafted to root" }]);
       await ctrl38b.handleTurnEnd([], ctx38b, "ga2");
-      expect(ctrl38b.projectEphemeralContext([{ role: "user", content: "new branch question" }], ctx38b)).toBeUndefined();
+      const rg3 = await ctrl38b.executeCodemodeCall("gc3", `return "new-branch";`, undefined, ctx38b);
+      expect(rg3.ok, rg3.text).toBe(true);
+      expect(rg3.text).not.toContain("<codemode_vm>");
     } finally {
       await ctrl38b.shutdown();
       await rm(dir38, { recursive: true, force: true });
@@ -1627,7 +1579,8 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
           ctx2,
         );
         expect(r2.ok, r2.text).toBe(true);
-        expect(JSON.parse(r2.text)).toEqual({ d: 9, h: 42, n: 23, c: "undefined" });
+        expect(r2.cellExec?.value).toEqual({ d: 9, h: 42, n: 23, c: "undefined" });
+        expect(r2.text).toContain("<codemode_vm>");
       } finally {
         await ctrl2.shutdown();
       }
@@ -1645,7 +1598,8 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
           ctx3,
         );
         expect(r3.ok, r3.text).toBe(true);
-        expect(JSON.parse(r3.text)).toEqual({ d: "undefined", h: 42, n: 23, c: "undefined" });
+        expect(r3.cellExec?.value).toEqual({ d: "undefined", h: 42, n: 23, c: "undefined" });
+        expect(r3.text).toContain("<codemode_vm>");
       } finally {
         await ctrl3.shutdown();
       }
@@ -1903,28 +1857,22 @@ describe("Part 1: recycle() removal, forget.all(opts?), graph-preserving compact
       expect(st1.exceedsHardCap).toBe(false);
       expect(st1.bloatDetected).toBe(false);
 
-      // Ephemeral <codemode_vm> must warn early with exact blocker name
-      const proj1 = ctrl.projectEphemeralContext([{ role: "user", content: "next" }], ctx);
-      expect(proj1).toBeDefined();
-      const text1 = String((proj1!.messages[0] as any).content);
-      expect(text1).toContain("<codemode_vm>");
-      expect(text1).toContain("VM memory warning:");
-      expect(text1).toContain("Auto-compaction blocked by non-portable bindings: inc");
+      // <codemode_vm> must warn early directly on cell result with exact blocker name
+      expect(r1.text).toContain("<codemode_vm>");
+      expect(r1.text).toContain("VM memory warning:");
+      expect(r1.text).toContain("Auto-compaction blocked by non-portable bindings: inc");
 
       // Unrelated cell during cooldown keeps showing the early warning
       const r2 = await ctrl.executeCodemodeCall("ew2", `return liveBuf[0];`, undefined, ctx);
       expect(r2.ok, r2.text).toBe(true);
-      const proj2 = ctrl.projectEphemeralContext([{ role: "user", content: "next2" }], ctx);
-      expect(proj2).toBeDefined();
-      expect(String((proj2!.messages[0] as any).content)).toContain("Auto-compaction blocked by non-portable bindings: inc");
+      expect(r2.text).toContain("Auto-compaction blocked by non-portable bindings: inc");
 
       // Forgetting the blocker compacts VM and clears <codemode_vm>
       const r3 = await ctrl.executeCodemodeCall("ew3", `forget("inc"); return liveBuf[0];`, undefined, ctx);
       expect(r3.ok, r3.text).toBe(true);
       expect(r3.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(24 * 1024 * 1024);
       expect(r3.cellExec!.memoryStats.linearMemoryBytes).toBeLessThan(st1.linearMemoryBytes - 20 * 1024 * 1024);
-      const proj3 = ctrl.projectEphemeralContext([{ role: "user", content: "next3" }], ctx);
-      expect(proj3).toBeUndefined();
+      expect(r3.text).not.toContain("<codemode_vm>");
     } finally {
       await ctrl.shutdown();
     }

@@ -78,7 +78,6 @@ import type { CodemodeConfig } from "./config.ts";
 import { checkOwnFileOverrideActive } from "./tool-overrides.ts";
 
 export const KEEP_BRANCH_ENTRY_TYPE = "pi-codemode:keep";
-const CM_VM_VIEW_INJECTED = "__cmVmViewInjected";
 const COMPACT_AFTER_FORGET_LINEAR_BYTES = 16 * 1024 * 1024;
 const COMPACT_AUTO_LINEAR_BYTES = 32 * 1024 * 1024;
 const COMPACT_EARLY_WARN_LINEAR_BYTES = 40 * 1024 * 1024;
@@ -289,7 +288,7 @@ export class SessionController {
   private currentActiveKeepMap: Map<string, ActiveKeepHelper> | null = null;
   private cachedVarsInventoryLine: string | null = null;
   private lastMemoryNoticeLevel: "none" | "bloat" | "hard_cap" = "none";
-  private oneShotVmNotice: { text: string; shownInContext: boolean; branchLeafId: string | null } | null = null;
+  private oneShotVmNotice: string | null = null;
   private persistentVmDegradation: { kind: "memory" | "checkpoint"; text: string } | null = null;
   private lastCompaction: { generation: number; linearBytes: number; exportGrowthBytes: number } | null = null;
   private lastCompactionFailure: {
@@ -2012,11 +2011,7 @@ export class SessionController {
     } else {
       this.lastCheckpoint = undefined;
       if (init.lostVarNames.length > 0 || init.unknownLoss || init.quarantined.length > 0) {
-        this.oneShotVmNotice = {
-          text: formatFreshLossNotice(init),
-          shownInContext: false,
-          branchLeafId: this.latestBranchEntries.at(-1)?.id ?? null,
-        };
+        this.oneShotVmNotice = formatFreshLossNotice(init);
       }
       if (PERSISTENT_CHECKPOINT_GAP_REASONS.has(init.reason)) {
         this.persistentVmDegradation = {
@@ -2126,9 +2121,7 @@ export class SessionController {
       };
     }
 
-    if (this.oneShotVmNotice?.shownInContext) {
-      this.oneShotVmNotice = null;
-    }
+
     const prevOuter = this.activeCodemodeCallId;
     const prevKeepMap = this.currentActiveKeepMap;
     this.activeCodemodeCallId = toolCallId;
@@ -2873,17 +2866,37 @@ export class SessionController {
       this.barrierHasPostState = true;
     }
 
+    if (result.barrierCrossed && !result.barrierCrossed.preserveVm) {
+      this.oneShotVmNotice = null;
+    }
+
+    const extraNotices: string[] = [];
     if (!result.terminalControl && !result.skippedByLatch && this.staleTracker.size > 0) {
       const staleStart = timing && performance.now();
       const stale = await this.staleTracker.checkStale(result.touchedPaths);
       if (timing) timing.staleCheckMs = performance.now() - staleStart!;
       if (stale.length > 0) {
-        const notice = formatStaleFilesNotice(stale);
-        if (result.postBarrier?.hasContent) {
-          result.postBarrier.text = appendStaleNotice(result.postBarrier.text, notice, result.postBarrier.slowCallsOffset);
-        } else {
-          result.text = appendStaleNotice(result.text, notice, result.slowCallsOffset);
-        }
+        extraNotices.push(formatStaleFilesNotice(stale));
+      }
+    }
+    const canAttachVmNotice =
+      !result.terminalControl &&
+      !result.skippedByLatch &&
+      (!result.barrierCrossed || Boolean(result.postBarrier?.hasContent));
+    if (canAttachVmNotice) {
+      const vmNotice = this.consumeVmNoticeForCell(ctx, toolCallId);
+      if (vmNotice) extraNotices.push(vmNotice);
+    }
+    if (extraNotices.length > 0) {
+      const combined = extraNotices.join("\n\n");
+      if (result.postBarrier?.hasContent) {
+        result.postBarrier.text = appendStaleNotice(
+          result.postBarrier.text,
+          combined,
+          result.postBarrier.slowCallsOffset,
+        );
+      } else {
+        result.text = appendStaleNotice(result.text, combined, result.slowCallsOffset);
       }
     }
 
@@ -3242,23 +3255,6 @@ export class SessionController {
       turnAborted || turnInfo?.anyToolError || (turnInfo?.outcome && turnInfo.outcome !== "completed"),
     );
     await this.flushPendingBarrierCheckpoints(barrierCannotCommit, ctx, { boundary: "turn_end" });
-    if (this.oneShotVmNotice) {
-      const liveAfterTurn = this.sessionManagerRef?.getBranch?.() ?? this.latestBranchEntries;
-      const turnFailed =
-        turnInfo?.outcome === "error" ||
-        turnInfo?.outcome === "aborted" ||
-        turnInfo?.stopReason === "error" ||
-        turnInfo?.stopReason === "aborted";
-      if (!this.isNoticeStillOnCurrentBranch(liveAfterTurn)) {
-        this.oneShotVmNotice = null;
-      } else if (this.oneShotVmNotice.shownInContext) {
-        if (turnFailed) {
-          this.oneShotVmNotice.shownInContext = false;
-        } else {
-          this.oneShotVmNotice = null;
-        }
-      }
-    }
     this.scheduleVmIdleTimer();
   }
 
@@ -3493,75 +3489,37 @@ export class SessionController {
     return line;
   }
 
-  private isNoticeStillOnCurrentBranch(entries: readonly RawBranchEntry[]): boolean {
-    const notice = this.oneShotVmNotice;
-    if (!notice) return false;
-    if (!notice.branchLeafId) {
-      return !entries.some((e) => e.type === "branch_summary");
-    }
-    return this.isSameBranchUninterrupted(entries, notice.branchLeafId);
-  }
-
-  projectEphemeralContext(
-    messages: readonly unknown[],
-    ctx?: ExtensionContext,
-  ): { messages: unknown[] } | undefined {
-    if (this.oneShotVmNotice) {
-      const liveBranch = (ctx?.sessionManager?.getBranch?.() as readonly RawBranchEntry[] | undefined) ?? this.sessionManagerRef?.getBranch?.();
-      if (Array.isArray(liveBranch) && !this.isNoticeStillOnCurrentBranch(liveBranch)) {
-        this.oneShotVmNotice = null;
-      }
-    }
+  private consumeVmNoticeForCell(
+    ctx: ExtensionContext,
+    toolCallId: string,
+  ): string | null {
     const lines: string[] = [];
-    if (this.oneShotVmNotice?.text) lines.push(this.oneShotVmNotice.text);
+    const hasOneShot = Boolean(this.oneShotVmNotice);
+    if (this.oneShotVmNotice) lines.push(this.oneShotVmNotice);
     if (this.persistentVmDegradation?.text) lines.push(this.persistentVmDegradation.text);
+    const effectiveDegradationKind =
+      this.persistentVmDegradation?.kind ?? (this.coordinator.degradedReason ? "checkpoint" : undefined);
     if (
       this.coordinator.degradedReason &&
       this.persistentVmDegradation?.kind !== "checkpoint"
     ) {
       lines.push(formatCheckpointUnavailableNotice(this.coordinator.degradedReason));
     }
-    if (lines.length === 0) return undefined;
+    if (lines.length === 0) return null;
 
-    const targetIdx = findTrailingVmTargetIndex(messages);
-    if (targetIdx < 0) return undefined;
-    const target = messages[targetIdx];
-    if (!target || typeof target !== "object") return undefined;
-    if ((target as Record<string, unknown>)[CM_VM_VIEW_INJECTED] === true) return undefined;
-
+    this.oneShotVmNotice = null;
     const viewText = `<codemode_vm>\n${lines.join("\n")}\n</codemode_vm>`;
-    const rec = target as { content?: unknown };
-    let updated: unknown;
-    if (typeof rec.content === "string") {
-      updated = { ...rec, content: `${rec.content}\n\n${viewText}`, [CM_VM_VIEW_INJECTED]: true };
-    } else if (Array.isArray(rec.content)) {
-      updated = {
-        ...rec,
-        content: [...rec.content, { type: "text" as const, text: `\n\n${viewText}` }],
-        [CM_VM_VIEW_INJECTED]: true,
-      };
-    } else {
-      return undefined;
-    }
-
-    const hasOneShot = Boolean(this.oneShotVmNotice?.text);
-    const degradationKind = this.persistentVmDegradation?.kind;
-    if (this.oneShotVmNotice) {
-      this.oneShotVmNotice.shownInContext = true;
-    }
     this.telemetry.record(
       {
         event: "ephemeral_vm_view",
         hasOneShot,
-        ...(degradationKind ? { degradationKind } : {}),
+        ...(effectiveDegradationKind ? { degradationKind: effectiveDegradationKind } : {}),
         viewChars: viewText.length,
         viewText,
       },
-      this.buildTelemetryContext(ctx),
+      this.buildTelemetryContext(ctx, toolCallId),
     );
-    const projected = messages.slice();
-    projected[targetIdx] = updated;
-    return { messages: projected };
+    return viewText;
   }
 
   async recycleVm(
@@ -3749,34 +3707,6 @@ export class SessionController {
   }
 }
 
-function isHostSystemUpdateMessage(message: unknown): boolean {
-  if (!message || typeof message !== "object") return false;
-  const m = message as {
-    role?: unknown;
-    toolsAdded?: unknown;
-    toolsRemoved?: unknown;
-    sections?: unknown;
-  };
-  if (m.role !== "system") return false;
-  const hasAdded = Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0;
-  const hasRemoved = Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0;
-  const hasSections =
-    m.sections !== null &&
-    typeof m.sections === "object" &&
-    !Array.isArray(m.sections) &&
-    Object.keys(m.sections as Record<string, unknown>).length > 0;
-  return hasAdded || hasRemoved || hasSections;
-}
-
-function findTrailingVmTargetIndex(messages: readonly unknown[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    const role = msg && typeof msg === "object" ? (msg as { role?: unknown }).role : undefined;
-    if (role === "custom" || isHostSystemUpdateMessage(msg)) continue;
-    return role === "user" || role === "toolResult" ? i : -1;
-  }
-  return -1;
-}
 
 function parseApproximateVarWeight(sizeSummary: string): number {
   const m = /^(\d+)\s+(B|chars|items|entries|keys)$/.exec(sizeSummary.trim());

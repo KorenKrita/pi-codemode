@@ -128,11 +128,6 @@ export function createPiCodemodeExtension(opts: CreatePiCodemodeOptions = {}) {
       }
     });
 
-    pi.on("context_with_system", (event, ctx) => {
-      const projected = controller.projectEphemeralContext(event.messages as readonly unknown[], ctx);
-      return projected ? { messages: projected.messages as typeof event.messages } : undefined;
-    });
-
     pi.on("turn_end", async (event, ctx) => {
       const stopReason =
         event.message && typeof event.message === "object" && "stopReason" in event.message && typeof (event.message as { stopReason?: unknown }).stopReason === "string"

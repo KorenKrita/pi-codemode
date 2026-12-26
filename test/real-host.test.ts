@@ -789,7 +789,9 @@ test("R1 A1/A2/A5/SC1/SC2 (real host): shell .json() 16 MiB value wall, bare-Pi 
     expect(sc1a2.r2.bytes).toBeGreaterThan(16 * 1024 * 1024 - 1024);
     expect(sc1a2.r2.bytes).toBeLessThanOrEqual(16 * 1024 * 1024);
 
-    expect(getRes("r1_sc2").message.content[0].text).toBe("7864320");
+    const sc2Text = getRes("r1_sc2").message.content[0].text;
+    expect(sc2Text.split("\n")[0]).toBe("7864320");
+    expect(sc2Text).toContain("<codemode_vm>");
   } finally {
     await host.dispose();
   }

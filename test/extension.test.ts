@@ -478,7 +478,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(cachedLine).not.toContain("v25 (");
       expect(cachedLine).toContain("… (+5 more; call vars() or forget.all())");
 
-      // 2. With snapshots: "off", allocating > 64 MiB live memory keeps result text clean and surfaces ephemeral <codemode_vm>
+      // 2. With snapshots: "off", allocating > 64 MiB live memory appends <codemode_vm> directly to cell result (append-only)
       const rBig = await controller.executeCodemodeCall(
         "m9-2",
         `const bigBuf = new Uint8Array(68 * 1024 * 1024); return bigBuf.byteLength;`,
@@ -487,18 +487,15 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       );
       expect(rBig.ok, rBig.text).toBe(true);
       expect(rBig.text).not.toContain("recycle()");
-      const projBig = controller.projectEphemeralContext([{ role: "toolResult", content: rBig.text }]);
-      expect(projBig).toBeDefined();
-      const bigView = (projBig!.messages[0] as { content: string }).content;
-      expect(bigView).toContain("<codemode_vm>");
-      expect(bigView).toContain("bigBuf");
-      expect(bigView).toContain("forget.all()");
+      expect(rBig.text).toContain("<codemode_vm>");
+      expect(rBig.text).toContain("bigBuf");
+      expect(rBig.text).toContain("forget.all()");
 
-      // 3. After forget.all(), VM rebuilds cleanly and ephemeral <codemode_vm> clears
+      // 3. After forget.all(), VM rebuilds cleanly and <codemode_vm> clears on the new cell result
       const rRec = await controller.executeCodemodeCall("m9-4", `forget.all(); return "ok";`, undefined, ctx);
       expect(rRec.ok, rRec.text).toBe(true);
       expect(rRec.text).not.toContain("[VM recycled");
-      expect(controller.projectEphemeralContext([{ role: "toolResult", content: rRec.text }])).toBeUndefined();
+      expect(rRec.text).not.toContain("<codemode_vm>");
 
       const rBig2 = await controller.executeCodemodeCall(
         "m9-5",
@@ -507,8 +504,8 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         ctx,
       );
       expect(rBig2.ok, rBig2.text).toBe(true);
-      const projBig2 = controller.projectEphemeralContext([{ role: "toolResult", content: rBig2.text }]);
-      expect((projBig2!.messages[0] as { content: string }).content).toContain("bigBuf2");
+      expect(rBig2.text).toContain("<codemode_vm>");
+      expect(rBig2.text).toContain("bigBuf2");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
@@ -589,7 +586,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
       expect(r4.ok).toBe(false);
       expect(r4.text).not.toContain("checkpoint skipped");
       expect(r4.text).not.toContain("not_quiescent");
-      expect(controller.projectEphemeralContext([{ role: "toolResult", content: r4.text }])).toBeUndefined();
+      expect(r4.text).not.toContain("<codemode_vm>");
     } finally {
       await controller.shutdown();
       await rm(dir, { recursive: true, force: true });
@@ -2856,7 +2853,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         expect(r2.ok, r2.text).toBe(true);
         expect(r2.text).not.toContain("checkpoint restored");
         expect(r2.text).not.toContain("personalLibHash_mismatch");
-        expect(ctrl2.projectEphemeralContext([{ role: "toolResult", content: r2.text }])).toBeUndefined();
+        expect(r2.text).not.toContain("<codemode_vm>");
         expect(r2.text).toContain('"keptVar": 99');
         expect(r2.text).toContain('"viaPersonal": 6');
       } finally {
@@ -2991,7 +2988,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         expect(ra3.ok, ra3.text).toBe(true);
         expect(ra3.text).not.toContain("checkpoint restored");
         expect(ra3.text).toContain('"proof": 179');
-        expect(ctrlA2.projectEphemeralContext([{ role: "toolResult", content: ra3.text }])).toBeUndefined();
+        expect(ra3.text).not.toContain("<codemode_vm>");
         expect(ra3.text).toContain('"inc": "function"');
         expect(ra3.text).toContain('"twice": "function"');
       } finally {
@@ -3011,10 +3008,9 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
         expect(rb7.ok, rb7.text).toBe(true);
         expect(rb7.text).not.toContain("fresh VM");
         expect(rb7.text).toContain("undefined");
-        const projB7 = ctrlB7.projectEphemeralContext([{ role: "toolResult", content: rb7.text }]);
-        expect(projB7).toBeDefined();
-        expect((projB7!.messages[0] as { content: string }).content).toContain("VM restarted (unpaired_codemode_call)");
-        expect((projB7!.messages[0] as { content: string }).content).toContain("lost bindings: proof");
+        expect(rb7.text).toContain("<codemode_vm>");
+        expect(rb7.text).toContain("VM restarted (unpaired_codemode_call)");
+        expect(rb7.text).toContain("lost bindings: proof");
       } finally {
         await ctrlB7.shutdown();
       }
@@ -3087,7 +3083,7 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
           expect(rf3.ok, rf3.text).toBe(true);
           expect(rf3.text).not.toContain("checkpoint restored");
           expect(rf3.text).toContain('"marker": 55');
-          expect(ctrlC2.projectEphemeralContext([{ role: "toolResult", content: rf3.text }])).toBeUndefined();
+          expect(rf3.text).not.toContain("<codemode_vm>");
           expect(rf3.text).toContain('"inc": "undefined"');
           expect(rf3.text).toContain('"fresh": "function"');
         } finally {

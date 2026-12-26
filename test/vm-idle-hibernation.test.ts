@@ -219,8 +219,8 @@ describe("Guarded VM idle hibernation", () => {
       expect(r2.ok, r2.text).toBe(true);
       expect(r2.text).toContain("52");
       expect(internal.vmHibernated).toBe(false);
-      // No loss notice should be injected on lossless restore.
-      expect(ctrl.projectEphemeralContext([{ role: "user", content: "hi" }])).toBeUndefined();
+      // No loss notice should be attached on lossless restore.
+      expect(r2.text).not.toContain("<codemode_vm>");
     } finally {
       await ctrl.shutdown();
     }
@@ -554,7 +554,7 @@ describe("Guarded VM idle hibernation", () => {
       const { res: r2 } = await h.runCommittedCell("c2", "return nextCounter();");
       expect(r2.ok, r2.text).toBe(true);
       expect(r2.text).toContain("42");
-      expect(h.ctrl.projectEphemeralContext([{ role: "user", content: "hi" }])).toBeUndefined();
+      expect(r2.text).not.toContain("<codemode_vm>");
     } finally {
       await h.ctrl.shutdown();
     }
@@ -636,10 +636,9 @@ describe("Guarded VM idle hibernation", () => {
       const { res: r2 } = await instA.runCommittedCell("a2", "return typeof counter;");
       expect(r2.ok, r2.text).toBe(true);
       expect(r2.text).toContain("undefined");
-      const projected = instA.ctrl.projectEphemeralContext([{ role: "user", content: "next" }]);
-      const notice = JSON.stringify(projected?.messages ?? []);
-      expect(notice).toContain("checkpoint_expired");
-      expect(notice).toContain("counter");
+      expect(r2.text).toContain("<codemode_vm>");
+      expect(r2.text).toContain("checkpoint_expired");
+      expect(r2.text).toContain("counter");
     } finally {
       await instA.ctrl.shutdown();
       await instB.ctrl.shutdown();
@@ -677,8 +676,8 @@ describe("Guarded VM idle hibernation", () => {
       const { res: r2 } = await wakePromise;
       expect(r2.ok, r2.text).toBe(true);
       expect(r2.text).toContain("undefined,21");
-      const notice = JSON.stringify(h.ctrl.projectEphemeralContext([{ role: "user", content: "next" }])?.messages ?? []);
-      expect(notice).toContain("personal_lib_mismatch");
+      expect(r2.text).toContain("<codemode_vm>");
+      expect(r2.text).toContain("personal_lib_mismatch");
     } finally {
       await h.ctrl.shutdown();
     }

@@ -505,20 +505,16 @@ describe("Batch CM-3 + ACM-04 review regressions (continuity, pages, snapshots, 
       entries.push({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode" }] } });
       const r3 = await c2.executeCodemodeCall("c3", `return typeof onOldBranch;`, undefined, makeCtx());
       expect(r3.cellExec?.value).toBe("undefined");
-
-      // First request shows the notice, then fails with 503 (outcome: "error")
-      const p1 = c2.projectEphemeralContext([{ role: "toolResult", content: "ok" }], makeCtx());
-      expect(JSON.stringify(p1)).toContain("onOldBranch");
+      // Persisted directly on cell r3's result (survives LLM retries without re-injecting ephemerally)
+      expect(r3.text).toContain("<codemode_vm>");
+      expect(r3.text).toContain("onOldBranch");
       await c2.handleTurnEnd([], makeCtx(), "a3", { outcome: "error", stopReason: "error" });
-
-      // Retry request MUST STILL show the notice!
-      const p2 = c2.projectEphemeralContext([{ role: "toolResult", content: "ok" }], makeCtx());
-      expect(JSON.stringify(p2)).toContain("onOldBranch");
       await c2.handleTurnEnd([], makeCtx(), "a3", { outcome: "completed", stopReason: "stop" });
 
-      // Subsequent completed turn clears the one-shot notice
-      const p3 = c2.projectEphemeralContext([{ role: "toolResult", content: "ok" }], makeCtx());
-      expect(p3).toBeUndefined();
+      // Subsequent cell does not repeat the consumed one-shot notice
+      entries.push({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c4", name: "codemode" }] } });
+      const r4 = await c2.executeCodemodeCall("c4", `return 1;`, undefined, makeCtx());
+      expect(r4.text).not.toContain("<codemode_vm>");
     } finally {
       await c2.shutdown();
     }
@@ -1937,11 +1933,10 @@ return [triple(7), closureFn(17)];`,
       expect(r2.ok, r2.text).toBe(true);
       expect(keyAttempts).toBe(attemptsAfterFirst);
 
-      const projected = ctrl.projectEphemeralContext([{ role: "toolResult", content: "ok" }], makeCtx());
-      const projectedJson = JSON.stringify(projected);
-      expect(projectedJson).toContain("VM memory:");
-      expect(projectedJson).toContain("key_store_unavailable");
-      expect(projectedJson).toContain("live bindings will not survive restart");
+      expect(r2.text).toContain("<codemode_vm>");
+      expect(r2.text).toContain("VM memory:");
+      expect(r2.text).toContain("key_store_unavailable");
+      expect(r2.text).toContain("live bindings will not survive restart");
     } finally {
       await ctrl.shutdown();
     }

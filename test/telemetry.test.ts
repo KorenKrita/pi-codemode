@@ -938,14 +938,10 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
     const controller = new SessionController(pi, cfg, { keyStore: unavailableKeyStore });
     try {
       const ctx = makeCtx();
-      // 1. Cold start + checkpoint_gap (unavailable keystore) + cell_summary
+      // 1. Cold start + checkpoint_gap (unavailable keystore) + cell_summary + append-only <codemode_vm>
       const r1 = await controller.executeCodemodeCall("tc-1", "const x = 42; return x;", undefined, ctx, "init cell");
       expect(r1.ok).toBe(true);
-
-      // 2. Ephemeral <codemode_vm> injection (persistent checkpoint degradation from unavailable keystore)
-      const projected = controller.projectEphemeralContext([{ role: "user", content: "next turn" }], ctx);
-      expect(projected).toBeDefined();
-      expect((projected!.messages[0] as any).content).toContain("<codemode_vm>");
+      expect(r1.text).toContain("<codemode_vm>");
 
       // 3. Branch switch with preserveVm: true -> vm_branch_switch ("preserve")
       const bsPreserve = {
@@ -1017,13 +1013,14 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
     expect(switches[1]).toMatchObject({ toolCallId: "tc-3", leafId: "e4", leafLine: 5 });
 
     const vmViews = events.filter((e) => e.event === "ephemeral_vm_view");
-    expect(vmViews.length).toBe(1);
+    expect(vmViews.length).toBe(3);
     expect(vmViews[0]).toMatchObject({
       hasOneShot: false,
       degradationKind: "checkpoint",
       sessionFile,
       leafId: "e2",
       leafLine: 3,
+      toolCallId: "tc-1",
       modelId: "gpt-6",
     });
     expect(vmViews[0]!.viewText).toContain("<codemode_vm>");
@@ -1033,7 +1030,7 @@ describe("Unified session anchors, truncation telemetry, lifecycle gaps & epheme
       cwd: join(import.meta.dir, ".."),
       encoding: "utf8",
     });
-    expect(statsOut).toContain("Ephemeral <codemode_vm> injections: 1");
+    expect(statsOut).toContain("Ephemeral <codemode_vm> injections: 3");
     expect(statsOut).toContain("vm_branch_switch");
     expect(statsOut).toContain("checkpoint_gap");
   });
