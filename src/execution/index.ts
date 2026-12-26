@@ -99,6 +99,7 @@ export {
   type NestedToolExecutor,
   type NestedToolOutcome,
   type RunCodemodeCellInput,
+  type DeferredCellSummaryUpdate,
   type RunCodemodeCellResult,
   type TerminalControlHandler,
   type TerminalControlOutcome,

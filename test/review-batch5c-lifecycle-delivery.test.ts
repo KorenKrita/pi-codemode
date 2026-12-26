@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -475,5 +475,147 @@ text(JSON.stringify(rows, null, 2));`;
     }
   });
 
+  test("R1 SC1: rolled-back preserveVm=false barrier restores real checkpoint_expired oneShotVmNotice on original branch", async () => {
+    const dir = makeTmp("cm-r1-sc1-oneshot-");
+    const keyStore = makeKeyStore();
+    const baseDir = join(dir, "cm");
+    const makeCfg = (vmIdleHibernateMs = 0) =>
+      resolveCodemodeConfig({
+        codemode: {
+          snapshots: "on",
+          vmIdleHibernateMs,
+          baseDir,
+          jobRunDir: join(dir, "run"),
+          toolAdapters: [{ tool: "acm_graft", namespace: "acm", method: "graft", kind: "barrier" }],
+        },
+      });
+    const branch: Array<Record<string, unknown>> = [];
+    const pushEntry = (entry: Record<string, unknown>) => {
+      const parentId = (branch.at(-1)?.id as string | undefined) ?? null;
+      branch.push({ parentId, ...entry });
+    };
+    const makePi = () =>
+      ({
+        appendEntry: (customType: string, data: unknown) => {
+          pushEntry({ id: `e-${branch.length + 1}`, type: "custom", customType, data });
+        },
+        sendMessage: () => {},
+        getAllTools: () => [{ name: "acm_graft", description: "graft", parameters: {} }],
+        getActiveTools: () => ["codemode", "acm_graft"],
+      }) as unknown as ExtensionAPI;
+    const makeCtx = () =>
+      ({
+        cwd: dir,
+        sessionManager: {
+          getSessionId: () => "sess-r1-sc1",
+          getLeafId: () => (branch.at(-1)?.id as string) ?? null,
+          getBranch: () => branch,
+          getEntries: () => branch,
+          getSessionFile: () => join(dir, "sess.jsonl"),
+          isPersisted: () => true,
+        },
+        tools: [{ name: "acm_graft", description: "graft" }],
+        executeTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === "acm_graft") {
+            return {
+              isError: false,
+              result: {
+                content: [{ type: "text", text: "Graft staged" }],
+                details: { to: args.to, preserveVm: args.preserveVm === true },
+              },
+              durationMs: 1,
+            };
+          }
+          return { isError: true, result: { content: [{ type: "text", text: "unknown" }] }, durationMs: 1 };
+        },
+      }) as unknown as ExtensionToolContext;
 
+    const ctrl = new SessionController(makePi(), makeCfg(80), { keyStore });
+    const ctrlPrune = new SessionController(makePi(), makeCfg(0), { keyStore });
+    try {
+      // Turn 1: commit a cell with persistent `counter = 41`, then let idle hibernation dispose the VM.
+      const code1 = `let counter = 41; return counter;`;
+      pushEntry({ id: "a1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "codemode", arguments: { code: code1 } }] } });
+      ctrl.handleAgentStart(makeCtx());
+      const r1 = await ctrl.executeCodemodeCall("c1", code1, undefined, makeCtx());
+      expect(r1.ok, r1.text).toBe(true);
+      pushEntry({ id: "tr1", type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", content: [{ type: "text", text: r1.text }], isError: false } });
+      await ctrl.handleTurnEnd(["tr1"], makeCtx(), "a1", { outcome: "completed", stopReason: "end_turn" });
+      await ctrl.handleAgentSettled(makeCtx());
+
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && !(ctrl as unknown as { vmHibernated: boolean }).vmHibernated) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect((ctrl as unknown as { vmHibernated: boolean }).vmHibernated).toBe(true);
+
+      // Age snapshot blobs & mappings past 7-day TTL and trigger normal prune via a sibling session.
+      const past = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      for (const sub of ["blobs", "mappings"]) {
+        const p = join(baseDir, "snap", sub);
+        for (const f of readdirSync(p)) utimesSync(join(p, f), past, past);
+      }
+      const otherBranch: Array<Record<string, unknown>> = [
+        { id: "oa1", parentId: null, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "oc1", name: "codemode", arguments: { code: "return 77;" } }] } },
+      ];
+      const otherCtx = {
+        cwd: dir,
+        tools: [],
+        executeTool: async () => ({ isError: true, result: { content: [] }, durationMs: 1 }),
+        sessionManager: {
+          getSessionId: () => "sess-r1-sc1-prune",
+          getLeafId: () => String(otherBranch[otherBranch.length - 1]!.id),
+          getBranch: () => otherBranch,
+          getEntries: () => otherBranch,
+          getSessionFile: () => join(dir, "other.jsonl"),
+          isPersisted: () => true,
+        },
+      } as unknown as ExtensionToolContext;
+      await ctrlPrune.executeCodemodeCall("oc1", `return 77;`, undefined, otherCtx);
+      otherBranch.push({ id: "otr1", parentId: "oa1", type: "message", message: { role: "toolResult", toolCallId: "oc1", toolName: "codemode", content: [{ type: "text", text: "77" }], isError: false } });
+      await ctrlPrune.handleTurnEnd(["otr1"], otherCtx, "oa1", { outcome: "completed", anyToolError: false });
+      await ctrlPrune.shutdown();
+
+      // Turn 2: wake after expired checkpoint -> real checkpoint_expired sets oneShotVmNotice;
+      // first cell runs a preserveVm=false graft with no post-barrier content, then sibling tool fails -> rollback!
+      const code2 = `await acm.graft({ to: "root", headline: "h", payload: "p", preserveVm: false });`;
+      pushEntry({
+        id: "a2",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c2a", name: "other", arguments: {} },
+            { type: "toolCall", id: "c2b", name: "codemode", arguments: { code: code2 } },
+          ],
+        },
+      });
+      ctrl.handleAgentStart(makeCtx());
+      const r2 = await ctrl.executeCodemodeCall("c2b", code2, undefined, makeCtx());
+      expect(r2.ok, r2.text).toBe(true);
+      expect(r2.text).not.toContain("checkpoint_expired");
+      pushEntry({ id: "tr2a", type: "message", message: { role: "toolResult", toolCallId: "c2a", toolName: "other", isError: true } });
+      pushEntry({ id: "tr2b", type: "message", message: { role: "toolResult", toolCallId: "c2b", toolName: "codemode", details: { postBarrier: r2.postBarrier } } });
+      await ctrl.handleTurnEnd(["tr2a", "tr2b"], makeCtx(), "a2", { outcome: "completed", anyToolError: true });
+
+      // Turn 3 on unchanged original branch: restored oneShotVmNotice must surface once with real checkpoint_expired & counter.
+      pushEntry({ id: "a3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "codemode", arguments: { code: "return typeof counter;" } }] } });
+      const r3 = await ctrl.executeCodemodeCall("c3", `return typeof counter;`, undefined, makeCtx());
+      expect(r3.ok, r3.text).toBe(true);
+      expect(r3.text).toContain("<codemode_vm>");
+      expect(r3.text).toContain("checkpoint_expired");
+      expect(r3.text).toContain("counter");
+      pushEntry({ id: "tr3", type: "message", message: { role: "toolResult", toolCallId: "c3", toolName: "codemode", content: [{ type: "text", text: r3.text }], isError: false } });
+      await ctrl.handleTurnEnd(["tr3"], makeCtx(), "a3", { outcome: "completed", anyToolError: false });
+
+      // Turn 4: oneShotVmNotice must not repeat.
+      pushEntry({ id: "a4", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c4", name: "codemode", arguments: { code: "return typeof counter;" } }] } });
+      const r4 = await ctrl.executeCodemodeCall("c4", `return typeof counter;`, undefined, makeCtx());
+      expect(r4.ok, r4.text).toBe(true);
+      expect(r4.text).not.toContain("checkpoint_expired");
+    } finally {
+      await ctrl.shutdown();
+      await ctrlPrune.shutdown();
+    }
+  });
 });

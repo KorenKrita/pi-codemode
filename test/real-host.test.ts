@@ -850,3 +850,192 @@ test("R2 A3/A4 (real host): exact AWS_SESSION_TOKEN boundary and .lines() standa
     await host.dispose();
   }
 }, 30_000);
+
+test("R1 A7: cell_summary.outputChars counts appended <codemode_vm> footer on plain results and stays aligned with postBarrierOutputChars", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    queue: [
+      {
+        tool: "codemode",
+        id: "r1_a7_warn",
+        args: {
+          code: `let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return 1;`,
+        },
+      },
+      { text: "warned" },
+      {
+        tool: "codemode",
+        id: "r1_a7_clear",
+        args: { code: `forget.all(); return 2;` },
+      },
+      { text: "cleared" },
+    ],
+  });
+  try {
+    await host.session.prompt("Trigger VM memory warning");
+    await host.session.prompt("Clear VM");
+    await host.assertCleanHost();
+
+    const events = await host.readTelemetry();
+    const warnEntry = host.sm.getEntries().find(
+      (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "r1_a7_warn",
+    ) as any;
+    const warnText = warnEntry.message.content[0].text as string;
+    expect(warnText).toContain("<codemode_vm>");
+    const warnSummary = events.find((e) => e.event === "cell_summary" && e.toolCallId === "r1_a7_warn");
+    expect(warnSummary?.outputChars).toBe(warnText.length);
+
+    const clearEntry = host.sm.getEntries().find(
+      (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "r1_a7_clear",
+    ) as any;
+    const clearText = clearEntry.message.content[0].text as string;
+    expect(clearText).not.toContain("<codemode_vm>");
+    const clearSummary = events.find((e) => e.event === "cell_summary" && e.toolCallId === "r1_a7_clear");
+    expect(clearSummary?.outputChars).toBe(clearText.length);
+  } finally {
+    await host.dispose();
+  }
+}, 30_000);
+
+test("R1 A3: appended <codemode_vm> and stale notices stay within max_output_tokens cap with intact tags and body->stale->vm->slow ordering", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      {
+        tool: "codemode",
+        id: "r1_a3_setup",
+        args: {
+          code: `await read("stale.txt"); let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return "ready";`,
+        },
+      },
+      { text: "setup" },
+      {
+        tool: "codemode",
+        id: "r1_a3_cap",
+        args: { code: `// @options: {"max_output_tokens": 100}\nreturn "X".repeat(400);` },
+      },
+      { text: "capped" },
+      {
+        tool: "codemode",
+        id: "r1_a3_order",
+        args: { code: `// @options: {"max_output_tokens": 100}\nawait $("sleep 1.1"); return "body";` },
+      },
+      { text: "ordered" },
+      {
+        tool: "codemode",
+        id: "r1_a3_post",
+        args: { code: `// @options: {"max_output_tokens": 100}\nawait cross({ preserveVm: true }); return "Y".repeat(400);` },
+      },
+      { text: "post-capped" },
+    ],
+  });
+  try {
+    const file = join(host.cwd, "stale.txt");
+    writeFileSync(file, "v1");
+    await host.session.prompt("Setup memory warning");
+    await host.session.prompt("Return 400 chars under 400-char cap");
+    writeFileSync(file, "v2-modified");
+    await host.session.prompt("Return short body with stale + vm + slow calls");
+    await host.session.prompt("Return 400 chars post-barrier under 400-char cap");
+    await host.assertCleanHost();
+
+    const getRes = (id: string) =>
+      host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id,
+      ) as any;
+
+    const capText = getRes("r1_a3_cap").message.content[0].text as string;
+    expect(capText.length).toBeLessThanOrEqual(400);
+    expect(capText).toContain("<codemode_vm>");
+    expect(capText).toContain("</codemode_vm>");
+    expect(getRes("r1_a3_cap").message.details?.pageIds?.length).toBe(1);
+
+    const ordText = getRes("r1_a3_order").message.content[0].text as string;
+    expect(ordText.length).toBeLessThanOrEqual(400);
+    const iBody = ordText.indexOf("body");
+    const iStale = ordText.indexOf("[Stale files changed");
+    const iVm = ordText.indexOf("<codemode_vm>");
+    const iVmEnd = ordText.indexOf("</codemode_vm>");
+    const iSlow = ordText.indexOf("[slow calls:");
+    expect(iBody).toBeGreaterThanOrEqual(0);
+    expect(iStale).toBeGreaterThan(iBody);
+    expect(iVm).toBeGreaterThan(iStale);
+    expect(iVmEnd).toBeGreaterThan(iVm);
+    expect(iSlow).toBeGreaterThan(iVmEnd);
+
+    const postText = getRes("r1_a3_post").message.details.postBarrier.text as string;
+    expect(postText.length).toBeLessThanOrEqual(400);
+    expect(postText).toContain("<codemode_vm>");
+    expect(postText).toContain("</codemode_vm>");
+  } finally {
+    await host.dispose();
+  }
+}, 45_000);
+
+test("R1 A4: preserveVm=false barrier omits stale old-VM memory warning when post-barrier does not adopt old VM state", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      {
+        tool: "codemode",
+        id: "r1_a4_warn",
+        args: {
+          code: `let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return 1;`,
+        },
+      },
+      { text: "warned" },
+      {
+        tool: "codemode",
+        id: "r1_a4_print",
+        args: { code: `await cross({ preserveVm: false }); console.log("abc");` },
+      },
+      { text: "crossed-print" },
+      {
+        tool: "codemode",
+        id: "r1_a4_rearm",
+        args: {
+          code: `let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return 2;`,
+        },
+      },
+      { text: "rearmed" },
+      {
+        tool: "codemode",
+        id: "r1_a4_preserve",
+        args: { code: `await cross({ preserveVm: true }); console.log("kept");` },
+      },
+      { text: "crossed-preserve" },
+    ],
+  });
+  try {
+    await host.session.prompt("Arm memory degradation");
+    await host.session.prompt("Cross without preserving VM and print");
+    await host.session.prompt("Re-arm memory degradation");
+    await host.session.prompt("Cross preserving VM and print");
+    await host.assertCleanHost();
+
+    const getPost = (id: string) => {
+      const e = host.sm.getEntries().find(
+        (x: any) => x.type === "message" && x.message.role === "toolResult" && x.message.toolCallId === id,
+      ) as any;
+      return e.message.details.postBarrier as { ok: boolean; text: string };
+    };
+
+    const printPost = getPost("r1_a4_print");
+    expect(printPost.ok).toBe(true);
+    expect(printPost.text).toContain("abc");
+    expect(printPost.text).not.toContain("<codemode_vm>");
+    expect(printPost.text).not.toContain("VM memory:");
+
+    const preservePost = getPost("r1_a4_preserve");
+    expect(preservePost.ok).toBe(true);
+    expect(preservePost.text).toContain("kept");
+    expect(preservePost.text).toContain("<codemode_vm>");
+    expect(preservePost.text).toContain("VM memory:");
+  } finally {
+    await host.dispose();
+  }
+}, 45_000);

@@ -63,6 +63,8 @@ import {
   type ModelHelperRegistry,
   type NestedToolExecutor,
   type NestedToolOutcome,
+  type CellRunnerDeps,
+  type DeferredCellSummaryUpdate,
   type RunCodemodeCellResult,
   type TelemetryContext,
   type TerminalControlOutcome,
@@ -245,6 +247,7 @@ export class SessionController {
     previousCheckpoint: ReusableCheckpoint | undefined;
     previousVarsInventoryLine: string | null;
     previousBranchHelpersHash: string | undefined;
+    previousOneShotVmNotice: string | null;
   } | null = null;
   private extraKeepEntriesOverride: KeepBranchEntry[] | null = null;
   private baseKeepEntriesOverride: KeepBranchEntry[] | null = null;
@@ -1606,6 +1609,9 @@ export class SessionController {
                 branchHelpersHash: pendingVm.previousBranchHelpersHash,
               };
             }
+            if (pendingVm.previousOneShotVmNotice !== null && this.oneShotVmNotice === null) {
+              this.oneShotVmNotice = pendingVm.previousOneShotVmNotice;
+            }
           } else {
             this.vmGeneration++;
             this.latestCellCallId = null;
@@ -2049,27 +2055,40 @@ export class SessionController {
       };
     }
     const timingCtx = this.timingContext(toolCallId, ctx);
-    if (!timingCtx) return this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description);
-    const startedAt = performance.now();
-    const timing: ControllerTimings & { runnerFinishedAt?: number } = {};
+    const startedAt = timingCtx ? performance.now() : 0;
+    const timing: (ControllerTimings & { runnerFinishedAt?: number }) | undefined = timingCtx ? {} : undefined;
     let outcome: "ok" | "error" | "threw" | "skipped" = "threw";
-    let finishPostBarrierSummary: ((finalChars?: number) => void) | undefined;
-    let postBarrierOutputChars: number | undefined;
+    let finishCellSummary: ((update?: DeferredCellSummaryUpdate) => void) | undefined;
+    let summaryUpdate: DeferredCellSummaryUpdate | undefined;
     try {
-      const result = await this.executeCodemodeCallInternal(toolCallId, code, signal, ctx, description, timing,
-        (finish) => { finishPostBarrierSummary = finish; });
-      postBarrierOutputChars = result.postBarrier?.text.length;
+      const result = await this.executeCodemodeCallInternal(
+        toolCallId,
+        code,
+        signal,
+        ctx,
+        description,
+        timing,
+        (finish) => { finishCellSummary = finish; },
+        (reboundUpdate) => { summaryUpdate = reboundUpdate; },
+      );
+      summaryUpdate = {
+        ...summaryUpdate,
+        outputChars: result.text.length,
+        ...(result.postBarrier ? { postBarrierOutputChars: result.postBarrier.text.length } : {}),
+      };
       outcome = result.skippedByLatch ? "skipped" : result.ok ? "ok" : "error";
       return result;
     } finally {
-      const now = performance.now();
-      finishPostBarrierSummary?.(postBarrierOutputChars);
-      const { runnerFinishedAt, ...spans } = timing;
-      this.telemetry.record({
-        event: "tool_timing", boundary: "controller", outcome, controllerWallMs: now - startedAt,
-        ...spans,
-        ...(runnerFinishedAt === undefined ? {} : { afterRunnerMs: now - runnerFinishedAt }),
-      }, timingCtx);
+      finishCellSummary?.(summaryUpdate);
+      if (timingCtx && timing) {
+        const now = performance.now();
+        const { runnerFinishedAt, ...spans } = timing;
+        this.telemetry.record({
+          event: "tool_timing", boundary: "controller", outcome, controllerWallMs: now - startedAt,
+          ...spans,
+          ...(runnerFinishedAt === undefined ? {} : { afterRunnerMs: now - runnerFinishedAt }),
+        }, timingCtx);
+      }
     }
   }
 
@@ -2080,7 +2099,8 @@ export class SessionController {
     ctx: ExtensionToolContext,
     description?: string,
     timing?: ControllerTimings & { runnerFinishedAt?: number },
-    deferPostBarrierSummary?: (finish: (finalChars?: number) => void) => void,
+    deferCellSummary?: CellRunnerDeps["deferCellSummary"],
+    onReboundSummary?: (update: DeferredCellSummaryUpdate) => void,
   ): Promise<RunCodemodeCellResult> {
     this.touchActivity();
     this.stopVmIdleTimer();
@@ -2290,7 +2310,7 @@ export class SessionController {
       cwd: ctx.cwd,
       vm,
       measureVmRun: Boolean(timing),
-      deferPostBarrierSummary,
+      deferCellSummary,
       undoStore: this.undoStore,
       jobManager: this.jobManager,
       batchLatch: this.batchLatch,
@@ -2848,6 +2868,7 @@ export class SessionController {
         previousCheckpoint: preCellCheckpoint,
         previousVarsInventoryLine: preCellVarsInventoryLine,
         previousBranchHelpersHash: preCellBranchHelpersHash,
+        previousOneShotVmNotice: result.barrierCrossed.preserveVm ? null : this.oneShotVmNotice,
       };
     }
 
@@ -2884,17 +2905,67 @@ export class SessionController {
       !result.skippedByLatch &&
       (!result.barrierCrossed || Boolean(result.postBarrier?.hasContent));
     if (canAttachVmNotice) {
-      const vmNotice = this.consumeVmNoticeForCell(ctx, toolCallId);
+      const excludeMemoryDegradation = Boolean(
+        result.barrierCrossed && !result.barrierCrossed.preserveVm && !this.barrierHasPostState,
+      );
+      const vmNotice = this.consumeVmNoticeForCell(ctx, toolCallId, { excludeMemoryDegradation });
       if (vmNotice) extraNotices.push(vmNotice);
     }
+    const postRebound = result.postBarrier?.reboundWithNotice;
+    const plainRebound = result.reboundWithNotice;
+    delete result.reboundWithNotice;
+    if (result.postBarrier) delete result.postBarrier.reboundWithNotice;
     if (extraNotices.length > 0) {
       const combined = extraNotices.join("\n\n");
       if (result.postBarrier?.hasContent) {
-        result.postBarrier.text = appendStaleNotice(
-          result.postBarrier.text,
-          combined,
-          result.postBarrier.slowCallsOffset,
-        );
+        if (postRebound) {
+          const rebound = postRebound(combined);
+          result.postBarrier.text = rebound.text;
+          result.postBarrier.slowCallsOffset = rebound.slowCallsOffset;
+          if (rebound.pageId) {
+            const existing = result.postBarrier.pageIds ?? [];
+            if (!existing.includes(rebound.pageId)) {
+              result.postBarrier.pageIds = [...existing, rebound.pageId];
+            }
+          }
+          const bm = rebound.boundMeta;
+          if (bm && (bm.truncationMode !== undefined || bm.truncated)) {
+            onReboundSummary?.({
+              truncated: rebound.truncated,
+              rawOutputChars: bm.rawOutputChars,
+              ...(bm.truncationMode ? { truncationMode: bm.truncationMode } : {}),
+              ...(bm.truncationDetail ? { truncationDetail: bm.truncationDetail } : {}),
+              ...(bm.autoPaged ? { autoPaged: true } : {}),
+            });
+          }
+        } else {
+          result.postBarrier.text = appendStaleNotice(
+            result.postBarrier.text,
+            combined,
+            result.postBarrier.slowCallsOffset,
+          );
+        }
+      } else if (plainRebound) {
+        const rebound = plainRebound(combined);
+        result.text = rebound.text;
+        result.slowCallsOffset = rebound.slowCallsOffset;
+        if (rebound.pageId) {
+          result.pageId = rebound.pageId;
+          const existing = result.pageIds ?? [];
+          if (!existing.includes(rebound.pageId)) {
+            result.pageIds = [...existing, rebound.pageId];
+          }
+        }
+        const bm = rebound.boundMeta;
+        if (bm && (bm.truncationMode !== undefined || bm.truncated)) {
+          onReboundSummary?.({
+            truncated: rebound.truncated,
+            rawOutputChars: bm.rawOutputChars,
+            ...(bm.truncationMode ? { truncationMode: bm.truncationMode } : {}),
+            ...(bm.truncationDetail ? { truncationDetail: bm.truncationDetail } : {}),
+            ...(bm.autoPaged ? { autoPaged: true } : {}),
+          });
+        }
       } else {
         result.text = appendStaleNotice(result.text, combined, result.slowCallsOffset);
       }
@@ -3492,16 +3563,21 @@ export class SessionController {
   private consumeVmNoticeForCell(
     ctx: ExtensionContext,
     toolCallId: string,
+    opts?: { excludeMemoryDegradation?: boolean },
   ): string | null {
     const lines: string[] = [];
     const hasOneShot = Boolean(this.oneShotVmNotice);
     if (this.oneShotVmNotice) lines.push(this.oneShotVmNotice);
-    if (this.persistentVmDegradation?.text) lines.push(this.persistentVmDegradation.text);
+    const activePersistent =
+      opts?.excludeMemoryDegradation && this.persistentVmDegradation?.kind === "memory"
+        ? null
+        : this.persistentVmDegradation;
+    if (activePersistent?.text) lines.push(activePersistent.text);
     const effectiveDegradationKind =
-      this.persistentVmDegradation?.kind ?? (this.coordinator.degradedReason ? "checkpoint" : undefined);
+      activePersistent?.kind ?? (this.coordinator.degradedReason ? "checkpoint" : undefined);
     if (
       this.coordinator.degradedReason &&
-      this.persistentVmDegradation?.kind !== "checkpoint"
+      activePersistent?.kind !== "checkpoint"
     ) {
       lines.push(formatCheckpointUnavailableNotice(this.coordinator.degradedReason));
     }
