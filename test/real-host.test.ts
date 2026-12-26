@@ -1039,3 +1039,249 @@ test("R1 A4: preserveVm=false barrier omits stale old-VM memory warning when pos
     await host.dispose();
   }
 }, 45_000);
+
+test("R2 A1 & INC1: tight max_output_tokens keeps notice blocks intact without forcing oversize page refs or empty-body overflow", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      {
+        tool: "codemode",
+        id: "r2_a1_setup",
+        args: {
+          code: `let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return 1;`,
+        },
+      },
+      { text: "setup" },
+      {
+        tool: "codemode",
+        id: "r2_a1_plain47",
+        args: { code: `// @options: {"max_output_tokens": 47}\nreturn "body";` },
+      },
+      { text: "plain47" },
+      {
+        tool: "codemode",
+        id: "r2_a1_post47",
+        args: { code: `// @options: {"max_output_tokens": 47}\nawait cross({ preserveVm: true }); return "body";` },
+      },
+      { text: "post47" },
+      {
+        tool: "codemode",
+        id: "r2_a1_plain32",
+        args: { code: `// @options: {"max_output_tokens": 32}\nreturn "body";` },
+      },
+      { text: "plain32" },
+      {
+        tool: "codemode",
+        id: "r2_a1_plain10",
+        args: { code: `// @options: {"max_output_tokens": 10}\nreturn 1;` },
+      },
+      { text: "plain10" },
+      {
+        tool: "codemode",
+        id: "r2_inc1_empty32",
+        args: { code: `// @options: {"max_output_tokens": 32}\n;` },
+      },
+      { text: "empty32" },
+      {
+        tool: "codemode",
+        id: "r2_inc1_void32",
+        args: { code: `// @options: {"max_output_tokens": 32}\nvoid 0;` },
+      },
+      { text: "void32" },
+    ],
+  });
+  try {
+    await host.session.prompt("Arm VM warning");
+    await host.session.prompt("Plain tight 47 tokens");
+    await host.session.prompt("Post tight 47 tokens");
+    await host.session.prompt("Plain 32 tokens smaller than VM footer");
+    await host.session.prompt("Plain 10 tokens returning 1");
+    await host.session.prompt("Empty body 32 tokens");
+    await host.session.prompt("Void 0 body 32 tokens");
+    await host.assertCleanHost();
+
+    const getRes = (id: string) =>
+      host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id,
+      ) as any;
+
+    const plain47 = getRes("r2_a1_plain47").message.content[0].text as string;
+    expect(plain47.length).toBeLessThanOrEqual(188);
+    expect(plain47).toContain("<codemode_vm>");
+    expect(plain47).toContain("</codemode_vm>");
+
+    const post47 = getRes("r2_a1_post47").message.details.postBarrier.text as string;
+    expect(post47.length).toBeLessThanOrEqual(188);
+    expect(post47).toContain("<codemode_vm>");
+    expect(post47).toContain("</codemode_vm>");
+
+    const plain32 = getRes("r2_a1_plain32").message.content[0].text as string;
+    expect(plain32).toBe("body");
+    expect(plain32.length).toBeLessThanOrEqual(128);
+
+    const plain10 = getRes("r2_a1_plain10").message.content[0].text as string;
+    expect(plain10).toBe("1");
+    expect(plain10.length).toBeLessThanOrEqual(40);
+
+    const empty32 = getRes("r2_inc1_empty32").message.content[0].text as string;
+    expect(empty32).toBe("(no output)");
+    expect(empty32.length).toBeLessThanOrEqual(128);
+
+    const void32 = getRes("r2_inc1_void32").message.content[0].text as string;
+    expect(void32).toBe("(no output)");
+    expect(void32.length).toBeLessThanOrEqual(128);
+
+    const events = await host.readTelemetry();
+    expect(events.filter((e) => e.event === "ephemeral_vm_view" && e.toolCallId === "r2_a1_plain32").length).toBe(0);
+    expect(events.filter((e) => e.event === "ephemeral_vm_view" && e.toolCallId === "r2_inc1_empty32").length).toBe(0);
+  } finally {
+    await host.dispose();
+  }
+}, 45_000);
+
+test("R2 A3: plain and post-barrier runtime errors keep notices within max_output_tokens budget while preserving error status and location", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      {
+        tool: "codemode",
+        id: "r2_a3_setup",
+        args: {
+          code: `let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return 1;`,
+        },
+      },
+      { text: "setup" },
+      {
+        tool: "codemode",
+        id: "r2_a3_plain_out",
+        args: {
+          code: `// @options: {"max_output_tokens": 100}\nconsole.log("x".repeat(150)); throw new Error("oops" + "y".repeat(4));`,
+        },
+      },
+      { text: "plain-out" },
+      {
+        tool: "codemode",
+        id: "r2_a3_plain_err",
+        args: {
+          code: `// @options: {"max_output_tokens": 100}\nconsole.log("x".repeat(4)); throw new Error("oops" + "y".repeat(150));`,
+        },
+      },
+      { text: "plain-err" },
+      {
+        tool: "codemode",
+        id: "r2_a3_post_out",
+        args: {
+          code: `// @options: {"max_output_tokens": 100}\nawait cross({ preserveVm: true }); console.log("x".repeat(150)); throw new Error("oops" + "y".repeat(4));`,
+        },
+      },
+      { text: "post-out" },
+      {
+        tool: "codemode",
+        id: "r2_a3_post_err",
+        args: {
+          code: `// @options: {"max_output_tokens": 100}\nawait cross({ preserveVm: true }); console.log("x".repeat(4)); throw new Error("oops" + "y".repeat(150));`,
+        },
+      },
+      { text: "post-err" },
+    ],
+  });
+  try {
+    await host.session.prompt("Setup VM warning");
+    await host.session.prompt("Plain runtime error with long output");
+    await host.session.prompt("Plain runtime error with long error");
+    await host.session.prompt("Post runtime error with long output");
+    await host.session.prompt("Post runtime error with long error");
+    await host.assertCleanHost();
+
+    const getRes = (id: string) =>
+      host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id,
+      ) as any;
+
+    for (const id of ["r2_a3_plain_out", "r2_a3_plain_err"]) {
+      const entry = getRes(id);
+      const text = entry.message.content[0].text as string;
+      expect(entry.message.isError).toBe(true);
+      expect(text.length).toBeLessThanOrEqual(400);
+      expect(text).toContain("Error (runtime):");
+      expect(text).toContain("(cell line 2:");
+      expect(text).toContain("<codemode_vm>");
+      expect(text).toContain("</codemode_vm>");
+    }
+
+    for (const id of ["r2_a3_post_out", "r2_a3_post_err"]) {
+      const entry = getRes(id);
+      const post = entry.message.details.postBarrier;
+      expect(entry.message.isError).toBe(false);
+      expect(post.ok).toBe(false);
+      expect(post.errorKind).toBe("runtime");
+      expect(post.text.length).toBeLessThanOrEqual(400);
+      expect(post.text).toContain("Error (runtime):");
+      expect(post.text).toContain("(cell line 2:");
+      expect(post.text).toContain("<codemode_vm>");
+      expect(post.text).toContain("</codemode_vm>");
+    }
+  } finally {
+    await host.dispose();
+  }
+}, 45_000);
+
+test("R2 A5: cross-barrier cell_summary preserves dominant pre-barrier truncation metadata when post-barrier rebounds", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    extraFactories: [barrierFactory],
+    toolAdapters: [{ tool: "synthetic_graft", global: "cross", kind: "barrier" }],
+    queue: [
+      {
+        tool: "codemode",
+        id: "r2_a5_setup",
+        args: {
+          code: `let tmp = new Uint8Array(68 * 1024 * 1024); tmp[0] = 1; tmp = null; let hidden = 1; const block = () => ++hidden; return 1;`,
+        },
+      },
+      { text: "setup" },
+      {
+        tool: "codemode",
+        id: "r2_a5_mixed",
+        args: {
+          code: `// @options: {"max_output_tokens": 100}\ntext("A".repeat(5000)); await cross({ preserveVm: true }); return Array(55).fill(1);`,
+        },
+      },
+      { text: "mixed" },
+      {
+        tool: "codemode",
+        id: "r2_a5_both",
+        args: {
+          code: `// @options: {"max_output_tokens": 100}\ntext("A".repeat(5000)); await cross({ preserveVm: true }); return "B".repeat(800);`,
+        },
+      },
+      { text: "both" },
+    ],
+  });
+  try {
+    await host.session.prompt("Setup VM warning");
+    await host.session.prompt("Pre-truncated post-compacted barrier");
+    await host.session.prompt("Both-truncated barrier with larger pre");
+    await host.assertCleanHost();
+
+    const events = await host.readTelemetry();
+    const mixed = events.find((e) => e.event === "cell_summary" && e.toolCallId === "r2_a5_mixed");
+    expect(mixed?.truncated).toBe(true);
+    expect(mixed?.truncationMode).toBe("fallback");
+    expect(mixed?.truncationDetail).toBe("plain_text");
+    expect(mixed?.autoPaged).toBe(true);
+    expect(mixed?.rawOutputChars).toBeGreaterThanOrEqual(5000);
+
+    const both = events.find((e) => e.event === "cell_summary" && e.toolCallId === "r2_a5_both");
+    expect(both?.truncated).toBe(true);
+    expect(both?.truncationMode).toBe("fallback");
+    expect(both?.autoPaged).toBe(true);
+    expect(both?.rawOutputChars).toBeGreaterThanOrEqual(5000);
+  } finally {
+    await host.dispose();
+  }
+}, 45_000);

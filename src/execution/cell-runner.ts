@@ -237,11 +237,17 @@ export interface CellRunnerDeps {
 export interface DeferredCellSummaryUpdate {
   outputChars?: number;
   postBarrierOutputChars?: number;
-  truncated?: boolean;
-  rawOutputChars?: number;
-  truncationMode?: "compacted" | "structured" | "fallback";
-  truncationDetail?: string;
-  autoPaged?: boolean;
+  rebound?: {
+    readonly segment: "plain" | "post";
+    readonly truncated: boolean;
+    readonly boundMeta?: {
+      readonly truncated: boolean;
+      readonly rawOutputChars: number;
+      readonly truncationMode?: "compacted" | "structured" | "fallback";
+      readonly truncationDetail?: string;
+      readonly autoPaged?: boolean;
+    };
+  };
 }
 
 export interface ReboundBoundedDelivery {
@@ -286,7 +292,7 @@ export interface BarrierPostResult {
   verifiedEffects?: VerifiedEffects;
   errorKind?: CellExecResult["errorKind"];
   errorCode?: string;
-  reboundWithNotice?: (extraNotice: string) => ReboundBoundedDelivery;
+  reboundWithNotice?: (extraNotices: readonly string[]) => ReboundBoundedDelivery;
 }
 
 export interface RunCodemodeCellResult {
@@ -317,7 +323,7 @@ export interface RunCodemodeCellResult {
   pageId?: string;
   pageIds?: string[];
   cellExec?: CellExecResult;
-  reboundWithNotice?: (extraNotice: string) => ReboundBoundedDelivery;
+  reboundWithNotice?: (extraNotices: readonly string[]) => ReboundBoundedDelivery;
 }
 
 const FACT_EDIT_TOOLS = new Set(["replace", "replace_match", "insert", "edit", "write"]);
@@ -4610,6 +4616,8 @@ export class CellRunner {
       text: string;
       truncated: boolean;
       boundMeta?: BoundedDeliveryMeta;
+      preTruncated?: boolean;
+      preBoundMeta?: BoundedDeliveryMeta;
       jobPending: boolean;
       terminalControl?: string;
       errorHead?: string;
@@ -4634,12 +4642,21 @@ export class CellRunner {
       // Guest error attributes and stack traces do not prove the source of a continuation failure.
       const postCode = postRuntimeFailed && escapedPostReceipt && (postEffect || !escapedPostReceipt.effectId)
         ? escapedPostReceipt.code : undefined;
-      const bm = opts.boundMeta;
-      const truncationMode = bm?.truncationMode ?? (opts.truncated ? "fallback" : undefined);
-      const truncationDetail =
-        bm?.truncationDetail ?? (opts.truncated && !bm?.truncationMode ? "bound_guest_text" : undefined);
-      const rawOutputChars = bm && (bm.truncationMode !== undefined || bm.truncated) ? bm.rawOutputChars : undefined;
-      const autoPaged = bm?.autoPaged ? true : undefined;
+      const resolveTruncationFields = (truncated: boolean, bm?: BoundedDeliveryMeta) => {
+        const truncationMode = bm?.truncationMode ?? (truncated ? "fallback" : undefined);
+        const truncationDetail =
+          bm?.truncationDetail ?? (truncated && !bm?.truncationMode ? "bound_guest_text" : undefined);
+        const rawOutputChars = bm && (bm.truncationMode !== undefined || bm.truncated) ? bm.rawOutputChars : undefined;
+        const autoPaged = bm?.autoPaged ? true : undefined;
+        return {
+          truncated,
+          ...(rawOutputChars !== undefined ? { rawOutputChars } : {}),
+          ...(truncationMode ? { truncationMode } : {}),
+          ...(truncationDetail ? { truncationDetail } : {}),
+          ...(autoPaged ? { autoPaged } : {}),
+        };
+      };
+      const initTruncFields = resolveTruncationFields(opts.truncated, opts.boundMeta);
       const summary: Extract<TelemetryEvent, { event: "cell_summary" }> = {
         event: "cell_summary",
         ok: opts.ok,
@@ -4659,11 +4676,7 @@ export class CellRunner {
           ...(postFailedTool ? { postBarrierFailedToolName: postFailedTool } : {}),
           ...(postEffect ? { postBarrierFailedCallId: postEffect.id } : {}),
         } : {}),
-        ...(rawOutputChars !== undefined ? { rawOutputChars } : {}),
-        truncated: opts.truncated,
-        ...(truncationMode ? { truncationMode } : {}),
-        ...(truncationDetail ? { truncationDetail } : {}),
-        ...(autoPaged ? { autoPaged } : {}),
+        ...initTruncFields,
         lintWarningCount: cellExec.lintWarnings.length,
         ...(cellExec.lintWarnings.length > 0
           ? { lintWarnings: cellExec.lintWarnings.map((w) => w.message) }
@@ -4679,17 +4692,28 @@ export class CellRunner {
         this.deps.deferCellSummary((update) => {
           if (recorded) return;
           recorded = true;
+          const baseSummary: Extract<TelemetryEvent, { event: "cell_summary" }> = { ...summary };
+          if (update?.rebound) {
+            delete baseSummary.rawOutputChars;
+            delete baseSummary.truncationMode;
+            delete baseSummary.truncationDetail;
+            delete baseSummary.autoPaged;
+            const nextTruncated =
+              update.rebound.segment === "post"
+                ? Boolean(opts.preTruncated) || update.rebound.truncated || Boolean(update.rebound.boundMeta?.truncated)
+                : update.rebound.truncated || Boolean(update.rebound.boundMeta?.truncated);
+            const nextBm =
+              update.rebound.segment === "post"
+                ? pickDominantBoundMeta(opts.preBoundMeta, update.rebound.boundMeta)
+                : update.rebound.boundMeta;
+            Object.assign(baseSummary, resolveTruncationFields(nextTruncated, nextBm));
+          }
           const nextSummary: Extract<TelemetryEvent, { event: "cell_summary" }> = {
-            ...summary,
-            outputChars: update?.outputChars ?? summary.outputChars,
-            ...(summary.postBarrierOutputChars !== undefined
-              ? { postBarrierOutputChars: update?.postBarrierOutputChars ?? summary.postBarrierOutputChars }
+            ...baseSummary,
+            outputChars: update?.outputChars ?? baseSummary.outputChars,
+            ...(baseSummary.postBarrierOutputChars !== undefined
+              ? { postBarrierOutputChars: update?.postBarrierOutputChars ?? baseSummary.postBarrierOutputChars }
               : {}),
-            ...(update?.truncated !== undefined ? { truncated: update.truncated } : {}),
-            ...(update?.rawOutputChars !== undefined ? { rawOutputChars: update.rawOutputChars } : {}),
-            ...(update?.truncationMode !== undefined ? { truncationMode: update.truncationMode } : {}),
-            ...(update?.truncationDetail !== undefined ? { truncationDetail: update.truncationDetail } : {}),
-            ...(update?.autoPaged !== undefined ? { autoPaged: update.autoPaged } : {}),
           };
           emitTel(nextSummary, ctx);
         });
@@ -4874,7 +4898,7 @@ export class CellRunner {
       let postErrorKind: CellExecResult["errorKind"] | undefined;
       let postErrorCode: string | undefined;
       let postBoundMeta: BoundedDeliveryMeta | undefined;
-      let postReboundWithNotice: ((extraNotice: string) => ReboundBoundedDelivery) | undefined;
+      let postReboundWithNotice: ((extraNotices: readonly string[]) => ReboundBoundedDelivery) | undefined;
       let terminalControlResult: { kind: TerminalControlKind; outcome: TerminalControlOutcome } | undefined;
 
       if (pendingTerminal) {
@@ -4977,19 +5001,18 @@ export class CellRunner {
             ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`
             : undefined;
         const postRetainedBlock = formatRetainedLedgerEntries(postLedgerEntries) || undefined;
-        const postBaseSuffix = [postRepairBlock, postRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+        const postBaseBlocks = [postRepairBlock, postRetainedBlock].filter((s): s is string => Boolean(s));
         const postEmittedFullLedger =
-          postSections.length === 0 && !postBaseSuffix && (postLedgerEntries.length > 0 || postVe !== undefined);
+          postSections.length === 0 && postBaseBlocks.length === 0 && (postLedgerEntries.length > 0 || postVe !== undefined);
         if (postEmittedFullLedger) {
           const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
           if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         }
         const postSlowBlock = postEmittedFullLedger ? undefined : formatSlowLedgerEntries(postLedgerEntries) || undefined;
-        const postPreservedSuffix = postBaseSuffix;
         const postOptionalSuffixes: OptionalDiagnosticSuffix[] = postSlowBlock
           ? [{ kind: "slow_calls", text: postSlowBlock }]
           : [];
-        if (postSections.length > 0 || postPreservedSuffix || postOptionalSuffixes.length > 0 || postImages.length > 0 || postPageIdSet.size > 0) {
+        if (postSections.length > 0 || postBaseBlocks.length > 0 || postOptionalSuffixes.length > 0 || postImages.length > 0 || postPageIdSet.size > 0) {
           postHasContent = true;
           if (postSections.length > 0) {
             let cachedPostPage: { fullText: string; result: { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string } } | undefined;
@@ -5008,25 +5031,24 @@ export class CellRunner {
               if (res.pageId) cachedPostPage = { fullText, result: res };
               return res;
             };
-            const runPostDeliver = (preservedSuffix?: string) =>
+            const runPostDeliver = (preservedBlocks: readonly string[]) =>
               deliverBoundedSections({
                 sections: postSections,
                 jsonSectionIndex: postReturnSectionIndex >= 0 ? postReturnSectionIndex : postSections.length === 1 ? 0 : -1,
                 outputJsonSpans: postOutText ? extractTextJsonSpans(postOutputs, 0) : undefined,
-                preservedSuffix,
+                preservedBlocks,
                 optionalSuffixes: postOptionalSuffixes,
                 maxOutputTokens: cellExec.maxOutputTokens,
                 keepTailOnFallback: true,
                 autoPage: memoPostAutoPage,
               });
-            const postDelivered = runPostDeliver(postPreservedSuffix);
+            const postDelivered = runPostDeliver(postBaseBlocks);
             postBoundMeta = postDelivered;
             if (postDelivered.pageId) postPageIdSet.add(postDelivered.pageId);
             postDeliveredText = postDelivered.text;
             postSlowCallsOffset = postDelivered.slowCallsOffset;
-            postReboundWithNotice = (extraNotice: string) => {
-              const merged = [postPreservedSuffix, extraNotice].filter(Boolean).join("\n\n") || undefined;
-              const next = runPostDeliver(merged);
+            postReboundWithNotice = (extraNotices: readonly string[]) => {
+              const next = runPostDeliver([...postBaseBlocks, ...extraNotices]);
               if (next.pageId) postPageIdSet.add(next.pageId);
               return {
                 text: next.text,
@@ -5038,16 +5060,17 @@ export class CellRunner {
             };
           } else {
             const postBudget = computeSuccessCharBudget(cellExec.maxOutputTokens);
+            const postFittedBase = fitPreservedNoticeBlocks(postBaseBlocks, postBudget) ?? "";
             const postDiag = attachOptionalDiagnosticSuffixes(
-              postPreservedSuffix ?? "",
+              postFittedBase,
               postOptionalSuffixes,
               postBudget,
             );
             postDeliveredText = postDiag.text;
             postSlowCallsOffset = postDiag.slowCallsOffset;
-            postReboundWithNotice = (extraNotice: string) => {
-              const merged = [postPreservedSuffix, extraNotice].filter(Boolean).join("\n\n");
-              const next = attachOptionalDiagnosticSuffixes(merged, postOptionalSuffixes, postBudget);
+            postReboundWithNotice = (extraNotices: readonly string[]) => {
+              const fitted = fitPreservedNoticeBlocks([...postBaseBlocks, ...extraNotices], postBudget) ?? "";
+              const next = attachOptionalDiagnosticSuffixes(fitted, postOptionalSuffixes, postBudget);
               return {
                 text: next.text,
                 ...(next.slowCallsOffset !== undefined ? { slowCallsOffset: next.slowCallsOffset } : {}),
@@ -5116,6 +5139,22 @@ export class CellRunner {
         const postLedgerSummary = formatLedgerEntries(postLedgerEntries);
         if (postLedgerSummary) postSections.push(`Effect ledger:\n${postLedgerSummary}`);
         postDeliveredText = postSections.join("\n\n");
+        const postErrPrefix = `Error (${cellExec.errorKind ?? "runtime"}): `;
+        const postErrRequiredTail = `${logPathNote}${editPreflightHint("post")}`;
+        const postErrOtherSections = postSections.slice(postOutText ? 2 : 1);
+        postReboundWithNotice = (extraNotices: readonly string[]) =>
+          deliverErrorWithNotices({
+            outText: postOutText || undefined,
+            rawErrMsg,
+            errPrefix: postErrPrefix,
+            sourceSnippet,
+            errRequiredTail: postErrRequiredTail,
+            otherSections: postErrOtherSections,
+            extraNotices,
+            maxOutputTokens: cellExec.maxOutputTokens,
+            baseText: postDeliveredText,
+            baseBoundMeta: postBoundMeta,
+          });
       }
 
       const postPageIds = Array.from(postPageIdSet);
@@ -5132,7 +5171,7 @@ export class CellRunner {
         ...(postErrorKind ? { errorKind: postErrorKind } : {}),
         ...(postErrorCode ? { errorCode: postErrorCode } : {}),
       };
-      if (postOk && postHasContent && postReboundWithNotice) {
+      if (postHasContent && postReboundWithNotice) {
         postBarrier.reboundWithNotice = postReboundWithNotice;
       }
 
@@ -5142,6 +5181,8 @@ export class CellRunner {
         text: preText,
         truncated: preTruncated || Boolean(postBoundMeta?.truncated),
         boundMeta: barrierBoundMeta,
+        preTruncated,
+        preBoundMeta,
         jobPending: jobPendingSeal,
         postBarrier,
         ...(terminalControlResult ? { terminalControl: terminalControlResult.kind } : {}),
@@ -5350,7 +5391,26 @@ export class CellRunner {
 
     const sections: string[] = [];
     let returnSectionIndex = -1;
-    if (outText) sections.push(cellExec.ok ? outText : boundGuestText(outText, cellExec.maxOutputTokens));
+    let plainErrBoundMeta: BoundedDeliveryMeta | undefined;
+    let plainErrSpec:
+      | {
+          readonly rawErrMsg: string;
+          readonly errPrefix: string;
+          readonly sourceSnippet: string;
+          readonly errRequiredTail: string;
+        }
+      | undefined;
+    if (outText) {
+      if (cellExec.ok) {
+        sections.push(outText);
+      } else {
+        const boundedOut = boundGuestText(outText, cellExec.maxOutputTokens);
+        if (boundedOut !== outText) {
+          plainErrBoundMeta = { truncated: true, rawOutputChars: outText.length };
+        }
+        sections.push(boundedOut);
+      }
+    }
 
     if (cellExec.ok) {
       if (cellExec.value !== undefined) {
@@ -5376,6 +5436,9 @@ export class CellRunner {
           )
         : "";
       const errMsg = boundGuestText(rawErrMsg, cellExec.maxOutputTokens, true);
+      if (errMsg !== rawErrMsg && !plainErrBoundMeta?.truncated) {
+        plainErrBoundMeta = { truncated: true, rawOutputChars: rawErrMsg.length };
+      }
       const failedJobHeaderMatch = /^(?:Error:\s*)?Command failed \(job=([^,\n)]+)/.exec(rawErrMsg);
       const matchedBashLog = failedJobHeaderMatch?.[1] ? failedBashLogs.get(failedJobHeaderMatch[1]) : undefined;
       const logPathNote = matchedBashLog
@@ -5385,7 +5448,10 @@ export class CellRunner {
         cellExec.discardedBindings.length > 0
           ? `\nDiscarded bindings: ${cellExec.discardedBindings.join(", ")}`
           : "";
-      sections.push(`Error (${cellExec.errorKind ?? "runtime"}): ${errMsg}${sourceSnippet}${logPathNote}${discarded}${editPreflightHint("pre")}`);
+      const errPrefix = `Error (${cellExec.errorKind ?? "runtime"}): `;
+      const errRequiredTail = `${logPathNote}${discarded}${editPreflightHint("pre")}`;
+      plainErrSpec = { rawErrMsg, errPrefix, sourceSnippet, errRequiredTail };
+      sections.push(`${errPrefix}${errMsg}${sourceSnippet}${errRequiredTail}`);
       if (syntaxRepairNotice) {
         sections.push(formatSyntaxRepairNotice(syntaxRepairNotice));
       }
@@ -5412,7 +5478,7 @@ export class CellRunner {
     const plainOkSyntaxBlock = cellExec.ok && syntaxRepairNotice ? formatSyntaxRepairNotice(syntaxRepairNotice) : undefined;
     const plainOkRetainedBlock = cellExec.ok ? formatRetainedLedgerEntries(ledgerEntries) || undefined : undefined;
     const plainOkSlowBlock = cellExec.ok ? formatSlowLedgerEntries(ledgerEntries) || undefined : undefined;
-    const plainOkPreservedSuffix = [plainOkRepairBlock, plainOkRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+    const plainOkBaseBlocks = [plainOkRepairBlock, plainOkRetainedBlock].filter((s): s is string => Boolean(s));
     const plainOkOptionalSuffixes: OptionalDiagnosticSuffix[] = [];
     if (plainOkSyntaxBlock) plainOkOptionalSuffixes.push({ kind: "syntax_repair", text: plainOkSyntaxBlock });
     if (plainOkSlowBlock) plainOkOptionalSuffixes.push({ kind: "slow_calls", text: plainOkSlowBlock });
@@ -5422,7 +5488,7 @@ export class CellRunner {
     let deliveredSlowCallsOffset: number | undefined;
     let wasTruncated: boolean;
     let finalBoundMeta: BoundedDeliveryMeta | undefined;
-    let plainReboundWithNotice: ((extraNotice: string) => ReboundBoundedDelivery) | undefined;
+    let plainReboundWithNotice: ((extraNotices: readonly string[]) => ReboundBoundedDelivery) | undefined;
     if (cellExec.ok && rawJoined.length > 0) {
       let cachedPlainPage: { fullText: string; result: { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string } } | undefined;
       const memoPlainAutoPage = (fullText: string, force?: boolean) => {
@@ -5440,26 +5506,25 @@ export class CellRunner {
         if (res.pageId) cachedPlainPage = { fullText, result: res };
         return res;
       };
-      const runPlainDeliver = (preservedSuffix?: string) =>
+      const runPlainDeliver = (preservedBlocks: readonly string[]) =>
         deliverBoundedSections({
           sections,
           jsonSectionIndex: returnSectionIndex >= 0 ? returnSectionIndex : sections.length === 1 ? 0 : -1,
           outputJsonSpans: outText ? extractTextJsonSpans(cellExec.outputs, 0) : undefined,
-          preservedSuffix,
+          preservedBlocks,
           optionalSuffixes: plainOkOptionalSuffixes,
           maxOutputTokens: cellExec.maxOutputTokens,
           keepTailOnFallback: true,
           autoPage: memoPlainAutoPage,
         });
-      const delivered = runPlainDeliver(plainOkPreservedSuffix);
+      const delivered = runPlainDeliver(plainOkBaseBlocks);
       autoPageId = delivered.pageId;
       deliveredText = delivered.text;
       deliveredSlowCallsOffset = delivered.slowCallsOffset;
       wasTruncated = delivered.truncated;
       finalBoundMeta = delivered;
-      plainReboundWithNotice = (extraNotice: string) => {
-        const merged = [plainOkPreservedSuffix, extraNotice].filter(Boolean).join("\n\n") || undefined;
-        const next = runPlainDeliver(merged);
+      plainReboundWithNotice = (extraNotices: readonly string[]) => {
+        const next = runPlainDeliver([...plainOkBaseBlocks, ...extraNotices]);
         if (next.pageId) createdPageIds.add(next.pageId);
         return {
           text: next.text,
@@ -5471,8 +5536,9 @@ export class CellRunner {
       };
     } else if (cellExec.ok) {
       const okBudget = computeSuccessCharBudget(cellExec.maxOutputTokens);
+      const fittedBase = fitPreservedNoticeBlocks(plainOkBaseBlocks, okBudget) ?? "";
       const diag = attachOptionalDiagnosticSuffixes(
-        plainOkPreservedSuffix ?? "",
+        fittedBase,
         plainOkOptionalSuffixes,
         okBudget,
       );
@@ -5483,9 +5549,9 @@ export class CellRunner {
         deliveredText = fitPlaceholder("(no output)", okBudget);
       }
       wasTruncated = deliveredText.includes("[output truncated");
-      plainReboundWithNotice = (extraNotice: string) => {
-        const merged = [plainOkPreservedSuffix, extraNotice].filter(Boolean).join("\n\n");
-        const next = attachOptionalDiagnosticSuffixes(merged, plainOkOptionalSuffixes, okBudget);
+      plainReboundWithNotice = (extraNotices: readonly string[]) => {
+        const fitted = fitPreservedNoticeBlocks([...plainOkBaseBlocks, ...extraNotices], okBudget) ?? "";
+        const next = attachOptionalDiagnosticSuffixes(fitted, plainOkOptionalSuffixes, okBudget);
         const text = next.text || fitPlaceholder("(no output)", okBudget);
         return {
           text,
@@ -5495,7 +5561,25 @@ export class CellRunner {
       };
     } else {
       deliveredText = rawJoined || "(no output)";
-      wasTruncated = deliveredText.includes("[output truncated");
+      wasTruncated = Boolean(plainErrBoundMeta?.truncated) || deliveredText.includes("[output truncated");
+      finalBoundMeta = plainErrBoundMeta;
+      if (plainErrSpec) {
+        const errSpec = plainErrSpec;
+        const plainErrOtherSections = sections.slice(outText ? 2 : 1);
+        plainReboundWithNotice = (extraNotices: readonly string[]) =>
+          deliverErrorWithNotices({
+            outText: outText || undefined,
+            rawErrMsg: errSpec.rawErrMsg,
+            errPrefix: errSpec.errPrefix,
+            sourceSnippet: errSpec.sourceSnippet,
+            errRequiredTail: errSpec.errRequiredTail,
+            otherSections: plainErrOtherSections,
+            extraNotices,
+            maxOutputTokens: cellExec.maxOutputTokens,
+            baseText: deliveredText,
+            baseBoundMeta: plainErrBoundMeta,
+          });
+      }
     }
     recordCellSummary({
       ok: cellExec.ok,
@@ -6244,11 +6328,81 @@ function attachOptionalDiagnosticSuffixes(
   return slowCallsOffset !== undefined ? { text: out, slowCallsOffset } : { text: out };
 }
 
+function fitPreservedNoticeBlocks(blocks: readonly string[], budget: number): string | undefined {
+  if (budget <= 0 || blocks.length === 0) return undefined;
+  let out = "";
+  for (const raw of blocks) {
+    const block = raw.trim();
+    if (!block) continue;
+    const sep = out.length > 0 ? "\n\n" : "";
+    if (out.length + sep.length + block.length <= budget) {
+      out = `${out}${sep}${block}`;
+    }
+  }
+  return out || undefined;
+}
+
+function deliverErrorWithNotices(opts: {
+  readonly outText?: string;
+  readonly rawErrMsg: string;
+  readonly errPrefix: string;
+  readonly sourceSnippet: string;
+  readonly errRequiredTail: string;
+  readonly otherSections: readonly string[];
+  readonly extraNotices: readonly string[];
+  readonly maxOutputTokens?: number;
+  readonly baseText: string;
+  readonly baseBoundMeta?: BoundedDeliveryMeta;
+}): ReboundBoundedDelivery {
+  const errBudget = computeCharBudget(opts.maxOutputTokens);
+  const asResult = (text: string, boundMeta?: BoundedDeliveryMeta): ReboundBoundedDelivery => ({
+    text,
+    truncated: Boolean(boundMeta?.truncated) || text.includes("[output truncated"),
+    ...(boundMeta ? { boundMeta } : {}),
+  });
+
+  let noticeText = fitPreservedNoticeBlocks(opts.extraNotices, errBudget);
+  if (!noticeText) return asResult(opts.baseText, opts.baseBoundMeta);
+  const naive = opts.baseText.length > 0 ? `${opts.baseText}\n\n${noticeText}` : noticeText;
+  if (naive.length <= errBudget) return asResult(naive, opts.baseBoundMeta);
+
+  const otherJoined = opts.otherSections.join("\n\n");
+  const otherOverhead = otherJoined ? otherJoined.length + 2 : 0;
+  const minErr = Math.min(opts.rawErrMsg.length, makeTruncNoticeBase(opts.rawErrMsg.length, opts.maxOutputTokens).length + 34);
+  const fixedFor = (tail: string, notice?: string) =>
+    opts.errPrefix.length + tail.length + otherOverhead + (notice ? notice.length + 2 : 0);
+
+  let errTail = `${opts.sourceSnippet}${opts.errRequiredTail}`;
+  if (errBudget - fixedFor(errTail, noticeText) < minErr && opts.sourceSnippet) {
+    errTail = opts.errRequiredTail;
+  }
+  if (errBudget - fixedFor(errTail, noticeText) < minErr) {
+    noticeText = fitPreservedNoticeBlocks(opts.extraNotices, errBudget - fixedFor(errTail) - minErr - 2);
+  }
+  const guestAvail = errBudget - fixedFor(errTail, noticeText);
+  if (guestAvail < Math.min(opts.rawErrMsg.length, 16)) {
+    return asResult(opts.baseText.length > errBudget ? naive : opts.baseText, opts.baseBoundMeta);
+  }
+
+  const errAvail = Math.min(opts.rawErrMsg.length, guestAvail);
+  const errStr = boundGuestTextWithBudget(opts.rawErrMsg, errAvail, opts.maxOutputTokens, true);
+  const outAvail = opts.outText ? guestAvail - errStr.length - 2 : 0;
+  const outStr = opts.outText && outAvail >= 16 ? boundGuestTextWithBudget(opts.outText, outAvail, opts.maxOutputTokens, false) : "";
+  const parts = [outStr, `${opts.errPrefix}${errStr}${errTail}`, otherJoined, noticeText].filter(Boolean);
+  const text = parts.join("\n\n");
+  const outTrunc = Boolean(opts.outText) && outStr !== opts.outText;
+  const errTrunc = errStr !== opts.rawErrMsg;
+  const rawMax = Math.max(outTrunc && opts.outText ? opts.outText.length : 0, errTrunc ? opts.rawErrMsg.length : 0);
+  const boundMeta = outTrunc || errTrunc ? { truncated: true, rawOutputChars: rawMax } : opts.baseBoundMeta;
+  return asResult(text, boundMeta);
+}
+
 function deliverBoundedSections(opts: {
   readonly sections: readonly string[];
   readonly jsonSectionIndex: number;
   readonly outputJsonSpans?: readonly TextJsonSpan[];
   readonly preservedSuffix?: string;
+  readonly preservedBlocks?: readonly string[];
   readonly optionalSuffixes?: readonly OptionalDiagnosticSuffix[];
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
@@ -6269,12 +6423,18 @@ function deliverBoundedSectionsCore(opts: {
   readonly jsonSectionIndex: number;
   readonly outputJsonSpans?: readonly TextJsonSpan[];
   readonly preservedSuffix?: string;
+  readonly preservedBlocks?: readonly string[];
   readonly maxOutputTokens?: number;
   readonly keepTailOnFallback: boolean;
   readonly autoPage: (fullText: string, force?: boolean) => { pageId?: string; pageHint?: string; compactPageHint?: string; scopeLabel?: string };
 }): BoundedDeliveryMeta & { readonly text: string; readonly pageId?: string } {
-  const { sections, jsonSectionIndex, outputJsonSpans, preservedSuffix, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
+  const { sections, jsonSectionIndex, outputJsonSpans, preservedBlocks, maxOutputTokens, keepTailOnFallback, autoPage } = opts;
   const totalBudget = computeSuccessCharBudget(maxOutputTokens);
+  const preservedSuffix = preservedBlocks
+    ? fitPreservedNoticeBlocks(preservedBlocks, totalBudget)
+    : opts.preservedSuffix && opts.preservedSuffix.length <= totalBudget
+      ? opts.preservedSuffix
+      : undefined;
   const fullBody = sections.join("\n\n");
   const fullWithSuffix = preservedSuffix ? `${fullBody}\n\n${preservedSuffix}` : fullBody;
   if (fullWithSuffix.length <= totalBudget) {
@@ -6445,6 +6605,7 @@ function deliverBoundedSectionsCore(opts: {
               `[@${paged.pageId}]`,
             ]
           : ["[output truncated]"];
+        if (bodyBudget <= 0) return "";
         for (const shortRef of shortRefs) {
           if (bodyBudget >= shortRef.length + 16) {
             const avail = bodyBudget - shortRef.length - 1;
@@ -6454,8 +6615,7 @@ function deliverBoundedSectionsCore(opts: {
             return shortRef;
           }
         }
-        if (scopedShortRef) return scopedShortRef;
-        return bodyBudget > 0 ? sliceCodePointsAtOffsets(shortRefs[shortRefs.length - 1]!, 0, bodyBudget) : "";
+        return "";
       })()
     : boundGuestTextWithBudget(fullBody, bodyBudget, maxOutputTokens, keepTailOnFallback, chosenPageHint);
   const delivered = preservedSuffix

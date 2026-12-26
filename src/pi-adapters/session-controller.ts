@@ -2904,22 +2904,24 @@ export class SessionController {
       !result.terminalControl &&
       !result.skippedByLatch &&
       (!result.barrierCrossed || Boolean(result.postBarrier?.hasContent));
-    if (canAttachVmNotice) {
-      const excludeMemoryDegradation = Boolean(
-        result.barrierCrossed && !result.barrierCrossed.preserveVm && !this.barrierHasPostState,
-      );
-      const vmNotice = this.consumeVmNoticeForCell(ctx, toolCallId, { excludeMemoryDegradation });
-      if (vmNotice) extraNotices.push(vmNotice);
-    }
+    const pendingVmNotice = canAttachVmNotice
+      ? this.peekVmNoticeForCell({
+          excludeMemoryDegradation: Boolean(
+            result.barrierCrossed && !result.barrierCrossed.preserveVm && !this.barrierHasPostState,
+          ),
+        })
+      : null;
+    if (pendingVmNotice) extraNotices.push(pendingVmNotice.viewText);
     const postRebound = result.postBarrier?.reboundWithNotice;
     const plainRebound = result.reboundWithNotice;
     delete result.reboundWithNotice;
     if (result.postBarrier) delete result.postBarrier.reboundWithNotice;
+    let finalDeliveredNoticeTarget = result.postBarrier?.hasContent ? result.postBarrier.text : result.text;
     if (extraNotices.length > 0) {
       const combined = extraNotices.join("\n\n");
       if (result.postBarrier?.hasContent) {
         if (postRebound) {
-          const rebound = postRebound(combined);
+          const rebound = postRebound(extraNotices);
           result.postBarrier.text = rebound.text;
           result.postBarrier.slowCallsOffset = rebound.slowCallsOffset;
           if (rebound.pageId) {
@@ -2928,16 +2930,13 @@ export class SessionController {
               result.postBarrier.pageIds = [...existing, rebound.pageId];
             }
           }
-          const bm = rebound.boundMeta;
-          if (bm && (bm.truncationMode !== undefined || bm.truncated)) {
-            onReboundSummary?.({
+          onReboundSummary?.({
+            rebound: {
+              segment: "post",
               truncated: rebound.truncated,
-              rawOutputChars: bm.rawOutputChars,
-              ...(bm.truncationMode ? { truncationMode: bm.truncationMode } : {}),
-              ...(bm.truncationDetail ? { truncationDetail: bm.truncationDetail } : {}),
-              ...(bm.autoPaged ? { autoPaged: true } : {}),
-            });
-          }
+              boundMeta: rebound.boundMeta,
+            },
+          });
         } else {
           result.postBarrier.text = appendStaleNotice(
             result.postBarrier.text,
@@ -2945,8 +2944,9 @@ export class SessionController {
             result.postBarrier.slowCallsOffset,
           );
         }
+        finalDeliveredNoticeTarget = result.postBarrier.text;
       } else if (plainRebound) {
-        const rebound = plainRebound(combined);
+        const rebound = plainRebound(extraNotices);
         result.text = rebound.text;
         result.slowCallsOffset = rebound.slowCallsOffset;
         if (rebound.pageId) {
@@ -2956,19 +2956,21 @@ export class SessionController {
             result.pageIds = [...existing, rebound.pageId];
           }
         }
-        const bm = rebound.boundMeta;
-        if (bm && (bm.truncationMode !== undefined || bm.truncated)) {
-          onReboundSummary?.({
+        onReboundSummary?.({
+          rebound: {
+            segment: "plain",
             truncated: rebound.truncated,
-            rawOutputChars: bm.rawOutputChars,
-            ...(bm.truncationMode ? { truncationMode: bm.truncationMode } : {}),
-            ...(bm.truncationDetail ? { truncationDetail: bm.truncationDetail } : {}),
-            ...(bm.autoPaged ? { autoPaged: true } : {}),
-          });
-        }
+            boundMeta: rebound.boundMeta,
+          },
+        });
+        finalDeliveredNoticeTarget = result.text;
       } else {
         result.text = appendStaleNotice(result.text, combined, result.slowCallsOffset);
+        finalDeliveredNoticeTarget = result.text;
       }
+    }
+    if (pendingVmNotice && finalDeliveredNoticeTarget.includes(pendingVmNotice.viewText)) {
+      this.commitVmNoticeForCell(ctx, toolCallId, pendingVmNotice);
     }
 
     return result;
@@ -3560,11 +3562,13 @@ export class SessionController {
     return line;
   }
 
-  private consumeVmNoticeForCell(
-    ctx: ExtensionContext,
-    toolCallId: string,
+  private peekVmNoticeForCell(
     opts?: { excludeMemoryDegradation?: boolean },
-  ): string | null {
+  ): {
+    readonly viewText: string;
+    readonly hasOneShot: boolean;
+    readonly effectiveDegradationKind?: "memory" | "checkpoint";
+  } | null {
     const lines: string[] = [];
     const hasOneShot = Boolean(this.oneShotVmNotice);
     if (this.oneShotVmNotice) lines.push(this.oneShotVmNotice);
@@ -3582,20 +3586,33 @@ export class SessionController {
       lines.push(formatCheckpointUnavailableNotice(this.coordinator.degradedReason));
     }
     if (lines.length === 0) return null;
+    return {
+      viewText: `<codemode_vm>\n${lines.join("\n")}\n</codemode_vm>`,
+      hasOneShot,
+      effectiveDegradationKind,
+    };
+  }
 
+  private commitVmNoticeForCell(
+    ctx: ExtensionContext,
+    toolCallId: string,
+    notice: {
+      readonly viewText: string;
+      readonly hasOneShot: boolean;
+      readonly effectiveDegradationKind?: "memory" | "checkpoint";
+    },
+  ): void {
     this.oneShotVmNotice = null;
-    const viewText = `<codemode_vm>\n${lines.join("\n")}\n</codemode_vm>`;
     this.telemetry.record(
       {
         event: "ephemeral_vm_view",
-        hasOneShot,
-        ...(effectiveDegradationKind ? { degradationKind: effectiveDegradationKind } : {}),
-        viewChars: viewText.length,
-        viewText,
+        hasOneShot: notice.hasOneShot,
+        ...(notice.effectiveDegradationKind ? { degradationKind: notice.effectiveDegradationKind } : {}),
+        viewChars: notice.viewText.length,
+        viewText: notice.viewText,
       },
       this.buildTelemetryContext(ctx, toolCallId),
     );
-    return viewText;
   }
 
   async recycleVm(
