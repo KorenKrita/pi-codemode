@@ -188,6 +188,7 @@ export interface CellRunnerDeps {
   branchAncestorIds?: ReadonlySet<string>;
   undoBranchFilter?: (meta: { branchId: string; toolCallId?: string }) => boolean;
   onJobWatchForWakeup?: (jobId: string, opts?: { quiet?: boolean }) => void;
+  isJobWakeupRegistered?: (jobId: string) => boolean;
   onJobRegisteredColdWake?: (jobId: string) => void;
   isT3ColdWakeEligible?: () => boolean;
   onJobMarkQuiet?: (jobId: string) => void;
@@ -666,6 +667,11 @@ export class CellRunner {
       return entry;
     };
     ledger.recordNotStarted = (inp) => recordNotStartedInSeg(inp, currentSegment());
+    const skippedWaits = { pre: new Set<string>(), post: new Set<string>() };
+    // A later status, short wait or kill can cancel the wakeup before delivery.
+    const waitNotice = (seg: BarrierSegment) => [...skippedWaits[seg]].some(id => this.deps.isJobWakeupRegistered?.(id))
+      ? "[waitFor] Long wait skipped: completion wakeup registered. Finish independent work, then end the turn. Do not poll or sleep."
+      : undefined;
     let jobPendingSeal = false;
     let sealedWaitForMs = defaultWaitForMs;
     let forgetUsed = false;
@@ -3158,6 +3164,9 @@ export class CellRunner {
           } else {
             ms = Math.trunc(args[1]);
           }
+          // Only shorten guest observations. The background watcher must still wait for the real exit.
+          const skipWait = ms > 5_000 && this.deps.isJobWakeupRegistered?.(jobId);
+          if (skipWait) ms = 0;
           if (args[1] !== undefined && ms > 0) {
             this.deps.vm.extendDefaultWallTimeout?.(ms + 15_000);
           }
@@ -3176,7 +3185,9 @@ export class CellRunner {
             this.deps.branchAncestorIds,
           );
           if (waitRes.outcome !== "finished") {
-            if (ownedByBranch) {
+            if (skipWait && waitRes.outcome === "pending" && ownedByBranch) {
+              skippedWaits[waitSeg].add(jobId);
+            } else if (ownedByBranch) {
               this.deps.onJobWatchForWakeup?.(jobId, quietJob ? { quiet: true } : undefined);
             }
           } else {
@@ -4841,7 +4852,7 @@ export class CellRunner {
           : undefined;
       const preRetainedBlock = formatRetainedLedgerEntries(preLedgerEntries) || undefined;
       const preSlowBlock = formatSlowLedgerEntries(preLedgerEntries) || undefined;
-      const prePreservedSuffix = [preRepairBlock, preRetainedBlock].filter(Boolean).join("\n\n") || undefined;
+      const prePreservedSuffix = [preRepairBlock, preRetainedBlock, waitNotice("pre")].filter(Boolean).join("\n\n") || undefined;
       const preOptionalSuffixes: OptionalDiagnosticSuffix[] = [];
       if (preSyntaxRepairBlock) preOptionalSuffixes.push({ kind: "syntax_repair", text: preSyntaxRepairBlock });
       if (preSlowBlock) preOptionalSuffixes.push({ kind: "slow_calls", text: preSlowBlock });
@@ -5001,7 +5012,7 @@ export class CellRunner {
             ? `Arg repair notices (auto-replayed read-only tool; use the repaired schema directly next time):\n${postArgRepairs.map(formatArgRepairNotice).join("\n")}`
             : undefined;
         const postRetainedBlock = formatRetainedLedgerEntries(postLedgerEntries) || undefined;
-        const postBaseBlocks = [postRepairBlock, postRetainedBlock].filter((s): s is string => Boolean(s));
+        const postBaseBlocks = [postRepairBlock, postRetainedBlock, waitNotice("post")].filter((s): s is string => Boolean(s));
         const postEmittedFullLedger =
           postSections.length === 0 && postBaseBlocks.length === 0 && (postLedgerEntries.length > 0 || postVe !== undefined);
         if (postEmittedFullLedger) {
@@ -5142,6 +5153,8 @@ export class CellRunner {
         const postErrPrefix = `Error (${cellExec.errorKind ?? "runtime"}): `;
         const postErrRequiredTail = `${logPathNote}${editPreflightHint("post")}`;
         const postErrOtherSections = postSections.slice(postOutText ? 2 : 1);
+        const postWait = waitNotice("post");
+        const postError = postDeliveredText;
         postReboundWithNotice = (extraNotices: readonly string[]) =>
           deliverErrorWithNotices({
             outText: postOutText || undefined,
@@ -5150,11 +5163,16 @@ export class CellRunner {
             sourceSnippet,
             errRequiredTail: postErrRequiredTail,
             otherSections: postErrOtherSections,
-            extraNotices,
+            extraNotices: postWait ? [postWait, ...extraNotices] : extraNotices,
             maxOutputTokens: cellExec.maxOutputTokens,
-            baseText: postDeliveredText,
+            baseText: postError,
             baseBoundMeta: postBoundMeta,
           });
+        if (postWait) {
+          const delivered = postReboundWithNotice([]);
+          postDeliveredText = delivered.text;
+          postBoundMeta = delivered.boundMeta;
+        }
       }
 
       const postPageIds = Array.from(postPageIdSet);
@@ -5478,7 +5496,7 @@ export class CellRunner {
     const plainOkSyntaxBlock = cellExec.ok && syntaxRepairNotice ? formatSyntaxRepairNotice(syntaxRepairNotice) : undefined;
     const plainOkRetainedBlock = cellExec.ok ? formatRetainedLedgerEntries(ledgerEntries) || undefined : undefined;
     const plainOkSlowBlock = cellExec.ok ? formatSlowLedgerEntries(ledgerEntries) || undefined : undefined;
-    const plainOkBaseBlocks = [plainOkRepairBlock, plainOkRetainedBlock].filter((s): s is string => Boolean(s));
+    const plainOkBaseBlocks = [plainOkRepairBlock, plainOkRetainedBlock, waitNotice("pre")].filter((s): s is string => Boolean(s));
     const plainOkOptionalSuffixes: OptionalDiagnosticSuffix[] = [];
     if (plainOkSyntaxBlock) plainOkOptionalSuffixes.push({ kind: "syntax_repair", text: plainOkSyntaxBlock });
     if (plainOkSlowBlock) plainOkOptionalSuffixes.push({ kind: "slow_calls", text: plainOkSlowBlock });
@@ -5565,6 +5583,7 @@ export class CellRunner {
       finalBoundMeta = plainErrBoundMeta;
       if (plainErrSpec) {
         const errSpec = plainErrSpec;
+        const plainWait = waitNotice("pre");
         const plainErrOtherSections = sections.slice(outText ? 2 : 1);
         plainReboundWithNotice = (extraNotices: readonly string[]) =>
           deliverErrorWithNotices({
@@ -5574,11 +5593,17 @@ export class CellRunner {
             sourceSnippet: errSpec.sourceSnippet,
             errRequiredTail: errSpec.errRequiredTail,
             otherSections: plainErrOtherSections,
-            extraNotices,
+            extraNotices: plainWait ? [plainWait, ...extraNotices] : extraNotices,
             maxOutputTokens: cellExec.maxOutputTokens,
-            baseText: deliveredText,
+            baseText: rawJoined,
             baseBoundMeta: plainErrBoundMeta,
           });
+        if (plainWait) {
+          const delivered = plainReboundWithNotice([]);
+          deliveredText = delivered.text;
+          finalBoundMeta = delivered.boundMeta;
+          wasTruncated = delivered.truncated;
+        }
       }
     }
     recordCellSummary({

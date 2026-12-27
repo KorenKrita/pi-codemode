@@ -341,6 +341,61 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
+  test("waking jobs skip long waits on handles and lookup without losing completion", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-wake-"));
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const cell = (id: string, code: string) => controller.executeCodemodeCall(id, code, undefined, mock.makeCtx() as any);
+      const start = await cell("launch", `
+        const h = await $('while [ ! -f go ]; do sleep 0.02; done; echo ready; exit 7').timeout(2500).background({wake:true});
+        return (await h.waitFor(3500000)).outcome;`);
+      expect(start.cellExec?.value, start.text).toBe("pending");
+      expect(start.text).toContain("end the turn");
+      const next = await cell("lookup", `return (await job(h.id).waitFor()).outcome;`);
+      expect(next.cellExec?.value, next.text).toBe("pending");
+      await writeFile(join(dir, "go"), "");
+      const until = Date.now() + 3000;
+      while (!mock.sentMessages.length && Date.now() < until) await Bun.sleep(20);
+      expect(mock.sentMessages).toHaveLength(1);
+      expect(mock.sentMessages[0]!.msg.content).toContain("ready");
+      const done = await cell("receipt", `const r = await job(h.id).waitFor(60000); return [r.outcome, r.exitCode, r.output.trim()];`);
+      expect(done.cellExec?.value, done.text).toEqual(["finished", 7, "ready"]);
+      const silent = await cell("silent", `const s = await $('sleep 0.1; echo ok').background({wake:false}); return (await s.waitFor(60000)).outcome;`);
+      expect(silent.cellExec?.value, silent.text).toBe("finished");
+      expect(mock.sentMessages).toHaveLength(1);
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("skipped wait notices track only jobs still awaiting a callback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-wake-"));
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const run = (id: string, code: string) => controller.executeCodemodeCall(id, code, undefined, mock.makeCtx() as any);
+      const launch = `const second = await $('sleep 3').background({wake:true}); await second.waitFor();`;
+      const collect = `const first = await $('sleep 0.25').background({wake:true});
+        return [(await first.waitFor(60000)).outcome, (await first.waitFor(5000)).outcome];`;
+      for (const other of [true, false]) {
+        const result = await run(`finish-${other}`, (other ? launch : "") + collect);
+        expect(result.cellExec?.value, result.text).toEqual(["pending", "finished"]);
+        expect(result.text.match(/Long wait skipped/g) ?? []).toHaveLength(other ? 1 : 0);
+        expect(mock.sentMessages).toHaveLength(0);
+      }
+      const error = await run("missing", `text((await second.waitFor()).outcome); await read("report.json");`);
+      expect(error.text).toContain("File not found");
+      expect(error.text.match(/Long wait skipped/g) ?? []).toHaveLength(1);
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("explicit background jobs request exactly one follow-up only when wake is true", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-wake-"));
     const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };

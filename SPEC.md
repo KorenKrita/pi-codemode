@@ -316,11 +316,11 @@
 
 ### 6.2 双时钟一策略（Two Clocks + One Policy）
 1. **`.timeout(ms)`（硬杀 `killAfterMs` + 同步等待窗联动）**：默认 60 分钟，硬上限 4 小时。到期由 supervisor 强制终止整个进程组。在未显式指定 `.waitFor()` / `.background()` 时，显式 `.timeout(ms)` 同时将本次同步观察窗抬升至 `max(defaultWaitForMs, min(timeoutMs + 5s, 30 min))`，并在未显式设置 `// @options: {"timeout_ms": ...}` 时同步顺延默认 120 秒 cell 墙钟上限（总上限 30m30s）。
-2. **`.waitFor(ms)`（观察预算 `waitForMs`）**：默认 45 秒；显式 `.waitFor(ms)`（含 `handle.waitFor(ms)`）超过默认观察窗时同样在未设 `// @options: {"timeout_ms": ...}` 时顺延默认 cell 墙钟上限。
+2. **`.waitFor(ms)`（观察预算 `waitForMs`）**：默认 45 秒；实际等待的显式 `.waitFor(ms)` 超过默认观察窗时同样在未设 `// @options: {"timeout_ms": ...}` 时顺延默认 cell 墙钟上限。
    - **立即后台启动**：`await $(cmd).background({ wake: true })` 立即交回句柄，不封口，完成时请求在原会话的相应分支触发一次后续轮次；若调用方在通知投递前按作业 ID 或句柄查到该作业已结束，不重复通知。`jobs()` 只列状态，不撤销任何完成通知。`wake: false` 只交回句柄，后续查询或短等待也不会自动唤醒。`wake` 必须是布尔值；可先链式设置 `cwd`、`timeout` 和 `survive`。宿主退出后的存活策略与通知分开。
    - **兼容的显式 `.waitFor(0)`（启动时不登记完成唤醒）**：立即返回作业句柄，**不封口**当前 cell，脚本可继续执行后续逻辑；
    - **隐式默认观察预算到期**：**fail-closed 封口**当前 cell 后续所有副作用，宿主先调用一次 `globalThis.__cellPublish()` 保存封口前已初始化的绑定（见 §2.4），随后返回 `job_pending` 及本 cell 已启动的全部 job ID 列表；
-   - **脚本内显式 `await job.waitFor(ms)`（`ms > 0`）**：返回结构化联合结果（已完成含退出码与输出摘要，或仍在运行含最新 tail）。
+   - **脚本内显式 `await job.waitFor(ms)`（`ms > 0`）**：对当前分支已登记完成唤醒的作业，超过 5000 ms 的请求（包括默认 45 秒）只检查一次：已完成照常取结果，仍在运行则返回 `pending` 并保留通知。原句柄和 `job(id)` 都适用。长任务启动后做完独立工作就结束本轮，不在 cell 内等通知；通知到达后用 `await job(id).waitFor(0)` 取结果。未登记唤醒或显式短等仍按请求预算等待。
 3. **`onHostExit` 策略与交接瞬间（Handoff Instant）**：
    - **三步提交的交接协议与精确故障边界（`ready` → `commit_survive` → `committed`）**：`supervisor.js` 启动后**默认处于 `attached` 状态（父管道 EOF 必杀进程组）**，绝不单方切入 `survive`。当请求 `survive: true` 时执行三步提交：① `supervisor.js` 就绪（进程组已建、控制 socket 已绑定）后向父进程回报 `ready`；② 父进程确认本地未收到 Esc/退出信号后，经管道发回显式 `commit_survive` 指令（在此之前若发生任何 Esc、退出或宿主 `SIGKILL`，因从未写出 `commit_survive`，`supervisor.js` 收到管道 EOF 必无条件杀清进程组并原子写 `exit.json`）；③ `supervisor.js` 收到 `commit_survive` 后，**先原子落盘可发现的 `handoff.json` 回执，再把内存策略切换为 `survive`，最后向父进程回发 `committed` ACK**（父进程收到 `committed` 后向模型返回脱离回执）。
    - **提交窗口的取消与崩溃语义（绝不产生无回执孤儿）**：① 若父进程在发出 `commit_survive` 之后、收到 `committed` 之前收到用户 Esc，父进程立即通过鉴权控制 socket 发送显式 `kill` 终止该作业并返回 `killed`；② 若父进程在发出 `commit_survive` 之后立即遭遇 `SIGKILL` 崩溃（此时内核管道缓冲中已写入的 `commit_survive` 排在 EOF 之前），协议不宣称“一定杀掉”，而是保证**确定性二选一终态**：要么 supervisor 尚未读到 `commit_survive` 因而按 `attached` 杀清进程组并原子落盘 `exit.json`，要么已读到 `commit_survive` 因而**必先落盘 `handoff.json` 再切 `survive`**——绝不出现既无 `handoff.json` 又无 `exit.json` 却仍存活的孤儿进程组；宿主重启恢复时扫描 `handoff.json` / `exit.json` 即可精确识别真实终态。

@@ -2296,6 +2296,8 @@ export class SessionController {
       branchId: this.branchId,
       branchAncestorIds: sourceAncestors,
       undoBranchFilter: this.createUndoBranchFilter(toolCallId),
+      isJobWakeupRegistered: (jobId) => this.registeredWakeupJobs.has(jobId) &&
+        this.jobManager.isJobOwnedByBranch(jobId, this.branchId, sourceAncestors),
       onJobWatchForWakeup: (jobId, opts) => this.watchJobForWakeup(jobId, opts),
       onJobRegisteredColdWake: (jobId) => this.registerColdWakeJob(jobId),
       isT3ColdWakeEligible: () => this.isT3ColdWakeEligible(),
