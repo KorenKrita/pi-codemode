@@ -3,6 +3,8 @@
  * the codemode cell (SPEC §4.3). Pure functions with zero Pi/runtime coupling.
  */
 
+import { alignLines } from "../files/modify.ts";
+
 const MAX_TABLE_COLUMNS = 20;
 const MAX_TABLE_ROWS = 500;
 const MAX_TABLE_CELL_CHARS = 500;
@@ -466,8 +468,20 @@ export function formatUnifiedDiff(a: string, b: string, opts: DiffOptions = {}):
     const suffixEnd = mustKeepFullSuffix ? linesA.length : Math.min(linesA.length, suffixStart + Math.max(ctx, 1));
     suffixTruncated = suffixEnd < linesA.length;
     for (let i = skippedPrefix; i < prefix; i++) ops.push({ type: " ", text: linesA[i]! });
-    for (let i = prefix; i < suffixStart; i++) ops.push({ type: "-", text: linesA[i]! });
-    for (let i = prefix; i < linesB.length - suffix; i++) ops.push({ type: "+", text: linesB[i]! });
+    if (!opts.patch && prefix < suffixStart && prefix < linesB.length - suffix) {
+      // Keep distant edits visible instead of spending the preview on unchanged lines.
+      const middle = (lines: string[]) => lines.slice(prefix, lines.length - suffix).map(text => ({ text, eol: "" as const }));
+      let i = prefix;
+      let j = prefix;
+      for (const step of alignLines(middle(linesA), middle(linesB))) {
+        if (step === "insert") ops.push({ type: "+", text: linesB[j++]! });
+        else if (step === "delete") ops.push({ type: "-", text: linesA[i++]! });
+        else { ops.push({ type: " ", text: linesA[i++]! }); j++; }
+      }
+    } else {
+      for (let i = prefix; i < suffixStart; i++) ops.push({ type: "-", text: linesA[i]! });
+      for (let i = prefix; i < linesB.length - suffix; i++) ops.push({ type: "+", text: linesB[i]! });
+    }
     for (let i = suffixStart; i < suffixEnd; i++) ops.push({ type: " ", text: linesA[i]! });
   }
 

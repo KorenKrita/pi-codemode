@@ -9,6 +9,7 @@ A codemode-only execution plane for [Pi](https://github.com/earendil-works/pi) a
 - **File I/O & zero-escape editing**:
   - `read`, `read.json`, `read.lines`, `read.hex` (strict UTF-8 text, BOM/CRLF handling, and pixel-verified PNG/JPEG/GIF/WebP/BMP image attachment)
   - `edit` (exact unique/batch replacement), `modify` (per-line EOL-preserving transform), `write` / `write.json` / `write.bytes` / `write.base64`, `trash`
+  - For a per-call preview, pass `{ diff: true }` last to `edit` (single or batch), `modify`, `write` or `write.json`: `text((await modify(path, transform, { diff: true })).diff)`. An existing file must pass a full text read before the write. The preview includes two context lines, marks omissions and is capped at 3,000 characters. Only emit the parts you want in the conversation. For a known file changed by an external command, use `diff(before, after)` on two authorized reads; that interval includes concurrent edits too.
   - Postlude raw blocks (`=== raw:NAME === ... === end:NAME ===`) for literal text with no backslash, backtick, or `${...}` escaping
   - Privacy-aligned multi-step `undo(path, steps?)` / `undo.list(path?)` (`memory` by default, opt-in `encrypted-disk` using AES-256-GCM + macOS Keychain, with canonical-target symlink-retarget guards and zero plaintext preimage leakage into session JSONL)
 - **Search, auto-paging & formatters**:

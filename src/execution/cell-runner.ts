@@ -405,10 +405,36 @@ function describeEditNearMatch(content: string, oldText: string): string | undef
 }
 
 interface PreparedModify {
+  showDiff: boolean;
   filePath: string;
   preBytes: Buffer;
   preHash: string;
   seg: BarrierSegment;
+}
+
+// A write grant alone must not expose deleted lines or surrounding text.
+function verifyDiffRead(read: NestedToolOutcome, path: string, before: Buffer): void {
+  const raw = read.structuredContent;
+  if (read.isError || read.immediate || read.images?.length || typeof raw?.content !== "string" ||
+      raw.content !== read.text || read.details?.path !== path || raw.hash !== read.details.hash ||
+      raw.hash !== computeContentHash(before) || !before.equals(Buffer.from(raw.content, "utf8"))) {
+    throw Object.assign(new Error("Diff requires an authorized, unmodified whole-file text read; nothing written."), { code: "EACCES", toolName: "read" });
+  }
+}
+
+function textReceipt(outcome: NestedToolOutcome, before: Buffer | null, after: Buffer, showDiff: boolean) {
+  const sc = outcome.structuredContent;
+  if (!sc || typeof sc !== "object") return outcome.text;
+  const receipt = { ...sc, ...inspectTextFormat(after) };
+  if (!showDiff) return receipt;
+  // A result hook may change the receipt. Never present an unverified delta or
+  // turn an already completed mutation into a retryable formatting failure.
+  if (sc.preHash !== (before ? computeContentHash(before) : ABSENT_PREIMAGE) || sc.hash !== computeContentHash(after)) {
+    return { ...receipt, diff: "(diff unavailable: write hashes do not match)" };
+  }
+  return { ...receipt, diff: formatUnifiedDiff(before?.toString("utf8") ?? "", after.toString("utf8"), {
+    labelA: before ? "before" : "/dev/null", labelB: "after", context: 2, maxLines: 3000, maxTotalChars: 3000,
+  }) };
 }
 
 interface ShellBuilderConfig {
@@ -751,7 +777,7 @@ export class CellRunner {
       outcome: NestedToolOutcome,
       okStatus: "ok" | "detached" | "killed",
       exitCode: number | null | undefined,
-      runOpts: { quiet?: boolean; skipContinuationConsume?: boolean; undoMutation?: symbol } | undefined,
+      runOpts: { quiet?: boolean; skipContinuationConsume?: boolean; diffPreflight?: boolean; undoMutation?: symbol } | undefined,
       seg: BarrierSegment,
     ): Promise<void> => {
       const argRec =
@@ -800,7 +826,7 @@ export class CellRunner {
           receipt: { op: wOp, path: safePath, ...(writeHash && writeHash !== ABSENT_PREIMAGE ? { sha256: writeHash } : {}) },
         });
         emitVerifiedEffects();
-      } else if (toolName === "read" && rawPath && rawPath.trim()) {
+      } else if (toolName === "read" && rawPath && rawPath.trim() && !runOpts?.diffPreflight) {
         const safePath = await resolvePathSymlinkSafe(rawPath, this.deps.cwd).catch(() => resolvePath(rawPath));
         if (/(^|\/)SKILL\.md$/.test(rawPath)) {
           pushSegmentedFact(factSkills, safePath, seg, FACT_MAX_FILES);
@@ -1088,6 +1114,7 @@ export class CellRunner {
         location?: { filename: string; line: number; column: number };
         onEffectId?: (id: string) => void;
         skipContinuationConsume?: boolean;
+        diffPreflight?: boolean;
         undoMutation?: symbol;
       },
     ): Promise<NestedToolOutcome> => {
@@ -2034,6 +2061,16 @@ export class CellRunner {
           extraOpts,
           callLoc && !runOpts?.location ? { ...runOpts, location: callLoc } : runOpts,
         );
+      const authorizeDiff = async (path: string, before: Buffer, seg: BarrierSegment) => {
+        if (!this.deps.nestedTools.isOwnFileOverrideActive("read")) {
+          throw taggedError("Diff requires pi-codemode's read tool.", "BACKEND_UNSUPPORTED", "read");
+        }
+        const read = await runNestedToolAtCall("read", "read", { path }, undefined, undefined, {
+          segmentOverride: seg, suppressImageAttach: true, skipContinuationConsume: true,
+          diffPreflight: true, ledgerDetailOverride: "read for diff authorization",
+        });
+        verifyDiffRead(read, path, before);
+      };
       const dispatchAdapterGlobal = async (callKey: string, callArgs: unknown[]): Promise<unknown> => {
         const adapter = findAdapterByCallKey(callKey, adapters);
         if (!adapter) {
@@ -2539,6 +2576,8 @@ export class CellRunner {
             );
           }
           const { abs, pre } = await readPreimageOrFail(filePath, "write", op, initiatedSeg);
+          const showDiff = !isBytes && args[3] === true;
+          if (showDiff && pre.bytes) await authorizeDiff(filePath, pre.bytes, initiatedSeg);
           const expectedHash = explicitHash ?? pre.hash;
           const outcome = await runNestedToolAtCall(
             "write",
@@ -2551,8 +2590,8 @@ export class CellRunner {
           this.trashedPaths.delete(abs);
           if (!outcome.structuredContent || typeof outcome.structuredContent !== "object") return outcome.text;
           if (isBytes) return { ...outcome.structuredContent };
-          const fmt = inspectTextFormat(Buffer.from(payload, "utf8"));
-          return { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings };
+          const bytes = Buffer.from(payload, "utf8");
+          return textReceipt(outcome, pre.bytes, bytes, showDiff);
         }
 
         case "edit":
@@ -2629,6 +2668,8 @@ export class CellRunner {
             const failureErr = taggedError(`${detail}${previous}${guidance}`, code, "edit", err instanceof TypeError);
             throw stampFailure(failureErr, id);
           }
+          const showDiff = args[op === "edit_batch" ? 2 : 3] === true;
+          if (showDiff) await authorizeDiff(filePath, pre.bytes, initiatedSeg);
           const outcome = await runNestedToolAtCall(
             "edit",
             "edit",
@@ -2641,10 +2682,8 @@ export class CellRunner {
             undefined,
             { segmentOverride: initiatedSeg },
           );
-          const fmt = inspectTextFormat(Buffer.from(nextContent, "utf8"));
-          return outcome.structuredContent && typeof outcome.structuredContent === "object"
-            ? { ...outcome.structuredContent, replacedCount: edits.length, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
-            : outcome.text;
+          const receipt = textReceipt(outcome, pre.bytes, Buffer.from(nextContent, "utf8"), showDiff);
+          return typeof receipt === "string" ? receipt : { ...receipt, replacedCount: edits.length };
         }
 
         case "modify_prepare": {
@@ -2699,6 +2738,8 @@ export class CellRunner {
             typeof readOutcome.structuredContent.hash === "string"
               ? readOutcome.structuredContent.hash
               : computeContentHash(preBytes);
+          const showDiff = args[1] === true;
+          if (showDiff) verifyDiffRead(readOutcome, filePath, preBytes);
           const pre = { exists: true, bytes: preBytes, hash: preHash };
           // Extract strict UTF-8 LF view without altering original bytes.
           let lfView = "";
@@ -2714,7 +2755,7 @@ export class CellRunner {
             throw err;
           }
           const prepareId = randomUUID();
-          preparedModifies.set(prepareId, { filePath: abs, preBytes: pre.bytes, preHash: pre.hash, seg: initiatedSeg });
+          preparedModifies.set(prepareId, { showDiff, filePath: abs, preBytes: pre.bytes, preHash: pre.hash, seg: initiatedSeg });
           return { prepareId, lfText: lfView };
         }
 
@@ -2758,10 +2799,7 @@ export class CellRunner {
             }
             throw err;
           }
-          const fmt = inspectTextFormat(nextBytes);
-          return outcome.structuredContent && typeof outcome.structuredContent === "object"
-            ? { ...outcome.structuredContent, hasBom: fmt.hasBom, lineEndings: fmt.lineEndings }
-            : outcome.text;
+          return textReceipt(outcome, prep.preBytes, nextBytes, prep.showDiff);
         }
 
         case "trash": {

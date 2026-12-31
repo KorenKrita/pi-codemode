@@ -94,7 +94,7 @@ const GLOBALS = {
   describeNamespace: ["describeNamespace(namespace?: string, opts?: { filter?: string; prefix?: string; namesOnly?: boolean; limit?: number; full?: boolean; structured?: boolean })", "Without a namespace, lists all live MCP namespaces (`structured` controls output shape). With a namespace, inspects its tools (`filter`, `prefix`, `namesOnly`, `limit`, `full`, `structured`)."],
   describeTool: ["describeTool(nameOrHit: string | { call: string }, opts?: { signatureOnly?: boolean; argsOnly?: boolean })", "Show a callable tool's declaration and guidelines (for built-in globals like read.hex use help('<global>')). signatureOnly compacts param comments while keeping output schemas; argsOnly keeps full param comments and omits output schemas."],
   diff: ["diff(oldText: string, newText: string, opts?: { labelA?: string; labelB?: string; context?: number; maxLines?: number; maxTotalChars?: number; showFormat?: boolean; patch?: boolean }): Promise<string>", "Return a unified diff string for two text strings (does not auto-print; emit via text(...) or return; pass { patch: true, labelA: 'a/file', labelB: 'b/file' } for git-applicable patches — labels cannot contain NUL/CR/LF/tab, patch mode enforces min context 1, default maxLines 400 [hard cap 4000], and throws DIFF_TOO_LARGE instead of truncating)."],
-  edit: ["edit(path: string, oldStr: string, newStr: string); edit(path: string, replacements: [string, string][])", "Replace unique text; all batch matches use the original file."],
+  edit: ["edit(path: string, oldStr: string, newStr: string, opts?: { diff?: boolean }); edit(path: string, replacements: [string, string][], opts?: { diff?: boolean })", "Replace unique text; all batch matches use the original file. Use {diff:true} to get a bounded .diff (requires read)."],
   exit: ["exit(value?: unknown): never", "Exit the current cell early (commits prior variable bindings; optionally returns value). Implemented as a control signal — rethrow inside catch blocks and do not return from finally."],
   ffind: ["ffind(pattern: string, pathOrOpts?) | ffind({ pattern?, path?, exclude?, limit?, cursor?, structured?, includeRaw? })", "Fuzzy frecency path search (returns { paths, cursor?, truncated, raw? } by default; pass structured: false for plain text; aliases find when no separate ffind tool is registered). See also ffind.paths() and help(\"files\")."],
   find: ["find(pattern: string, pathOrOpts?) | find({ pattern?, path?, glob?, exclude?, limit?, cursor?, structured?, includeRaw? })", "Find paths (returns { paths, cursor?, truncated, raw? } by default; pass structured: false for plain text; bare patterns fuzzy-match across the whole path; use path globs like 'dir/**/*.ts' for exact matching). See also find.paths() and help(\"files\")."],
@@ -119,7 +119,7 @@ const GLOBALS = {
     "await llm(prompt: string, opts?: { system?: string; input?: unknown; json?: boolean; schema?: Record<string, unknown>; images?: Array<string | { data: string; mimeType: string; type?: 'image' }>; timeoutMs?: number }): Promise<string | unknown>",
     "Stateless single-turn preset fast model call (queued concurrency; no tools). Serializes and fences `input` inside <input_data> as untrusted data; `images` accepts local file paths, base64 image data URLs, or { data, mimeType, type? } objects. `json: true` parses JSON; `schema` validates strictly against JSON Schema; both do 1 corrective retry. Throws SCHEMA_VALIDATION / TRUNCATED_OUTPUT / INVALID_OPTION / UNAVAILABLE / ETIMEDOUT / ECANCELLED / LLM_ERROR. Also tolerates single-object llm({ prompt, ...opts }).",
   ],
-  modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>)", "Transform normalized LF text while preserving the original line endings of unchanged lines."],
+  modify: ["modify(path: string, fn: (lfText: string) => string | Promise<string>, opts?: { diff?: boolean })", "Transform normalized LF text while preserving the original line endings of unchanged lines. Use {diff:true} to get a bounded .diff."],
 
   personal: ["personal.<name>", "Read-only namespace of approved personal helpers."],
   preview: ["preview(val: unknown, opts?: { maxDepth?: number; maxItems?: number; maxStringChars?: number; maxTotalChars?: number }): Promise<string>", "Return a bounded preview string (does not auto-print; emit via text(...) or return)."],
@@ -134,7 +134,7 @@ const GLOBALS = {
   trash: ["trash(path: string, opts?: { ignoreMissing?: boolean }): Promise<{ trashed: boolean, path, resolvedPath, existedBefore: boolean }>", "Move a file or directory to Trash without shell quoting; throws structured ENOENT if absent unless { ignoreMissing: true }."],
   undo: ["undo(path: string, steps?: number)", "Undo tracked edits (default steps=1), refusing to overwrite a mismatched file. See also undo.list(path?)."],
   vars: ["vars(): Array<{ name, kind, typeSummary, sizeSummary, kept? }>", "List live variable names, kinds, and type/size summaries without invoking getters."],
-  write: ["write(path: string, content: string, opts?: { expectedHash?: string })", "Write whole-file UTF-8 content (auto-creates parent dirs; expectedHash is SHA-256 hex or 'absent'). See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
+  write: ["write(path: string, content: string, opts?: { expectedHash?: string; diff?: boolean })", "Write whole-file UTF-8 content (auto-creates parent dirs; expectedHash is SHA-256 hex or 'absent'). Use {diff:true} to get a bounded .diff (overwrites require read). See also write.json(path, val, opts?), write.bytes(path, bytes, opts?), write.base64(path, b64, opts?)."],
 } satisfies Record<(typeof HOST_GLOBAL_NAMES)[number], GlobalDoc>;
 
 const SUBHELPERS = {
@@ -155,7 +155,7 @@ const SUBHELPERS = {
   "store.keys": ["store.keys(): Promise<string[]>", "List all keys in session storage."],
   "store.clear": ["store.clear(): Promise<number>", "Clear all keys from session storage and return how many were removed."],
   "undo.list": ["undo.list(path?: string)", "List tracked edits ({ id, filePath, branchId, toolCallId, op, createdAt, preHash, postHash, byteLength } — byteLength is pre-image size, 0 for create)."],
-  "write.json": ["write.json(path: string, val: unknown, opts?: WriteOptions)", "Serialize and write JSON."],
+  "write.json": ["write.json(path: string, val: unknown, opts?: { expectedHash?: string; indent?: number; diff?: boolean })", "Serialize and write JSON."],
   "write.bytes": ["write.bytes(path: string, data: ArrayBufferView | ArrayBuffer | number[], opts?: WriteOptions)", "Write raw binary bytes through conditional write queue and undo history."],
   "write.base64": ["write.base64(path: string, base64: string, opts?: WriteOptions)", "Decode and write base64 binary data through conditional write queue and undo history."],
 } satisfies Record<string, GlobalDoc>;
@@ -223,10 +223,11 @@ function buildFilesTopic(snapshot: CatalogSnapshot): string {
     "  - Images (PNG, JPEG, GIF, WebP, BMP): attach natively by default (attach: true) and omit base64 unless includeData: true. BMP files auto-convert to PNG when decoded; images[0] carries { mimeType, bytes, originalBytes?, width?, height?, originalWidth?, originalHeight?, scale?, wasResized?, data? }.",
     "- read.json(path): Promise<any> (strips UTF-8 BOM); read.lines(path, startLine?, endLine?) | read.lines(path, { offset?, limit?, lineNumbers? }): Promise<string[]> (1-based inclusive range [reversed range returns []], or 1-based offset + count; splits LF/CRLF, strips trailing newline; lineNumbers: true formats \"N: …\" and strips leading BOM on line 1).",
     "- read.hex(path, opts?: { offsetBytes?: number; maxBytes?: number }): Promise<string> (lowercase hex bytes, integer opts, default max 65536).",
-    "- write(path, content: string, opts?: { expectedHash?: string }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (SHA-256 hex or 'absent'; lineEndings: 'lf' | 'crlf' | 'cr' | 'mixed' | 'none').",
-    "  - write.json(path, val, opts?: { expectedHash?, indent? }) (indent integer 0..10, default 2, trailing \\n); write.bytes(path, ArrayBufferView | ArrayBuffer | number[], opts?) / write.base64(path, b64, opts?) (binary, tracked by undo).",
-    "- edit(path, oldStr, newStr) | edit(path, [[oldStr, newStr], ...]): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings }> (no expectedHash; unique non-overlapping matches in original text; matches raw EOL literally).",
-    "- modify(path, (lfText: string) => string | Promise<string>): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings }> (preserves BOM, per-line EOL & trailing-newline style; rejects invalid UTF-8 with INVALID_ENCODING without writing).",
+    "- write(path, content: string, opts?: { expectedHash?: string; diff?: boolean }): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings, diff? }> (SHA-256 hex or 'absent'; lineEndings: 'lf' | 'crlf' | 'cr' | 'mixed' | 'none').",
+    "  - write.json(path, val, opts?: { expectedHash?, indent?, diff? }) (indent integer 0..10, default 2, trailing \\n); write.bytes(path, ArrayBufferView | ArrayBuffer | number[], opts?) / write.base64(path, b64, opts?) (binary, tracked by undo).",
+    "- edit(path, oldStr, newStr, opts?) | edit(path, [[oldStr, newStr], ...], opts?): Promise<{ path, hash, preHash, bytes, replacedCount, hasBom, lineEndings, diff? }> (no expectedHash; unique non-overlapping matches in original text; matches raw EOL literally).",
+    "- modify(path, (lfText: string) => string | Promise<string>, opts?): Promise<{ path, hash, preHash, bytes, hasBom, lineEndings, diff? }> (preserves BOM, per-line EOL & trailing-newline style; rejects invalid UTF-8 with INVALID_ENCODING without writing).",
+    "- Pass {diff:true} last to edit, modify, write or write.json. Inspect text(result.diff): per-call display only (2 context lines, 3000 chars, omissions marked). Existing files require a full authorized text read before writing. Omit for no preview.",
     ...(hasGrep ? [FILES_GREP_LINE] : []),
     ...(findParts.length > 0 ? [`- ${findParts.join("; ")}`] : []),
     "- undo(path, steps = 1): Promise<{ undone, path, hash, preHash, restoredHash, deleted, bytes, hasBom?, lineEndings?, detail }> (keyed by supplied path; undoing creation deletes file).",

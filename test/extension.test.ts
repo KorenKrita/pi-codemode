@@ -341,6 +341,80 @@ describe("DP9 src/index.ts: Pi extension integration & A12/B11 real NestedCallRe
     }
   });
 
+  test("mutation diff: opt-in receipts show actual hunks, not the whole dirty file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-diff-"));
+    const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };
+    const mock = createMockPi(dir, settings);
+    const { controller } = createPiCodemodeExtension({ settings })(mock.pi);
+    try {
+      const ctx = mock.makeCtx() as any;
+      const result = await controller.executeCodemodeCall("diff-receipts", String.raw`
+        const opts = { diff: true };
+        const lines = Array.from({length:1200}, (_, i) => "line-" + i + ";");
+        const plain = await write("doc", "\uFEFF" + lines.join("\r\n"));
+        const batch = await edit("doc", [["line-4;", "first"], ["line-1180;", "last"]], opts);
+        const single = await edit("doc", "first", "one", opts);
+        const change = await modify("doc", s => s.replace("last", "two") + "\n", opts);
+        const same = await write("doc", await read("doc"), { expectedHash: change.hash, diff: true });
+        const create = await write("out", "abc\n", opts);
+        const replace = await write("out", "xyz\n", {expectedHash:create.hash, diff:true});
+        const big = await write("out", "x".repeat(9000), opts);
+        const json = await write.json("j", { k: 1 }, { indent: 0, diff: true });
+        return [plain.diff === undefined, batch.diff, single.diff, change.diff, same.diff, create.diff, replace.diff, big.diff, json.diff];
+      `, undefined, ctx);
+      expect(result.ok, result.text).toBe(true);
+      const [plain, batch, single, change, same, create, replace, big, json] = result.cellExec!.value as [boolean, ...string[]];
+      expect(plain).toBe(true);
+      expect(batch).toContain("-line-4;\n+first");
+      expect(batch).toContain("-line-1180;\n+last");
+      expect(batch).not.toContain("line-500;");
+      expect(single).toContain("-first\n+one");
+      expect(change).toContain("-last\n+two");
+      expect(change).not.toContain("# format:");
+      expect(same).toBe("(no differences)");
+      expect(create).toContain("+abc");
+      expect(replace).toContain("-abc\n+xyz");
+      expect(big!.length).toBeLessThanOrEqual(3000);
+      expect(big).toContain("truncated");
+      expect(json).toContain('+{"k":1}');
+      expect((await readFile(join(dir, "doc"), "utf8")).endsWith("line-1199;")).toBe(true);
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("mutation diff: read denial or redaction stops before writing; no default preimage disclosure", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-diff-policy-"));
+    const mock = createMockPi(dir);
+    const { controller } = createPiCodemodeExtension({ settings: { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } } })(mock.pi);
+    try {
+      const base = mock.makeCtx();
+      let reads = 0;
+      const ctx = { ...base, async executeTool(name: string, args: any, options?: { signal?: AbortSignal }) {
+        if (name !== "read") return base.executeTool(name, args, options);
+        if (++reads === 1) return { isError: true, immediate: true, result: { content: [{ type: "text", text: "denied" }] } };
+        const res = await base.executeTool(name, args, options) as any;
+        res.result.structuredContent.content = "redacted";
+        return res;
+      } } as any;
+      await writeFile(join(dir, "doc"), "old PRIVATE_MARKER");
+      const result = await controller.executeCodemodeCall("private-diff", `
+        const denied = await edit("doc", "old", "bad", { diff: true }).then(() => false, () => true);
+        const redacted = await write("doc", "bad", { diff: true }).then(() => false, () => true);
+        const invalid = await modify("doc", () => "bad", { diff: 1 }).then(() => false, e => e.code);
+        return [denied, redacted, invalid, await edit("doc", "old", "new")];
+      `, undefined, ctx);
+      expect(result.ok, result.text).toBe(true);
+      expect(result.cellExec!.value).toMatchObject([true, true, "INVALID_OPTION", { replacedCount: 1 }]);
+      expect(result.text).not.toContain("PRIVATE_MARKER");
+      expect(reads).toBe(2);
+      expect(await readFile(join(dir, "doc"), "utf8")).toBe("new PRIVATE_MARKER");
+    } finally {
+      await controller.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   test("waking jobs skip long waits on handles and lookup without losing completion", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-cm-wake-"));
     const settings = { codemode: { baseDir: join(dir, "cm"), jobRunDir: join(dir, "run") } };

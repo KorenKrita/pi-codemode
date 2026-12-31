@@ -320,6 +320,10 @@ function patienceFallback(before: Line[], after: Line[]): Step[] {
   diffGap(prevB, before.length, prevA, after.length);
   return steps;
 }
+export function alignLines(before: Line[], after: Line[]): Step[] {
+  return diffWithEdges(before, after, (b, a) => myersCore(b, a) ?? patienceFallback(b, a));
+}
+
 export function modify(bytes: Buffer | Uint8Array, fn: (lfText: string) => string): Buffer {
   const input = Buffer.from(bytes);
   const hasBom = input.subarray(0, BOM.length).equals(BOM);
@@ -345,7 +349,7 @@ export function modify(bytes: Buffer | Uint8Array, fn: (lfText: string) => strin
   const after = splitLines(nextText);
   const dominant = dominantEol(before);
   const result: Array<Line & { kept: boolean }> = [];
-  const steps = diffWithEdges(before, after, (b, a) => myersCore(b, a) ?? patienceFallback(b, a));
+  const steps = alignLines(before, after);
   let x = 0;
   let y = 0;
   let i = 0;

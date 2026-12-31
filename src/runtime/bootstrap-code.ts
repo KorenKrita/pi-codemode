@@ -3085,10 +3085,23 @@ export const PRELUDE_SOURCE = `
     }
     throw err;
   };
+  const wantsDiff = (toolName, opts) => {
+    if (opts === undefined) return false;
+    if (toolName === "edit" || toolName === "modify") {
+      assertPlainOpts(toolName, opts);
+      for (const k of Object.keys(opts)) {
+        if (k !== "diff") throw invalidOptionError(toolName, toolName + ': unknown option "' + k + '"');
+      }
+    }
+    const value = Object.hasOwn(opts, "diff") ? opts.diff : undefined;
+    if (value !== undefined && typeof value !== "boolean") throw invalidOptionError(toolName, toolName + ": diff must be a boolean");
+    return value === true;
+  };
   const validateWriteOpts = (toolName, opts, allowIndent) => {
     if (opts === undefined) return undefined;
     assertPlainOpts(toolName, opts, toolName + " options must be an object");
     for (const k of Object.keys(opts)) {
+      if (k === "diff" && (toolName === "write" || toolName === "write.json")) continue;
       if (k !== "expectedHash" && (!allowIndent || k !== "indent")) {
         throw invalidOptionError(toolName, toolName + ': unknown option "' + k + '"');
       }
@@ -3109,7 +3122,7 @@ export const PRELUDE_SOURCE = `
     if (typeof content !== "string") {
       throw invalidOptionError("write", "write(path, content, opts?) requires a string content argument (use write.json for JSON, or write.bytes / write.base64 for binary data)");
     }
-    return callHost("write", [p, content, validateWriteOpts("write", opts, false)]);
+    return callHost("write", [p, content, validateWriteOpts("write", opts, false) ?? {}, wantsDiff("write", opts)]);
   };
   writeFn.json = async (path, val, opts) => {
     const p = requirePathArg("write.json(path, val, opts?)", path);
@@ -3128,7 +3141,7 @@ export const PRELUDE_SOURCE = `
       err.code = "INVALID_JSON"; err.toolName = "write.json";
       throw err;
     }
-    return callHost("write", [p, serialized + "\\n", hostOpts]).catch(remapWriteErr("write.json"));
+    return callHost("write", [p, serialized + "\\n", hostOpts ?? {}, wantsDiff("write.json", opts)]).catch(remapWriteErr("write.json"));
   };
   writeFn.bytes = async (path, data, opts) => {
     const p = requirePathArg("write.bytes(path, data, opts?)", path);
@@ -3144,17 +3157,16 @@ export const PRELUDE_SOURCE = `
     return callHost("write_bytes", [p, b64, hostOpts]).catch(remapWriteErr("write.base64"));
   };
 
-  const editFn = async (path, oldOrBatch, newStr) => {
+  const editFn = async (path, oldOrBatch, newStr, opts) => {
     const p = requirePathArg("edit(path, oldStr, newStr)", path);
     if (Array.isArray(oldOrBatch)) {
-      if (newStr !== undefined) {
-        throw invalidOptionError("edit", "edit(path, [[old, new], ...]) takes only 2 arguments (do not pass a 3rd argument with an array)");
-      }
+      if (opts !== undefined) throw invalidOptionError("edit", "Use edit(path, pairs, opts?) for a batch");
+      const showDiff = wantsDiff("edit", newStr);
       if (oldOrBatch.length === 0) {
         throw invalidOptionError("edit", "edit(path, [[old, new], ...]) requires at least one [old, new] pair");
       }
       if (oldOrBatch.length === 2 && typeof oldOrBatch[0] === "string" && typeof oldOrBatch[1] === "string") {
-        return callHost("edit", [p, oldOrBatch[0], oldOrBatch[1]]);
+        return callHost("edit", [p, oldOrBatch[0], oldOrBatch[1], showDiff]);
       }
       for (let i = 0; i < oldOrBatch.length; i++) {
         const pair = oldOrBatch[i];
@@ -3162,20 +3174,20 @@ export const PRELUDE_SOURCE = `
           throw invalidOptionError("edit", "Edit " + (i + 1) + ": expected a [string, string] tuple");
         }
       }
-      return callHost("edit_batch", [p, oldOrBatch]);
+      return callHost("edit_batch", [p, oldOrBatch, showDiff]);
     }
     if (typeof oldOrBatch !== "string" || typeof newStr !== "string") {
       throw invalidOptionError("edit", "edit(path, oldStr, newStr) requires string oldStr & newStr, or an array of [oldStr, newStr] pairs");
     }
-    return callHost("edit", [p, oldOrBatch, newStr]);
+    return callHost("edit", [p, oldOrBatch, newStr, wantsDiff("edit", opts)]);
   };
 
-  const modifyFn = async (path, fn) => {
+  const modifyFn = async (path, fn, opts) => {
     const p = requirePathArg("modify(path, fn)", path);
     if (typeof fn !== "function") {
       throw invalidOptionError("modify", "modify(path, fn) requires a transform function");
     }
-    const prep = await callHost("modify_prepare", [p]);
+    const prep = await callHost("modify_prepare", [p, wantsDiff("modify", opts)]);
     const nextLf = await fn(prep.lfText);
     if (typeof nextLf !== "string") {
       const err = new TypeError("modify(path, fn) transform function must return a string");

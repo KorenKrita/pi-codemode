@@ -565,6 +565,107 @@ describe("real Pi host integration (pi-codemode)", () => {
   });
 });
 
+test("mutation diff: real Pi only sees what the cell emits", async () => {
+  const host = await createRealCodemodeHost({
+    snapshots: "off",
+    queue: [
+      { tool: "codemode", id: "change", args: { code: `
+        const hidden = await write("private.txt", "replacement", { diff: true });
+        if (!hidden.diff.includes("-" + "old")) throw new Error("no preview");
+        return (await edit("public.txt", "blue", "green", { diff: true })).diff;` } },
+      { text: "done" },
+    ],
+  });
+  try {
+    writeFileSync(join(host.cwd, "private.txt"), "old-private-canary");
+    writeFileSync(join(host.cwd, "public.txt"), "blue\n");
+    await host.session.prompt("check only the public change");
+    await host.assertCleanHost();
+    const entries = host.sm.getEntries();
+    const results = entries.flatMap(e => e.type === "message" && e.message.role === "toolResult" ? e.message.content : []);
+    expect(results.some(c => c.type === "text" && c.text.includes("-blue\n+green"))).toBe(true);
+    expect(JSON.stringify([entries, host.llm.requests, await host.readTelemetry()])).not.toContain("old-private-canary");
+  } finally {
+    await host.dispose();
+  }
+});
+test("diff review: short lines do not crowd out a distant edit within the character budget", async () => {
+  const host = await createRealCodemodeHost({ snapshots: "off", queue: [
+    { tool: "codemode", id: "short", args: { code: String.raw`
+      const start = "head\n" + "m\n".repeat(900) + "oldEnd\n";
+      const added = "x\n".repeat(410) + "head";
+      await write("list", start);
+      await write("copy", start);
+      const desired = start.replace("head", added).replace("oldEnd", "newEnd");
+      const batch = await edit("list", [["head", added], ["oldEnd", "newEnd"]], {diff:true});
+      const whole = await write("copy", desired, {diff:true});
+      return [batch.diff, whole.diff];` } }, { text: "done" },
+  ] });
+  try {
+    await host.session.prompt("check list");
+    const expected = "x\n".repeat(410) + "head\n" + "m\n".repeat(900) + "newEnd\n";
+    for (const name of ["list", "copy"]) expect(readFileSync(join(host.cwd, name), "utf8")).toBe(expected);
+    const result = host.sm.getEntries().flatMap(e => e.type === "message" && e.message.role === "toolResult" ? e.message.content : [])[0];
+    if (result?.type !== "text") throw new Error("missing diff output");
+    const [batch, whole] = JSON.parse(result.text);
+    expect(batch).toBe(whole);
+    expect(batch.length).toBeLessThanOrEqual(3000);
+    expect(batch).toContain("@@ -900,3 +1310,3 @@");
+    expect(batch).toContain("-oldEnd\n+newEnd");
+    expect(batch).not.toContain("omitted");
+  } finally { await host.dispose(); }
+});
+
+test("diff review: internal reads never quote file text in a failed cell ledger", async () => {
+  const host = await createRealCodemodeHost({ snapshots: "off", extraFactories: [pi => {
+    pi.on("tool_result", e => {
+      if (e.toolName === "read" && e.input.path === "partial") {
+        return { content: [{ type: "text", text: "first\nPRIVATE_PART" }] };
+      }
+    });
+  }], queue: [
+    { tool: "codemode", id: "partial", args: { code: 'await write("partial", "x", {diff:true});' } }, { text: "done" },
+    { tool: "codemode", id: "later", args: { code: 'await write("full", "x", {diff:true}); await read("missing");' } }, { text: "done" },
+  ] });
+  try {
+    writeFileSync(join(host.cwd, "partial"), "first\nPRIVATE_PART\nlast");
+    writeFileSync(join(host.cwd, "full"), "PRIVATE_FULL");
+    await host.session.prompt("partial");
+    await host.session.prompt("later error");
+    expect(readFileSync(join(host.cwd, "partial"), "utf8")).toBe("first\nPRIVATE_PART\nlast");
+    expect(readFileSync(join(host.cwd, "full"), "utf8")).toBe("x");
+    const entries = host.sm.getEntries();
+    const failed = entries.flatMap(e => e.type === "message" && e.message.role === "toolResult" ? [e.message.isError] : []);
+    expect(failed).toEqual([true, true]);
+    expect(JSON.stringify([entries, host.llm.requests]).match(/PRIVATE_(?:PART|FULL)/g) ?? []).toEqual([]);
+  } finally { await host.dispose(); }
+});
+
+test("diff review: rejected preview writes preserve external change notices", async () => {
+  const queue: ScriptedReply[] = [];
+  const host = await createRealCodemodeHost({ queue, snapshots: "off", extraFactories: [pi => {
+    pi.on("tool_call", e => {
+      if (e.toolName === "write" && e.input.path === "stale.txt") return { block: true, reason: "blocked" };
+    });
+  }] });
+  try {
+    const step = async (id: string, code: string) => {
+      queue.push({ tool: "codemode", id, args: { code } }, { text: "done" });
+      await host.session.prompt(id);
+    };
+    for (const name of ["stale.txt", "allowed.txt"]) writeFileSync(join(host.cwd, name), "A");
+    await step("track", 'await read("stale.txt"); await read("allowed.txt");');
+    for (const name of ["stale.txt", "allowed.txt"]) writeFileSync(join(host.cwd, name), "external B");
+    await step("attempt", `try { await write("stale.txt", "C", {diff:true}); } catch { text("write failed"); }
+      await write("allowed.txt", "C", {diff:true});`);
+    await step("next", "return 1");
+    const results = host.sm.getEntries().flatMap(e => e.type === "message" && e.message.role === "toolResult" ? e.message.content : []);
+    expect(readFileSync(join(host.cwd, "stale.txt"), "utf8")).toBe("external B");
+    expect(readFileSync(join(host.cwd, "allowed.txt"), "utf8")).toBe("C");
+    expect(JSON.stringify(results)).not.toContain("allowed.txt (modified)");
+    expect(JSON.stringify(results)).toContain("stale.txt (modified)");
+  } finally { await host.dispose(); }
+});
 test("real Pi telemetry correlates escaped and caught preflight failures across adapter ID reuse", async () => {
   const host = await createRealCodemodeHost({
     snapshots: "off", mistral: true,
