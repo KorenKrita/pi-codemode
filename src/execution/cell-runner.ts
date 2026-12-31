@@ -182,6 +182,31 @@ export type TerminalControlHandler = (
   signal?: AbortSignal,
 ) => Promise<TerminalControlOutcome>;
 
+/**
+ * Extract an explicit positive `timeoutMs` from a non-bash nested tool call so the cell's
+ * default wall-clock deadline can accommodate it (without overriding explicit `// @options`).
+ */
+function extractNestedToolTimeoutMs(args: unknown, schemaParams?: unknown): number | undefined {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+  const raw = (args as Record<string, unknown>).timeoutMs;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+  let cap = MAX_TIMEOUT_LINKED_WAIT_MS;
+  if (schemaParams && typeof schemaParams === "object") {
+    const props = (schemaParams as { properties?: unknown }).properties;
+    if (props && typeof props === "object") {
+      const timeoutSchema = (props as Record<string, unknown>).timeoutMs;
+      if (timeoutSchema && typeof timeoutSchema === "object") {
+        const schemaMax = (timeoutSchema as { maximum?: unknown }).maximum;
+        if (typeof schemaMax === "number" && Number.isFinite(schemaMax) && schemaMax > 0) {
+          cap = Math.min(cap, schemaMax);
+        }
+      }
+    }
+  }
+  const clamped = Math.min(Math.trunc(raw), cap);
+  return clamped > 0 ? clamped : undefined;
+}
+
 export interface CellRunnerDeps {
   sessionId: string;
   branchId: string;
@@ -1145,6 +1170,12 @@ export class CellRunner {
         });
       }
       const validationArgsSnapshot = cloneArgsForValidation(normalizedArgs);
+      if (toolName !== "bash") {
+        const nestedTimeoutMs = extractNestedToolTimeoutMs(normalizedArgs, toolSchema?.parameters);
+        if (nestedTimeoutMs !== undefined) {
+          this.deps.vm.extendDefaultWallTimeout?.(nestedTimeoutMs + 15_000);
+        }
+      }
       let outcome: NestedToolOutcome;
       const readOnlyFailAdvice = isReadOnlyLedgerToolCall(toolName, normalizedArgs, adapters) ? "safe_retry" : undefined;
       try {
@@ -1336,6 +1367,12 @@ export class CellRunner {
                   classificationSource: repair.classificationSource ?? "llm",
                 },
               });
+              if (toolName !== "bash") {
+                const repairedTimeoutMs = extractNestedToolTimeoutMs(repair.repairedArgs, schemaForRepair?.parameters);
+                if (repairedTimeoutMs !== undefined) {
+                  this.deps.vm.extendDefaultWallTimeout?.(repairedTimeoutMs + 15_000);
+                }
+              }
               let replayOutcome: NestedToolOutcome;
               try {
                 replayOutcome = await this.deps.nestedTools.executeTool(toolName, repair.repairedArgs, effectiveSignal);
@@ -4187,6 +4224,10 @@ export class CellRunner {
         case "classify":
         case "llm": {
           const helperName = op;
+          const helperTimeoutMs = extractNestedToolTimeoutMs(args[1]);
+          if (helperTimeoutMs !== undefined) {
+            this.deps.vm.extendDefaultWallTimeout?.(Math.min(helperTimeoutMs, 300_000) + 15_000);
+          }
           const initiatedSeg = currentSegment();
           const eff = startLedgerInSeg({ toolName: helperName, op: helperName, ...(callLoc ? { location: callLoc } : {}) }, initiatedSeg);
           const helperSignal = signal ? AbortSignal.any([signal, cellAbort.signal]) : cellAbort.signal;

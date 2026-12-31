@@ -1459,4 +1459,99 @@ describe("DP8 src/execution: CellRunner end-to-end orchestration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("nested tool & adapter timeoutMs auto-extends default cell wall timeout without overriding explicit // @options", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cm-nested-timeout-"));
+    const vm = new VmClient({ defaultWallTimeoutMs: 220 });
+    const jobManager = new JobManager({ runDir: join(dir, "run"), receiptDir: join(dir, "receipts") });
+    const undoStore = new UndoStore({ storageMode: "memory" });
+    try {
+      const runner = new CellRunner({
+        sessionId: "sess-nt",
+        branchId: "branch-nt",
+        cwd: dir,
+        vm,
+        undoStore,
+        jobManager,
+        batchLatch: new AssistantBatchLatch(),
+        sessionKvStore: new Map(),
+        toolAdapters: [
+          {
+            global: "recall",
+            tool: "recall",
+            kind: "direct",
+            readOnly: true,
+            positionalArgs: ["question"],
+          },
+        ],
+        getCatalogSnapshot: () => ({
+          callable: [
+            { name: "recall", description: "slow recall", parameters: { type: "object", properties: { question: { type: "string" }, timeoutMs: { type: "integer", maximum: 600_000 } }, required: ["question"] } },
+            { name: "slow_tool", description: "slow generic tool", parameters: { type: "object", properties: { delayMs: { type: "integer" }, timeoutMs: { type: "integer", maximum: 600_000 } } } },
+          ],
+        }),
+        getActiveKeepHelpers: () => new Map(),
+        appendKeepEntry: () => {},
+        onTerminalControl: async () => ({ text: "ok" }),
+        nestedTools: {
+          isOwnFileOverrideActive: () => false,
+          getToolSchema: (name) =>
+            name === "recall"
+              ? { description: "slow recall", parameters: { type: "object", properties: { question: { type: "string" }, timeoutMs: { type: "integer", maximum: 600_000 } }, required: ["question"] } }
+              : name === "slow_tool"
+                ? { description: "slow generic tool", parameters: { type: "object", properties: { delayMs: { type: "integer" }, timeoutMs: { type: "integer", maximum: 600_000 } } } }
+                : undefined,
+          getValidationHooks: () => ({ exists: true, validateArguments: () => ({ valid: true }) }),
+          executeTool: async (name, args) => {
+            const delayMs =
+              name === "slow_tool" && typeof (args as Record<string, unknown>)?.delayMs === "number"
+                ? ((args as Record<string, unknown>).delayMs as number)
+                : 350;
+            await new Promise((r) => setTimeout(r, delayMs));
+            return { isError: false, text: `done:${name}` };
+          },
+        },
+      });
+
+      // 1. Without timeoutMs, 350ms tool hits the 220ms default cell wall timeout
+      const defaultTimeoutRes = await runner.run({
+        toolCallId: "tc-nt-1",
+        assistantEntryId: "a-nt-1",
+        source: `return await recall("no-timeout");`,
+      });
+      expect(defaultTimeoutRes.ok).toBe(false);
+      expect(defaultTimeoutRes.text).toMatch(/Cell wall timeout exceeded \(220 ms\)/);
+
+      // 2. Adapter global recall(q, { timeoutMs }) auto-extends default cell wall timeout
+      const adapterExtendedRes = await runner.run({
+        toolCallId: "tc-nt-2",
+        assistantEntryId: "a-nt-2",
+        source: `return await recall("with-timeout", { timeoutMs: 500 });`,
+      });
+      expect(adapterExtendedRes.ok, adapterExtendedRes.text).toBe(true);
+      expect(adapterExtendedRes.text).toContain("done:recall");
+
+      // 3. Direct tools.<name>({ timeoutMs }) also auto-extends default cell wall timeout
+      const directToolRes = await runner.run({
+        toolCallId: "tc-nt-3",
+        assistantEntryId: "a-nt-3",
+        source: `return await tools.slow_tool({ delayMs: 350, timeoutMs: 500 });`,
+      });
+      expect(directToolRes.ok, directToolRes.text).toBe(true);
+      expect(directToolRes.text).toContain("done:slow_tool");
+
+      // 4. Explicit // @options: {"timeout_ms": ...} is NEVER overridden by nested timeoutMs
+      const explicitCapRes = await runner.run({
+        toolCallId: "tc-nt-4",
+        assistantEntryId: "a-nt-4",
+        source: `// @options: {"timeout_ms": 140}\nreturn await recall("explicit-cap", { timeoutMs: 500 });`,
+      });
+      expect(explicitCapRes.ok).toBe(false);
+      expect(explicitCapRes.text).toMatch(/Cell wall timeout exceeded \(140 ms\)/);
+    } finally {
+      await jobManager.disposeAllAttached();
+      await vm.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
